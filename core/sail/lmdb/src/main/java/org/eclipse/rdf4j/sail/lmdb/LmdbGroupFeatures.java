@@ -79,7 +79,11 @@ final class LmdbGroupFeatures {
 	}
 
 	void datatype(String iri) {
-		record(DATATYPE, datatypeBit(iri));
+		recordDatatypeBit(datatypeBit(iri));
+	}
+
+	void recordDatatypeBit(int bit) {
+		record(DATATYPE, bit);
 	}
 
 	static int datatypeBit(String iri) {

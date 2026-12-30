@@ -179,6 +179,7 @@ import org.eclipse.rdf4j.sail.lmdb.valueoverlay.OverlayCapacityException;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.OverlayMemoryBudget;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueOverlayRegistry;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordLayout;
+import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordView;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordVisitor;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
@@ -7009,6 +7010,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		long hits;
 		long failedAdvances;
 		long namespaceReads;
+		long datatypeReads;
 		long overlayHits;
 
 		void add(LexicalScanWork other) {
@@ -7020,6 +7022,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			hits += other.hits;
 			failedAdvances += other.failedAdvances;
 			namespaceReads += other.namespaceReads;
+			datatypeReads += other.datatypeReads;
 			overlayHits += other.overlayHits;
 		}
 	}
@@ -13583,6 +13586,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					return null;
 				}
 				Boolean result = readLexicalRecord(id, accumulator);
+				if (result == Boolean.TRUE) {
+					accumulator.resolveGroupDatatype();
+				}
 				reads++;
 				keep = window && result == Boolean.TRUE && reads % WINDOW_READS != 0
 						&& !txnManager.hasQueuedOrdinaryReaders();
@@ -13634,6 +13640,83 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			}
 			windowHasNativeRecord = true;
 			return readNative(id, accumulator);
+		}
+
+		private DatatypeCache datatypes;
+
+		// Never evict. Even a stream of unique datatype IRIs costs at most 16 additional record pairs
+		// per worker. The lexical build snapshot protects reference identity across reader renewals.
+		int lexicalDatatypeBit(long reference) throws IOException {
+			assert ownership.isHeldByCurrentThread() && build != null;
+			if (datatypes == null) {
+				datatypes = new DatatypeCache();
+			}
+			for (int i = 0; i < datatypes.size; i++) {
+				if (datatypes.ids[i] == reference) {
+					return datatypes.bits[i];
+				}
+			}
+			if (datatypes.size == datatypes.ids.length) {
+				return -1;
+			}
+			int bit = -1;
+			// Separate mdb_get descriptors preserve both the ordered cursor and its borrowed row.
+			try (MemoryStack stack = stackPush()) {
+				lexicalWork.datatypeReads++;
+				Long namespace = readData(stack, reader.get(), reference, datatypes::nativeIri,
+						datatypes::overlayIri, null);
+				if (namespace != null && namespace > 0 && ValueIds.getIdType(namespace) == ValueIds.T_PTR) {
+					lexicalWork.namespaceReads++;
+					Integer resolved = readData(stack, reader.get(), namespace, datatypes::namespaceBit, null, null);
+					if (resolved != null) {
+						bit = resolved;
+					}
+				}
+			}
+			datatypes.ids[datatypes.size] = reference;
+			datatypes.bits[datatypes.size++] = bit;
+			return bit;
+		}
+
+		private static final class DatatypeCache {
+			final long[] ids = new long[16];
+			final int[] bits = new int[ids.length];
+			final byte[] iri = new byte[512];
+			int size;
+			int localStart;
+
+			Long nativeIri(long address, int length) {
+				if (length < 2 || LmdbUtil.getByte(address) != ValueStoreRecordCodec.URI_VALUE) {
+					return null;
+				}
+				int offset = 1 + Varint.lengthAt(address + 1);
+				if (offset > length || length - offset > iri.length) {
+					return null;
+				}
+				localStart = iri.length - (length - offset);
+				LmdbUtil.copyMemoryToByteArray(address + offset, iri, localStart, length - offset);
+				return Varint.readUnsigned(address + 1);
+			}
+
+			Long overlayIri(ValueStoreRecordVisitor.Record record) {
+				if (record.kind() != ValueStoreRecordView.Kind.IRI || record.lexicalByteLength() > iri.length) {
+					return null;
+				}
+				localStart = iri.length - record.lexicalByteLength();
+				record.copyLexical(0, iri, localStart, record.lexicalByteLength());
+				return record.namespaceId();
+			}
+
+			int namespaceBit(long address, int length) {
+				if (length < 1 || length - 1 > localStart
+						|| LmdbUtil.getByte(address) != ValueStoreRecordCodec.NAMESPACE_VALUE) {
+					return -1;
+				}
+				int start = localStart - (length - 1);
+				LmdbUtil.copyMemoryToByteArray(address + 1, iri, start, length - 1);
+				return LmdbGroupFeatures
+						.datatypeBit(new String(iri, start, iri.length - start, StandardCharsets.UTF_8));
+			}
 		}
 
 		// Called synchronously from the IRI callback. Use the same transaction and leave the ordered

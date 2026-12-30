@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
+import java.util.TreeMap;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
@@ -25,6 +26,63 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbLexicalAccumulatorGroupFeaturesTest {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void fingerprintsCustomDatatypesAcrossPages(boolean overlay, @TempDir File dir) throws Exception {
+		var config = new LmdbStoreConfig().setInlineLiterals(true).setValueOverlayEnabled(overlay);
+		var store = new ValueStore(dir, StoreProperties.forDictionary(dir), config, false, null,
+				LmdbStoreFormat.forNewStore(config), false);
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		try {
+			store.startTransaction(true);
+			String[] types = { "urn:ab:🌐type", "urn:é:🌐type" };
+			var labels = new TreeMap<Long, Integer>();
+			for (int i = 0; i < 48; i++) {
+				labels.put(store.storeValue(store.createLiteral("label" + i, store.createIRI(types[i % 2]))), i);
+			}
+			var extra = new TreeMap<Long, String>();
+			for (int i = 0; i < 16; i++) {
+				String type = "urn:additional:" + i;
+				extra.put(store.storeValue(store.createLiteral("extra", store.createIRI(type))), type);
+			}
+			store.commit();
+			try (var snapshot = store.tryLexicalBuildSnapshot();
+					var acc = snapshot.openWorker(() -> false);
+					var chars = LmdbCharacterSummary.create(account, MemoryKind.BUILD_COUNTERS)) {
+				chars.enableCompact(account, 64);
+				acc.collectCharacters(chars);
+				var features = acc.groupFeatures();
+				acc.collectGroupFeatures(features);
+				for (var entry : labels.entrySet()) {
+					int i = entry.getValue();
+					for (int page = 0; page < 2; page++) {
+						acc.reset();
+						assertThat(acc.accept(entry.getKey(), 1)).isTrue();
+						checkIri(features, "", types[i % 2], "label" + i);
+					}
+				}
+				assertThat(acc.dictionaryReads()).isEqualTo(labels.size());
+				var work = new ValueStore.LexicalScanWork();
+				acc.addScanWorkTo(work);
+				assertThat(work.datatypeReads).isEqualTo(2);
+				assertThat(work.namespaceReads).isEqualTo(2);
+				int count = 2;
+				for (var entry : extra.entrySet()) {
+					acc.reset();
+					assertThat(acc.accept(entry.getKey(), 1)).isTrue();
+					checkIri(features, "", ++count <= 16 ? entry.getValue() : null, "extra");
+				}
+				work = new ValueStore.LexicalScanWork();
+				acc.addScanWorkTo(work);
+				assertThat(work.datatypeReads).isEqualTo(16);
+				assertThat(work.namespaceReads).isEqualTo(16);
+			}
+		} finally {
+			store.close();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void collectsEachPageFromCurrentRecordEvenOnContinuation(boolean overlay, @TempDir File dir) throws Exception {
@@ -39,7 +97,7 @@ class LmdbLexicalAccumulatorGroupFeaturesTest {
 			long plain = store.storeValue(store.createLiteral("ordinary string"));
 			long packed = store.storeValue(store.createLiteral("abc"));
 			long typed = store.storeValue(store.createLiteral("POINT (1 2)", CoreDatatype.GEO.WKT_LITERAL));
-			long custom = store.storeValue(store.createLiteral("custom", store.createIRI("urn:custom")));
+			long custom = store.storeValue(store.createLiteral("custom", store.createIRI("urn:" + "x".repeat(513))));
 			String large = "abcd" + "z".repeat(16384);
 			long oversized = store.storeValue(store.createLiteral(large));
 			store.commit();
@@ -102,10 +160,14 @@ class LmdbLexicalAccumulatorGroupFeaturesTest {
 	}
 
 	private static void check(LmdbGroupFeatures actual, String language, CoreDatatype datatype, String text) {
+		checkIri(actual, language, datatype == null ? null : datatype.getIri().stringValue(), text);
+	}
+
+	private static void checkIri(LmdbGroupFeatures actual, String language, String datatype, String text) {
 		var expected = new LmdbGroupFeatures();
 		byte[] tag = language == null ? null : language.getBytes(StandardCharsets.US_ASCII);
 		expected.language(tag, tag == null ? -1 : tag.length);
-		expected.datatype(datatype == null ? null : datatype.getIri().stringValue());
+		expected.datatype(datatype);
 		expected.endpoints(text.toCharArray(), text.length());
 		assertThat(actual.unknown).as(text).isEqualTo(expected.unknown);
 		assertThat(actual.bits).as(text).containsExactly(expected.bits);

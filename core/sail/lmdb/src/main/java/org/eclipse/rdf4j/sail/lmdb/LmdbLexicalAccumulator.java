@@ -34,7 +34,8 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	// 512 B of lowercase scalars and room for the cursor. IRI lanes never allocate pagePairs.
 	static final long IRI_WORKER_BYTES = 129L << 10;
 	// 32 KiB pairs, 128 KiB trigrams and optional page-local group masks (72 words plus headers).
-	static final long WORKER_BYTES = IRI_WORKER_BYTES + (160L << 10) + 672L;
+	// Include the worker's bounded custom datatype cache and transient UTF-8 decoding.
+	static final long WORKER_BYTES = IRI_WORKER_BYTES + (160L << 10) + 672L + 4096L;
 	private static final int MAX_UNITS = 16 << 10;
 	// Short folds rarely need full page scratch. Keep the worst-case worker reservation even before growth.
 	private static final int INITIAL_UNITS = 256;
@@ -56,6 +57,8 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	private long namespaceId;
 	private int namespaceUnits;
 	private CoreDatatype datatype;
+	private long datatypeReference;
+	private int customDatatypeBit;
 	private boolean language;
 	private final byte[] tag = new byte[4096];
 	private final byte[] lowTag = new byte[tag.length];
@@ -339,6 +342,8 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			iri = asIri;
 			allowTyped = typedCandidates;
 			candidateOnly = false;
+			datatypeReference = 0;
+			customDatatypeBit = -1;
 			if (!iri) {
 				namespaceId = 0;
 			}
@@ -482,8 +487,13 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		}
 	}
 
-	// An ordinary dictionary literal can have no encoded datatype tag. Only the string-compatible
-	// path proves xsd:string in that case. Never reopen the worker cursor to resolve a custom IRI.
+	// The original dictionary window is still pinned here. Keep the bit with lastId for continuations.
+	void resolveGroupDatatype() throws IOException {
+		if (datatypeReference != 0) {
+			customDatatypeBit = reader.lexicalDatatypeBit(datatypeReference);
+		}
+	}
+
 	private void recordGroupFeatures() {
 		groupFeatures.language(tag, languageTagLength());
 		CoreDatatype type = datatype;
@@ -492,7 +502,11 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		} else if (!candidateOnly) {
 			type = CoreDatatype.XSD.STRING;
 		}
-		groupFeatures.datatype(type == CoreDatatype.NONE ? null : type.getIri().stringValue());
+		if (type == CoreDatatype.NONE) {
+			groupFeatures.recordDatatypeBit(customDatatypeBit);
+		} else {
+			groupFeatures.datatype(type.getIri().stringValue());
+		}
 		groupFeatures.endpoints(current, units);
 	}
 
@@ -944,6 +958,9 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		}
 		candidateOnly = allowTyped && datatype != CoreDatatype.RDF.LANGSTRING
 				&& datatype != CoreDatatype.RDF.DIRLANGSTRING;
+		if (candidateOnly && datatype == CoreDatatype.NONE && groupFeatures != null) {
+			datatypeReference = reference;
+		}
 		return candidateOnly;
 	}
 
