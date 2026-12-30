@@ -140,6 +140,19 @@ class LmdbPageGroupMaskTest {
 				long shard = domain.shardStartPage(firstHit);
 				long skipped = shard + ((firstHit - shard) / 64) * 64;
 				assertThat(skipped).isGreaterThanOrEqualTo(64L);
+				if (field.equals("Union")) {
+					var count = (SailTupleQuery) connection.prepareTupleQuery(
+							"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:label> ?o FILTER(" + condition + ") }");
+					count.setLmdbResultCacheRequested(false);
+					try (var result = count.evaluate()) {
+						assertThat(result.next().getValue("n").stringValue())
+								.isEqualTo(Integer.toString(expected.size()));
+						assertThat(result.hasNext()).isFalse();
+					}
+					var plan = count.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+					assertThat(MappedPostingFixture.work(plan, "lexicalGroupUnionSkippedPagesActual"))
+							.isEqualTo(skipped);
+				}
 				long remainingRoots = (DECOY_BATCHES + 1) * 1024L;
 				for (long page = 0; page < skipped; page++) {
 					remainingRoots -= domain.pageUniqueRows(page);

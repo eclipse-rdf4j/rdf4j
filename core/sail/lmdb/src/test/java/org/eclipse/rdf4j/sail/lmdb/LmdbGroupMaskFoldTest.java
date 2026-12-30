@@ -16,8 +16,10 @@ import static org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPlane.PLANE_INCOMING_EXPL
 import static org.junit.jupiter.api.Assertions.assertAll;
 
 import java.io.File;
+import java.time.Duration;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
@@ -35,6 +37,133 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 class LmdbGroupMaskFoldTest {
 	private static final int ROOTS = 1024;
 	private static final int SHARD = 65;
+
+	@Test
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "65")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "false")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "false")
+	void recycledIdCannotInheritNegativeGroupProofAcrossPartialFold(@TempDir File directory) throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var subject = vf.createIRI("urn:item");
+		var filler = vf.createIRI("urn:filler");
+		var label = vf.createIRI("urn:label");
+		var before = vf.createLiteral("abce-old-abcc", "en");
+		var hit = vf.createLiteral("abcd-new-abcd", "fr");
+		var seed = new SailRepository(new LmdbStore(directory, recyclingConfig(false)));
+		try (var writer = seed.getConnection()) {
+			// Commit this label first to give it the first physical key. Keep the changed outgoing
+			// row tiny so tiered compaction cannot fold a replacement of the entire filler row.
+			writer.add(subject, label, before);
+			writer.begin();
+			// Keep the subject live while its first label is removed.
+			writer.add(subject, label, vf.createLiteral("abce-stable-abcc", "en"));
+			for (int i = 2; i < (2 * SHARD + 3) * ROOTS; i++) {
+				writer.add(filler, label, vf.createLiteral("abce" + i + "abcd-abcc", i % 2 == 0 ? "en" : "it"));
+			}
+			writer.commit();
+		} finally {
+			seed.shutDown();
+		}
+		var store = new LmdbStore(directory, recyclingConfig(true));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var writer = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+			var backing = store.getBackingStore();
+			direct = backing.directAdjacencyStore();
+			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+			var base = direct.publishedStateForTest().base();
+			base.awaitLexicalForTest();
+			assertThat(store.awaitQueryWarmup(Duration.ofSeconds(30))).isTrue();
+			var values = LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
+			long revision = base.baseRevision();
+			long predicate = values.getId(label);
+			long ordinal = base.bindPredicate(predicate);
+			long id = base.keyDomain(ordinal, PLANE_INCOMING_EXPLICIT).keyAt(0);
+			direct.eagerFoldingForTest(false);
+			try (var pin = direct.acquire(revision); var original = direct.adjacency(pin, predicate, false, true)) {
+				assertMasks(original, 0);
+				checkRows(writer, false);
+				// Force retirement while a historical transaction can still read the association.
+				direct.pauseApplierForTest(true);
+				try {
+					try (var scope = values.openValueResolutionScope();
+							var activation = scope.activate();
+							var history = repo.getConnection()) {
+						assertThat(values.getId(before)).isEqualTo(id);
+						history.begin(IsolationLevels.SNAPSHOT);
+						try {
+							assertThat(history.hasStatement(subject, label, before, false)).isTrue();
+							writer.remove(subject, label, before);
+							assertThat(backing.getTripleStore().getDataRevision()).isEqualTo(revision + 1);
+							assertThat(history.hasStatement(subject, label, before, false)).isTrue();
+						} finally {
+							history.rollback();
+						}
+					}
+					// Only the physical view remains pinned. The dictionary entry is now reclaimable.
+					LmdbGcTestMaintenance.awaitNoPinnedTripleSnapshot(store);
+					LmdbGcTestMaintenance.drainRetirements(backing);
+					assertThat(values.hasCleanupValueProtection()).as("dictionary pins %s",
+							values.protectionSnapshotForTest()).isFalse();
+					assertThat(LmdbGcTestMaintenance.reclaimUnusedValues(store, 64)).isPositive();
+					assertThat(values.getData(id)).isNull();
+					writer.add(subject, label, hit);
+					assertThat(values.getId(hit)).isEqualTo(id);
+					assertThat(direct.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
+				} finally {
+					direct.pauseApplierForTest(false);
+				}
+				assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.publishedStateForTest().overlays()).isNotNull();
+				assertThat(direct.publishedStateForTest().overlays().generationCount()).isEqualTo(2);
+				checkRows(writer, true);
+				direct.consolidatePrefixNowForTest(1);
+				var partial = direct.publishedStateForTest();
+				assertThat(partial.baseRevision()).isEqualTo(revision + 1);
+				assertThat(partial.appliedRevision()).isEqualTo(revision + 2);
+				assertThat(partial.overlays().generationCount()).isOne();
+				assertThat(partial.base().summaries().incomingFoldReads).isZero();
+				checkRows(writer, true);
+				try (var edited = direct.acquire(revision + 2);
+						var overlay = direct.adjacency(edited, predicate, false, true)) {
+					assertRecycledHit(overlay, id);
+					direct.consolidateNowForTest();
+					var head = direct.publishedStateForTest();
+					assertThat(head.baseRevision()).isEqualTo(revision + 2);
+					assertThat(head.overlays()).isNull();
+					head.base().awaitLexicalForTest();
+					try (var latest = direct.acquire(revision + 2);
+							var current = direct.adjacency(latest, predicate, false, true)) {
+						assertRecycledHit(current, id);
+						var domain = head.base().keyDomain(ordinal, PLANE_INCOMING_EXPLICIT);
+						assertMasks(current, Math.toIntExact(domain.shardStartPage(SHARD)));
+					}
+					assertRecycledHit(overlay, id);
+					assertMasks(original, 0);
+					checkRows(writer, true);
+				}
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+	}
+
+	private static LmdbStoreConfig recyclingConfig(boolean enabled) {
+		return config(enabled).setInlineLiterals(false).setValueOverlayEnabled(false).setAsyncValueCleanup(false);
+	}
+
+	private static void assertRecycledHit(NativeAdjacency view, long id) {
+		assertThat(view.size(view.find(id))).isOne();
+		for (var field : new GroupField[] { GroupField.LANGUAGE, GroupField.PREFIX, GroupField.SUFFIX }) {
+			var probe = view.groupProbe(field, field == GroupField.LANGUAGE ? "fr" : "abcd");
+			assertThat(probe).as("%s on edited view", field).isNotNull();
+			assertThat(probe.gap(0, 1)).as("%s on recycled ID", field).isZero();
+		}
+	}
 
 	@Test
 	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "65")
