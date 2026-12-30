@@ -24,6 +24,8 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated
@@ -31,6 +33,28 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.unicodePostings", value = "true")
 class LmdbCompactLiteralPostingsTest {
+	@ParameterizedTest
+	@ValueSource(ints = { -1, 30000, 32768, 34999 })
+	void mandatoryPeerGapBoundsTheDriverEvenWhenSurrounded(int hit) {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		int roots = 65536;
+		try (var owner = LmdbCompactLiteralPostings.create(account, roots)) {
+			char[] both = "ford".toCharArray();
+			char[] driver = "ord".toCharArray();
+			char[] peer = "for".toCharArray();
+			for (int rank = 0; rank < roots; rank++) {
+				long id = ValueIds.createId(ValueIds.T_LITERAL, rank + 1);
+				char[] value = rank == hit ? both : rank >= 30000 && rank < 35000 ? driver : peer;
+				assertThat(owner.add(id, value, value.length)).isTrue();
+			}
+			assertThat(owner.seal()).isTrue();
+			long[] expected = hit < 0 ? new long[0] : new long[] { ValueIds.createId(ValueIds.T_LITERAL, hit + 1) };
+			assertThat(owner.profile("ford", false).maximumIds()).isEqualTo(expected.length);
+			assertThat(owner.candidates("ford", false)).containsExactly(expected);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	@Test
 	void sealedListsPayOnlyForRankBitsAndOccupiedFeatures() {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);

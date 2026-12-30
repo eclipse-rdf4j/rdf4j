@@ -828,8 +828,9 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			// so even a very common mandatory window can exclude either end of the driver.
 			if (size != 0) {
 				int end = start + size;
+				int peerEnd = peer + peerSize;
 				int first = rankAt(peer);
-				int last = rankAt(peer + peerSize - 1);
+				int last = rankAt(peerEnd - 1);
 				searches += 4;
 				if (rankAt(start) < first) {
 					searches += Integer.SIZE - Integer.numberOfLeadingZeros(size);
@@ -838,6 +839,28 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				if (start < end && rankAt(end - 1) > last) {
 					searches += Integer.SIZE - Integer.numberOfLeadingZeros(end - start);
 					end = rankLowerBound(start, end, last + 1);
+				}
+				// The driver's new endpoints can fall deep inside a gap of the peer.
+				// Tighten each fence once without walking the intervening posting entries.
+				if (start < end && end - start > LmdbLexicalChanges.BATCH_SIZE) {
+					int low = rankAt(start);
+					int high = rankAt(end - 1);
+					searches += 2;
+					if (first < low) {
+						searches += Integer.SIZE - Integer.numberOfLeadingZeros(peerSize);
+						peer = rankLowerBound(peer, peerEnd, low);
+					}
+					if (last > high) {
+						searches += Integer.SIZE - Integer.numberOfLeadingZeros(peerEnd - peer);
+						peerEnd = rankLowerBound(peer, peerEnd, high + 1);
+					}
+					if (peer == peerEnd) {
+						end = start;
+					} else {
+						searches += 2 + 2L * (Integer.SIZE - Integer.numberOfLeadingZeros(end - start));
+						start = rankLowerBound(start, end, rankAt(peer));
+						end = rankLowerBound(start, end, rankAt(peerEnd - 1) + 1);
+					}
 				}
 				size = end - start;
 			}
