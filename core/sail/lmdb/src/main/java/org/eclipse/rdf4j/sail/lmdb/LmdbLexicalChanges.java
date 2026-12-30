@@ -607,17 +607,14 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			return base;
 		}
 		boolean ordered = index.hasCompactPostings();
-		if (overlayRows == 0 && source.foldedRanks != null && source.foldedRanks.onlyDeletedCorrections()) {
-			return new LexicalPostingProfile(base.maximumIds(), Math.max(1L, base.minimumReads()),
-					base.smallListEntries(), base.sortUnits(),
-					base.searchSteps() + membershipSteps(base.maximumIds(), previous, ordered), false);
-		}
-		if (source.correctionIndex != null) {
-			long residuals = corrections - source.correctionIndex.rootCount();
+		boolean deletionsOnly = source.foldedRanks != null && source.foldedRanks.onlyDeletedCorrections();
+		if (deletionsOnly || source.correctionIndex != null) {
+			long residuals = deletionsOnly ? overlayRows : corrections - source.correctionIndex.rootCount();
 			boolean directory = incoming == null && overlayRows > 0 && residuals > BATCH_SIZE;
 			long staged = directory ? residuals - overlayRows : residuals;
-			var tail = staged < 0 || staged > BATCH_SIZE ? null
-					: source.correctionIndex.profile(needle, lower, BATCH_SIZE - (int) staged);
+			var tail = deletionsOnly ? new LexicalPostingProfile(0, 0, 0, 0, 0, false)
+					: staged < 0 || staged > BATCH_SIZE ? null
+							: source.correctionIndex.profile(needle, lower, BATCH_SIZE - (int) staged);
 			if (tail != null) {
 				long bound = tail.maximumIds() + residuals;
 				boolean streamed = bound > BATCH_SIZE;
@@ -1037,18 +1034,17 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	// miss can be recycled into a match. The immutable directory bounds the
 	// union, and historical readers include only versions visible at their pin.
 	private static CorrectionHits indexedCorrections(Plane source, Incoming incoming, String needle, boolean lower,
-			Runnable checkpoint) {
-		if (source.correctionIndex == null) {
+			Runnable checkpoint, int suffix, boolean deletionsOnly) {
+		if (suffix < 0) {
 			return null;
 		}
 		int rows = incoming == null ? 0
 				: incoming.versions == 0 ? incoming.rows.latestRowCount() : incoming.versions;
-		int indexed = source.correctionIndex.rootCount();
-		int suffix = source.changes.exceptionCount() - indexed;
-		if (suffix < 0 || rows > BATCH_SIZE - suffix) {
+		if (rows > BATCH_SIZE - suffix) {
 			return null;
 		}
-		var selection = source.correctionIndex.corrections(needle, lower, BATCH_SIZE - rows - suffix, checkpoint);
+		var selection = deletionsOnly ? CorrectionHits.EMPTY
+				: source.correctionIndex.corrections(needle, lower, BATCH_SIZE - rows - suffix, checkpoint);
 		if (selection == null) {
 			return null;
 		}
@@ -1056,6 +1052,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (rows == 0 && suffix == 0) {
 			return selection;
 		}
+		int indexed = source.changes.exceptionCount() - suffix;
 		long[] union = Arrays.copyOf(hits, hits.length + rows + suffix);
 		for (int i = 0; i < suffix; i++) {
 			union[hits.length + i] = source.changes.keyAt(indexed + i);
@@ -1152,15 +1149,16 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		// A selected correction stream stages the suffix and all live keys separately.
 		// Size the fallback directory only when no selection was available.
 		// Still suppress the deleted base hits. A live overlay can reintroduce any of these IDs.
-		boolean deletionsOnly = rows == null && source.foldedRanks != null
-				&& source.foldedRanks.onlyDeletedCorrections();
+		boolean deletionsOnly = source.foldedRanks != null && source.foldedRanks.onlyDeletedCorrections();
+		int suffix = deletionsOnly ? 0
+				: source.correctionIndex == null ? -1
+						: source.changes.exceptionCount() - source.correctionIndex.rootCount();
 		// The latest directory has unique keys and can be walked separately. A pinned
 		// generation prefix can repeat keys and must stay in the bounded sorted union.
-		boolean separateDirectory = incoming != null && incoming.versions == 0 && source.correctionIndex != null
-				&& source.changes.exceptionCount() - source.correctionIndex.rootCount() > BATCH_SIZE
-						- rows.latestRowCount();
-		var selection = deletionsOnly ? CorrectionHits.EMPTY
-				: indexedCorrections(source, separateDirectory ? null : incoming, needle, lower, checkpoint);
+		boolean separateDirectory = incoming != null && incoming.versions == 0 && suffix >= 0
+				&& suffix > BATCH_SIZE - rows.latestRowCount();
+		var selection = indexedCorrections(source, separateDirectory ? null : incoming, needle, lower, checkpoint,
+				suffix, deletionsOnly);
 		boolean directory = separateDirectory && selection != null;
 		long[] selected = selection == null ? null : selection.ids();
 		int previous = source.changes == null ? 0 : source.changes.exceptionCount();

@@ -341,6 +341,92 @@ class LmdbHybridPostingRemovalTest {
 		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
 	}
 
+	@Test
+	void liveChangesDoNotReviveUnrelatedDeletedCandidates(@TempDir File directory) throws Exception {
+		seed(directory, 16384, 0, true);
+		var store = new LmdbStore(directory, MappedPostingFixture.config(true).setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var writer = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+			var backing = store.getBackingStore();
+			direct = backing.directAdjacencyStore();
+			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			direct.eagerFoldingForTest(false);
+			var values = backing.valueStore();
+			long predicate = values.getId(RDF.VALUE);
+			long removed = values.getId(REMOVED);
+			writer.begin();
+			writer.remove(RDF.LIST, RDF.VALUE, REMOVED);
+			for (int i = 1; i < 2048; i++) {
+				writer.remove(RDF.BAG, RDF.VALUE, VF.createLiteral("decoy-a-" + i, "en"));
+			}
+			writer.commit();
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			direct.consolidateNowForTest();
+			var base = direct.publishedStateForTest().base();
+			base.awaitLexicalForTest();
+			var plane = base.eager(base.bindPredicate(predicate), PLANE_INCOMING_EXPLICIT);
+			assertThat(plane.foldedRanks.onlyDeletedCorrections()).isTrue();
+			assertThat(plane.changes.exceptionCount()).isEqualTo(2048);
+			writer.add(RDF.LIST, RDF.VALUE, REMOVED);
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(values.getId(REMOVED)).isEqualTo(removed);
+			var state = direct.publishedStateForTest();
+			assertThat(state.base()).isSameAs(base);
+			var rows = state.overlays();
+			var cursor = LmdbLexicalChanges.batches(plane, rows, predicate, "helmet", true, null);
+			assertThat(cursor).isNotNull();
+			var batch = new long[LmdbLexicalChanges.BATCH_SIZE];
+			var seen = new HashSet<Long>();
+			for (int count; (count = cursor.applyAsInt(batch)) != 0;) {
+				assertThat(count).isBetween(1, 2);
+				for (int j = 0; j < count; j++) {
+					assertThat(seen.add(batch[j])).isTrue();
+				}
+			}
+			assertThat(seen).containsExactlyInAnyOrder(removed, values.getId(SURVIVOR));
+			var profile = LmdbLexicalChanges.profile(plane, rows, predicate, "helmet", true);
+			assertThat(profile.maximumIds()).isBetween(2L, 2L + rows.latestRowCount());
+			checkRows(writer, RDF.VALUE, true, REMOVED, SURVIVOR);
+			// A later commit creates a second directory batch. The old prefix must
+			// neither read the new keys nor lose the reintroduced match.
+			int first = rows.generationCount();
+			writer.begin();
+			for (int i = 0; i < 2050; i++) {
+				writer.add(VF.createIRI("urn:live:" + i), RDF.VALUE, VF.createLiteral("live-" + i));
+			}
+			writer.commit();
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			var latest = direct.publishedStateForTest();
+			assertThat(latest.base()).isSameAs(base);
+			rows = latest.overlays();
+			assertThat(rows.latestRowCount()).isGreaterThan(LmdbLexicalChanges.BATCH_SIZE);
+			for (int generation : new int[] { first, rows.generationCount() }) {
+				var stream = LmdbLexicalChanges.batches(plane, rows, generation, predicate, "helmet", true, null, null);
+				assertThat(stream).isNotNull();
+				var candidates = new HashSet<Long>();
+				for (int n; (n = stream.applyAsInt(batch)) != 0;) {
+					assertThat(n).isPositive();
+					for (int j = 0; j < n; j++) {
+						assertThat(candidates.add(batch[j])).isTrue();
+					}
+				}
+				assertThat(candidates).containsAll(seen).hasSize(generation == first ? 2 : 2052);
+				var quote = LmdbLexicalChanges.profile(plane, rows, generation, predicate, "helmet", true);
+				// The original two postings include the removed ID. The first small
+				// generation may scan both directions, but never a later generation.
+				assertThat(quote.maximumIds()).isEqualTo(generation == first ? profile.maximumIds()
+						: rows.latestRowCount() + 2L);
+			}
+			checkRows(writer, RDF.VALUE, true, 2050, REMOVED, SURVIVOR);
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+	}
+
 	@ParameterizedTest
 	@CsvSource({ "8192,1,0,0", "16384,2048,0,0", "16384,4096,0,0", "16384,1536,512,0",
 			"16384,1536,0,512", "16384,1536,1,511", "16384,512,0,512", "16384,512,1,511", "65535,1,0,0" })
