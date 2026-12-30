@@ -25,6 +25,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Statement;
@@ -349,7 +350,11 @@ class LmdbIdleWriterGrowthTest {
 		try (var prepared = repository.getConnection();
 				var buffered = repository.getConnection();
 				var executor = Executors.newVirtualThreadPerTaskExecutor()) {
-			var backing = ((LmdbStore) repository.getSail()).getBackingStore();
+			var store = (LmdbStore) repository.getSail();
+			// The start-up opens a view of its own, which can wait at the growth gate like the second prepare.
+			LmdbGcTestMaintenance.awaitPostReady(store);
+			var backing = store.getBackingStore();
+			var waitingThread = new AtomicReference<Thread>();
 			prepared.begin(IsolationLevels.SNAPSHOT_READ);
 			buffered.begin(IsolationLevels.SNAPSHOT_READ);
 			prepared.add(RDF.TYPE, RDF.TYPE, RDF.PROPERTY);
@@ -357,6 +362,7 @@ class LmdbIdleWriterGrowthTest {
 			prepared.prepare();
 			try (var warning = backing.beginMapGrowthWarning(new Object())) {
 				var waiting = executor.submit(() -> {
+					waitingThread.set(Thread.currentThread());
 					buffered.prepare();
 					assertFalse(backing.isGrowthActive(warning.token()), "prepare must wait for the original growth");
 					buffered.commit();
@@ -371,6 +377,7 @@ class LmdbIdleWriterGrowthTest {
 						assertTrue(System.nanoTime() < deadline, "prepare must wait at the growth gate");
 						Thread.yield();
 					}
+					LmdbGrowthCapacityTest.awaitAdmissionWaiter(waitingThread, waiting);
 					assertEquals(LmdbSailStore.GrowthPhase.DRAIN_WRITERS,
 							backing.growthMetricsSnapshot().currentPhase());
 					prepared.commit();

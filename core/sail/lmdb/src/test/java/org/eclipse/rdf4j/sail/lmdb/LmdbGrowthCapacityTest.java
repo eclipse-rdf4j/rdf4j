@@ -361,6 +361,8 @@ class LmdbGrowthCapacityTest {
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		try (RepositoryConnection writer = repository.getConnection()) {
+			// A buffered write raises no warning while a read view is open, and the start-up domain scan holds one.
+			LmdbTestUtil.awaitPostReadyInitialization(store, 5, TimeUnit.SECONDS);
 			LmdbSailStore backingStore = store.getBackingStore();
 			long initialSize = mapSize(backingStore, "tripleStore");
 			String namespace = "urn:buffered:" + "n".repeat(Math.toIntExact(initialSize));
@@ -822,7 +824,8 @@ class LmdbGrowthCapacityTest {
 				VF.createLiteral("bounded buffered write"));
 	}
 
-	private static void awaitAdmissionWaiter(AtomicReference<Thread> readerThread, Future<?> operation) {
+	/** Waits until the operation of the given thread, and not just any thread of the store, is at the growth gate. */
+	static void awaitAdmissionWaiter(AtomicReference<Thread> readerThread, Future<?> operation) {
 		long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
 		while (System.nanoTime() - deadlineNanos < 0) {
 			if (operation.isDone()) {

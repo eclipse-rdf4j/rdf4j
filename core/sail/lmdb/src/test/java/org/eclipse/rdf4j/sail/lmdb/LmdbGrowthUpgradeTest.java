@@ -28,6 +28,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
@@ -184,13 +185,17 @@ class LmdbGrowthUpgradeTest {
 		InspectableLmdbStore store = newStore(dataDirectory);
 		store.init();
 		LmdbSailStore backingStore = store.getBackingStore();
+		AtomicReference<Thread> writerThread = new AtomicReference<>();
 		CountDownLatch begun = new CountDownLatch(1);
 		CountDownLatch allowWrite = new CountDownLatch(1);
 		ExecutorService executor = Executors.newSingleThreadExecutor();
 		try (SailConnection graceReader = store.getConnection(); SailConnection trigger = store.getConnection()) {
+			// The start-up opens a view of its own, which can hold the reader drain open or wait at the growth gate.
+			LmdbGcTestMaintenance.awaitPostReady(store);
 			seed(store);
 			MapGrowthMetrics.Snapshot before = backingStore.growthMetricsSnapshot();
 			Future<?> writer = executor.submit(() -> {
+				writerThread.set(Thread.currentThread());
 				try (SailConnection owner = store.getConnection()) {
 					owner.begin(isolation);
 					try {
@@ -234,6 +239,7 @@ class LmdbGrowthUpgradeTest {
 					assertTrue(System.nanoTime() < deadline, "the operation must wait for growth admission");
 					Thread.yield();
 				}
+				LmdbGrowthCapacityTest.awaitAdmissionWaiter(writerThread, writer);
 				assertTrue(rows.hasNext());
 			} finally {
 				graceReader.rollback();

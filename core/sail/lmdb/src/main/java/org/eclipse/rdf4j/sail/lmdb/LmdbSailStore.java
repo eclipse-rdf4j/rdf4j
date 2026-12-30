@@ -8613,16 +8613,20 @@ class LmdbSailStore implements SailStore {
 
 	/**
 	 * Scans a paired snapshot first, then publishes only after fresh writer and generation validation. A scan reads
-	 * every statement, so it is kept while an attempt only has to wait, and repeated once the data has changed.
+	 * every statement, so it is kept while an attempt only has to wait, and repeated once the data has changed or map
+	 * growth has taken its snapshot away.
 	 */
 	private void initializeDeferredRdfTermDomains() throws IOException {
 		IOException firstCapacity = null;
 		TripleStore.DeferredRdfTermDomainPlan plan = null;
 		while (!closing && tripleStore.hasDeferredRdfTermDomainStartup()) {
 			if (plan == null) {
-				try (ReadView view = openDomainMaintenanceReadView()) {
-					view.ensureNativeSnapshotsValid();
-					plan = tripleStore.scanDeferredRdfTermDomains(view.tripleTxn(), view.valueSnapshot());
+				plan = tryScanDeferredRdfTermDomains();
+				if (plan == null) {
+					// Map growth took the snapshot, so the scan is still owed. The writer that needed the space can
+					// grow the map again, and its commit outdates every scan that starts before it: wait for both.
+					awaitWriterRelease();
+					continue;
 				}
 			}
 			boolean waitForWriter = false;
@@ -8767,6 +8771,48 @@ class LmdbSailStore implements SailStore {
 				tripleStore.awaitDomainIdentityReady();
 				valueStore.awaitDomainIdentityReady();
 			}
+		}
+	}
+
+	/**
+	 * Scans under a read view of its own, which is closed on return. Map growth waits for this view no longer than the
+	 * reader grace and then forces it out, because no query stands behind it that could be replayed.
+	 *
+	 * @return the scan, or {@code null} if map growth invalidated the view before the scan was complete
+	 */
+	private TripleStore.DeferredRdfTermDomainPlan tryScanDeferredRdfTermDomains() throws IOException {
+		ReadView opened;
+		try {
+			opened = openDomainMaintenanceReadView();
+		} catch (MapResizeConflictException conflict) {
+			if (conflict.getSuppressed().length != 0) {
+				// A repeated scan must not hide that the view could not be cleaned up.
+				throw conflict;
+			}
+			return null;
+		}
+		try (ReadView view = opened) {
+			try {
+				view.ensureNativeSnapshotsValid();
+				return tripleStore.scanDeferredRdfTermDomains(view.tripleTxn(), view.valueSnapshot());
+			} catch (IOException | RuntimeException failure) {
+				// A reader that is taken away fails in different ways, depending on where the scan was. The view knows.
+				if (failure.getSuppressed().length != 0 || !invalidatedByMapGrowth(view)) {
+					throw failure;
+				}
+				return null;
+			}
+		}
+	}
+
+	private static boolean invalidatedByMapGrowth(ReadView view) {
+		try {
+			view.ensureNativeSnapshotsValid();
+			return false;
+		} catch (MapResizeConflictException invalidated) {
+			return true;
+		} catch (SailException otherFailure) {
+			return false;
 		}
 	}
 
