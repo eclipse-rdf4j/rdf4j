@@ -503,7 +503,7 @@ The contracts differ by boundary:
 
 The replay B includes deletion, delete/re-add of an A statement, promotion of
 an inferred statement to explicit, a namespace update, nested quoted-term data
-in A, and a 20,000-statement context-varied growth payload. The other two B
+in A, and an 80,000-statement context-varied growth payload. The other two B
 transactions retain the delete/re-add, promotion, dictionary additions, and
 namespace update with a smaller 64-statement payload. The cutpoint witness
 records `B_acknowledged=false`; the guest does not create a B acknowledgment

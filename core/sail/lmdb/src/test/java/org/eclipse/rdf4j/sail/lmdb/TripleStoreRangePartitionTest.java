@@ -116,7 +116,8 @@ public class TripleStoreRangePartitionTest {
 	@Test
 	void weightsFollowMembersAndCutsRespectPermutationsResidualsAndContextZero() throws Exception {
 		tripleStore.startTransaction();
-		for (int i = 1; i <= 500; i++) {
+		// Cuts fall between chunks, so every partition needs room for several of them.
+		for (int i = 1; i <= 2000; i++) {
 			store(4, 10, 10_000_000_000L * i, i % 3, true);
 			store(5, 20, 10_000_000_000L * i, i % 3, true);
 		}

@@ -149,10 +149,11 @@ class LmdbValidatedInlineNumbersTest {
 	}
 
 	private static LmdbStore openStore(Path directory, StoreEncoding encoding, boolean nativeEnabled) {
-		return new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,posc").setTripleTermIndexes("spoc,cspo")
-				.setInlineLiterals(true)
-				.setOrderedNumericIds(encoding == StoreEncoding.ORDERED)
-				.setNativeEvaluationEnabled(nativeEnabled));
+		return new Format2LmdbStore(directory.toFile(),
+				new LmdbStoreConfig("spoc,posc").setTripleTermIndexes("spoc,cspo")
+						.setInlineLiterals(true)
+						.setOrderedNumericIds(encoding == StoreEncoding.ORDERED)
+						.setNativeEvaluationEnabled(nativeEnabled));
 	}
 
 	private static List<BindingSet> queryRows(SailRepository repository, boolean nativeEnabled,

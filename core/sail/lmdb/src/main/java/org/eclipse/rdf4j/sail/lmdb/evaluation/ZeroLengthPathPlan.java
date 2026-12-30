@@ -120,7 +120,8 @@ final class ZeroLengthPathPlan implements SlotPlan {
 			}
 			long identity = subj != UNKNOWN ? subj : obj;
 			boolean requiresMembership = requiresNodeMembership(subj != UNKNOWN, obj != UNKNOWN);
-			if (requiresMembership && !isGraphNode(row, identity)) {
+			if (requiresMembership && !isGraphNode(row, identity,
+					row.positionMask(subjSlot) | row.positionMask(objSlot), ctxIds)) {
 				return EmptyCursor.INSTANCE;
 			}
 			return new ZeroLengthIdentityCursor(row, subjSlot, subj != UNKNOWN ? subj : identity,
@@ -144,7 +145,7 @@ final class ZeroLengthPathPlan implements SlotPlan {
 	}
 
 	/** Ordinary Join bindings restrict a variable domain; they do not turn variables into query constants. */
-	private boolean isGraphNode(RowState row, long identity) throws IOException {
+	static boolean isGraphNode(RowState row, long identity, int mask, long[] ctxIds) throws IOException {
 		row.cancellation.check();
 		if (ctxIds != null && ctxIds.length == 0) {
 			return false;
@@ -155,7 +156,6 @@ final class ZeroLengthPathPlan implements SlotPlan {
 			syntheticIdentity |= synthetic.synthetic(identity);
 			stored = synthetic.delegate;
 		}
-		int mask = row.positionMask(subjSlot) | row.positionMask(objSlot);
 		if (stored.hasCanonicalIds()) {
 			// Synthetic identity is not proof of term absence: remap through the canonical stored dictionary.
 			long storedId = syntheticIdentity ? stored.idOf(row.source.lazyValue(identity, mask), mask) : identity;

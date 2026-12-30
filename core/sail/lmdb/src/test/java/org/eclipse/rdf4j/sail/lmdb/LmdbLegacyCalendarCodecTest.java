@@ -66,7 +66,7 @@ class LmdbLegacyCalendarCodecTest {
 			properties.store(output, "legacy empty repository");
 		}
 		Literal literal = SimpleValueFactory.getInstance().createLiteral(lexical, datatype);
-		LmdbStore store = new LmdbStore(directory.toFile(), config());
+		LmdbStore store = new Format2LmdbStore(directory.toFile(), config());
 		store.init();
 		long id;
 		try {
@@ -84,7 +84,7 @@ class LmdbLegacyCalendarCodecTest {
 		} finally {
 			store.shutDown();
 		}
-		store = new LmdbStore(directory.toFile(), config());
+		store = new Format2LmdbStore(directory.toFile(), config());
 		store.init();
 		try {
 			ValueStore values = (ValueStore) store.getValueFactory();

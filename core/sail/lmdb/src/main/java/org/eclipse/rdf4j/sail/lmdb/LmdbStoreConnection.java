@@ -4936,6 +4936,17 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		sailChangedEvent.setStatementsRemoved(true);
 	}
 
+	/**
+	 * Above isolation {@code NONE} the explicit sink is a {@code Changeset}, whose removals also reach its own
+	 * unflushed additions, so switching between adding and removing needs no flush. At {@code NONE} writes take a
+	 * different sink.
+	 */
+	@InternalUseOnly
+	@Override
+	protected boolean flushesOnDirectionSwitch() {
+		return !isActive() || IsolationLevels.NONE.isCompatibleWith(getTransactionIsolation());
+	}
+
 	@Override
 	public void addStatement(UpdateContext op, Resource subj, IRI pred, Value obj, Resource... contexts)
 			throws SailException {

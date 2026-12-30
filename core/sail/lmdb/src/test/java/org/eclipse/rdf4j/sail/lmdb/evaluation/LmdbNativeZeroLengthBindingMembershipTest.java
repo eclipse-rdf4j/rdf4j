@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.sail.lmdb.Format2LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.LmdbCompatibilityFixtures;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreConnection;
@@ -285,7 +286,7 @@ class LmdbNativeZeroLengthBindingMembershipTest {
 	}
 
 	private void openRepository() {
-		store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc,ospc")
+		store = new Format2LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc,ospc")
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setInlineLiterals(!legacy));

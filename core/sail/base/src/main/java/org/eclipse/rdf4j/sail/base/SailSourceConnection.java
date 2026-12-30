@@ -1667,6 +1667,16 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 				notifyStatementRemoved(st, inferred);
 			}
 		}
+		if (!inferred && sink instanceof Changeset changeset) {
+			// The dataset does not see this sink's unflushed explicit additions; when the connection skips the flush
+			// before a removal (see flushesOnDirectionSwitch) they are only here. Statements deprecated above already
+			// left the approved set, so none is reported twice. Inferred removals keep their existing behaviour.
+			for (Statement st : changeset.getApprovedStatements(subj, pred, obj, contexts)) {
+				sink.deprecate(st);
+				statementsRemoved = true;
+				notifyStatementRemoved(st, inferred);
+			}
+		}
 		return statementsRemoved;
 	}
 

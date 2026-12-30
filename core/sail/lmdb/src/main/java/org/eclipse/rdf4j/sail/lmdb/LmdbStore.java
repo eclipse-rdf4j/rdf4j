@@ -510,6 +510,8 @@ public class LmdbStore extends AbstractNotifyingSail
 		logger.debug("Data dir is " + dataDir);
 
 		try {
+			Format2Conversion conversion = new Format2Conversion(dataDir.toPath());
+			conversion.recover();
 			StoreProperties properties = new StoreProperties(dataDir);
 			properties.load();
 			// Diagnose unsupported persisted capabilities before optimization metadata is considered. This pure
@@ -530,6 +532,17 @@ public class LmdbStore extends AbstractNotifyingSail
 				LegacyStoreDiscovery.discover(dataDir, properties);
 			}
 			format = loadedFormat != null ? loadedFormat : LmdbStoreFormat.resolve(dataDir, properties, config);
+			if (format.isLegacy() && convertsFormat2()) {
+				conversion.convert(properties, format, config);
+				properties = new StoreProperties(dataDir);
+				properties.load();
+				format = LmdbStoreFormat.resolve(dataDir, properties, config);
+				preparedBulkSnapshot = PreparedBulkStore.read(dataDir.toPath(), properties, config);
+				properties.preparedBulkStore = preparedBulkSnapshot;
+				if (preparedBulkSnapshot == null) {
+					LegacyStoreDiscovery.discover(dataDir, properties);
+				}
+			}
 			if (!properties.isLoaded() && !properties.hasNativeGeneration()) {
 				format.initializeProperties(properties);
 				writeCoreLiteralReferenceMarker(dataDir.toPath());
@@ -818,6 +831,11 @@ public class LmdbStore extends AbstractNotifyingSail
 		return getSailStore();
 	}
 
+	/** Tests of the format 2 reader, which the conversion relies on, open such a store directly. */
+	boolean convertsFormat2() {
+		return true;
+	}
+
 	LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
 			boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
 		return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, format,
@@ -956,11 +974,15 @@ public class LmdbStore extends AbstractNotifyingSail
 
 	/**
 	 * Reconstructs the complete active owner graph in a closed repository. Partial work remains UNKNOWN; exact-count
-	 * authority is published only by the final successful native transaction. Ordinary durability settings apply.
+	 * authority is published only by the final successful native transaction. Ordinary durability settings apply. A
+	 * format 2 store is converted first.
 	 */
 	@InternalUseOnly
 	public static void reconstructReferenceCountsOffline(File directory, LmdbStoreConfig config) throws IOException {
-		LmdbStore maintenance = new LmdbStore(directory, config);
+		reconstructReferenceCountsOffline(new LmdbStore(directory, config));
+	}
+
+	static void reconstructReferenceCountsOffline(LmdbStore maintenance) throws IOException {
 		maintenance.offlineMaintenance = true;
 		try {
 			maintenance.init();

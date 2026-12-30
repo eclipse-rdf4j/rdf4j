@@ -235,7 +235,8 @@ class SailSourceModelSpillBatchTest {
 
 	@Test
 	void scalarTailGrowsBothMapsAndIsolatesAnOversizedValue() throws Exception {
-		var config = new LmdbStoreConfig("spoc,posc").setValueDBSize(1L << 20).setTripleDBSize(1L << 20);
+		// Chunked indexes store the tail densely: a small initial triple map still has to grow for 20000 rows.
+		var config = new LmdbStoreConfig("spoc,posc").setValueDBSize(1L << 20).setTripleDBSize(1L << 17);
 		var expected = new LinkedHashModel();
 		expected.add(row(-1));
 		withSpill(expected, config, (store, model) -> {

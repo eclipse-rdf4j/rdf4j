@@ -180,6 +180,44 @@ public final class Varint {
 		}
 	}
 
+	/**
+	 * Encodes a value like {@link #writeUnsigned(ByteBuffer, long)} directly to native memory. It writes the
+	 * significant bytes with a single store, so the 9 bytes from {@code address} on must be writable whatever the
+	 * encoded length; the content of those after the encoded value is undefined.
+	 *
+	 * @param address native address of the first encoded byte
+	 * @param value   value to encode
+	 * @return address of the byte after the encoded value
+	 */
+	static long writeUnsigned(long address, long value) {
+		if (value <= 240) {
+			if (value < 0) {
+				throw new IllegalArgumentException("Negative value can not be encoded as varint: " + value);
+			}
+			MemoryUtil.memPutByte(address, (byte) value);
+			return address + 1;
+		}
+		if (value <= 2287) {
+			final long v = value - 240;
+			MemoryUtil.memPutByte(address, (byte) (241 + (v >>> 8)));
+			MemoryUtil.memPutByte(address + 1, (byte) v);
+			return address + 2;
+		}
+		if (value <= 67823) {
+			final long v = value - 2288;
+			MemoryUtil.memPutByte(address, (byte) 249);
+			MemoryUtil.memPutByte(address + 1, (byte) (v >>> 8));
+			MemoryUtil.memPutByte(address + 2, (byte) v);
+			return address + 3;
+		}
+		final int unusedBytes = Long.numberOfLeadingZeros(value) >>> 3; // 0..5
+		final long bigEndian = value << (unusedBytes << 3); // the significant bytes come first
+		MemoryUtil.memPutByte(address, (byte) (255 - unusedBytes));
+		MemoryUtil.memPutLongUnaligned(address + 1,
+				NATIVE_LITTLE_ENDIAN ? Long.reverseBytes(bigEndian) : bigEndian);
+		return address + 1 + Long.BYTES - unusedBytes;
+	}
+
 	// Writes the top `bytes` significant bytes of `value` in big-endian order.
 // Uses putLong/putInt/putShort to batch writes and a single leading byte if needed.
 	private static void writeSignificantBits(ByteBuffer bb, long value, int bytes) {

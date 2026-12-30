@@ -252,7 +252,7 @@ final class TxnMutationJournal implements Closeable {
 		if (store) {
 			action.store(subj, pred, obj, context, explicit, record);
 		} else {
-			action.remove(subj, pred, obj, context, explicit);
+			action.remove(subj, pred, obj, context, explicit, record);
 		}
 	}
 
@@ -292,7 +292,12 @@ final class TxnMutationJournal implements Closeable {
 	interface ReplayAction {
 		boolean store(long subj, long pred, long obj, long context, boolean explicit, long record) throws IOException;
 
-		void remove(long subj, long pred, long obj, long context, boolean explicit) throws IOException;
+		/**
+		 * Replays a removal journaled as record number {@code record}.
+		 *
+		 * @return whether the quad was removed; the journal ignores it, so a caller can record per-record results
+		 */
+		boolean remove(long subj, long pred, long obj, long context, boolean explicit, long record) throws IOException;
 
 		void writeNamespaceSnapshot(byte[] snapshot) throws IOException;
 	}

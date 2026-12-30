@@ -52,7 +52,9 @@ import org.junit.jupiter.params.provider.EnumSource;
 @Timeout(60)
 class LmdbMutationDatasetGrowthTest {
 
-	private static final long INITIAL_MAP_SIZE = 1L << 20;
+	private static final long INITIAL_VALUE_MAP_SIZE = 1L << 20;
+	/** Small enough for the chunks of the growth statements to use up the free space that each commit must leave. */
+	private static final long INITIAL_TRIPLE_MAP_SIZE = LmdbUtil.MIN_FREE_SPACE + (64L << 10);
 	private static final int GROWTH_STATEMENTS = 20_000;
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
 	private static final IRI PREDICATE = VF.createIRI("urn:predicate");
@@ -66,7 +68,8 @@ class LmdbMutationDatasetGrowthTest {
 	@BeforeEach
 	void setUp(@TempDir Path directory) {
 		store = new LmdbStore(directory.resolve("store").toFile(),
-				new LmdbStoreConfig("spoc").setTripleDBSize(INITIAL_MAP_SIZE).setValueDBSize(INITIAL_MAP_SIZE));
+				new LmdbStoreConfig("spoc").setTripleDBSize(INITIAL_TRIPLE_MAP_SIZE)
+						.setValueDBSize(INITIAL_VALUE_MAP_SIZE));
 		store.init();
 		try (NotifyingSailConnection seed = store.getConnection()) {
 			seed.begin();

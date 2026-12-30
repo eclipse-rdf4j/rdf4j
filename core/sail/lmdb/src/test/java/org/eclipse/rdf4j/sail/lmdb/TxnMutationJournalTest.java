@@ -76,9 +76,9 @@ class TxnMutationJournalTest {
 		InOrder ordered = inOrder(action);
 		if (storeFirst) {
 			ordered.verify(action).store(10, 11, 12, 13, true, 0);
-			ordered.verify(action).remove(20, 21, 22, 23, false);
+			ordered.verify(action).remove(20, 21, 22, 23, false, 1);
 		} else {
-			ordered.verify(action).remove(20, 21, 22, 23, false);
+			ordered.verify(action).remove(20, 21, 22, 23, false, 0);
 			ordered.verify(action).store(10, 11, 12, 13, true, 1);
 		}
 		ordered.verify(action).writeNamespaceSnapshot(snapshot);
@@ -128,13 +128,15 @@ class TxnMutationJournalTest {
 				}
 
 				@Override
-				public void remove(long subj, long pred, long obj, long context, boolean explicit) {
+				public boolean remove(long subj, long pred, long obj, long context, boolean explicit, long record) {
+					assertEquals(2, record);
 					assertEquals(20, subj);
 					assertEquals(21, pred);
 					assertEquals(22, obj);
 					assertEquals(23, context);
 					assertFalse(explicit);
 					replayedOperations[replayedOperationCount[0]++] = "remove:20";
+					return true;
 				}
 
 				@Override
@@ -189,7 +191,7 @@ class TxnMutationJournalTest {
 		InOrder ordered = inOrder(fullReplay);
 		ordered.verify(fullReplay).writeNamespaceSnapshot(snapshot);
 		ordered.verify(fullReplay).store(Long.MAX_VALUE, 11, 12, 13, false, 1);
-		ordered.verify(fullReplay).remove(Long.MIN_VALUE, 21, 22, 23, true);
+		ordered.verify(fullReplay).remove(Long.MIN_VALUE, 21, 22, 23, true, 2);
 		ordered.verifyNoMoreInteractions();
 		try (var files = Files.list(directory)) {
 			assertEquals(0, files.count());
@@ -229,7 +231,7 @@ class TxnMutationJournalTest {
 			journal.appendRemove(10, 11, 12, 13, false);
 			assertEquals(1, journal.recordCount());
 			journal.replay(replay);
-			verify(replay).remove(10, 11, 12, 13, false);
+			verify(replay).remove(10, 11, 12, 13, false, 0);
 			verifyNoMoreInteractions(replay);
 		}
 	}
@@ -268,7 +270,8 @@ class TxnMutationJournalTest {
 				}
 
 				@Override
-				public void remove(long subj, long pred, long obj, long context, boolean explicit) {
+				public boolean remove(long subj, long pred, long obj, long context, boolean explicit, long record) {
+					assertEquals(4097, record);
 					assertEquals(4096, stores[0]);
 					assertEquals(10, subj);
 					assertEquals(11, pred);
@@ -276,6 +279,7 @@ class TxnMutationJournalTest {
 					assertEquals(13, context);
 					assertFalse(explicit);
 					removeSeen[0] = true;
+					return true;
 				}
 
 				@Override

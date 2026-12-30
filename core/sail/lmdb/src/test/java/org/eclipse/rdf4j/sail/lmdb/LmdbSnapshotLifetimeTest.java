@@ -85,7 +85,7 @@ class LmdbSnapshotLifetimeTest {
 			LmdbCompatibilityFixtures.extract("v2-empty-inline-" + inline + ".zip", directory);
 		}
 		// Legacy fixtures retain format 2; an empty directory creates the current format with the requested map size.
-		store = new LmdbStore(directory.toFile(), config);
+		store = new Format2LmdbStore(directory.toFile(), config);
 		store.init();
 		assertThat(values().getFormat().getVersion()).isEqualTo(format);
 		try (var connection = store.getConnection()) {
@@ -107,8 +107,8 @@ class LmdbSnapshotLifetimeTest {
 					.as("an imported legacy store must start without an unearned exact-count claim")
 					.isFalse();
 			store.shutDown();
-			LmdbStore.reconstructReferenceCountsOffline(directory.toFile(), config);
-			store = new LmdbStore(directory.toFile(), config);
+			LmdbStore.reconstructReferenceCountsOffline(new Format2LmdbStore(directory.toFile(), config));
+			store = new Format2LmdbStore(directory.toFile(), config);
 			store.init();
 		}
 		LmdbGcTestMaintenance.awaitPostReady(store);

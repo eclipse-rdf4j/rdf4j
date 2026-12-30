@@ -1797,7 +1797,9 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		int subjSlot = first.subjTerm.slot >= 0 ? first.subjTerm.slot : slot(alp.getSubjectVar().getName());
 		int objSlot = first.objTerm.slot >= 0 ? first.objTerm.slot : slot(alp.getObjectVar().getName());
 		return new PathPlan(first.pattern, steps, subjSlot, first.subjTerm.constant, objSlot,
-				first.objTerm.constant, alp.getMinLength() == 0L);
+				first.objTerm.constant, alp.getMinLength() == 0L,
+				context.getSubstitutionBindingNames().contains(alp.getSubjectVar().getName()),
+				context.getSubstitutionBindingNames().contains(alp.getObjectVar().getName()));
 	}
 
 	private boolean compilePathAlternatives(TupleExpr expression, Var subjVar, Var objVar,
@@ -3400,7 +3402,9 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			return null;
 		}
 		return new GeneralPathPlan(step, stepSubjSlot, stepObjSlot, (int) subj[0], subj[1], (int) obj[0], obj[1],
-				alp.getMinLength(), enumerationContexts, contextSlot, contextConst);
+				alp.getMinLength(), enumerationContexts, contextSlot, contextConst,
+				context.getSubstitutionBindingNames().contains(subjName),
+				context.getSubstitutionBindingNames().contains(objName));
 	}
 
 	/** Conservative upper bound: false proves every successful path step must consume a statement. */

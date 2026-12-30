@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.Format2LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.LmdbCompatibilityFixtures;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
@@ -272,7 +273,7 @@ public class LmdbDatatypeHistogramTest {
 
 	/** Loads mixed-datatype data plus non-literal objects and returns the expected per-datatype statement counts. */
 	private Map<String, Long> openMixedRepository(int extraRandomStatements) {
-		store = new LmdbStore(dataDir,
+		store = new Format2LmdbStore(dataDir,
 				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
 						.setDirectAdjacencyEnabled(true));
 		repository = new SailRepository(store);
@@ -327,7 +328,7 @@ public class LmdbDatatypeHistogramTest {
 				.setInlineLiterals(false)
 				.setDirectAdjacencyEnabled(true);
 		config.setExperimentalQueryOptimizations(true);
-		store = new LmdbStore(dataDir, config);
+		store = new Format2LmdbStore(dataDir, config);
 		assertThat(store.getQueryExecutionPolicy().experimentalQueryOptimizations()).isTrue();
 		repository = new SailRepository(store);
 		Map<String, Long> expected = new HashMap<>();

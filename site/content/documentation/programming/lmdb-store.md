@@ -19,6 +19,25 @@ storage that is fast, scalable and reliable.
 For the user-visible effects of transaction snapshots, map growth, recovery and store upgrades, see
 [LMDB transactions, map growth, and recovery](/documentation/programming/lmdb-store-transactions/).
 
+## Statement counts and metadata
+
+The triple-store LMDB environment contains a named `meta` database for extensible
+store metadata. Its `statement-counts-explicit` and `statement-counts-inferred`
+keys hold exact logical statement totals as nonnegative, big-endian 64-bit integers;
+`statement-counts-format` identifies their schema version. Counts include contexts:
+the same subject, predicate, and object in different graphs count separately.
+
+Counter changes commit atomically with statement changes, and readers see the
+counts belonging to their transaction snapshot. Duplicate inserts and physical
+chunk splits do not increase the totals; promoting an inferred statement to an
+explicit statement transfers one count between the two totals.
+
+On the first open of a store without these counters, RDF4J initializes them by
+scanning one statement index per explicit/inferred database and summing the tuple
+counts stored in chunk footers. Subsequent whole-store counts read the metadata
+instead of scanning statements. Native LMDB statistics still report physical
+index entries (chunks), not logical statement totals.
+
 ## Dependencies for the LMDB Store and native extensions
 
 To make use of the LMDB Store, you'll need to include the following Maven dependency:
@@ -92,6 +111,35 @@ Repository repo = new SailRepository(new LmdbStore(dataDir));
 ```
 
 By default, the store uses the two indexes: `spoc` and `posc`.
+
+Statement indexes can also include auxiliary partial indexes: `sp` (subject–predicate),
+`op` (object–predicate), and `cs` (context–subject). These store distinct pairs in compressed
+two-field chunks rather than complete statements. At least one full statement index must be
+configured, but no specific full companion is required. For example,
+`config.setTripleIndexes("cs,sp,psoc")` enumerates subjects in a graph through `cs`, finds their
+predicates through `sp`, and resolves complete statements through `psoc`. All original constraints,
+including the named or default graph, remain enforced even when an intermediate pair does not
+contain those fields. `cs,scpo` and `cs,scop` also provide direct resolution paths.
+Index specifications are case-insensitive.
+
+Resolution chains add a previously unbound field at every intermediate partial-index hop, so
+they cannot cycle. The store prefers the longest bound prefix on the terminal full index,
+breaking ties with fewer hops. Already-bound fields skip unnecessary intermediate hops. Any
+configured full index can serve as the terminal, though this may require a scan if its leading
+fields are not bound; choose index combinations with useful bound prefixes for efficient reads.
+
+For ordinary pattern scans, a partial index is selected only when its bound prefix is longer
+than that of every configured full index; full indexes win ties. Ordered scans consider only
+plans that preserve the requested order and can enumerate an unbound leading partial-index
+field when no full index provides that order. Retained probes can switch between full and
+partial resolution plans as their bindings change. Raw-key range scans preserve the named full
+index's order and apply the original bounds to resolved statements when using a partial index.
+Plans and their terminal indexes belong to the reader's index generation, including across a
+background index rebuild.
+
+Enabling a partial index on an existing store backfills its
+explicit and inferred pairs independently. Partial indexes are not supported for triple-term
+indexes, and stores using them currently fall back to individual writes instead of aligned bulk writes.
 
 To configure the indexes and other options an instance of `LmdbStoreConfig` can be used.
 
@@ -326,21 +374,33 @@ format and does not promise recovery from corruption of the native databases the
 
 ## Store formats and returning to an older release
 
-Existing format-2 repositories keep their format, inlining capabilities and RDF-term encodings when this code opens or
-writes them. They are not automatically upgraded. Compatible maintenance metadata may change, but the repository can
-still be read and written by the older format-2 implementation. Use the repository's original `inlineLiterals` setting;
-a recorded setting cannot be changed by a new configuration. If an existing format-2 repository has no recorded inlining
-setting, supply its original configuration when opening it.
+RDF4J 6.1.0 and earlier releases write format 2. When such a repository is opened for the first time, it is converted to
+format 8. The conversion is automatic and cannot be undone. Afterwards, earlier releases such as RDF4J 6.1.0 refuse to
+open the repository.
 
-This compatibility guarantee covers repository data and format metadata. It does not cover Java-serialized query
-algebra across RDF4J versions.
+The conversion copies all explicit and inferred statements and all namespaces into a new store and compares the number
+of statements before the new store replaces the old one. Plan for the following before upgrading a large repository:
 
-Format-2 metadata cannot guarantee one stored ID per RDF term. ID-keyed native evaluation therefore uses the Java
-fallback for these repositories, even when native evaluation is enabled.
+- Opening takes longer once, roughly ten seconds per million statements. Progress is logged.
+- The disk needs room for a second copy of the repository.
+- The old files are moved to the subdirectory `format-2-backup` of the data directory. They are not updated or included
+  in backups made with the backup service. Delete the directory once you no longer need it; until then the repository
+  uses more disk space than before.
+- Language tags are stored in lower case, as in every new repository: `"colour"@en-GB` becomes `"colour"@en-gb`.
+  Statements that differ only in the case of a language tag were already treated as equal and become one statement.
+- Backup chains and journals of the old store end with the conversion. Create a new full backup.
 
-Batched RDF additions to existing format-2 repositories continue to use their original encodings and native batch
-writes. The standalone bulk loader requires an empty target and publishes a new format-8 repository. It cannot
-replace or upgrade an existing repository in place. These write paths do not depend on the experimental query profile.
+If the conversion is interrupted, the repository is either still the old one, and the conversion starts again, or the
+replacement is completed when it is opened the next time. If it fails, for example because the disk is full, the
+repository stays unchanged and can still be opened with the earlier release.
+
+To return to an earlier release, shut the repository down and move the contents of `format-2-backup` into an empty data
+directory. Changes made after the conversion are not part of it; export them as RDF if you need them.
+
+Use the repository's original `inlineLiterals` setting; a recorded setting cannot be changed by a new configuration.
+
+The standalone bulk loader requires an empty target and publishes a new format-8 repository. It cannot replace or
+upgrade an existing repository in place.
 
 A successful standalone bulk load also publishes `config.ttl`, using the final target directory name as its repository
 ID. That name must satisfy the local repository manager's portable-name rules. The configuration records the effective
@@ -410,7 +470,7 @@ metadata must be restarted from their inputs using a new workspace.
 A new, empty repository uses format 8 and checks integer ranges before assigning inline IDs.
 Earlier format-2 implementations such as RDF4J 6.1.0 cannot open it, even when optional query optimizations and
 accelerators are disabled. To move the data back to 6.1.0, export RDF using the format-8 writer and import it
-into a fresh repository created with 6.1.0. A native backup preserves the store format and cannot be used to downgrade.
+into a fresh repository created with 6.1.0. A native backup of a format-8 repository cannot be used to downgrade.
 
 Formats 3 through 7 are unsupported, including format 7 from RDF4J 6.2.0-M2. Export RDF with the version that
 created the repository and import it into a new repository. Restart interrupted imports from their original input
