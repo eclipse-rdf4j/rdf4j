@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
@@ -45,14 +46,53 @@ class LmdbHybridPrefixReuseTest {
 
 	@Test
 	void foldsShareIndexedPrefixUntilItsMembershipChanges(@TempDir File directory) throws Exception {
-		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
-				.setAsyncValueCleanup(false)
-				.setDirectAdjacencyEnabled(true)
-				.setDirectAdjacencyBuildOnStart(false)
-				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
-				.setDirectAdjacencyMaxBytes(4L << 30));
+		checkPrefix(directory, 4_096, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.minIntervalSeconds", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.maxReplayBytes", value = "540936")
+	void earlyRemovalRetainsSelectivePostingsBeforeAnUntouchedSuffix(@TempDir File directory) throws Exception {
+		// The 8,196th journal event reaches the half-full cutoff on the removal.
+		long baseBound = checkPrefix(directory, 8_192, true);
+		var store = new LmdbStore(directory, config(true));
 		var repository = new SailRepository(store);
 		LmdbAdjacencyMemoryAccount account;
+		try (var reader = repository.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			account = direct.memoryAccount();
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			assertThat(direct.publishedStateForTest().base().lexicalDiagnostics())
+					.contains("lexical=restored")
+					.doesNotContain("+replay", "postingRepair");
+			long predicate = backing.valueStore().getId(LABEL);
+			var restored = plane(direct, predicate);
+			assertThat(restored.correctionIndex.rootCount()).isEqualTo(8_192);
+			assertThat(restored.changes.exceptionCount()).isEqualTo(8_194);
+			check(reader, direct, predicate, baseBound, 2, BASE, PREFIX, SUFFIX);
+		} finally {
+			repository.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static LmdbStoreConfig config(boolean buildOnStart) {
+		return new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setAsyncValueCleanup(false)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyBuildOnStart(buildOnStart)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(4L << 30);
+	}
+
+	private static long checkPrefix(File directory, int misses, boolean removeFirst) throws Exception {
+		var store = new LmdbStore(directory, config(false));
+		var repository = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account;
+		long baseBound;
 		try (var writer = repository.getConnection()) {
 			var backing = store.getBackingStore();
 			var direct = backing.directAdjacencyStore();
@@ -68,12 +108,15 @@ class LmdbHybridPrefixReuseTest {
 			direct.awaitCompactionForTest();
 			long predicate = backing.valueStore().getId(LABEL);
 			long start = direct.publishedStateForTest().baseRevision();
-			long baseBound;
+			if (removeFirst) {
+				assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS))
+						.isTrue();
+			}
 			try (var initial = direct.acquire(start)) {
 				baseBound = direct.lexicalPostings(initial, predicate, true, "helmet", false).maximumIds();
 			}
 			writer.begin();
-			for (int i = 0; i < 4_096; i++) {
+			for (int i = 0; i < misses; i++) {
 				writer.add(ITEM, LABEL, VF.createLiteral("new label " + i, "en"));
 			}
 			writer.add(ITEM, LABEL, PREFIX);
@@ -83,7 +126,7 @@ class LmdbHybridPrefixReuseTest {
 				var original = plane(direct, predicate);
 				var index = original.correctionIndex;
 				assertThat(index).isNotNull();
-				assertThat(original.changes.exceptionCount()).isEqualTo(4_097);
+				assertThat(original.changes.exceptionCount()).isEqualTo(misses + 1);
 				check(writer, direct, predicate, baseBound, 0, BASE, PREFIX);
 				long prefixId = backing.valueStore().getId(PREFIX);
 				long baseId = backing.valueStore().getId(BASE);
@@ -92,7 +135,7 @@ class LmdbHybridPrefixReuseTest {
 				fold(direct, start + 2);
 				assertThat(backing.valueStore().getId(SUFFIX)).isGreaterThan(prefixId);
 				var second = plane(direct, predicate);
-				assertThat(second.changes.exceptionCount()).isEqualTo(4_098);
+				assertThat(second.changes.exceptionCount()).isEqualTo(misses + 2);
 				assertThat(second.correctionIndex).as("first append retains the indexed prefix").isSameAs(index);
 				check(writer, direct, predicate, baseBound, 1, BASE, PREFIX, SUFFIX);
 
@@ -100,14 +143,21 @@ class LmdbHybridPrefixReuseTest {
 				fold(direct, start + 3);
 				assertThat(backing.valueStore().getId(MISS)).isGreaterThan(prefixId);
 				var third = plane(direct, predicate);
-				assertThat(third.changes.exceptionCount()).isEqualTo(4_099);
+				assertThat(third.changes.exceptionCount()).isEqualTo(misses + 3);
 				assertThat(third.correctionIndex).as("second append keeps the original index").isSameAs(index);
 				check(writer, direct, predicate, baseBound, 2, BASE, PREFIX, SUFFIX);
 
-				writer.remove(ITEM, LABEL, PREFIX);
+				writer.remove(ITEM, LABEL, removeFirst ? VF.createLiteral("new label 0", "en") : PREFIX);
 				fold(direct, start + 4);
 				assertThat(plane(direct, predicate).correctionIndex).isNotSameAs(index);
-				results(writer, BASE, SUFFIX);
+				if (removeFirst) {
+					assertThat(plane(direct, predicate).correctionIndex.rootCount()).isEqualTo(misses);
+					check(writer, direct, predicate, baseBound, 2, BASE, PREFIX, SUFFIX);
+					assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS))
+							.isTrue();
+				} else {
+					results(writer, BASE, SUFFIX);
+				}
 
 				var cursor = old.lexicalCandidateBatches("helmet", false, null);
 				long[] batch = new long[LmdbLexicalChanges.BATCH_SIZE];
@@ -124,6 +174,7 @@ class LmdbHybridPrefixReuseTest {
 			repository.shutDown();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+		return baseBound;
 	}
 
 	private static LmdbPageSummaries.Plane plane(LmdbDirectAdjacencyStore direct, long predicate) {

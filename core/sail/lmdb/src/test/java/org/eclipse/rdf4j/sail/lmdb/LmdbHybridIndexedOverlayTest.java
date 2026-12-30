@@ -58,10 +58,9 @@ class LmdbHybridIndexedOverlayTest {
 			assertThat(prior.seal()).isTrue();
 			assertThat(next.add(id(2), "mno".toCharArray(), 3)).isTrue();
 			assertThat(next.add(id(5), "pqr".toCharArray(), 3)).isTrue();
-			assertThat(next.completeCorrections(prior, changes, refused)).isFalse();
+			assertThat(next.sealCorrections(prior, changes, refused)).isFalse();
 			assertThat(refused.totalChargedBytes()).isZero();
-			assertThat(next.completeCorrections(prior, changes, account)).isTrue();
-			assertThat(next.seal()).isTrue();
+			assertThat(next.sealCorrections(prior, changes, account)).isTrue();
 			assertThat(next.candidates("abc", false)).containsExactly(id(1));
 			assertThat(next.candidates("def", false)).isEmpty();
 			assertThat(next.candidates("ghi", false)).isEmpty();
@@ -70,6 +69,31 @@ class LmdbHybridIndexedOverlayTest {
 			assertThat(next.candidates("pqr", false)).containsExactly(id(5));
 			assertThat(prior.candidates("ghi", false)).containsExactly(id(5));
 			assertThat(prior.candidates("def", false)).containsExactly(id(3));
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void freshHitAfterUncoveredRowAppearsOnlyInTheResidualTail() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		try (var pages = LmdbPageSummaries.create(1, account);
+				var original = LmdbCharacterSummary.create(account, MemoryKind.LEXICAL_SEARCH)) {
+			long[] header = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			header[1] = 1;
+			assertThat(pages.install(INCOMING, 1, 0, header, 0)).isTrue();
+			var plane = pages.plane(INCOMING);
+			original.enableTrigrams(account);
+			original.add(id(SEALED + 3), NEEDLE.toCharArray(), NEEDLE.length(), NEEDLE.length(), 1);
+			seal(plane, original, account, 2);
+			try (var prior = plane.correctionIndex) {
+				var next = LmdbCompactLiteralPostings.create(account, SEALED + 2);
+				plane.correctionIndex = next;
+				assertThat(next.add(id(SEALED + 2), NEEDLE.toCharArray(), NEEDLE.length())).isTrue();
+				assertThat(next.sealCorrections(prior, plane.changes, account)).isTrue();
+				assertThat(next.rootCount()).isEqualTo(SEALED);
+				assertThat(next.candidates(NEEDLE, true)).containsExactly(id(SEALED));
+				check(plane, null, 0, id(SEALED), id(SEALED + 1), id(SEALED + 2), id(SEALED + 3));
+			}
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}
@@ -87,7 +111,7 @@ class LmdbHybridIndexedOverlayTest {
 			// ID 4 is stale in the original posting. Its sealed correction is a miss.
 			original.add(id(4), NEEDLE.toCharArray(), 6, 6, 1);
 			original.add(id(SEALED + 1), NEEDLE.toCharArray(), 6, 6, 1);
-			seal(plane, original, account);
+			seal(plane, original, account, 0);
 			long held = account.totalChargedBytes();
 			assertThat(plane.correctionIndex.candidates(NEEDLE, true)).containsExactly(id(SEALED));
 			check(plane, null, 0, id(SEALED), id(SEALED + 1));
@@ -144,23 +168,26 @@ class LmdbHybridIndexedOverlayTest {
 		assertThat(price.maximumIds()).isBetween((long) expected.length, 8L);
 	}
 
-	private static void seal(Plane plane, LmdbCharacterSummary original, LmdbAdjacencyMemoryAccount account)
+	private static void seal(Plane plane, LmdbCharacterSummary original, LmdbAdjacencyMemoryAccount account, int suffix)
 			throws IOException {
 		plane.correctionIndex = LmdbCompactLiteralPostings.create(account, SEALED);
 		assertThat(plane.correctionIndex).isNotNull();
 		var bytes = new ByteArrayOutputStream();
 		try (var out = new DataOutputStream(bytes)) {
-			out.writeInt(SEALED);
+			out.writeInt(SEALED + suffix);
 			for (int i = 1; i <= SEALED; i++) {
 				out.writeLong(id(i));
 				String text = i == SEALED ? NEEDLE : "ordinary-" + i;
 				assertThat(plane.correctionIndex.add(id(i), text.toCharArray(), text.length())).isTrue();
 			}
+			for (int i = 1; i <= suffix; i++) {
+				out.writeLong(id(SEALED + i));
+			}
 		}
 		assertThat(plane.correctionIndex.seal()).isTrue();
 		try (var in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
-			plane.changes = LmdbLexicalChanges.readSnapshot(in, account, original, SEALED + 1);
-			assertThat(plane.changes.exceptionCount()).isEqualTo(SEALED);
+			plane.changes = LmdbLexicalChanges.readSnapshot(in, account, original, SEALED + suffix + 1);
+			assertThat(plane.changes.exceptionCount()).isEqualTo(SEALED + suffix);
 		}
 	}
 

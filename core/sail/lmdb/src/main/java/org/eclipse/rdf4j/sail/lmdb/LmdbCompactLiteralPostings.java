@@ -516,10 +516,18 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		}
 	}
 
+	boolean sealCorrections(LmdbCompactLiteralPostings prior, LmdbLexicalChanges changes,
+			LmdbAdjacencyMemoryAccount account) {
+		if (prior == null) {
+			return seal();
+		}
+		return completeCorrections(prior, changes, account) && seal(domainKeys - roots);
+	}
+
 	// A single dictionary revision preserves the identity of surviving roots.
 	// Prefer the freshly decoded rows. Fill holes only from the pinned index,
 	// translating its ranks into the new sorted exception set before sealing.
-	boolean completeCorrections(LmdbCompactLiteralPostings prior, LmdbLexicalChanges changes,
+	private boolean completeCorrections(LmdbCompactLiteralPostings prior, LmdbLexicalChanges changes,
 			LmdbAdjacencyMemoryAccount account) {
 		if (sealed || !prior.sealed || slab != null || domainKeys != changes.exceptionCount()
 				|| ids.length < domainKeys || ordinalMask < prior.ordinalMask) {
@@ -532,6 +540,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			int[] ranks = new int[roots + prior.roots];
 			int fresh = roots - 1;
 			int old = prior.roots - 1;
+			int covered = domainKeys;
 			for (int rank = domainKeys - 1; rank >= 0; rank--) {
 				if ((rank & 4095) == 0 && Thread.currentThread().isInterrupted()) {
 					return false;
@@ -549,23 +558,39 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 					while (old >= 0 && prior.ids[old] > id) {
 						old--;
 					}
-					if (old < 0 || prior.ids[old] != id || fresh >= rank) {
+					if (fresh >= rank) {
 						return false;
 					}
-					ranks[roots + old--] = rank + 1;
-					dictionaryBacked |= ValueIds.isLiteralReference(id);
+					if (old >= 0 && prior.ids[old] == id) {
+						ranks[roots + old--] = rank + 1;
+					} else {
+						// An unchanged append may never have been decoded. The cursor and
+						// its price include every ID from the first uncovered rank onward.
+						if (rank <= LmdbLexicalChanges.BATCH_SIZE
+								|| domainKeys - rank >= LmdbLexicalChanges.BATCH_SIZE) {
+							return false;
+						}
+						covered = rank;
+						dictionaryBacked = false;
+					}
 				}
+				dictionaryBacked |= rank < covered && ValueIds.isLiteralReference(id);
 				ids[rank] = id;
 			}
 			if (fresh >= 0) {
 				return false;
 			}
+			int retained = 0;
 			for (int i = 0; i < used; i++) {
 				if ((i & 4095) == 0 && Thread.currentThread().isInterrupted()) {
 					return false;
 				}
-				entries[i] = (entries[i] & ~ordinalMask) | ranks[entries[i] & ordinalMask];
+				int rank = ranks[entries[i] & ordinalMask];
+				if (rank < covered) {
+					entries[retained++] = (entries[i] & ~ordinalMask) | rank;
+				}
 			}
+			used = retained;
 			int group = 0;
 			for (int i = 0; i < prior.used; i++) {
 				if ((i & 4095) == 0 && Thread.currentThread().isInterrupted()) {
@@ -575,7 +600,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 					group++;
 				}
 				int mapped = ranks[roots + prior.rankAt(i)];
-				if (mapped != 0) {
+				if (mapped != 0 && mapped <= covered) {
 					if (used == entries.length && !grow()) {
 						return false;
 					}
@@ -583,7 +608,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 					entries[used++] = (feature & ~ordinalMask) | (mapped - 1);
 				}
 			}
-			roots = domainKeys;
+			roots = covered;
 			return true;
 		}
 	}

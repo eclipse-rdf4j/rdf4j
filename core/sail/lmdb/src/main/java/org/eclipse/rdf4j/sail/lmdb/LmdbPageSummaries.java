@@ -3205,9 +3205,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			if (target.correctionIndex != null) {
 				worker.captureCorrections(null);
 				if (!worker.unavailable() && !worker.stopped()
-						&& (source.correctionIndex == null || target.correctionIndex.completeCorrections(
-								source.correctionIndex, target.changes, account))
-						&& target.correctionIndex.seal()) {
+						&& target.correctionIndex.sealCorrections(source.correctionIndex, target.changes, account)) {
 					target.bytes += target.correctionIndex.bytes();
 					bytes += target.correctionIndex.bytes();
 				} else {
