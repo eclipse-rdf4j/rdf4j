@@ -33,6 +33,13 @@ final class LmdbHybridDisplacement implements AutoCloseable {
 
 	interface Candidates {
 		boolean possible(int page, int row);
+
+		default int next(int page, int first, int end) {
+			while (first < end && !possible(page, first)) {
+				first++;
+			}
+			return first;
+		}
 	}
 
 	interface Output {
@@ -159,11 +166,20 @@ final class LmdbHybridDisplacement implements AutoCloseable {
 		for (int at = 0; at < used; at += WIDTH) {
 			int old = spans[at];
 			int page = spans[at + 2];
-			for (int i = 0; i < spans[at + 4]; i++) {
-				int row = spans[at + 3] + i;
-				if (old < 0 ? additions.possible(page, row) : original.possible(old, spans[at + 1] + i)) {
-					output.accept(page, row);
+			Candidates candidates = old < 0 ? additions : original;
+			int source = old < 0 ? page : old;
+			int start = old < 0 ? spans[at + 3] : spans[at + 1];
+			int end = start + spans[at + 4];
+			for (int first = start; first < end;) {
+				int hit = candidates.next(source, first, end);
+				if (hit < first || hit > end) {
+					throw new IllegalStateException("Candidate outside translation run");
 				}
+				if (hit == end) {
+					break;
+				}
+				output.accept(page, spans[at + 3] + hit - start);
+				first = hit + 1;
 			}
 		}
 	}

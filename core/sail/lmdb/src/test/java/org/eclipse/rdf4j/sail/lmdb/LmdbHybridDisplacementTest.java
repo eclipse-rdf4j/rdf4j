@@ -23,8 +23,10 @@ import java.util.List;
 import java.util.function.Consumer;
 import java.util.stream.IntStream;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbHybridDirectory.Hits;
 import org.eclipse.rdf4j.sail.lmdb.LmdbHybridDisplacement.Edit;
 import org.eclipse.rdf4j.sail.lmdb.LmdbHybridDisplacement.Kind;
+import org.eclipse.rdf4j.sail.lmdb.LmdbPostingSlotReader.Scope;
 import org.eclipse.rdf4j.sail.lmdb.csf.CsfFragmentTestSupport;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
@@ -77,6 +79,84 @@ class LmdbHybridDisplacementTest {
 			assertEquals(80_001, degree(before, 1));
 			assertEquals(1, degree(after, 1));
 			assertEquals(80_001, degree(after, 1024));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void directorySurvivorsCarryUnknownPagesAndMissingShardsAcrossAnEarlySplit() {
+		int[] keys = IntStream.range(0, 2048).map(i -> 2 * i).toArray();
+		try (var before = build(keys, -1, 1024, 1024);
+				var after = before.rewrite(2, new Insertion(), (nativeBytes, javaBytes) -> () -> {
+				}).index();
+				var plan = translate(before, after, new Edit(1, Kind.INSERT))) {
+			var source = new Scope(before, 1, 1, 7, 9, 0);
+			var tail = new Scope(before, 1, 1, 7, 9, 1);
+			long decodes = CsfFragmentTestSupport.decodes();
+			try (var first = LmdbHybridDirectory.create(account, source, "hel", new int[0], new Hits(0, 0, 1, 1023));
+					var last = LmdbHybridDirectory.create(account, tail, "hel", new int[0], new Hits(0, 0, 1023));
+					var gap = LmdbHybridDirectory.createWithPageGaps(account, tail, "hel", new int[] { 0 })) {
+				assertNull(LmdbHybridDirectory.survivors(new Scope(before, 1, 1, 8, 9, 0), "hel", first));
+				assertNull(LmdbHybridDirectory.survivors(new Scope(before, 1, 1, 7, 10, 0), "hel", first));
+				assertNull(LmdbHybridDirectory.survivors(source, "met", first));
+				assertNull(LmdbHybridDirectory.survivors(source, "hel", last, first));
+				var edits = locations(after, 1);
+				var directories = List.of(LmdbHybridDirectory.survivors(source, "hel", first, last),
+						LmdbHybridDirectory.survivors(source, "hel", first, gap),
+						LmdbHybridDirectory.survivors(source, "hel", first));
+				for (int index = 0; index < directories.size(); index++) {
+					var directory = directories.get(index);
+					var result = new ArrayList<Integer>();
+					plan.emit(directory, (page, row) -> edits.get(page * 1024 + row),
+							(page, row) -> result.add(page * 1024 + row));
+					var expected = locations(after, 0, 1, 2, 1024, 1025, 2048);
+					if (index > 0) {
+						expected.set(2048, 3072);
+					}
+					assertArrayEquals(expected.stream().toArray(),
+							result.stream().mapToInt(Integer::intValue).toArray());
+				}
+				assertEquals(decodes, CsfFragmentTestSupport.decodes());
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void sparseSurvivorsSkipUnrelatedHeadsDuringRealSplit() {
+		int[] keys = IntStream.range(0, 2048).map(i -> 2 * i).toArray();
+		try (var before = build(keys, -1, 1024, 1024);
+				var after = before.rewrite(2, new Insertion(), (nativeBytes, javaBytes) -> () -> {
+				}).index();
+				var plan = translate(before, after, new Edit(1, Kind.INSERT))) {
+			var original = locations(before, 0, 1, 1023, 1024, 2047);
+			var edits = locations(after, 1);
+			var sparse = new LmdbHybridDisplacement.Candidates() {
+				int probes;
+				int seeks;
+
+				@Override
+				public boolean possible(int page, int row) {
+					probes++;
+					return original.get(page * 1024 + row);
+				}
+
+				@Override
+				public int next(int page, int first, int end) {
+					seeks++;
+					int hit = original.nextSetBit(page * 1024 + first);
+					return hit < 0 ? end : Math.min(end, hit - page * 1024);
+				}
+			};
+			var output = new ArrayList<Integer>();
+			long decodes = CsfFragmentTestSupport.decodes();
+			plan.emit(sparse, (page, row) -> edits.get(page * 1024 + row),
+					(page, row) -> output.add(page * 1024 + row));
+			assertArrayEquals(locations(after, 0, 1, 2, 1024, 1025, 2048).stream().toArray(),
+					output.stream().mapToInt(Integer::intValue).toArray());
+			assertEquals(decodes, CsfFragmentTestSupport.decodes());
+			assertEquals(0, sparse.probes);
+			assertTrue(sparse.seeks > 0 && sparse.seeks <= 10);
 		}
 		assertEquals(0, account.totalChargedBytes());
 	}

@@ -203,6 +203,62 @@ final class LmdbHybridDirectory implements AutoCloseable {
 
 	// A shard-relative coordinate is a group number followed by an unsigned 16-bit slot.
 	// Unknown ranges include padding until the final intersection checks actual page heads.
+	/** Single forward pass over the old partition. Absent shards have no negative proofs. */
+	static LmdbHybridDisplacement.Candidates survivors(Scope source, String key, LmdbHybridDirectory... shards) {
+		long endPage = 0;
+		for (var shard : shards) {
+			Scope origin = shard.origin;
+			if (origin.firstPage() < endPage || source.firstPage() != 0 || source.base() != origin.base()
+					|| source.predicateOrdinal() != origin.predicateOrdinal() || source.plane() != origin.plane()
+					|| source.revision() != origin.revision() || source.dictionary() != origin.dictionary()
+					|| !shard.accepts(origin, key)) {
+				return null;
+			}
+			endPage = origin.firstPage() + shard.pages;
+		}
+		var inputs = shards.clone();
+		return new LmdbHybridDisplacement.Candidates() {
+			private int index;
+			private Positions positions;
+			private long minimum;
+
+			@Override
+			public boolean possible(int page, int row) {
+				return next(page, row, row + 1) == row;
+			}
+
+			@Override
+			public int next(int page, int first, int end) {
+				long start = ((long) page << 10) + first;
+				if (start < minimum || first < 0 || first >= end || end > 1024) {
+					throw new IllegalArgumentException("Unordered or invalid survivor span");
+				}
+				minimum = start + 1;
+				while (index < inputs.length) {
+					var shard = inputs[index];
+					long relative = page - shard.origin.firstPage();
+					if (relative < 0) {
+						break;
+					}
+					if (relative >= shard.pages) {
+						index++;
+						positions = null;
+						continue;
+					}
+					if (shard.closed) {
+						throw new IllegalStateException("Directory closed");
+					}
+					if (positions == null) {
+						positions = shard.new Positions();
+					}
+					long base = relative << 10;
+					return (int) Math.min(end, positions.seek(base + first) - base);
+				}
+				return first;
+			}
+		};
+	}
+
 	private final class Positions {
 		private int group;
 		private int pos;
