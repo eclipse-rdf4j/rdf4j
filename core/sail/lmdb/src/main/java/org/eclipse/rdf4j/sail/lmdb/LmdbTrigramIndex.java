@@ -1517,6 +1517,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return longer;
 		}
 		var mixed = mixedRegions.select(needle, checkpoint, null);
+		// Extended peers can refine the incumbent even when they cannot replace it.
+		if (!extended && mixedNeedle && mixed != null && mixed.cheaperIncumbent(longer, POSTING_LIMIT) != null) {
+			return longer;
+		}
 		var price = mixed == null ? null : mixed.profile();
 		if (price == null) {
 			return longer;
@@ -1831,8 +1835,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		return ids * seek + frames * (peer.older == null ? 1 : seek);
 	}
 
-	// Admit only the unambiguous mixed fallback. Leave competing window selection and all peer
-	// comparisons to the ordinary profile so estimates cannot replace their physical ceilings.
+	// A grouped trial validates the full driver before producing groups. Defer any
+	// comparison requiring mapped peer reads to candidateBatches on the selected route.
 	LexicalPostingTrial groupedTrial(String needle, boolean lower) {
 		if (!compatible || !hasText() || mixedRegions == null || !mixedRegions.unicode()) {
 			return null;
@@ -1842,11 +1846,20 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return null;
 		}
 		var lists = smallLists(new SmallWindows(needle));
-		if (lists != null || digitProbe(needle, lists) != null || sealedAnchors(needle, new Posting[4]).count() != 0
-				|| anchors.select(needle, null, null) != null) {
+		if (lists != null || digitProbe(needle, lists) != null) {
 			return null;
 		}
-		return mixedRegions.groupedTrial(needle);
+		var selected = sealedAnchors(needle, new Posting[4]);
+		if (selected.count() != 0) {
+			return null;
+		}
+		var longer = anchors.select(needle, null, null);
+		if (longer == null) {
+			return mixedRegions.groupedTrial(needle);
+		}
+		var mixed = selected.mixed() ? mixedRegions.select(needle, null, null) : null;
+		var price = mixed == null ? null : mixed.cheaperIncumbent(longer, POSTING_LIMIT);
+		return price == null ? null : new LexicalPostingTrial(price, price.maximumIds(), null);
 	}
 
 	LexicalPostingProfile profile(String needle, boolean lower) {

@@ -44,6 +44,95 @@ class LmdbMappedGroupedPostingPriceTest {
 	private static final String NEEDLE = "東1京";
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "0")
+	void keepsTheSmallerSegmentedDriverWithoutPricingTheMappedPeer(@TempDir File directory) throws Exception {
+		var oracle = new SailRepository(new MemoryStore());
+		try (var generic = oracle.getConnection()) {
+			seed(directory, generic, 0, false, 0, true);
+			var store = new LmdbStore(directory, MappedPostingFixture.config(true)
+					.setInlineLiterals(false)
+					.setValueOverlayEnabled(false));
+			var repository = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			try (var db = repository.getConnection()) {
+				assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+				var backing = store.getBackingStore();
+				direct = backing.directAdjacencyStore();
+				assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				long predicate = backing.valueStore().getId(VF.createIRI("urn:label"));
+				String needle = "β-helmet";
+				try (var pin = direct.acquire(direct.publishedStateForTest().appliedRevision())) {
+					var ordinary = direct.lexicalPostings(pin, predicate, true, needle, false);
+					var trial = direct.lexicalTrialPrice(pin, predicate, true, needle, false);
+					assertThat(trial).isNotNull();
+					assertThat(trial.profile().maximumIds()).isEqualTo(513);
+					check(db, generic, true, needle, 1, 513, 0);
+					assertThat(direct.lexicalPostings(pin, predicate, true, needle, false)).isEqualTo(ordinary);
+				}
+			} finally {
+				repository.shutDown();
+			}
+			assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+		} finally {
+			oracle.shutDown();
+		}
+	}
+
+	@Test
+	void pricesSmallCorrectionsWithoutLosingTheOrdinaryBound(@TempDir File directory) throws Exception {
+		var oracle = new SailRepository(new MemoryStore());
+		try (var generic = oracle.getConnection()) {
+			seed(directory, generic, 0, false, 0);
+			var store = new LmdbStore(directory, MappedPostingFixture.config(true)
+					.setInlineLiterals(false)
+					.setValueOverlayEnabled(false));
+			var repository = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			try (var db = repository.getConnection()) {
+				assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+				var backing = store.getBackingStore();
+				direct = backing.directAdjacencyStore();
+				direct.eagerFoldingForTest(false);
+				assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				var label = VF.createIRI("urn:label");
+				long predicate = backing.valueStore().getId(label);
+				try (var pin = direct.acquire(direct.publishedStateForTest().appliedRevision())) {
+					for (var writer : List.of(db, generic)) {
+						writer.add(VF.createIRI("urn:s:5"), label, VF.createLiteral(NEEDLE + "-new", "en"));
+					}
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					for (boolean fold : List.of(false, true)) {
+						if (fold) {
+							direct.consolidateNowForTest();
+							direct.publishedStateForTest().base().awaitLexicalForTest();
+						}
+						try (var current = direct.acquire(direct.publishedStateForTest().appliedRevision())) {
+							var price = direct.lexicalPostings(current, predicate, true, NEEDLE, false);
+							assertThat(price.maximumIds()).isEqualTo(fold ? 4L : 5L);
+							assertThat(direct.lexicalPostings(pin, predicate, true, NEEDLE, false).maximumIds())
+									.isEqualTo(3);
+							check(db, generic, true, NEEDLE, 4, 4, 0);
+							var trial = direct.lexicalTrialPrice(current, predicate, true, NEEDLE, false);
+							assertThat(trial).as("advisory correction price after fold %s", fold).isNotNull();
+							assertThat(trial.profile().maximumIds()).isGreaterThan(4096);
+							assertThat(trial.expectedIds()).isBetween(1L, 4096L);
+							assertThat(direct.lexicalPostings(current, predicate, true, NEEDLE, false))
+									.isEqualTo(price);
+						}
+					}
+				}
+			} finally {
+				repository.shutDown();
+			}
+			assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+		} finally {
+			oracle.shutDown();
+		}
+	}
+
+	@Test
 	void pricesSelectAndGroupWithoutTouchingMappedSegments(@TempDir File directory) throws Exception {
 		exercise(directory, 0);
 	}
@@ -197,6 +286,11 @@ class LmdbMappedGroupedPostingPriceTest {
 
 	private static void seed(File directory, RepositoryConnection generic, int early, boolean prefixed, int gap)
 			throws Exception {
+		seed(directory, generic, early, prefixed, gap, false);
+	}
+
+	private static void seed(File directory, RepositoryConnection generic, int early, boolean prefixed, int gap,
+			boolean peer) throws Exception {
 		var config = MappedPostingFixture.config(false).setInlineLiterals(false).setValueOverlayEnabled(false);
 		var store = new LmdbStore(directory, config);
 		var repository = new SailRepository(store);
@@ -209,12 +303,12 @@ class LmdbMappedGroupedPostingPriceTest {
 		for (int i = 100; i < 167; i++) {
 			prefix.append(i);
 		}
-		var labels = new Literal[LABELS];
+		var labels = new Literal[peer ? 66_561 : LABELS];
 		try (var db = repository.getConnection()) {
 			db.begin();
 			generic.begin();
 			var writers = List.of(db, generic);
-			for (int i = 0; i < LABELS; i++) {
+			for (int i = 0; i < labels.length; i++) {
 				var subject = VF.createIRI("urn:s:" + i);
 				// The second label is a fingerprint collision requiring exact residual evaluation.
 				String start = i == 0 || i == LABELS - 1 ? NEEDLE : i == 1 ? "佯\u0301假" : "!@#";
@@ -224,6 +318,11 @@ class LmdbMappedGroupedPostingPriceTest {
 					start = hit && !prefixed ? "偶3数" : (hit ? "偶3数" : "!@#") + prefix;
 				} else {
 					start += prefix;
+				}
+				if (peer) {
+					start = i < 512 ? "β-helmer-"
+							: i < 1024 ? "β-hotel-"
+									: i == labels.length - 1 ? "β-helmet-" : "x-hel.elm.lme.met-";
 				}
 				labels[i] = VF.createLiteral(start + i, "en");
 				for (var writer : writers) {
@@ -238,9 +337,11 @@ class LmdbMappedGroupedPostingPriceTest {
 			db.commit();
 			generic.commit();
 			MappedPostingFixture.checkpoint(directory, store, account, (chars, ids) -> {
-				chars.enableTrigrams(account, new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL),
+				var sampling = peer ? new LmdbTrigramIndex.Sampling(3026).fixedFolded(true).widerUnicode()
+						: new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL);
+				chars.enableTrigrams(account, sampling,
 						695_154_989L, LmdbTrigramIndex.Alphabet.of(""), false);
-				for (int i = 0; i < LABELS; i++) {
+				for (int i = 0; i < labels.length; i++) {
 					var text = labels[i].getLabel().toCharArray();
 					chars.add(ids.getId(labels[i]), text, text.length, text.length, i == 0 ? 3 : 1);
 				}

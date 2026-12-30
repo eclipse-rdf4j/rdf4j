@@ -4753,11 +4753,18 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		int incoming = plane(false, explicit);
 		var domain = view.base().eager(ordinal, incoming);
 		var overlays = view.state().overlays();
-		if (domain == null || domain.characters == null || domain.changes != null
-				|| overlays != null && !overlays.preservesRowKeys(view.snapshotRevision(), incoming, predicate)) {
+		if (domain == null) {
 			return null;
 		}
-		return domain.characters.groupedTrial(needle, lower);
+		boolean overlay = overlays != null && !overlays.preservesRowKeys(view.snapshotRevision(), incoming, predicate);
+		if (!overlay && domain.changes == null) {
+			return domain.characters == null ? null : domain.characters.groupedTrial(needle, lower);
+		}
+		// Only the current head can use the full latest-row directory to bound overlay work.
+		if (!explicit || overlay && view.snapshotRevision() != view.state().appliedRevision()) {
+			return null;
+		}
+		return LmdbLexicalChanges.groupedTrial(domain, overlay ? overlays.latestRowCount() : 0, needle, lower);
 	}
 
 	LexicalPostingProfile lexicalPostings(LmdbAdjacencyReadView view, long predicate, boolean explicit, String needle,

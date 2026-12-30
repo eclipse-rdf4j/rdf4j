@@ -1820,6 +1820,39 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			return null;
 		}
 
+		// A directory-free mixed selection pays at least the group bitmap work, and
+		// cannot substitute a single cheaper window. Keep the incumbent only if even
+		// counting every event in its sealed segments costs less than this floor.
+		LexicalPostingProfile cheaperIncumbent(Selection incumbent, int limit) {
+			if (runs != null || regionBounds != null || !unicode()) {
+				return null;
+			}
+			long floor = (2L * keys.length - 1) * groups.size() * ((MASK + 1) / Long.SIZE);
+			return incumbent.smallSegmentCeiling(limit, floor);
+		}
+
+		private LexicalPostingProfile smallSegmentCeiling(int limit, long floor) {
+			if (runs != null || partialLast(keys) || unicode() || groups.isEmpty() || regionBounds != null) {
+				return null;
+			}
+			long events = 0;
+			int segments = 0;
+			long steps = (2L * keys.length - 1) * groups.size() * ((MASK + 1) / Long.SIZE);
+			for (var head : groups.values()) {
+				for (var part = head; part != null; part = part.next) {
+					events += part.size;
+					if (!part.sealed || events > limit || ++segments > MAX_RESIDUAL_CHECKS) {
+						return null;
+					}
+					steps += (long) keys.length * (1 + Integer.SIZE - Integer.numberOfLeadingZeros(part.size));
+					if (steps + segments + events * keys.length >= floor) {
+						return null;
+					}
+				}
+			}
+			return new LexicalPostingProfile(events, segments, 0, 0, steps + events * keys.length, false);
+		}
+
 		boolean needsRepair() {
 			return keys.length == 1 && partialLast(keys);
 		}

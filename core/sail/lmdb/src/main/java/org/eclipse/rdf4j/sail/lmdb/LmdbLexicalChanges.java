@@ -27,6 +27,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbLexicalAnchors.VisibleRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPageSummaries.Plane;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingTrial;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
@@ -585,6 +586,32 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		// pricing for sparse hits and charge one comparison for each remaining lane.
 		long seeks = Math.min(hits, corrections / 2);
 		return hits + seeks * (depth - 1);
+	}
+
+	// A small correction set can be charged in full without probing the sealed driver or
+	// choosing among correction indexes. Leave ordinary bounds and all stream choices intact.
+	static LexicalPostingTrial groupedTrial(Plane source, int overlayRows, String needle, boolean lower) {
+		var index = postings(source);
+		int previous = source.changes == null ? 0 : source.changes.exceptionCount();
+		long corrections = (long) previous + overlayRows;
+		if (index == null || corrections > SINGLE_PASS) {
+			return null;
+		}
+		var trial = index.groupedTrial(needle, lower);
+		if (trial == null || corrections == 0) {
+			return trial;
+		}
+		long expected = trial.expectedIds() + corrections;
+		if (expected > BATCH_SIZE) {
+			return null;
+		}
+		var base = trial.profile();
+		int depth = Long.SIZE - Long.numberOfLeadingZeros(corrections);
+		var profile = new LexicalPostingProfile(base.maximumIds() + corrections,
+				base.minimumReads() + Math.max(previous, 1), base.smallListEntries(),
+				base.sortUnits() + (long) overlayRows * depth,
+				base.searchSteps() + corrections + membershipSteps(trial.expectedIds(), corrections, false), false);
+		return new LexicalPostingTrial(profile, expected, trial.skipTrial());
 	}
 
 	// Price the same superset as batches without visiting overlay rows or reading any posting IDs.
