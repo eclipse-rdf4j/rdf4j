@@ -265,7 +265,7 @@ public class UnionScopeChangeOptimizerTest extends QueryOptimizerTest {
 				Map.of("root", "urn:r1", "v", "urn:v1"),
 				Map.of("root", "urn:r2", "v", "urn:v2"));
 
-		assertParsedUnionCase(query, expected, true);
+		assertParsedUnionCase(query, expected, false);
 	}
 
 	@Test
@@ -324,7 +324,7 @@ public class UnionScopeChangeOptimizerTest extends QueryOptimizerTest {
 	}
 
 	@Test
-	public void optionalLeftRowRemainsVisibleToABranchBind() throws Exception {
+	public void optionalLeftRowIsNotVisibleToABranchBind() throws Exception {
 		TupleExpr optimized = parse("SELECT ?x ?seen WHERE { VALUES ?x { 1 } OPTIONAL { "
 				+ "{ BIND(BOUND(?x) AS ?seen) } UNION { BIND(99 AS ?seen) } } }");
 		Union union = findOnlyUnion(optimized);
@@ -333,18 +333,18 @@ public class UnionScopeChangeOptimizerTest extends QueryOptimizerTest {
 
 		assertThat(union.isVariableScopeChange()).isFalse();
 		assertThat(evaluate(optimized)).containsExactlyInAnyOrder(
-				Map.of("x", "1", "seen", "true"),
+				Map.of("x", "1", "seen", "false"),
 				Map.of("x", "1", "seen", "99"));
 	}
 
 	@Test
-	public void branchFilterThatReadsTheOptionalLeftRowKeepsTheScopeOfTheWholeUnion() throws Exception {
+	public void optionalLeftRowIsNotVisibleToABranchBindBesideABranchFilter() throws Exception {
 		String query = "SELECT ?x ?seen WHERE { VALUES ?x { 1 } OPTIONAL { "
 				+ "{ BIND(BOUND(?x) AS ?seen) } "
 				+ "UNION { VALUES (?own ?seen) { (1 99) } FILTER(?own = ?x) } } }";
 		List<Map<String, String>> expected = List.of(Map.of("x", "1", "seen", "false"));
 
-		assertParsedUnionCase(query, expected, true);
+		assertParsedUnionCase(query, expected, false);
 	}
 
 	@Test

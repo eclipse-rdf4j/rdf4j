@@ -231,7 +231,12 @@ public class BindingSetAssignment extends AbstractQueryModelNode implements Tupl
 			bindingNames = allNames;
 		}
 		if (bindingNamesExplicit) {
-			guaranteedNames.retainAll(declaredBindingNames);
+			if (restricted && firstRow && source != null) {
+				// The supplied values removed every row, so no remaining row can lack a declared name.
+				guaranteedNames.addAll(declaredBindingNames);
+			} else {
+				guaranteedNames.retainAll(declaredBindingNames);
+			}
 		}
 		assuredBindingNames = guaranteedNames;
 		if (source == null) {

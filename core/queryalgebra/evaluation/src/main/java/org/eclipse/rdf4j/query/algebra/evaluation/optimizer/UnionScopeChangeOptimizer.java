@@ -48,9 +48,9 @@ import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
  * Removes a UNION scope boundary only when its branches can accept every possible incoming row without changing
  * expression inputs, BIND targets, or the result bag.
  * <p>
- * A UNION that is the optional part of an OPTIONAL keeps its boundary if a FILTER in a branch, or an EXISTS in such a
- * FILTER, reads a name of the left side that the branch does not bind itself: a FILTER only sees the solutions of its
- * own group. A BIND in a branch may read the left row, so it does not keep the boundary.
+ * An arm of a UNION that is the optional part of an OPTIONAL only sees the solutions of its own group. A name that only
+ * the left side binds therefore has no value in a FILTER or BIND of the arm. If hiding such names is not enough, for
+ * example because an EXISTS in the arm reads one, the UNION keeps its boundary.
  *
  * @author Jeen Broekstra
  */
@@ -95,7 +95,6 @@ public class UnionScopeChangeOptimizer implements QueryOptimizer {
 	private CandidateInputs candidateInputs(Union union, QueryAlgebraBindingAnalysis analysis) {
 		Set<String> possibleSiblingInputs = new HashSet<>();
 		Set<String> overwrittenSiblingInputs = new HashSet<>();
-		Set<String> optionalLeftNames = Set.of();
 		ReadOnlyContext unionInput = analysis.contextAt(union);
 		if (!unionInput.bindingDomainKnown()) {
 			return null;
@@ -133,11 +132,6 @@ public class UnionScopeChangeOptimizer implements QueryOptimizer {
 				// introduce another value before this UNION.
 				return null;
 			} else {
-				if (parent instanceof LeftJoin leftJoin && current == leftJoin.getRightArg()) {
-					// The boundary itself keeps the left row out, so the input of the UNION does not show these names.
-					// Without the boundary the UNION is evaluated once per left row, with that row's bindings.
-					optionalLeftNames = leftJoin.getLeftArg().getBindingNames();
-				}
 				break;
 			}
 			current = parent;
@@ -146,8 +140,7 @@ public class UnionScopeChangeOptimizer implements QueryOptimizer {
 		Set<String> allInputs = new HashSet<>(possibleSiblingInputs);
 		allInputs.addAll(unionInput.visibleNames());
 		allInputs.addAll(unionInput.externalGuaranteedNames());
-		return new CandidateInputs(possibleSiblingInputs, allInputs, overwrittenSiblingInputs, optionalLeftNames,
-				unionInput);
+		return new CandidateInputs(possibleSiblingInputs, allInputs, overwrittenSiblingInputs, unionInput);
 	}
 
 	private boolean isInputBoundary(QueryModelNode node) {
@@ -279,10 +272,6 @@ public class UnionScopeChangeOptimizer implements QueryOptimizer {
 			possibleInputs.addAll(candidateInputs.possibleSiblingInputs);
 			possibleInputs.addAll(source.crossedSiblingInputs);
 			possibleInputs.addAll(candidate.crossedSiblingInputs);
-			if (source.target == null) {
-				// Only a FILTER has no target.
-				possibleInputs.addAll(candidateInputs.optionalLeftNames);
-			}
 			Set<String> overwrittenInputs = new HashSet<>(candidateInputs.overwrittenSiblingInputs);
 			overwrittenInputs.addAll(source.crossedOverwrittenInputs);
 			overwrittenInputs.addAll(candidate.crossedOverwrittenInputs);
@@ -470,12 +459,11 @@ public class UnionScopeChangeOptimizer implements QueryOptimizer {
 	}
 
 	private record CandidateInputs(Set<String> possibleSiblingInputs, Set<String> allInputNames,
-			Set<String> overwrittenSiblingInputs, Set<String> optionalLeftNames, ReadOnlyContext unionInput) {
+			Set<String> overwrittenSiblingInputs, ReadOnlyContext unionInput) {
 		private CandidateInputs {
 			possibleSiblingInputs = Set.copyOf(possibleSiblingInputs);
 			allInputNames = Set.copyOf(allInputNames);
 			overwrittenSiblingInputs = Set.copyOf(overwrittenSiblingInputs);
-			optionalLeftNames = Set.copyOf(optionalLeftNames);
 		}
 	}
 

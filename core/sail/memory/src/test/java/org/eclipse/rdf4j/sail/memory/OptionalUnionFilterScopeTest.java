@@ -29,8 +29,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.FieldSource;
 
 /**
- * A UNION that is the optional part of an OPTIONAL. A FILTER in a branch, also one with EXISTS, belongs to the group of
- * that branch and does not see the left row of the OPTIONAL. A BIND in a branch does see it. Every query is asked as it
+ * A UNION that is the optional part of an OPTIONAL. A FILTER in a branch, also one with EXISTS, and a BIND in a branch
+ * belong to the group of that branch and do not see the left row of the OPTIONAL. Every query is asked as it
  * stands, inside a GRAPH with a constant name and inside a GRAPH with a variable name. The expected rows are written
  * down by hand.
  */
@@ -182,7 +182,7 @@ class OptionalUnionFilterScopeTest {
 
 	@ParameterizedTest
 	@FieldSource("SCOPES")
-	void bindInABranchSeesTheLeftRow(String scope) {
+	void bindInABranchDoesNotSeeTheLeftRow(String scope) {
 		assertRows(scope, "?root ?x ?seen", """
 				?root a :Node .
 				OPTIONAL { ?root :label ?x }
@@ -193,7 +193,7 @@ class OptionalUnionFilterScopeTest {
 				}
 				""",
 				"root=r1 x=one seen=99",
-				"root=r1 x=one seen=true",
+				"root=r1 x=one seen=false",
 				"root=r2 seen=99",
 				"root=r2 seen=false");
 	}

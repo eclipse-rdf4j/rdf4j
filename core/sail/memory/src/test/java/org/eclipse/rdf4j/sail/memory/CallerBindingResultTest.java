@@ -40,7 +40,8 @@ import org.junit.jupiter.params.provider.MethodSource;
  * The caller's value replaces the variable where the query body reads it. A projection does not read it: the value is
  * in a result row only when an operator of the body produced it there, or when folding the value into the body removed
  * the last read of the name. A projected name that the body never reads, or reads only in an expression that depends on
- * other variables, stays unbound.
+ * other variables, stays unbound. A VALUES row with another value for the variable does not match, and UNDEF matches
+ * every value but does not bind the name.
  */
 class CallerBindingResultTest {
 	private static final String PREFIX = "PREFIX : <urn:cb:> ";
@@ -146,9 +147,9 @@ class CallerBindingResultTest {
 					"[{y=3}]" },
 			{ "undef-mixed", "x=1",
 					"SELECT ?x ?y WHERE { VALUES (?x ?y) { (UNDEF 3) (2 4) } }",
-					"[{x=2, y=4}, {y=3}]" },
-			{ "values-conflict", "x=1", "SELECT ?x WHERE { VALUES ?x { 2 } }", "[{x=2}]" },
-			{ "values-both", "x=1", "SELECT ?x WHERE { VALUES ?x { 1 2 } }", "[{x=1}, {x=2}]" },
+					"[{y=3}]" },
+			{ "values-conflict", "x=1", "SELECT ?x WHERE { VALUES ?x { 2 } }", "[]" },
+			{ "values-both", "x=1", "SELECT ?x WHERE { VALUES ?x { 1 2 } }", "[{x=1}]" },
 			{ "undef-join", "x=1", "SELECT ?x ?s WHERE { VALUES ?x { UNDEF } ?s :q ?x }", "[{s=:s1, x=1}]" },
 			{ "sub-projects-x", "x=1",
 					"SELECT ?x ?y WHERE { { SELECT ?x ?y WHERE { VALUES ?y { 3 } } } }",
