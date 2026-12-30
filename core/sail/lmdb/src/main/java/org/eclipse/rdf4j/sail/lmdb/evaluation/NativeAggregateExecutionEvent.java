@@ -18,7 +18,6 @@ import jdk.jfr.Category;
 import jdk.jfr.Description;
 import jdk.jfr.Enabled;
 import jdk.jfr.Event;
-import jdk.jfr.EventType;
 import jdk.jfr.Label;
 import jdk.jfr.Name;
 import jdk.jfr.StackTrace;
@@ -32,7 +31,9 @@ import jdk.jfr.StackTrace;
 @Enabled(false)
 final class NativeAggregateExecutionEvent extends Event {
 
-	private static final EventType TYPE = EventType.getEventType(NativeAggregateExecutionEvent.class);
+	// Never published or mutated. Event.isEnabled() tracks recordings without requiring registered metadata
+	// during this event class's own initialization, which can overlap the first recording and native warmup.
+	private static final NativeAggregateExecutionEvent ENABLEMENT = new NativeAggregateExecutionEvent();
 	private static final AtomicLong BOUNDARIES = new AtomicLong();
 
 	public long evaluationId;
@@ -50,7 +51,7 @@ final class NativeAggregateExecutionEvent extends Event {
 	}
 
 	static Descriptor describe(NativeGroupIteration owner, String strategy, NativeAggregatePhysicalPlan plan) {
-		if (!TYPE.isEnabled()) {
+		if (!ENABLEMENT.isEnabled()) {
 			return null;
 		}
 		StringBuilder demands = new StringBuilder();

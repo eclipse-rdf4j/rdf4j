@@ -16,7 +16,6 @@ import jdk.jfr.Category;
 import jdk.jfr.Description;
 import jdk.jfr.Enabled;
 import jdk.jfr.Event;
-import jdk.jfr.EventType;
 import jdk.jfr.Label;
 import jdk.jfr.Name;
 import jdk.jfr.StackTrace;
@@ -33,7 +32,9 @@ import jdk.jfr.StackTrace;
 @Enabled(false)
 final class NativeStrategyDecisionEvent extends Event {
 
-	private static final EventType TYPE = EventType.getEventType(NativeStrategyDecisionEvent.class);
+	// Never published or mutated. Event.isEnabled() tracks recordings without requiring registered metadata
+	// during this event class's own initialization, which can overlap the first recording and native warmup.
+	private static final NativeStrategyDecisionEvent ENABLEMENT = new NativeStrategyDecisionEvent();
 
 	public long decisionId;
 	public int rankingRound;
@@ -54,7 +55,7 @@ final class NativeStrategyDecisionEvent extends Event {
 	public String accessSource;
 
 	static boolean enabled() {
-		return TYPE.isEnabled();
+		return ENABLEMENT.isEnabled();
 	}
 
 	static void recordKernelFallback(long id, String selected, String serving, String reason) {
