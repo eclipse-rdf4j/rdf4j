@@ -1328,6 +1328,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			if (phrase != null) {
 				return LmdbPostingTelemetry.profileChoice(phrase.selection().open());
 			}
+			var mixed = cheaperMixedIntersection(needle, large, selected, checkpoint);
+			if (mixed != null) {
+				return LmdbPostingTelemetry.profileChoice(mixed.selection().open(visible));
+			}
 		}
 		// Even a single complete folded posting bounds the residual scan. The driver
 		// still removes duplicate IDs across segments before the original filter runs.
@@ -1487,9 +1491,22 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				: null;
 	}
 
+	private LmdbLexicalAnchors.PricedWindow cheaperMixedIntersection(String needle, Posting[] lists, Selected selected,
+			Runnable checkpoint) {
+		if (!selected.mixed() || mixedRegions == null || !mixedRegions.unicode() || selected.optional() != null
+				|| lists[selected.count() - 1].extended() || lists[0].entries() <= POSTING_LIMIT) {
+			return null;
+		}
+		// A folded intersection omits unconfigured letters (e.g. the ø in Tromsø).
+		// Price only complete alternatives, budgeting at most one batch of IDs,
+		// one batch of reads and one binary search per ID even for a full drain.
+		return mixedRegions.cheaperWindow(needle, checkpoint, POSTING_LIMIT + 1L, POSTING_LIMIT,
+				POSTING_LIMIT * (long) searchDepth(POSTING_LIMIT));
+	}
+
 	private LmdbLexicalAnchors.PricedWindow cheaperWindow(String needle, Posting driver, Runnable checkpoint) {
 		// A single folded stream may already hide a much cheaper complete punctuation window
-		// before its seventeenth batch. Keep bounded multi-list intersections on their existing path.
+		// before its seventeenth batch. Bounded intersections have a separate, smaller work budget.
 		if (mixedRegions == null || !mixedRegions.unicode() || needle.length() <= 3) {
 			return null;
 		}
@@ -1510,7 +1527,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		return (driver.batches() - 1L) * sortUnits(POSTING_LIMIT) + sortUnits(driver.tailSize());
 	}
 
-	private record Selected(int count, Posting optional) {
+	private record Selected(int count, Posting optional, boolean mixed) {
 		// Only after longer and mixed windows have declined. With one bounded list there
 		// are no other bounded peer rescans to price against. Cap a sequential peer pass
 		// at the duplicate checks a bounded replay would require for this driver.
@@ -1520,7 +1537,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 			Posting driver = lists[0];
 			return lists[1].entries() <= driver.minimumReads() - driver.entries() && driver.ordered()
-					? new Selected(2, null)
+					? new Selected(2, null, mixed)
 					: this;
 		}
 
@@ -1575,10 +1592,12 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	private Selected sealedAnchors(String needle, Posting[] large) {
 		int anchors = 0, a = BEFORE_START, b = BEFORE_START;
+		boolean mixed = false;
 		for (int i = 0; i < needle.length();) {
 			int c = needle.codePointAt(i);
 			i += Character.charCount(c);
 			int last = folded(c);
+			mixed |= c >= 128 && last < 0;
 			if ((a | b | last) >= 0) {
 				int position = foldedBase + (a * foldedWidth + b) * foldedWidth + last;
 				var block = blocks[position >>> SHIFT];
@@ -1591,7 +1610,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			b = last;
 		}
 		if (anchors < 2 || large[0].extended() || !large[anchors - 1].extended()) {
-			return new Selected(anchors, null);
+			return new Selected(anchors, null, mixed);
 		}
 		// An extended peer must never enter the bounded rescan loop. Only pay for one
 		// ordered pass if it fits the estimated repeated reads of existing bounded peers.
@@ -1612,11 +1631,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				if (!large[i].ordered()) {
 					// Keep duplicate-safe bounded intersection. Only the first affordable,
 					// strictly ordered extended peer can probe its survivors independently.
-					return new Selected(bounded, large[bounded]);
+					return new Selected(bounded, large[bounded], mixed);
 				}
 			}
 		}
-		return new Selected(include, null);
+		return new Selected(include, null, mixed);
 	}
 
 	private record SmallLists(int first, int scratch, int bound, long entries, long sorting) {
@@ -1771,6 +1790,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			var phrase = this.anchors.cheaperPhrase(needle, null, folded);
 			if (phrase != null) {
 				return phrase.profile();
+			}
+			var mixed = cheaperMixedIntersection(needle, large, selected, null);
+			if (mixed != null) {
+				return mixed.profile();
 			}
 		}
 		return folded;
