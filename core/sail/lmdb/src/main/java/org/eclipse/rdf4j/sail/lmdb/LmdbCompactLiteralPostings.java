@@ -698,17 +698,23 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		return supportsDomain(keys) && roots == keys - exceptions && validWidth(ordinalMask, roots, keys);
 	}
 
-	// Historical ranks stay immutable. Only a correction can explain a missing
-	// or extra key. Corrected positives are resolved against the current view.
-	private static boolean plausible(int roots, int ordinalMask, long keys, int corrections) {
-		return supportsDomain(keys) && supportsDomain(roots) && Math.abs(keys - roots) <= corrections
-				&& validWidth(ordinalMask, roots, Math.min(keys + corrections,
-						LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS - 1L));
+	// A large fold drops tombstones from the correction set. Historical ranks
+	// can therefore outnumber live keys, but never exceed a compact domain.
+	private static boolean plausible(int roots, int ordinalMask, long keys, LmdbLexicalChanges changes) {
+		if (!supportsDomain(keys) || !supportsDomain(roots)) {
+			return false;
+		}
+		if (changes == null) {
+			return roots == keys && validWidth(ordinalMask, roots, keys);
+		}
+		int corrections = changes.exceptionCount();
+		return roots >= keys - corrections && validWidth(ordinalMask, roots,
+				Math.min(Math.max(keys, roots) + corrections, LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS - 1L));
 	}
 
 	boolean matchesDomain(KeyDomain domain, LmdbLexicalChanges changes) throws IOException {
 		long keys = domain.keyCount();
-		if (!plausible(roots, ordinalMask, keys, changes == null ? 0 : changes.exceptionCount())) {
+		if (!plausible(roots, ordinalMask, keys, changes)) {
 			return false;
 		}
 		int at = 0;
@@ -721,7 +727,13 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				if (changes.contains(id)) {
 					continue;
 				}
-				while (at < roots && changes.contains(ids[at])) {
+				// Both domains are ordered. A skipped historical ID either had a
+				// correction or is absent from this snapshot. It cannot bypass
+				// visibility or justify rank-based counts on a corrected plane.
+				while (at < roots && Long.compareUnsigned(ids[at], id) < 0) {
+					if ((at & 4095) == 0) {
+						LmdbSnapshotCodec.checkCancelled();
+					}
 					at++;
 				}
 			}
@@ -729,10 +741,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				return false;
 			}
 		}
-		while (at < roots && changes != null && changes.contains(ids[at])) {
-			at++;
-		}
-		return at == roots;
+		return changes != null || at == roots;
 	}
 
 	static LmdbCompactLiteralPostings readSnapshot(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account,
@@ -743,8 +752,8 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		int events = in.readInt();
 		// A repair uses today's domain width. A retained owner can predate folded
 		// additions, which are outside its rank space. In either case
-		// the ordered IDs below must exactly cover the uncorrected live domain.
-		LmdbSnapshotCodec.check(plausible(roots, ordinalMask, keys, changes == null ? 0 : changes.exceptionCount())
+		// the ordered IDs below must cover every uncorrected live key.
+		LmdbSnapshotCodec.check(plausible(roots, ordinalMask, keys, changes)
 				&& events > 0 && events <= Integer.MAX_VALUE - 8L
 				&& events <= (long) roots * ((1L << 31) / (ordinalMask + 1)));
 		long size = allocationBytes(roots, events);
