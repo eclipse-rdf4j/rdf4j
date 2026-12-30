@@ -495,6 +495,19 @@ public class NativeStore extends AbstractNotifyingSail implements FederatedServi
 
 	@Override
 	protected void shutDownInternal() throws SailException {
+		// Connection grace and cancellation have already run. A pre-existing interrupt would close the
+		// FileChannels instead of forcing them; defer it until this resource cleanup has finished.
+		boolean interrupted = Thread.interrupted();
+		try {
+			closeStore();
+		} finally {
+			if (interrupted) {
+				Thread.currentThread().interrupt();
+			}
+		}
+	}
+
+	private void closeStore() {
 		logger.debug("Shutting down NativeStore...");
 
 		try {
