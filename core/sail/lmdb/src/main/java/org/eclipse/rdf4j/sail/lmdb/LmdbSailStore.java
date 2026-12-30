@@ -7591,10 +7591,22 @@ class LmdbSailStore implements SailStore {
 					// Release the pending growth view too: it must not keep the gated writer from quiescing.
 					valueStore.awaitValueReaderAdmission();
 				} catch (IOException failure) {
-					throw new SailException("Unable to admit an LMDB read snapshot", failure);
+					throw readSnapshotAdmissionFailure(failure);
 				}
 			}
 		}
+	}
+
+	/**
+	 * An admission wait that an interrupt ended keeps that type, so that the owner of a time limit can tell its own
+	 * interrupt from a storage failure. A storage failure that only coincides with an interrupt stays a storage
+	 * failure.
+	 */
+	private static SailException readSnapshotAdmissionFailure(IOException failure) {
+		if (Thread.currentThread().isInterrupted() && LmdbStoreConnection.causedByInterrupt(failure)) {
+			return new InterruptedSailException("Interrupted while admitting an LMDB read snapshot", failure);
+		}
+		return new SailException("Unable to admit an LMDB read snapshot", failure);
 	}
 
 	private ReadView tryCreateFreshReadView(MapGrowthObserver observer, ReadAttemptLease readAttempt)
@@ -7686,7 +7698,7 @@ class LmdbSailStore implements SailStore {
 				} catch (ValueStore.ValueReadAdmissionException notAdmitted) {
 					throw notAdmitted;
 				} catch (IOException e) {
-					throw new SailException("Unable to admit an LMDB read snapshot", e);
+					throw readSnapshotAdmissionFailure(e);
 				}
 			} finally {
 				if (!handedOff) {

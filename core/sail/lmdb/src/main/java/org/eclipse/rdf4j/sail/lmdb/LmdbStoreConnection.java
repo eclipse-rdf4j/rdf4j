@@ -4508,7 +4508,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 	private static final int OBSERVED_SCAN_ROWS = 32;
 
 	/** A wait that the query's own cancellation or time limit ended by interrupting the thread. */
-	private static boolean causedByInterrupt(Throwable failure) {
+	static boolean causedByInterrupt(Throwable failure) {
 		for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
 			if (cause instanceof InterruptedException || cause instanceof InterruptedSailException) {
 				return true;

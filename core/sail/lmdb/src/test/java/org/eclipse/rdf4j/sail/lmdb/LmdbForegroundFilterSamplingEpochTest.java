@@ -67,6 +67,7 @@ import org.eclipse.rdf4j.query.parser.ParsedTupleQuery;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.sail.InterruptedSailException;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.base.SailDataset;
@@ -88,6 +89,8 @@ class LmdbForegroundFilterSamplingEpochTest {
 	Path temporaryRoot;
 
 	private static final int ROW_COUNT = 256;
+	/** Ends a wait that nothing else ends, and leaves a slow machine time to reach that wait. */
+	private static final long SHORT_SAMPLING_MILLIS = 500L;
 	private static final IRI NAME = SimpleValueFactory.getInstance().createIRI("urn:test:name");
 	private static final IRI ANCHOR = SimpleValueFactory.getInstance().createIRI("urn:test:anchor");
 	private static final IRI REPLACEMENT_NAME = SimpleValueFactory.getInstance()
@@ -1780,6 +1783,238 @@ class LmdbForegroundFilterSamplingEpochTest {
 				"A background request whose admission exhausts the cycle budget is skipped");
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void samplingLimitEndsAWaitForAReaderPermitWithoutASample(boolean dictionary) throws Exception {
+		withSamplingStore(samplingConfig(SHORT_SAMPLING_MILLIS, true, false, 0L), (sail, pause, stats, filter) -> {
+			AtomicInteger waits = new AtomicInteger();
+			stats.setSamplingViewSupplier(
+					() -> admitWithoutReaderPermits(sail, dictionary, waits::incrementAndGet));
+			long cuts = LmdbPlanningWallClockCuts.count();
+
+			PatternFilterSampleEstimate estimate = stats.estimateFilterPass(filter, (StatementPattern) filter.getArg());
+
+			assertEquals(-1.0d, estimate.passRatio(), 0.0d,
+					"A sample whose own limit ended the admission gives no evidence");
+			assertFalse(Thread.currentThread().isInterrupted(), "The limit's own interrupt must not reach the caller");
+			assertEquals(1, waits.get(), "Only the sampling limit can have ended the wait for a reader permit");
+			assertEquals(cuts + 1L, LmdbPlanningWallClockCuts.count(),
+					"The planning must know that its answer depended on the wall clock");
+			assertAllReaderPermitsReturned(sail);
+		});
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void backgroundCycleLimitEndsAWaitForAReaderPermit(boolean dictionary) throws Exception {
+		withSamplingStore(backgroundSamplingConfig(), (sail, pause, stats, filter) -> {
+			assertEquals(-1.0d,
+					stats.estimateFilterPass(filter, (StatementPattern) filter.getArg()).passRatio(), 0.0d);
+			assertEquals(1, stats.pendingBackgroundSamplingRequests());
+			AtomicInteger waits = new AtomicInteger();
+			stats.setSamplingViewSupplier(
+					() -> admitWithoutReaderPermits(sail, dictionary, waits::incrementAndGet));
+
+			assertEquals(0, sail.getBackingStore().runBackgroundFilterSamplingCycle(SHORT_SAMPLING_MILLIS),
+					"A request whose admission exhausts the cycle budget is skipped, it does not fail the cycle");
+
+			assertFalse(Thread.currentThread().isInterrupted(), "The cycle's own interrupt must not reach its worker");
+			assertEquals(1, waits.get(), "Only the cycle limit can have ended the wait for a reader permit");
+			assertAllReaderPermitsReturned(sail);
+		});
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void callerInterruptDuringAWaitForAReaderPermitPropagates(boolean dictionary) throws Exception {
+		withSamplingStore(samplingConfig(), (sail, pause, stats, filter) -> {
+			AtomicInteger waits = new AtomicInteger();
+			stats.setSamplingViewSupplier(() -> admitWithoutReaderPermits(sail, dictionary, () -> {
+				waits.incrementAndGet();
+				// The caller's own time limit or cancellation arrives long before the sampling limit.
+				Thread.currentThread().interrupt();
+			}));
+			long cuts = LmdbPlanningWallClockCuts.count();
+
+			InterruptedSailException failure = assertThrows(InterruptedSailException.class,
+					() -> stats.estimateFilterPass(filter, (StatementPattern) filter.getArg()));
+
+			assertTrue(Thread.interrupted(), "The caller must still find its interrupt");
+			assertEquals("Interrupted while admitting an LMDB read snapshot", failure.getMessage());
+			assertEquals(1, waits.get());
+			assertEquals(cuts, LmdbPlanningWallClockCuts.count(), "The sampling limit has cut nothing");
+			assertAllReaderPermitsReturned(sail);
+		});
+	}
+
+	@Test
+	void storageFailureDuringAdmissionIsNotTakenForTheSamplingLimit() throws Exception {
+		withSamplingStore(samplingConfig(SHORT_SAMPLING_MILLIS, true, false, 0L), (sail, pause, stats, filter) -> {
+			LmdbSailStore backing = sail.getBackingStore();
+			IOException storageFailure = new IOException("injected storage failure");
+			stats.setSamplingViewSupplier(() -> {
+				pause.afterSnapshotReservation.set(LmdbForegroundFilterSamplingEpochTest::awaitInterrupt);
+				pause.snapshotReservationFailure.set(storageFailure);
+				return backing.beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ, null);
+			});
+
+			SailException sampling = assertThrows(SailException.class,
+					() -> stats.estimateFilterPass(filter, (StatementPattern) filter.getArg()));
+
+			assertEquals(SailException.class, sampling.getClass(), "The interrupt only coincided with the failure");
+			assertSame(storageFailure, sampling.getCause());
+			assertFalse(Thread.currentThread().isInterrupted(), "The sampling limit takes its interrupt back");
+
+			pause.afterSnapshotReservation.set(() -> Thread.currentThread().interrupt());
+			pause.snapshotReservationFailure.set(storageFailure);
+			SailException direct = assertThrows(SailException.class,
+					() -> backing.beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ, null).close());
+
+			assertTrue(Thread.interrupted(), "The caller must still find its interrupt");
+			assertEquals(SailException.class, direct.getClass());
+			assertEquals("Unable to admit an LMDB read snapshot", direct.getMessage());
+			assertSame(storageFailure, direct.getCause());
+			assertAllReaderPermitsReturned(sail);
+		});
+	}
+
+	@Test
+	void samplingLimitAtTheStartOfAReservedReaderEndsWithoutASample() throws Exception {
+		withSamplingStore(samplingConfig(SHORT_SAMPLING_MILLIS, true, false, 0L), (sail, pause, stats, filter) -> {
+			stats.setSamplingViewSupplier(() -> {
+				// Both permits are held and no native reader has started when the limit elapses.
+				pause.afterSnapshotReservation.set(LmdbForegroundFilterSamplingEpochTest::awaitInterrupt);
+				return sail.getBackingStore().beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ, null);
+			});
+			long cuts = LmdbPlanningWallClockCuts.count();
+
+			PatternFilterSampleEstimate estimate = stats.estimateFilterPass(filter, (StatementPattern) filter.getArg());
+
+			assertEquals(-1.0d, estimate.passRatio(), 0.0d,
+					"A sample whose own limit ended the admission gives no evidence");
+			assertFalse(Thread.currentThread().isInterrupted(), "The limit's own interrupt must not reach the caller");
+			assertEquals(cuts + 1L, LmdbPlanningWallClockCuts.count());
+			assertAllReaderPermitsReturned(sail);
+		});
+	}
+
+	@Test
+	void interruptedWaitForTheDictionaryWriterIsAnInterruptedAdmission() throws Exception {
+		withSamplingStore(samplingConfig(), (sail, pause, stats, filter) -> {
+			CountDownLatch committed = new CountDownLatch(1);
+			CountDownLatch release = new CountDownLatch(1);
+			ExecutorService writer = Executors.newSingleThreadExecutor();
+			try {
+				Future<Void> commit = writer.submit(() -> {
+					// The writer keeps dictionary readers out until its native commit has been recorded.
+					pause.afterNativeCommit.set(() -> {
+						committed.countDown();
+						awaitRelease(release);
+					});
+					sail.valueStore().startTransaction(true);
+					sail.valueStore().storeValue(SimpleValueFactory.getInstance().createLiteral("a new term"));
+					sail.valueStore().commit();
+					return null;
+				});
+				assertTrue(committed.await(10, TimeUnit.SECONDS), "The writer must reach its native commit");
+				AtomicInteger waits = new AtomicInteger();
+				pause.beforeReaderAdmissionWait.set(() -> {
+					waits.incrementAndGet();
+					Thread.currentThread().interrupt();
+				});
+
+				InterruptedSailException failure = assertThrows(InterruptedSailException.class,
+						() -> sail.getBackingStore()
+								.beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ, null)
+								.close());
+
+				assertTrue(Thread.interrupted(), "The caller must still find its interrupt");
+				assertEquals("Interrupted while admitting an LMDB read snapshot", failure.getMessage());
+				assertEquals(1, waits.get(), "The admission must have waited for the dictionary writer");
+				release.countDown();
+				commit.get(10, TimeUnit.SECONDS);
+				assertAllReaderPermitsReturned(sail);
+			} finally {
+				// A failed assertion above leaves the flag set, and the wait below would then hide that failure.
+				Thread.interrupted();
+				pause.beforeReaderAdmissionWait.remove();
+				release.countDown();
+				writer.shutdown();
+				assertTrue(writer.awaitTermination(10, TimeUnit.SECONDS), "The dictionary writer must terminate");
+			}
+		});
+	}
+
+	private interface SamplingStoreTest {
+		void run(ProbeLmdbStore sail, SamplingPause pause, LmdbFilterSelectivityStats stats, Filter filter)
+				throws Exception;
+	}
+
+	private void withSamplingStore(LmdbStoreConfig config, SamplingStoreTest test) throws Exception {
+		Path dataDirectory = Files.createTempDirectory(temporaryRoot, "lmdb-filter-sampling-reader-admission");
+		SamplingPause pause = new SamplingPause();
+		ProbeLmdbStore sail = new ProbeLmdbStore(dataDirectory.toFile(), config, pause);
+		SailRepository repository = new SailRepository(sail);
+		try {
+			repository.init();
+			seedMatchedRows(repository, sail, ROW_COUNT);
+			// Startup maintenance admits readers of its own for short periods.
+			LmdbTestUtil.awaitBackgroundMaintenance(sail, 30L, TimeUnit.SECONDS);
+			test.run(sail, pause, sail.filterStats(), filter(FILTER_QUERY));
+		} finally {
+			Thread.interrupted();
+			repository.shutDown();
+			LmdbTestUtil.deleteDir(dataDirectory.toFile());
+		}
+	}
+
+	/** Admits a view while every ordinary reader of one environment, parked ones included, is taken. */
+	private static LmdbSailStore.DatasetAdmission admitWithoutReaderPermits(ProbeLmdbStore sail, boolean dictionary,
+			Runnable beforeWait) {
+		TxnManager readers = dictionary ? sail.valueStore().getTxnManager() : sail.tripleStore().getTxnManager();
+		Thread sampler = Thread.currentThread();
+		try (TxnManager.ReaderReservation taken = readers.reserveReadTxnPinnedFamily(TxnManager.POOL_SIZE - 1)) {
+			readers.beforeBlockingReaderAdmissionForTest = () -> {
+				if (Thread.currentThread() == sampler) {
+					beforeWait.run();
+				}
+			};
+			return sail.getBackingStore().beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ, null);
+		} catch (IOException failure) {
+			throw new AssertionError("The test could not take every reader permit", failure);
+		} finally {
+			readers.beforeBlockingReaderAdmissionForTest = null;
+		}
+	}
+
+	/** A permit that an ended admission kept would let this wait time out. */
+	private static void assertAllReaderPermitsReturned(ProbeLmdbStore sail) throws IOException {
+		for (TxnManager readers : List.of(sail.tripleStore().getTxnManager(), sail.valueStore().getTxnManager())) {
+			try (TxnManager.ReaderReservation all = readers.reserveReadTxnPinnedFamily(TxnManager.POOL_SIZE - 1)) {
+				assertEquals(0, readers.availableOrdinaryPermits());
+			}
+		}
+	}
+
+	/** Returns with the interrupt flag set once this thread has been interrupted. */
+	private static void awaitInterrupt() {
+		try {
+			assertFalse(new CountDownLatch(1).await(30, TimeUnit.SECONDS));
+			throw new AssertionError("The sampling limit did not interrupt its thread");
+		} catch (InterruptedException expected) {
+			Thread.currentThread().interrupt();
+		}
+	}
+
+	private static void awaitRelease(CountDownLatch release) {
+		try {
+			assertTrue(release.await(30, TimeUnit.SECONDS), "The test did not release the dictionary writer");
+		} catch (InterruptedException failure) {
+			Thread.currentThread().interrupt();
+			throw new IllegalStateException(failure);
+		}
+	}
+
 	private CountDownLatch trackRevisionCollection(LmdbValue value) {
 		CountDownLatch collected = new CountDownLatch(1);
 		revisionCleaner.register(value.getValueStoreRevision(), collected::countDown);
@@ -1904,6 +2139,9 @@ class LmdbForegroundFilterSamplingEpochTest {
 		private final ThreadLocal<Integer> samplingViewAdmissionCount = ThreadLocal.withInitial(() -> 0);
 		private final AtomicBoolean valueSnapshotReserved = new AtomicBoolean();
 		private final ThreadLocal<Runnable> afterSnapshotReservation = new ThreadLocal<>();
+		private final ThreadLocal<IOException> snapshotReservationFailure = new ThreadLocal<>();
+		private final ThreadLocal<Runnable> beforeReaderAdmissionWait = new ThreadLocal<>();
+		private final ThreadLocal<Runnable> afterNativeCommit = new ThreadLocal<>();
 		private final Map<Long, String> resolvedValues = new ConcurrentHashMap<>();
 		private final CountDownLatch rowRead = new CountDownLatch(1);
 		private final CountDownLatch release = new CountDownLatch(1);
@@ -2147,11 +2385,37 @@ class LmdbForegroundFilterSamplingEpochTest {
 				if (afterReservation != null) {
 					afterReservation.run();
 				}
+				IOException injected = pause.snapshotReservationFailure.get();
+				pause.snapshotReservationFailure.remove();
+				if (injected != null) {
+					throw injected;
+				}
 				return reservation;
-			} catch (RuntimeException | Error failure) {
+			} catch (IOException | RuntimeException | Error failure) {
 				reservation.close();
 				throw failure;
 			}
+		}
+
+		@Override
+		void awaitValueReaderAdmission() throws IOException {
+			Runnable beforeWait = pause.beforeReaderAdmissionWait.get();
+			if (beforeWait != null) {
+				beforeWait.run();
+			}
+			super.awaitValueReaderAdmission();
+		}
+
+		@Override
+		int commitWriteTransaction(long transaction) {
+			int result = super.commitWriteTransaction(transaction);
+			// The dictionary constructor commits before this field is assigned.
+			Runnable afterCommit = pause == null ? null : pause.afterNativeCommit.get();
+			if (afterCommit != null) {
+				pause.afterNativeCommit.remove();
+				afterCommit.run();
+			}
+			return result;
 		}
 
 		@Override

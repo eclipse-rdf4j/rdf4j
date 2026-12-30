@@ -1383,7 +1383,7 @@ final class TxnManager {
 			checkReaderInterrupted();
 			checkNotClosed();
 			if (Thread.currentThread().isInterrupted()) {
-				throw new IOException("Interrupted while waiting for a free LMDB reader slot");
+				throw interruptedReaderStart();
 			}
 			long remaining = expiresAt - System.nanoTime();
 			if (remaining <= 0L) {
@@ -1418,9 +1418,14 @@ final class TxnManager {
 		}
 	}
 
+	/** These waits poll the interrupt flag, so they name the interrupt as the cause themselves. */
+	private static IOException interruptedReaderStart() {
+		return new IOException("Interrupted while waiting for a free LMDB reader slot", new InterruptedException());
+	}
+
 	private static void checkReaderInterrupted() throws IOException {
 		if (Thread.currentThread().isInterrupted()) {
-			throw new IOException("Interrupted while waiting for a free LMDB reader slot");
+			throw interruptedReaderStart();
 		}
 	}
 
@@ -1452,7 +1457,7 @@ final class TxnManager {
 			while (rc == MDB_READERS_FULL) {
 				if (Thread.interrupted()) {
 					Thread.currentThread().interrupt();
-					throw new IOException("Interrupted while waiting for a free LMDB reader slot");
+					throw interruptedReaderStart();
 				}
 				long nativeRemainingNanos = nativeDeadline - System.nanoTime();
 				if (nativeRemainingNanos <= 0L) {
