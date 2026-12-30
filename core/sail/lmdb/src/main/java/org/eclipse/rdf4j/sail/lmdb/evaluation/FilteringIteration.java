@@ -1859,6 +1859,24 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			if (listed != null) {
 				return openDirectScalarFilterAttempt(row, () -> acceptNested(row, listed, multiJoin));
 			}
+			if (!distinct && arg instanceof FilterPlan outer && outer.arg instanceof PatternPlan
+					&& LmdbNativeStructuralPlan.inspect(outer.filter) instanceof NegatedNativeBooleanFilter negated) {
+				var input = openDirectScalarFilterAttempt(row, () -> {
+					var anti = LmdbVerifiedPostingSubjects.anti(outer, negated, row);
+					if (anti == null) {
+						return null;
+					}
+					try {
+						return acceptNested(row, anti, null);
+					} catch (RuntimeException | Error failure) {
+						KernelRuntime.closeResource(anti, failure);
+						throw failure;
+					}
+				});
+				if (input != null) {
+					return input;
+				}
+			}
 			var start = LmdbNativeLexicalCandidates.Start.match(arg);
 			// Price the join before DISTINCT. A small subject set can avoid an entire posting intersection.
 			if (start != null && (!distinct || start.probe() == LmdbNativeLexicalCandidates.Probe.JOIN)) {

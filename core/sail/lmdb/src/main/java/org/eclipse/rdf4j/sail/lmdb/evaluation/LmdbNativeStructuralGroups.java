@@ -40,7 +40,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountKernel.Grou
 record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStructuralCount producer,
 		Bridge bridge, LmdbNativeIntegerPairCount pairs, double work, LmdbNativeCostQuote quote) {
 
-	private static final int SUBJECT_LIMIT = 4096;
+	private static final int SUBJECT_LIMIT = LmdbVerifiedPostingSubjects.LIMIT;
 
 	private record SubjectPosting(long predicate, int slot, LmdbNativeLexicalCandidates.Posting posting) {
 	}
@@ -514,42 +514,16 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 		if (selected == null) {
 			return false;
 		}
-		int limit = SUBJECT_LIMIT;
-		var posting = selected.posting;
-		long predicate = selected.predicate;
-		int slot = selected.slot;
-		var input = bridge.labels;
-		// Include sort scratch. The joined reader independently checks both candidate count and
-		// total reverse fanout before evaluating a single residual on this pinned incoming plane.
-		long bytes = LmdbNativeLexicalCandidates.WORKSPACE_BYTES + 2L * limit * Long.BYTES + 64L;
-		try (var memory = owner.resultLedger().reserveIfAvailable(bytes)) {
+		try (var memory = owner.resultLedger().reserveIfAvailable(LmdbVerifiedPostingSubjects.BYTES)) {
 			if (memory == null) {
 				return false;
 			}
-			long[] subjects = new long[limit];
-			int size = 0;
-			try (var probe = row.source.newProbe(row.cursorCancellation());
-					var labels = probe.adjacency(predicate, false)) {
-				if (labels == null) {
-					return false;
-				}
-				var candidates = LmdbNativeLexicalCandidates.resolveJoined(labels, posting.recipe(), row, memory,
-						limit, predicate, 0);
-				if (candidates == null) {
-					return false;
-				}
-				while (candidates.advance(labels, row, slot, input.filter)) {
-					if (candidates.weight() > limit - size) {
-						return false;
-					}
-					for (int i = 0; i < candidates.weight(); i++) {
-						row.cancellation.poll(size);
-						subjects[size++] = labels.neighborAt(candidates.handle(), i) ^ Long.MIN_VALUE;
-					}
-				}
+			long[] subjects = new long[SUBJECT_LIMIT];
+			int size = LmdbVerifiedPostingSubjects.collect(row, selected.predicate, selected.slot, bridge.labels.filter,
+					selected.posting, memory, subjects);
+			if (size < 0) {
+				return false;
 			}
-			row.cancellation.check();
-			Arrays.sort(subjects, 0, size);
 			boolean sparse = preferProbes(subjects, size, edges.keyCount(), row);
 			int probes = 0;
 			int groups = 0;

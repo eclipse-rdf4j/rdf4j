@@ -322,16 +322,25 @@ final class LmdbNativeLexicalCandidates {
 				cancellation.checkpointNow();
 				// Ask for a stable directory first. On a direct overlay even pageCount()
 				// could construct a merged domain, while a position lookup must decline.
-				if (view != null && (!requireGroups || view.shardStartPage(0) == 0
+				boolean correctedIdsOnly = requireGroups && view != null && view.hasDeferredCounts();
+				if (view != null && (!requireGroups || correctedIdsOnly || view.shardStartPage(0) == 0
 						&& view.pageCount() >= NativeAdjacency.LEXICAL_GROUP_PAGES)) {
 					var membership = new MembershipFilter(mask, memory, probe, view, capacity, slot, exclusionsOnly);
-					// A bounded scalar join has already observed more than SAMPLE rows, even for LIMIT 1.
-					// A complete learned decision and the separate batch screen retain their own policy.
-					if (exclusionsOnly && capacity == 0 && row.remainingDemand().bounded()
-							&& !row.hashedExpressionDomains && Start.reorderable(row)) {
-						membership.tinyPosting(row, predicate, filter);
+					// Overlay corrections preserve candidate IDs but not page coordinates. Only a
+					// complete list can screen these rows. Never fall through to positional probes.
+					if (correctedIdsOnly) {
+						if (membership.tinyPosting(row, predicate, filter) >= 0) {
+							return membership;
+						}
+					} else {
+						// A bounded scalar join has already observed more than SAMPLE rows, even for LIMIT 1.
+						// A complete learned decision and the separate batch screen retain their own policy.
+						if (exclusionsOnly && capacity == 0 && row.remainingDemand().bounded()
+								&& !row.hashedExpressionDomains && Start.reorderable(row)) {
+							membership.tinyPosting(row, predicate, filter);
+						}
+						return membership;
 					}
-					return membership;
 				}
 			} catch (IOException | RuntimeException | Error failure) {
 				KernelRuntime.rethrowCloseFailureIfNotPrimary(release(view, probe, memory, failure), failure);
