@@ -3452,6 +3452,12 @@ public interface NativeLmdbQuerySource {
 			return -1L;
 		}
 
+		/** Refine a worker cut only where a single page could dominate the requested work interval. */
+		@InternalUseOnly
+		default long partitionWorkBeforeKey(long ordinal, long target, long interval) {
+			return estimatedWorkBeforeKey(ordinal);
+		}
+
 		/** The key at the given ordinal; only valid when {@link #supportsKeyEnumeration()} is true. */
 		default long keyAt(long keyOrdinal) {
 			throw new UnsupportedOperationException("key enumeration is not supported by this adjacency view");

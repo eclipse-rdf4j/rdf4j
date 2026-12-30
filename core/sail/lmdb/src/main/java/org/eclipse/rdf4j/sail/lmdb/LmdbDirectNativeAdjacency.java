@@ -1408,12 +1408,17 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 
 	@Override
 	public long estimatedWorkBeforeKey(long ordinal) {
+		return partitionWorkBeforeKey(ordinal, 0, Long.MAX_VALUE);
+	}
+
+	@Override
+	public long partitionWorkBeforeKey(long ordinal, long target, long interval) {
 		long count = keyCount();
 		if (ordinal < 0 || ordinal > count) {
 			throw new IllegalArgumentException("invalid work ordinal: " + ordinal + " of " + count);
 		}
 		if (domainChangeKeys.length == 0) {
-			return baseKeys == null ? 0L : baseKeys.estimatedWorkBeforeKey(ordinal);
+			return baseKeys == null ? 0L : baseKeys.partitionWorkBeforeKey(ordinal, target, interval);
 		}
 		if (domainWorkDeltaPrefix == null) {
 			long bytes = LmdbPredicateLabelSynopsis.arrayBytes(domainChangeKeys.length + 1L, Long.BYTES);

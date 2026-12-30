@@ -421,6 +421,11 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 	}
 
 	@Override
+	public long partitionWorkBeforeKey(long ordinal, long target, long interval) {
+		return keys.partitionWorkBeforeKey(ordinal, target, interval);
+	}
+
+	@Override
 	public long keyAt(long keyOrdinal) {
 		return keys.keyAt(keyOrdinal);
 	}

@@ -28,6 +28,7 @@ import static org.mockito.Mockito.when;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
@@ -80,6 +81,77 @@ class LmdbNativeKernelPartitionsPageTest {
 			}
 		}, 2));
 		assertSame(initial, initial.alignToShards(directory, 5));
+	}
+
+	@Test
+	void residentCutsBoundClusteredWorkAndCoverContinuationHubs() {
+		for (int keys : new int[] { 4096, 65_536 }) {
+			for (int width : new int[] { 8, 64 }) {
+				for (int start : new int[] { 0, keys / 2, keys - width }) {
+					checkCluster(keys, start, width, width == 8 ? 32 : 128);
+				}
+			}
+		}
+		checkCluster(65_536, 65_535, 1, 80_000);
+	}
+
+	private static void checkCluster(int keys, int start, int width, int extra) {
+		try (var sizing = ImmutablePagedQuadCsfIndex.sizingBuilder(1)) {
+			feedCluster(sizing, keys, start, width, extra);
+			try (var builder = ImmutablePagedQuadCsfIndex.materializingBuilder(sizing.finishPlan())) {
+				feedCluster(builder, keys, start, width, extra);
+				try (var index = builder.finishIndex()) {
+					var domain = index.keyDomain(0, 0);
+					long total = keys + (long) width * extra;
+					for (boolean exact : new boolean[] { true, false }) {
+						var directory = new PageAdjacency(domain.pageCount(), keys, false) {
+							@Override
+							public long estimatedWorkBeforeKey(long ordinal) {
+								return exact ? domain.quadsBeforeKey(ordinal) : domain.estimatedWorkBeforeKey(ordinal);
+							}
+
+							@Override
+							public long partitionWorkBeforeKey(long ordinal, long target, long interval) {
+								return exact ? domain.quadsBeforeKey(ordinal)
+										: domain.partitionWorkBeforeKey(ordinal, target, interval);
+							}
+						};
+						var windows = LmdbNativeParallelKernelAggregate.aggregateWindows(keys, 4, 0, directory);
+						long ideal = Math.ceilDiv(total, windows.count());
+						long[] pair = new long[2];
+						long next = 0;
+						long visited = 0;
+						long largest = 0;
+						while (windows.claim(pair)) {
+							assertEquals(next, pair[0]);
+							assertTrue(pair[1] > pair[0]);
+							long hits = Math.max(0, Math.min(pair[1], start + width) - Math.max(pair[0], start));
+							long work = pair[1] - pair[0] + hits * extra;
+							assertEquals(work, domain.quadsBeforeKey(pair[1]) - domain.quadsBeforeKey(pair[0]));
+							largest = Math.max(largest, work);
+							visited += work;
+							next = pair[1];
+						}
+						assertEquals(keys, next);
+						assertEquals(total, visited);
+						assertTrue(largest <= 2 * ideal + 1 + extra,
+								"cluster " + start + " peak " + largest + " target " + ideal);
+					}
+				}
+			}
+		}
+	}
+
+	private static void feedCluster(ImmutablePagedQuadCsfIndex.Builder builder, int keys, int start, int width,
+			int extra) {
+		for (int i = 0; i < keys; i++) {
+			builder.beginRow(0, 0, 130L + i * 128L);
+			int degree = i >= start && i < start + width ? extra + 1 : 1;
+			for (int j = 0; j < degree; j++) {
+				builder.pair(258L + j * 128L, 0);
+			}
+			builder.endRow();
+		}
 	}
 
 	@Test

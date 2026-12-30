@@ -6837,16 +6837,22 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		/** Exact physical quad rank, including all continuation pages of preceding keys. */
 		@InternalUseOnly
 		public long quadsBeforeKey(long ordinal) {
-			return prefixQuads(ordinal, true);
+			return prefixQuads(ordinal, true, 0, 0);
 		}
 
 		/** Monotone partitioning estimate from the resident directory. Never use for result counts. */
 		@InternalUseOnly
 		public long estimatedWorkBeforeKey(long ordinal) {
-			return prefixQuads(ordinal, false);
+			return prefixQuads(ordinal, false, 0, Long.MAX_VALUE);
 		}
 
-		private long prefixQuads(long ordinal, boolean exact) {
+		/** Only a cut inside a page with more excess quads than one claim needs a payload read. */
+		@InternalUseOnly
+		public long partitionWorkBeforeKey(long ordinal, long target, long interval) {
+			return prefixQuads(ordinal, false, target, interval);
+		}
+
+		private long prefixQuads(long ordinal, boolean exact, long target, long interval) {
 			owner.ensureOpen();
 			if (ordinal == keyCount()) {
 				return owner.partitionQuads(partition);
@@ -6869,7 +6875,11 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				// Interpolate only within this physical page. Start ranks include every preceding
 				// continuation, so the estimate stays monotone across page and shard boundaries.
 				long quads = shard.summaryInt(localPage, CompactCsfPageFormat.QUAD_COUNT_AT);
-				return rank + row * quads / shard.summaryInt(localPage, CompactCsfPageFormat.ROW_COUNT_AT);
+				int rows = shard.summaryInt(localPage, CompactCsfPageFormat.ROW_COUNT_AT);
+				// Outside the target page every possible prefix gives the same binary search direction.
+				if (quads - rows <= interval || target <= rank || target - rank >= quads) {
+					return rank + row * quads / rows;
+				}
 			}
 			return rank + CompactCsfPageReader.trustedQuadsBeforeRow(shard.validatedPageAddress(localPage), row);
 		}

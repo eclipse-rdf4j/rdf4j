@@ -1003,6 +1003,7 @@ final class LmdbNativeKernelPartitions {
 			if (mass <= units || directory.estimatedWorkBeforeKey(0) != 0L) {
 				return null;
 			}
+			long interval = Math.ceilDiv(mass, count);
 			long[] cuts = new long[count + 1];
 			cuts[count] = units;
 			for (int i = 1; i < count; i++) {
@@ -1012,7 +1013,7 @@ final class LmdbNativeKernelPartitions {
 				long high = units - (count - i);
 				while (low < high) {
 					long middle = low + ((high - low) >>> 1);
-					long weight = directory.estimatedWorkBeforeKey(middle);
+					long weight = directory.partitionWorkBeforeKey(middle, target, interval);
 					if (weight < 0 || weight > mass) {
 						return null;
 					}

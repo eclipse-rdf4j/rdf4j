@@ -119,8 +119,17 @@ class CsfDegreeRankAccessTest {
 				for (int i = 0; i <= ROWS; i++) {
 					assertThat(keys.estimatedWorkBeforeKey(i)).isEqualTo(prefix[ROWS] * i / ROWS);
 				}
+				long total = prefix[ROWS];
+				long excess = total - ROWS;
+				assertThat(keys.partitionWorkBeforeKey(1, 1, excess)).isOne();
+				assertThat(keys.partitionWorkBeforeKey(1, total, 1)).isOne();
+				assertThat(keys.partitionWorkBeforeKey(1, 0, 1)).isOne();
 				reader.verifyNoInteractions();
+				keys.partitionWorkBeforeKey(1, 1, excess - 1);
+				reader.verify(() -> CompactCsfPageReader.trustedQuadsBeforeRow(header, 1));
+				reader.verifyNoMoreInteractions();
 			}
+			assertThat(keys.partitionWorkBeforeKey(1, 1, 1)).isEqualTo(prefix[1]);
 			long before = CompactCsfPageReader.DECODES.sum();
 			for (int i = 0; i <= ROWS; i++) {
 				assertThat(keys.quadsBeforeKey(i)).isEqualTo(prefix[i]);
