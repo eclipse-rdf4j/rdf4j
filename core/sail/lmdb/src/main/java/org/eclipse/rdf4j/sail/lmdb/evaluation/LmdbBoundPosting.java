@@ -20,6 +20,15 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.DomainReq
 
 /** A necessary incoming posting for a single subject's outgoing labels. The original FILTER verifies survivors. */
 final class LmdbBoundPosting implements AutoCloseable {
+	// Avoid paying setup for a first-row hit. Price against the missed prefix, never the whole run.
+	static final int MISS_PREFIX = 64;
+
+	private enum Demand {
+		FULL,
+		FIRST,
+		WITNESS
+	}
+
 	private static final int MAX_SURVIVORS = 4096;
 	private final Reservation memory;
 	private final long[] ids;
@@ -32,15 +41,34 @@ final class LmdbBoundPosting implements AutoCloseable {
 	}
 
 	static LmdbBoundPosting open(FilterPlan plan, RowState row, DomainRequest request, int length) throws IOException {
-		if (!(plan.arg instanceof PatternPlan pattern) || !pattern.s.isConstant() || pattern.s.constant <= 0
+		return open(plan, row, request, length, Demand.FULL);
+	}
+
+	static LmdbBoundPosting afterMisses(FilterPlan plan, RowState row) throws IOException {
+		return open(plan, row, null, 0, Demand.FIRST);
+	}
+
+	static LmdbBoundPosting forWitness(FilterPlan plan, RowState row) throws IOException {
+		return open(plan, row, null, 0, Demand.WITNESS);
+	}
+
+	private static LmdbBoundPosting open(FilterPlan plan, RowState row, DomainRequest request, int length,
+			Demand demand) throws IOException {
+		if (!(plan.arg instanceof PatternPlan pattern)
 				|| !pattern.p.isConstant() || pattern.p.constant <= 0 || pattern.p.hasSlot()
 				|| pattern.o.isConstant() || !pattern.o.hasSlot() || pattern.hasRepeatedSlot()
 				|| pattern.range != null || pattern.namedContextScope || pattern.contexts.isFixed()
 				|| pattern.c.isConstant() || pattern.c.hasSlot() || row.hashedExpressionDomains
-				|| row.encounterOrderRequired || row.remainingDemand().bounded()
+				|| row.encounterOrderRequired || (demand == Demand.FULL && row.remainingDemand().bounded())
 				|| plan.filterMask != (1L << pattern.o.slot) || !plan.filter.capabilities().replaySafe()
 				|| plan.filter.capabilities().correlationReads() != plan.filterMask
-				|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
+				|| !LmdbAdjacencyAggregatePlan.enabled() || row.source == null
+				|| (demand != Demand.WITNESS && !LmdbNativeStructuralPlan.cleanInput(row))) {
+			return null;
+		}
+		long subject = pattern.s.isConstant() ? pattern.s.constant
+				: demand == Demand.WITNESS && pattern.s.hasSlot() ? row.slots[pattern.s.slot] : 0;
+		if (subject <= 0) {
 			return null;
 		}
 		if (request != null && (!request.bySubject || request.predicate != pattern.p.constant
@@ -49,7 +77,7 @@ final class LmdbBoundPosting implements AutoCloseable {
 		}
 		long rows = request != null ? length : pattern.population.subjectDegree();
 		if (rows < 0 && LmdbNativeLexicalCandidates.anchors(plan.filter, pattern.o.slot) != null) {
-			rows = row.source.exactDegree(pattern.p.constant, pattern.s.constant, true).orElse(0);
+			rows = row.source.exactDegree(pattern.p.constant, subject, true).orElse(0);
 		}
 		if (rows <= MAX_SURVIVORS || rows > Integer.MAX_VALUE) {
 			return null;
@@ -61,8 +89,8 @@ final class LmdbBoundPosting implements AutoCloseable {
 		}
 		boolean retained = false;
 		try {
-			var ids = LmdbNativeLexicalCandidates.PostingFilter.mandatoryRows(pattern.p.constant, plan.filter,
-					pattern.o.slot, row, (int) rows);
+			var ids = LmdbNativeLexicalCandidates.PostingFilter.observedRows(pattern.p.constant, plan.filter,
+					pattern.o.slot, row, demand == Demand.FULL ? (int) rows : MISS_PREFIX);
 			if (ids == null) {
 				return null;
 			}
@@ -81,6 +109,10 @@ final class LmdbBoundPosting implements AutoCloseable {
 
 	private boolean keep(long id) {
 		return id <= 0 || Arrays.binarySearch(ids, id) >= 0;
+	}
+
+	boolean rejects(RowState row) {
+		return !keep(row.slots[slot]);
 	}
 
 	void screen(NativeBatch batch, RowState row) {

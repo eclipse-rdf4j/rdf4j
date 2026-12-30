@@ -635,8 +635,14 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 				return batch.selectedCount;
 			}
 			if (direct != null) {
-				bound = LmdbBoundPosting.open(direct, row, null, 0);
-				direct = null;
+				var demand = row.remainingDemand();
+				if (!demand.bounded()) {
+					bound = LmdbBoundPosting.open(direct, row, null, 0);
+					direct = null;
+				} else if (observedRows >= LmdbBoundPosting.MISS_PREFIX) {
+					bound = LmdbBoundPosting.afterMisses(direct, row);
+					direct = null;
+				}
 			}
 			if (bound != null) {
 				bound.screen(batch, row);

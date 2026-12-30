@@ -3643,9 +3643,19 @@ final class NativeExistsPatternCursor implements AutoCloseable {
 	final Frame[] frames;
 	boolean closed;
 	int probePollTick;
+	private FilterPlan direct;
+	private LmdbBoundPosting posting;
 
 	NativeExistsPatternCursor(Plan plan, RowState row) {
 		this.patterns = plan.patterns;
+		var single = plan.single;
+		// The object must be produced by this pattern, even for a correlated subject.
+		this.direct = single != null && patterns[0].o.hasSlot()
+				&& row.slots[patterns[0].o.slot] == LmdbNativeAggregateCompiler.UNKNOWN
+				&& ((row.boundMask() | row.lexicalInputMask) & (1L << patterns[0].o.slot)) == 0
+				&& (patterns[0].s.isConstant() || patterns[0].s.hasSlot() && row.slots[patterns[0].s.slot] > 0)
+						? single
+						: null;
 		this.filters = plan.join == null ? NO_FILTERS : plan.join.filters;
 		this.filterDepth = filters.length == 0 ? NO_FILTER_DEPTHS : plan.join.derivedPlan(row).filterDepth;
 		this.trailingFilters = plan.trailingFilters;
@@ -3657,6 +3667,7 @@ final class NativeExistsPatternCursor implements AutoCloseable {
 	}
 
 	static Plan plan(SlotPlan arg) {
+		var single = arg instanceof FilterPlan filter && filter.arg instanceof PatternPlan ? filter : null;
 		ArrayList<NativeBooleanFilter> outerToInner = null;
 		while (arg instanceof FilterPlan) {
 			FilterPlan filter = (FilterPlan) arg;
@@ -3668,7 +3679,7 @@ final class NativeExistsPatternCursor implements AutoCloseable {
 		}
 		NativeBooleanFilter[] trailingFilters = trailingFilters(outerToInner);
 		if (arg instanceof PatternPlan) {
-			return new Plan(new PatternPlan[] { (PatternPlan) arg }, null, trailingFilters);
+			return new Plan(new PatternPlan[] { (PatternPlan) arg }, null, trailingFilters, single);
 		}
 		if (!(arg instanceof MultiJoinPlan)) {
 			return null;
@@ -3709,7 +3720,11 @@ final class NativeExistsPatternCursor implements AutoCloseable {
 				frame.open(patterns[depth], row);
 			}
 			if (frame.advance(patterns[depth], row)) {
-				if (!filtersAccept(depth)) {
+				if (direct != null && probePollTick == LmdbBoundPosting.MISS_PREFIX + 1) {
+					posting = LmdbBoundPosting.forWitness(direct, row);
+					direct = null;
+				}
+				if ((posting != null && posting.rejects(row)) || !filtersAccept(depth)) {
 					continue;
 				}
 				if (depth == patterns.length - 1) {
@@ -3746,7 +3761,7 @@ final class NativeExistsPatternCursor implements AutoCloseable {
 			return;
 		}
 		closed = true;
-		Throwable failure = null;
+		Throwable failure = KernelRuntime.closeResource(posting, null);
 		for (int i = frames.length - 1; i >= 0; i--) {
 			try {
 				frames[i].close(row);
@@ -3795,8 +3810,15 @@ final class NativeExistsPatternCursor implements AutoCloseable {
 		final PatternPlan[] patterns;
 		final MultiJoinPlan join;
 		final NativeBooleanFilter[] trailingFilters;
+		private final FilterPlan single;
 
 		Plan(PatternPlan[] patterns, MultiJoinPlan join, NativeBooleanFilter[] trailingFilters) {
+			this(patterns, join, trailingFilters, null);
+		}
+
+		private Plan(PatternPlan[] patterns, MultiJoinPlan join, NativeBooleanFilter[] trailingFilters,
+				FilterPlan single) {
+			this.single = single;
 			this.patterns = patterns;
 			this.join = join;
 			this.trailingFilters = trailingFilters;

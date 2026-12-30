@@ -706,8 +706,14 @@ final class LmdbNativeLexicalCandidates {
 		static long[] mandatoryRows(long predicate, NativeBooleanFilter filter, int slot, RowState row, int probes)
 				throws IOException {
 			var demand = row.remainingDemand();
-			if (demand.bounded() && demand.rows() <= MembershipFilter.SAMPLE || !Start.reorderable(row)
-					|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
+			return demand.bounded() && demand.rows() <= MembershipFilter.SAMPLE ? null
+					: observedRows(predicate, filter, slot, row, probes);
+		}
+
+		// A bounded consumer can also pay for this screen once it has actually missed a long prefix.
+		static long[] observedRows(long predicate, NativeBooleanFilter filter, int slot, RowState row, int probes)
+				throws IOException {
+			if (!Start.reorderable(row) || !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
 				return null;
 			}
 			var metadata = row.source.accessMetadata();
