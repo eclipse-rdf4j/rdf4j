@@ -928,7 +928,7 @@ public class QueryServlet extends TransformationServlet {
 	}
 
 	/** A read timeout of the HTTP client, not a timeout while connecting. */
-	private static boolean isResponseTimeout(Throwable throwable) {
+	static boolean isResponseTimeout(Throwable throwable) {
 		return throwable instanceof SocketTimeoutException
 				|| throwable instanceof HttpTimeoutException && !(throwable instanceof HttpConnectTimeoutException);
 	}

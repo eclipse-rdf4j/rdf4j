@@ -54,7 +54,7 @@ test('a node shows the links that are not loaded, and pressing it loads the next
     await page.goto(`${repositoryPageUrl(REPOSITORY_ID, 'explore')}?resource=${encodeURIComponent(`<${HUB}>`)}`);
     await waitForRoute(page, 'explore');
     await page.getByRole('button', { name: 'Add to graph' }).first().click();
-    await page.getByRole('link', { name: 'Open graph' }).click();
+    await page.getByRole('link', { name: 'Go to graph' }).click();
     await waitForRoute(page, 'graph');
 
     const explorer = page.locator('.graph-explorer');

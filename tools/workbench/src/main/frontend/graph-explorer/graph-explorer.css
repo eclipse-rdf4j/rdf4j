@@ -688,6 +688,8 @@ html[data-theme="dark"] .graph-explorer {
 
 .graph-explorer #graph-explorer-app .is-working {
   color: var(--accent);
+  /* The point as far from each of the layout icon's three nodes, (12, 10.5) of 24: around the middle of its box it wobbles. */
+  transform-origin: 50% 43.75%;
   animation: menu-spinner 1.2s linear infinite;
 }
 
@@ -1031,6 +1033,140 @@ html[data-theme="dark"] .graph-explorer {
   font-weight: 400;
 }
 
+/* An error, in the middle of the view, which is dimmed behind it until the error is answered. */
+.graph-explorer #graph-explorer-app .problem-layer {
+  position: absolute;
+  z-index: 5;
+  inset: 0;
+  display: grid;
+  overflow: auto;
+  padding: 16px;
+  place-items: center;
+  background: color-mix(in srgb, var(--panel) 72%, transparent);
+  animation: view-enter var(--motion-medium) var(--ease-out) both;
+}
+
+.graph-explorer #graph-explorer-app .graph-problem {
+  display: grid;
+  width: min(420px, 100%);
+  justify-items: center;
+  gap: 10px;
+  padding: 24px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius);
+  color: var(--ink);
+  background: var(--panel);
+  box-shadow: 0 12px 40px rgba(15, 23, 42, 0.18);
+  font-size: 14px;
+  line-height: 1.5;
+  text-align: center;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.graph-explorer #graph-explorer-app .graph-problem > .workbench-action-icon {
+  width: 36px;
+  height: 36px;
+  color: var(--coral);
+}
+
+.graph-explorer #graph-explorer-app .graph-problem strong {
+  max-width: 100%;
+  color: var(--coral);
+  font-size: 16px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+/* A repository can have a lot to say about what went wrong. */
+.graph-explorer #graph-explorer-app .graph-problem p {
+  max-width: 100%;
+  max-height: 9em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.graph-explorer #graph-explorer-app .graph-problem-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+/* In an empty graph there is nothing to stand out from: it takes the place of what is said there. */
+.graph-explorer #graph-explorer-app .problem-layer.is-plain {
+  background: none;
+  pointer-events: none;
+}
+
+.graph-explorer #graph-explorer-app .problem-layer.is-plain .graph-problem {
+  border: 0;
+  background: none;
+  box-shadow: none;
+  pointer-events: auto;
+}
+
+/* The note that an answer is long in coming, under the find field or above the other views. */
+.graph-explorer #graph-explorer-app .graph-waiting {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 8px 10px 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius);
+  color: var(--ink);
+  background: var(--panel);
+  box-shadow: var(--overlay-shadow);
+  font-size: 13px;
+  animation: summary-enter var(--motion-medium) var(--ease-out) both;
+}
+
+/* The views besides the graph, and what is laid over them. */
+.graph-explorer #graph-explorer-app .view-area {
+  position: relative;
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+}
+
+.graph-explorer #graph-explorer-app .view-notices {
+  padding: 12px;
+}
+
+.graph-explorer #graph-explorer-app .graph-spinner {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  border: 2px solid color-mix(in srgb, var(--accent) 25%, transparent);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: menu-spinner 900ms linear infinite;
+}
+
+/* Over the whole graph while a layout takes its time; the graph under it can still be moved. */
+.graph-explorer #graph-explorer-app .layout-spinner {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 12px;
+  color: var(--body);
+  background: color-mix(in srgb, var(--panel) 65%, transparent);
+  font-size: 13px;
+  pointer-events: none;
+  animation: view-enter var(--motion-medium) var(--ease-out) both;
+}
+
+.graph-explorer #graph-explorer-app .layout-spinner .graph-spinner {
+  width: 36px;
+  height: 36px;
+  border-width: 3px;
+}
+
 .graph-explorer #graph-explorer-app .zoom-controls {
   position: absolute;
   z-index: 3;
@@ -1150,6 +1286,14 @@ html[data-theme="dark"] .graph-explorer {
   flex: 0 0 6px;
   border-radius: 50%;
   background: var(--accent);
+}
+
+.graph-explorer #graph-explorer-app .status-line.is-error {
+  color: var(--coral);
+}
+
+.graph-explorer #graph-explorer-app .status-line.is-error .status-dot {
+  background: var(--coral);
 }
 
 .graph-explorer #graph-explorer-app .status-text {
@@ -1855,6 +1999,10 @@ html[data-theme="dark"] .graph-explorer {
 
 .graph-explorer #graph-explorer-app .statement-details-note {
   color: var(--muted);
+}
+
+.graph-explorer #graph-explorer-app .statement-details-note.is-error {
+  color: var(--coral);
 }
 
 .graph-explorer #graph-explorer-app .statement-cards {

@@ -156,6 +156,20 @@ export function parseNTriplesTerm(text: string): SparqlValue | null {
   return { type: "literal", value };
 }
 
+/**
+ * The node the page's address asks to be opened at (`?focus=` an N-Triples term, which a second click on "Add to graph"
+ * adds; classic/graphAdditions.ts, graphUrl), and the address without that request; null when it asks for none.
+ * `nodeId` is null when what it names is no resource.
+ */
+export function focusRequest(address: string): { nodeId: string | null; url: string } | null {
+  const url = new URL(address);
+  const text = url.searchParams.get("focus");
+  if (text === null) return null;
+  url.searchParams.delete("focus");
+  const term = parseNTriplesTerm(text);
+  return { nodeId: term && term.type !== "literal" ? sparqlNodeId(term) : null, url: url.href };
+}
+
 /** A queued statement as a ?source ?predicate ?target row, or null when it is not a statement the graph can draw. */
 export function statementBinding(entry: Extract<GraphAddition, { kind: "statement" }>): Binding | null {
   const source = parseNTriplesTerm(entry.subject);

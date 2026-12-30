@@ -97,3 +97,18 @@ test('revealing new cards does not zoom out past a minimum scale', () => {
   // A view already below the minimum is not zoomed in.
   assert.equal(revealBoxesIncrementally({...current, k: 0.1}, anchor, anchor, boxes, 0, 0.2).k, 0.1);
 });
+
+import { focusPoint } from "../../../main/frontend/graph-explorer/graph-viewport.ts";
+
+test("focusing a node brings it to the middle of the visible area, large enough to read", () => {
+  const area = { left: 0, top: 0, right: 600, bottom: 400 };
+  const shown = (point, view) => ({ x: view.x + point.x * view.k, y: view.y + point.y * view.k });
+  const point = { x: 5000, y: -300 };
+  const zoomedIn = focusPoint(point, { x: 0, y: 0, k: 0.05 }, area, 0.8);
+  assert.equal(zoomedIn.k, 0.8);
+  assert.deepEqual(shown(point, zoomedIn), { x: 300, y: 200 });
+  // A view that is closer already keeps its zoom.
+  const kept = focusPoint(point, { x: 0, y: 0, k: 1.5 }, area, 0.8);
+  assert.equal(kept.k, 1.5);
+  assert.deepEqual(shown(point, kept), { x: 300, y: 200 });
+});

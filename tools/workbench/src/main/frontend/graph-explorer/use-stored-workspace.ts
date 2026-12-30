@@ -48,7 +48,8 @@ type Options = {
    */
   replace: (saved: WorkspacePayload, status: string) => void;
   /** Tells the user about saving: storage that is blocked or full, a graph too large to save, or saved in part. */
-  notify: (message: string) => void;
+  /** `failed` when the message says that something went wrong. */
+  notify: (message: string, failed?: boolean) => void;
 };
 
 /**
@@ -133,7 +134,7 @@ export function useStoredWorkspace({ scope, legacyScope, snapshot, changes, busy
     interval.current = Math.min(MAX_AUTOSAVE_MS, Math.max(AUTOSAVE_MS, (performance.now() - started) * 8));
     const notice = saveNotice(prepared);
     if (notice !== lastNotice.current) {
-      if (notice) latest.current.notify(notice);
+      if (notice) latest.current.notify(notice, prepared.raw === null);
       else if (refused.current) latest.current.notify("The graph is saved again.");
     }
     lastNotice.current = notice;
@@ -144,7 +145,7 @@ export function useStoredWorkspace({ scope, legacyScope, snapshot, changes, busy
     saveWorkspaceText(prepared.raw, scope).catch(() => {
       if (failed.current) return;
       failed.current = true;
-      latest.current.notify("This browser cannot save the graph (its storage is blocked or full), so it is lost when you leave the page.");
+      latest.current.notify("This browser cannot save the graph (its storage is blocked or full), so it is lost when you leave the page.", true);
     });
   };
 
@@ -221,12 +222,12 @@ export function useStoredWorkspace({ scope, legacyScope, snapshot, changes, busy
     try {
       recovered = await recoverUnreadableWorkspace(scope);
     } catch {
-      latest.current.notify("The graph could not be recovered: this browser's storage is blocked or full.");
+      latest.current.notify("The graph could not be recovered: this browser's storage is blocked or full.", true);
       return;
     }
     if (!recovered) {
       setUnreadable("unrecoverable");
-      latest.current.notify("Nothing in the saved graph that could not be opened can be read.");
+      latest.current.notify("Nothing in the saved graph that could not be opened can be read.", true);
       return;
     }
     // Saved, it is the stored graph now; one still too large to save stays set aside and is offered again.

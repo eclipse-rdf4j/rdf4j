@@ -841,7 +841,7 @@ test('a resource on the graph that cannot be loaded again stays in the dialog, w
 	await field.fill('ex:grace');
 	await field.press('ControlOrMeta+Enter');
 	// Nothing was added: the dialog says why and keeps what was typed, for another try.
-	await expect(dialogOf(page).getByRole('alert')).toContainText('Expanding failed');
+	await expect(dialogOf(page).getByRole('alert')).toContainText(/Expanding .+ failed/);
 	await expect(dialogOf(page)).toBeVisible();
 	await expect(field).toHaveValue('ex:grace');
 
