@@ -20,6 +20,9 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.util.IdentityHashMap;
+import java.util.Locale;
 import java.util.function.LongFunction;
 
 import org.eclipse.rdf4j.model.Literal;
@@ -32,6 +35,58 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class Utf8LanguageProjectionTest {
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void reusesExactTagsAcrossDistinctIdsAndPulls(boolean owning, @TempDir File directory) throws Exception {
+		var config = new LmdbStoreConfig().setValueOverlayEnabled(false).setInlineLiterals(false).setValueCacheSize(0);
+		var store = owning
+				? new ValueStore(new File(directory, "values"), LmdbOwningTestStoreMetadata.open(directory, config),
+						config)
+				: new ValueStore(directory, config);
+		try {
+			var vf = SimpleValueFactory.getInstance();
+			String[] tags = { "en", "fr", "nb-NO", "de", "EN" };
+			long[] ids = new long[8192];
+			store.startTransaction(true);
+			for (int i = 0; i < ids.length; i++) {
+				ids[i] = store.storeValue(vf.createLiteral("label-" + i, tags[i % tags.length]));
+			}
+			// "en" and "qs" collide in the bounded table. Always compare the exact spelling.
+			long collision = store.storeValue(vf.createLiteral("another", "qs"));
+			long again = store.storeValue(vf.createLiteral("last", "en"));
+			store.commit();
+			try (var reservation = store.reserveReadSnapshot(); var snapshot = reservation.start()) {
+				var projection = new ValueStore.Utf8Projection();
+				var page = mock(PackedResults.class);
+				var distinct = new IdentityHashMap<String, Boolean>();
+				doAnswer(call -> {
+					int from = call.getArgument(0);
+					LongFunction<Term> resolve = call.getArgument(2);
+					for (int i = from; i < from + 512; i++) {
+						Term term = resolve.apply(ids[i]);
+						String tag = tags[i % tags.length];
+						assertEquals(store.usesCanonicalLanguageTags() ? tag.toLowerCase(Locale.ROOT) : tag,
+								term.language());
+						assertEquals("label-" + i, new String(term.lexical(), StandardCharsets.UTF_8));
+						distinct.put(term.language(), true);
+					}
+					if (from + 512 == ids.length) {
+						assertEquals("qs", resolve.apply(collision).language());
+						assertEquals("en", resolve.apply(again).language());
+					}
+					return 512;
+				}).when(page).captureTerms(any(Integer.class), eq(512), any());
+				for (int from = 0; from < ids.length; from += 512) {
+					projection.beginPull();
+					assertEquals(512, projection.capture(snapshot, page, from, 512));
+				}
+				assertEquals(store.usesCanonicalLanguageTags() ? 4 : 5, distinct.size());
+			}
+		} finally {
+			store.close();
+		}
+	}
+
 	@ParameterizedTest
 	@ValueSource(booleans = { true, false })
 	void languageTagsSurviveDetachedTermsAndRepeatedPulls(boolean owning, @TempDir File directory) throws Exception {

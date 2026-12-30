@@ -7134,6 +7134,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private int namespaceMisses;
 		private NamespaceTable namespaceTable;
 		private String lastLanguage;
+		private String[] languages;
 		private int remaining;
 
 		// Retain only short, independently copied prefixes on long scans. Limit lexical bytes to
@@ -7205,6 +7206,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				nextNamespace = 0;
 				namespaceMisses = 0;
 				namespaceTable = null;
+				lastLanguage = null;
+				languages = null;
 				sharedCredits = SLOTS;
 				owner = snapshot;
 				ValueStore store = snapshot.valueStore();
@@ -7413,18 +7416,56 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				if (tag > 63 || tag > bytes || core != CoreDatatype.RDF.LANGSTRING && core != CoreDatatype.NONE) {
 					return null;
 				}
-				boolean same = lastLanguage != null && lastLanguage.length() == tag;
+				if (!sameLanguage(lastLanguage, start, tag)) {
+					String language = language(start, tag);
+					if (language == null) {
+						return null;
+					}
+					lastLanguage = language;
+				}
+				return new Term(Value.Type.Literal, copy(start + tag, bytes - tag), lastLanguage);
+			}
+
+			// Only allocate a table on a change of spelling. Keep at most 256 short tags per projection.
+			private String language(long start, int tag) {
+				int hash = 0;
 				for (int i = 0; i < tag; i++) {
 					int c = LmdbUtil.getByte(start + i);
 					if (!(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-')) {
 						return null;
 					}
-					same = same && lastLanguage.charAt(i) == c;
+					hash = 31 * hash + c;
 				}
-				if (!same) {
-					lastLanguage = new String(copy(start, tag), StandardCharsets.US_ASCII);
+				if (lastLanguage == null) {
+					return new String(copy(start, tag), StandardCharsets.US_ASCII);
 				}
-				return new Term(Value.Type.Literal, copy(start + tag, bytes - tag), lastLanguage);
+				if (languages == null) {
+					languages = new String[256];
+					languages[languageSlot(lastLanguage.hashCode())] = lastLanguage;
+				}
+				int slot = languageSlot(hash);
+				String cached = languages[slot];
+				if (sameLanguage(cached, start, tag)) {
+					return cached;
+				}
+				return languages[slot] = new String(copy(start, tag), StandardCharsets.US_ASCII);
+			}
+
+			// A byte-for-byte match inherits the cached spelling's ASCII validation.
+			private static boolean sameLanguage(String cached, long start, int length) {
+				if (cached == null || cached.length() != length) {
+					return false;
+				}
+				for (int i = 0; i < length; i++) {
+					if (cached.charAt(i) != LmdbUtil.getByte(start + i)) {
+						return false;
+					}
+				}
+				return true;
+			}
+
+			private static int languageSlot(int hash) {
+				return hash * 0x9e3779b9 >>> 24;
 			}
 
 			private byte[] copy(long data, int length) {
