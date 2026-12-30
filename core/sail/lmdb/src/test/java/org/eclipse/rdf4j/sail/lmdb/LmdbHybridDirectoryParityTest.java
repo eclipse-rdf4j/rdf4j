@@ -28,8 +28,10 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbPostingSlotReader.Scope;
 import org.eclipse.rdf4j.sail.lmdb.csf.CsfFragmentTestSupport;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /** Compare independent per-root truth sets with sparse, shard-local cursor output. */
+@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "256")
 class LmdbHybridDirectoryParityTest {
 	private static final int PAGE = 1024;
 	private static final int GROUP = 64 * PAGE;

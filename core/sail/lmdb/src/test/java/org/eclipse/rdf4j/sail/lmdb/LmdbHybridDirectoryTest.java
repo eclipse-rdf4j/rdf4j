@@ -32,7 +32,9 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbPostingSlotReader.Scope;
 import org.eclipse.rdf4j.sail.lmdb.csf.CsfFragmentTestSupport;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
+@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "256")
 class LmdbHybridDirectoryTest {
 	private static final int GROUP = 64 * 1024;
 	private static final int START = 100;
