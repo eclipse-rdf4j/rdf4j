@@ -136,19 +136,30 @@ final class LmdbBoundPosting implements AutoCloseable {
 
 	BoundDomains screen(BoundDomains input, RowState row) {
 		// The domain may be borrowed. Preserve its order and every occurrence, including equal objects.
-		// An ID may occur many times. Decline before execution if the whole result cannot fit.
+		// An ID may occur many times. Keep a borrowed window if the survivors outgrow scratch.
 		int capacity = MAX_SURVIVORS;
 		if (!memory.tryGrowIfAvailable(256L + (long) capacity * Long.BYTES)) {
 			return input;
 		}
 		long[] reduced = new long[capacity];
 		int kept = 0;
+		int first = -1;
 		for (int i = 0; i < input.length(0); i++) {
 			row.cancellation.poll(i);
 			long value = input.valueAt(0, i);
 			if (keep(value)) {
+				if (kept == 0) {
+					first = i;
+				}
 				if (kept == capacity) {
-					return input;
+					// The current occurrence is known to survive. Only trim proven misses
+					// after it. Interior gaps still go through the original filter.
+					int end = input.length(0);
+					while (end > i + 1 && !keep(input.valueAt(0, end - 1))) {
+						row.cancellation.poll(--end);
+					}
+					recordRejects(row, input.length(0) - (end - first));
+					return input.window(0, first, end);
 				}
 				reduced[kept++] = value;
 			}

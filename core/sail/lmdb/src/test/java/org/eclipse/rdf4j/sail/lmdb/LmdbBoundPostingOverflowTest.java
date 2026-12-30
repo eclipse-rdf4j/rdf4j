@@ -49,7 +49,7 @@ class LmdbBoundPostingOverflowTest {
 			+ "FILTER(CONTAINS(STR(?o),'ford')) }";
 
 	@Test
-	void oneMoreContextRetainsTheEntireUnscreenedDomain(@TempDir File directory) throws Exception {
+	void oneMoreContextRetainsAllMatchesWithoutRestoringDecoys(@TempDir File directory) throws Exception {
 		var oracle = new SailRepository(new MemoryStore());
 		var store = new LmdbStore(directory,
 				MappedPostingFixture.config(true).setInlineLiterals(false).setDirectAdjacencyBuildOnStart(false));
@@ -60,7 +60,7 @@ class LmdbBoundPostingOverflowTest {
 			account = direct.memoryAccount();
 			for (var db : List.of(reference, writer)) {
 				db.begin();
-				for (int i = 0; i < DECOYS; i++) {
+				for (int i = 0; i < DECOYS / 2; i++) {
 					var value = VF.createLiteral("decoy-" + i, "en");
 					db.add(FULL, LABEL, value);
 					db.add(OVERFLOW, LABEL, value);
@@ -73,6 +73,12 @@ class LmdbBoundPostingOverflowTest {
 						db.add(FULL, LABEL, match, graph);
 					}
 					db.add(OVERFLOW, LABEL, match, graph);
+				}
+				// Allocate misses on both sides of the repeated ID to exercise both fences.
+				for (int i = DECOYS / 2; i < DECOYS; i++) {
+					var value = VF.createLiteral("decoy-" + i, "en");
+					db.add(FULL, LABEL, value);
+					db.add(OVERFLOW, LABEL, value);
 				}
 				db.commit();
 			}
@@ -111,14 +117,10 @@ class LmdbBoundPostingOverflowTest {
 			assertThat(work(root, "nativeIr" + tier + "FillEntriesActual")).as(name).isPositive();
 			assertThat(work(root, "lexicalCandidateScansActual")).as(name).isOne();
 			assertThat(work(root, "lexicalCandidateIdsActual")).as(name).isOne();
-			assertThat(work(root, "lexicalPostingRejectsActual")).as(name).isEqualTo(overflow ? 0 : DECOYS);
+			assertThat(work(root, "lexicalPostingRejectsActual")).as(name).isEqualTo(DECOYS);
 			// Repeated IDs may reuse a filter result. Only the full domain has all the distinct decoys.
 			long evaluations = work(root, "nativeIrValueFilterEvaluationsActual");
-			if (overflow) {
-				assertThat(evaluations).as(name).isBetween(DECOYS + 1L, DECOYS + 4097L);
-			} else {
-				assertThat(evaluations).as(name).isBetween(1L, 4096L);
-			}
+			assertThat(evaluations).as(name).isBetween(1L, overflow ? 4097L : 4096L);
 		}
 	}
 }
