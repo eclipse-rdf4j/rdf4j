@@ -274,24 +274,10 @@ class LmdbReflexivePathTest {
 		var generic = new SailRepository(lmdb(dataDir.resolve("generic"), false));
 		var nativeEngine = new SailRepository(lmdb(dataDir.resolve("native"), true));
 		try {
-			// The native engine answers these three combinations of a query and a value supplied for ?s differently
-			// from the MemoryStore; the rows listed are what it returns today. Each supplies a value for the variable
-			// that VALUES assigns, which SPARQL does not define, and patterns differ in the same way: in the native
-			// engine a VALUES row that disagrees with the supplied value matches nothing, and in the MemoryStore it
-			// matches what the supplied value matches. Every other combination has to agree with the MemoryStore on
-			// both engines, and a pinned one has to keep the rows pinned here.
-			String missing = "urn:ref:missing";
-			String existsOverValues = "SELECT ?s WHERE { VALUES ?s { :a :missing } FILTER EXISTS { ?s :p* ?s } }";
-			String notExistsOverValues = "SELECT ?s WHERE { VALUES ?s { :a :missing } FILTER NOT EXISTS { ?s :p* ?s } }";
-			Map<String, List<String>> nativeDifferences = Map.of(
-					existsOverValues + " | ?s=" + source.a, List.of("{s=urn:ref:a}"),
-					notExistsOverValues + " | ?s=" + source.a, List.of("{s=urn:ref:missing}"),
-					"SELECT ?s WHERE { VALUES ?s { :a :missing \"not-on-p\" \"absent\" } ?s :p* ?s } | ?s=" + source.a,
-					List.of("{s=urn:ref:a}"));
-			Set<String> pinnedDifferencesSeen = new HashSet<>();
 			List<String> mismatches = new ArrayList<>();
 			for (String select : selects) {
-				for (Value supplied : new Value[] { null, source.a, source.lit, source.vf.createIRI(missing) }) {
+				for (Value supplied : new Value[] { null, source.a, source.lit,
+						source.vf.createIRI("urn:ref:missing") }) {
 					List<String> expected = rows(memory, select, supplied);
 					if (supplied == null && !select.contains("NOT EXISTS")) {
 						assertTrue(expected.size() > 0, select);
@@ -302,21 +288,11 @@ class LmdbReflexivePathTest {
 						mismatches.add("generic | " + key + "\n  memory: " + expected + "\n  lmdb:   " + actual);
 					}
 					actual = rows(nativeEngine, select, supplied);
-					List<String> pinned = nativeDifferences.get(key);
-					if (pinned == null) {
-						if (!expected.equals(actual)) {
-							mismatches.add("native | " + key + "\n  memory: " + expected + "\n  lmdb:   " + actual);
-						}
-					} else {
-						pinnedDifferencesSeen.add(key);
-						if (!pinned.equals(actual) || pinned.equals(expected)) {
-							mismatches.add("native, pinned difference | " + key + "\n  memory: " + expected
-									+ "\n  pinned: " + pinned + "\n  lmdb:   " + actual);
-						}
+					if (!expected.equals(actual)) {
+						mismatches.add("native | " + key + "\n  memory: " + expected + "\n  lmdb:   " + actual);
 					}
 				}
 			}
-			assertEquals(nativeDifferences.keySet(), pinnedDifferencesSeen);
 			assertEquals(List.of(), mismatches);
 		} finally {
 			memory.shutDown();

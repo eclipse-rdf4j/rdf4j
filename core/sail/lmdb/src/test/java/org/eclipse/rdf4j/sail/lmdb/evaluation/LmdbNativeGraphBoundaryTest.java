@@ -219,10 +219,13 @@ class LmdbNativeGraphBoundaryTest {
 		assertParity(projection + "{ GRAPH ?archive { ?s <urn:p> ?g } }", named, object);
 		assertParity("SELECT (SUM(?g) AS ?sum) (MIN(?g) AS ?min) (MAX(?g) AS ?max) "
 				+ "{ GRAPH ?archive { VALUES ?g { UNDEF } } }", named, vf.createLiteral(7));
-		// A projected subquery slot can be assured yet still differ from the API value of the outer expression.
+		// A subquery row with another value than the API value is not a solution, unless a local BIND assigned it.
 		String shadowed = "SELECT (MIN(?g) AS ?min) { GRAPH ?archive { { SELECT ?g { VALUES ?g { <urn:y> } } } } }";
-		assertThat(rows(shadowed, false, named, object)).containsExactly("min=urn:o");
-		assertThat(rows(shadowed, true, named, object)).containsExactly("min=urn:o");
+		String reassigned = "SELECT (MIN(?g) AS ?min) { GRAPH ?archive { { SELECT ?g { BIND(<urn:y> AS ?g) } } } }";
+		for (boolean nativeEngine : new boolean[] { false, true }) {
+			assertThat(rows(shadowed, nativeEngine, named, object)).containsExactly("");
+			assertThat(rows(reassigned, nativeEngine, named, object)).containsExactly("min=urn:y");
+		}
 	}
 
 	@ParameterizedTest
