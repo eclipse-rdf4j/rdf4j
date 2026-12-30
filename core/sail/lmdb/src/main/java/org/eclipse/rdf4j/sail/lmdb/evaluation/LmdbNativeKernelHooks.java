@@ -82,6 +82,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private final KernelScalarInput scalarInput;
 	// Keep site zero inline. Even a large UNION can sample at most four filters per worker.
 	private static final int MAX_PAIR_SITES = 4;
+	private static final int CHAIN_POSTING_SAMPLE = 256;
 	private int pairSites;
 	private ExtraSite[] extraSites;
 	private int sampledPairs;
@@ -89,7 +90,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private long[] pairAnswers;
 	private SharedRows sharedRows;
 	private long optionalPredicate;
-	private boolean mandatoryLabel;
+	private int postingSample;
 	private boolean negatedWitness;
 	private int optionalRows;
 	private MembershipFilter.Scatter optionalScatter;
@@ -497,7 +498,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private void openOptionalFilter() {
 		long predicate = optionalPredicate;
 		optionalPredicate = 0;
-		if (mandatoryLabel) {
+		if (postingSample > 0) {
 			openMandatoryRows(predicate, optionalRows);
 			return;
 		}
@@ -670,6 +671,56 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		return true;
 	}
 
+	// The last outgoing probe produces the object even if its ID is subsequently consumed
+	// by a closing edge. In a left arm the screen belongs only to the inner filter: the
+	// original left-group machinery still owns null extension and all matching weights.
+	private void bindChainFilter(List<LmdbNativeKernelIr.Node> pipeline) {
+		var first = pipeline.getFirst();
+		if (!(first instanceof LmdbNativeKernelIr.EnumerateAdjKeys scan && !scan.wildcard && !scan.ctxActive())
+				&& !(first instanceof LmdbNativeKernelIr.ScanQuad)) {
+			return;
+		}
+		int end = pipeline.size();
+		boolean closing = pipeline.getLast() instanceof LmdbNativeKernelIr.ProbeClose close && !close.dynamic;
+		boolean optional = pipeline.getLast() instanceof LmdbNativeKernelIr.LeftGroup;
+		int start = end - (optional ? 1 : closing ? 3 : 2);
+		if (start < (closing ? 1 : 2)) {
+			return;
+		}
+		// Only mandatory probes may precede the label. No other filter can share its hook.
+		for (int i = 1; i < start; i++) {
+			if (!(pipeline.get(i) instanceof LmdbNativeKernelIr.Probe probe) || probe.ctxActive()) {
+				return;
+			}
+		}
+		if (pipeline.getLast() instanceof LmdbNativeKernelIr.LeftGroup group) {
+			if (group.arm.size() != 2) {
+				return;
+			}
+			pipeline = group.arm;
+			end = 2;
+		} else if (closing) {
+			end--;
+		}
+		if (!(pipeline.get(end - 2) instanceof LmdbNativeKernelIr.Probe producer) || producer.ctxActive()
+				|| producer.key.kind != LmdbNativeKernelIr.Operand.COL || producer.valueCol < 0
+				|| producer.valueCol == producer.key.index || !adjacencyRequests[producer.adjacency].bySubject
+				|| !(pipeline.get(end - 1) instanceof LmdbNativeKernelIr.FilterValue filter)
+				|| !filter.probesUnaryMemo() || filter.args[0].kind != LmdbNativeKernelIr.Operand.COL
+				|| filter.args[0].index != producer.valueCol) {
+			return;
+		}
+		var hook = filters[filter.filterId];
+		if (hook.argSlots.length == 1 && hook.source.filter.capabilities().replaySafe()
+				&& LmdbNativeLexicalCandidates.anchors(hook.source.filter, hook.argSlots[0]) != null) {
+			// Only observed probes pay for setup. An unavailable or overpriced posting leaves
+			// the original filter in charge, including every no-match OPTIONAL arm.
+			sharedFilterId = filter.filterId;
+			optionalPredicate = adjacencyRequests[producer.adjacency].predicate;
+			postingSample = CHAIN_POSTING_SAMPLE;
+		}
+	}
+
 	// A domain or a single-pattern scan binds subjects. Its outgoing label flows unchanged
 	// through a unary filter into a mandatory incoming probe. Borrow that view for rejection only.
 	void bindLabelPeer(LmdbNativeKernelIr.Kernel kernel, NativeLmdbQuerySource.NativeAdjacency[] views,
@@ -679,6 +730,13 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				|| row.encounterOrderRequired || row.directLmdbSweep || row.hashedExpressionDomains
 				|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return;
+		}
+		if (domains == 0 && filters.length == 1 && emit.mods.limit < 0 && !row.remainingDemand().bounded()
+				&& sharedRows == null && sharedExclusions == null && postingSibling == null) {
+			bindChainFilter(kernel.pipeline);
+			if (postingSample > 0) {
+				return;
+			}
 		}
 		int subject, label, outgoing, at;
 		var first = kernel.pipeline.getFirst();
@@ -717,7 +775,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				&& kernel.pipeline.getLast() instanceof LmdbNativeKernelIr.LeftProbe optional
 				&& optional.key.kind == LmdbNativeKernelIr.Operand.COL && optional.key.index == subject
 				&& optional.valueCol != label && optional.valueCol != subject) {
-			mandatoryLabel = true;
+			postingSample = MembershipFilter.EXCLUSION_SAMPLE;
 			bindOptionalFilter(filter, outgoing);
 			return;
 		}
@@ -1526,7 +1584,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			return KernelTermKindProof.FALSE_BIT;
 		}
 		if (optionalPredicate > 0 && sharedFilterId == filterId && id > 0
-				&& (mandatoryLabel ? ++optionalRows >= MembershipFilter.EXCLUSION_SAMPLE
+				&& (postingSample > 0 ? ++optionalRows >= postingSample
 						: MembershipFilter.ready(scratch, ++optionalRows))) {
 			openOptionalFilter();
 		}
