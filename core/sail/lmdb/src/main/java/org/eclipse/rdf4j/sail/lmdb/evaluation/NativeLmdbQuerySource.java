@@ -1743,6 +1743,26 @@ public interface NativeLmdbQuerySource {
 			return page < 0 ? 0 : LEXICAL_GROUP_PAGES - (int) (page % LEXICAL_GROUP_PAGES);
 		}
 
+		@InternalUseOnly
+		enum GroupField {
+			LANGUAGE,
+			DATATYPE,
+			PREFIX,
+			SUFFIX
+		}
+
+		@InternalUseOnly
+		@FunctionalInterface
+		interface GroupProbe {
+			int gap(long page, int limit);
+		}
+
+		/** Compile one necessary condition against this pinned incoming view. Missing proofs keep the page. */
+		@InternalUseOnly
+		default GroupProbe groupProbe(GroupField field, String value) {
+			return null;
+		}
+
 		/** Leading pages proved to lack at least one required literal feature. Unknown evidence returns zero. */
 		@InternalUseOnly
 		default int lexicalMaskGap(long page, int[] probe, int limit) {

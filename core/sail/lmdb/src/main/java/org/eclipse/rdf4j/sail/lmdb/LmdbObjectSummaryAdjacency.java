@@ -344,6 +344,35 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 	}
 
 	@Override
+	public GroupProbe groupProbe(GroupField field, String value) {
+		if (base == null || LmdbAdjacencyPlane.isOutgoing(plane) || value == null) {
+			return null;
+		}
+		var facts = lexicalPlane();
+		if (facts == null || facts.groupMasks == null) {
+			return null;
+		}
+		int bit = switch (field) {
+		case LANGUAGE -> LmdbGroupFeatures.languageBit(value);
+		case DATATYPE -> LmdbGroupFeatures.datatypeBit(value);
+		case PREFIX, SUFFIX -> LmdbGroupFeatures.endpointBit(value, field == GroupField.SUFFIX);
+		};
+		if (bit < 0) {
+			return null;
+		}
+		int index = switch (field) {
+		case LANGUAGE -> LmdbGroupFeatures.LANGUAGE;
+		case DATATYPE -> LmdbGroupFeatures.DATATYPE;
+		case PREFIX -> LmdbGroupFeatures.PREFIX;
+		case SUFFIX -> LmdbGroupFeatures.SUFFIX;
+		};
+		return (page, limit) -> {
+			long physical = physicalPage(page, limit);
+			return physical < 0 || physical >= facts.pages ? 0 : facts.featureGap((int) physical, limit, index, bit);
+		};
+	}
+
+	@Override
 	public int lexicalGroupSpan(long page) {
 		long physical = physicalPage(page, 1);
 		var facts = physical < 0 ? null : lexicalPlane();

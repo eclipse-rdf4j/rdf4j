@@ -1745,6 +1745,7 @@ final class LmdbNativeLexicalCandidates {
 	private ProbeWork probes;
 	private boolean checkedBatch;
 	private long languageKey;
+	private NativeAdjacency.GroupProbe languageGroup;
 	private int[] literalProbe;
 	private NativeFoldedProbe foldedProbe;
 	private int size;
@@ -5234,7 +5235,15 @@ final class LmdbNativeLexicalCandidates {
 
 	// A complete histogram can also prove that one exact spelling covers the entire range.
 	// This proof belongs to this view and this invocation. Never cache it in the compiled filter.
-	record LanguageGuard(boolean absent, String exact) {
+	record LanguageGuard(boolean absent, String exact, NativeAdjacency.GroupProbe group) {
+		LanguageGuard(boolean absent, String exact) {
+			this(absent, exact, null);
+		}
+
+		static LanguageGuard required(NativeAdjacency view, String tag) {
+			return new LanguageGuard(false, tag, view.groupProbe(NativeAdjacency.GroupField.LANGUAGE, tag));
+		}
+
 		static final LanguageGuard NONE = new LanguageGuard(false, null);
 		private static final LanguageGuard ABSENT = new LanguageGuard(true, null);
 	}
@@ -5254,7 +5263,7 @@ final class LmdbNativeLexicalCandidates {
 		}
 		if (required instanceof LmdbNativePagePredicate.TagEquality exact) {
 			if (view.languageCount(exact.tag()) != 0) {
-				return new LanguageGuard(false, exact.tag());
+				return LanguageGuard.required(view, exact.tag());
 			}
 		} else {
 			var cancellation = row.cursorCancellation();
@@ -5278,7 +5287,7 @@ final class LmdbNativeLexicalCandidates {
 				return LanguageGuard.NONE;
 			}
 			if (matches.single != null) {
-				return new LanguageGuard(false, matches.single);
+				return LanguageGuard.required(view, matches.single);
 			}
 		}
 		row.cursorCancellation().checkpointNow();
@@ -5879,8 +5888,11 @@ final class LmdbNativeLexicalCandidates {
 	// Only a standalone equality scan may publish its mask. The sampling hint proves no individual row.
 	void useLanguageMembership(PatternPlan pattern, LanguageGuard guard, RowState row) {
 		if (guard.exact() != null) {
+			languageGroup = guard.group();
 			long key = LmdbNativePagePredicate.Language.membershipKey(guard.exact(), row);
-			if (key != 0 && row.source.hasTrigramMembership(pattern.p.constant, key)) {
+			// With a group probe we already resolve the page. The bounded membership
+			// sample can miss the only trained group when all sampled groups were skipped.
+			if (key != 0 && (languageGroup != null || row.source.hasTrigramMembership(pattern.p.constant, key))) {
 				languageKey = key;
 			}
 		}
@@ -6027,7 +6039,7 @@ final class LmdbNativeLexicalCandidates {
 			if (probes != null) {
 				probes.visit(view.rootPageToken(handles[index]));
 			}
-			long position = languageKey != 0 || foldedProbe != null || literalProbe != null
+			long position = languageKey != 0 || languageGroup != null || foldedProbe != null || literalProbe != null
 					? view.lexicalPositionOfRun(handles[index])
 					: -1L;
 			boolean deferSize = subjectCheck == null && position >= 0 && view.keysImplyNonEmptyRuns();
@@ -6039,13 +6051,21 @@ final class LmdbNativeLexicalCandidates {
 			}
 			boolean excluded = excludesPosition(view, position);
 			boolean languageMiss = false;
-			if (!excluded && languageKey != 0) {
+			if (!excluded && (languageKey != 0 || languageGroup != null)) {
 				if (position < 0) {
 					position = view.trigramPosition(ids[index]);
 				} else {
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalLanguageRunPositionsActual", 1);
 				}
-				languageMiss = position >= 0 && view.trigramDecisionAt(languageKey, position) < 0;
+				// A group skipped during training has no learned row bits. Its absence proof
+				// still covers every incoming row on that page, including unseen postings.
+				if (position >= 0 && languageGroup != null && languageGroup.gap(position >>> 32, 1) > 0) {
+					languageMiss = true;
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalGroupLanguageRejectedRootsActual",
+							1);
+				} else if (position >= 0 && languageKey != 0) {
+					languageMiss = view.trigramDecisionAt(languageKey, position) < 0;
+				}
 			}
 			if (deferSize) {
 				// Only a rejected run can skip the degree lookup. Survivors still prime the neighbor decoder.

@@ -133,6 +133,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 			out.writeInt(plane.pages);
 			out.writeLong(plane.min);
 			out.writeLong(plane.max);
+			out.writeBoolean(plane.groupMasks != null);
+			if (plane.groupMasks != null) {
+				plane.groupMasks.writeSnapshot(out, plane.pages, plane.starts);
+			}
 			for (var block : plane.blocks) {
 				if (block == null) {
 					out.writeInt(-1);
@@ -1032,6 +1036,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 		LmdbSnapshotCodec.admit(p != null);
 		p.min = in.readLong();
 		p.max = in.readLong();
+		if (in.readBoolean()) {
+			p.groupMasks = LmdbGroupMasks.readSnapshot(in, account, p.pages, p.starts);
+			if (p.groupMasks != null) {
+				p.bytes += p.groupMasks.bytes();
+				bytes += p.groupMasks.bytes();
+			}
+		}
 		for (int i = 0; i < p.blocks.length; i++) {
 			int width = in.readInt();
 			if (width == -1) {
@@ -1452,6 +1463,17 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 			charge.close();
 		}
+	}
+
+	boolean takeGroupMasks(int slot, int pages, int[] starts, LmdbGroupMasks masks) {
+		var plane = planes[slot];
+		if (plane == null || plane.pages != pages || plane.groupMasks != null || !Arrays.equals(plane.starts, starts)) {
+			return false;
+		}
+		plane.groupMasks = masks;
+		plane.bytes += masks.bytes();
+		bytes += masks.bytes();
+		return true;
 	}
 
 	boolean takeGroups(int slot, ScalarGroups groups) {
@@ -2237,6 +2259,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 
 		LmdbLanguageHistogram languages;
+		LmdbGroupMasks groupMasks;
 		LmdbCharacterSummary characters;
 		LmdbLexicalChanges changes;
 		// A fold may share candidate IDs after a weight transfer. Only this plane owns the proof.
@@ -2594,6 +2617,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 		void close() {
 			if (refs.decrementAndGet() == 0) {
+				if (groupMasks != null) {
+					groupMasks.close();
+				}
 				if (changes != null) {
 					changes.close();
 				}
@@ -2645,6 +2671,16 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 		int groupStart(int index) {
 			return starts == null ? Math.min(pages, index * GROUP) : starts[index];
+		}
+
+		int featureGap(int page, int limit, int field, int bit) {
+			if (groupMasks == null || bit < 0 || page < 0 || page >= pages || limit <= 0) {
+				return 0;
+			}
+			int group = group(page);
+			return groupMasks.excludes(group, groupSize(group), field, bit)
+					? Math.min(limit, groupStart(group + 1) - page)
+					: 0;
 		}
 
 		int groupSize(int index) {
@@ -3319,6 +3355,25 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 
 		private boolean masksDeclined;
+		private boolean groupMasksDeclined;
+
+		// The posting corrections are predicate-wide. Group coverage is instead tied to
+		// identical physical pages, with changed IDs excluded by the shared-range walk.
+		private void copyGroupMasks(Plane source, int origin, int destination) {
+			if (source.groupMasks == null || groupMasksDeclined) {
+				return;
+			}
+			if (target.groupMasks == null) {
+				target.groupMasks = LmdbGroupMasks.create(account, target.groupCount());
+				if (target.groupMasks == null) {
+					groupMasksDeclined = true;
+					return;
+				}
+				target.bytes += target.groupMasks.bytes();
+				bytes += target.groupMasks.bytes();
+			}
+			target.groupMasks.copyGroup(destination, source.groupMasks, origin);
+		}
 
 		// copy receives only identical page spans after excluding changed IDs and their continuations.
 		// Flatten previous mappings to avoid pinning a chain of generations or reviving earlier holes.
@@ -3414,6 +3469,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				int local = from - source.groupStart(origin);
 				if (local == 0 && position == target.groupStart(destination) && count >= size
 						&& size == target.groupSize(destination)) {
+					copyGroupMasks(source, origin, destination);
 					if (b != null) {
 						b.charge.retain();
 						target.attach(destination, b);

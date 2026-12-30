@@ -33,7 +33,8 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	// 96 KiB labels, 12 KiB tags, 4 KiB histogram, 4 KiB overlay chunk, <2 KiB scalar masks,
 	// 512 B of lowercase scalars and room for the cursor. IRI lanes never allocate pagePairs.
 	static final long IRI_WORKER_BYTES = 129L << 10;
-	static final long WORKER_BYTES = IRI_WORKER_BYTES + (160L << 10); // 32 KiB pairs and 128 KiB trigrams.
+	// 32 KiB pairs, 128 KiB trigrams and optional page-local group masks (72 words plus headers).
+	static final long WORKER_BYTES = IRI_WORKER_BYTES + (160L << 10) + 672L;
 	private static final int MAX_UNITS = 16 << 10;
 	// Short folds rarely need full page scratch. Keep the worst-case worker reservation even before growth.
 	private static final int INITIAL_UNITS = 256;
@@ -122,12 +123,28 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 
 	private LmdbLanguageHistogram languages;
 	private LmdbCharacterSummary characters;
+	private LmdbGroupFeatures groupScratch;
+	private LmdbGroupFeatures groupFeatures;
 	private boolean incompletePage;
 	private boolean allowTyped;
 	private boolean candidateOnly;
 
 	void collectCharacters(LmdbCharacterSummary characters) {
 		this.characters = characters;
+	}
+
+	LmdbGroupFeatures groupFeatures() {
+		if (groupFeatures != null) {
+			return groupFeatures;
+		}
+		if (groupScratch == null) {
+			groupScratch = new LmdbGroupFeatures();
+		}
+		return groupScratch;
+	}
+
+	void collectGroupFeatures(LmdbGroupFeatures features) {
+		groupFeatures = features;
 	}
 
 	void collectLanguages(LmdbLanguageHistogram languages) {
@@ -176,6 +193,9 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 
 	void reset() {
 		incompletePage = false;
+		if (groupFeatures != null) {
+			groupFeatures.reset();
+		}
 		if (runs != null) {
 			runs.reset();
 		}
@@ -444,6 +464,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	// Keep collecting the other literal roots, but never publish page facts across a skipped value.
 	boolean deferInlineException() {
 		if (characters != null && characters.admitMixedPage(1)) {
+			unknownGroupFeatures();
 			incompletePage = true;
 			missingRecord = false;
 			return !unavailable && !stopped();
@@ -453,6 +474,26 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 
 	boolean hasUnprovenLiterals() {
 		return incompletePage;
+	}
+
+	private void unknownGroupFeatures() {
+		if (groupFeatures != null) {
+			groupFeatures.unknown = (1 << (LmdbGroupFeatures.SUFFIX + 1)) - 1;
+		}
+	}
+
+	// An ordinary dictionary literal can have no encoded datatype tag. Only the string-compatible
+	// path proves xsd:string in that case. Never reopen the worker cursor to resolve a custom IRI.
+	private void recordGroupFeatures() {
+		groupFeatures.language(tag, languageTagLength());
+		CoreDatatype type = datatype;
+		if (language) {
+			type = directional ? CoreDatatype.RDF.DIRLANGSTRING : CoreDatatype.RDF.LANGSTRING;
+		} else if (!candidateOnly) {
+			type = CoreDatatype.XSD.STRING;
+		}
+		groupFeatures.datatype(type == CoreDatatype.NONE ? null : type.getIri().stringValue());
+		groupFeatures.endpoints(current, units);
 	}
 
 	// Never join the last scalar of one literal with the first of another. Both mask families
@@ -515,7 +556,11 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	boolean accept(long id, long weight) throws IOException {
 		runWeight = weight;
 		if (weight < 0 || !prepare(id, false, weight > 0 && characters != null && characters.hasCompactPostings())) {
+			unknownGroupFeatures();
 			return false;
+		}
+		if (groupFeatures != null) {
+			recordGroupFeatures();
 		}
 		if (units > MAX_UNITS && weight > 0 && characters != null && characters.deferOversized(id)) {
 			incompletePage = true;

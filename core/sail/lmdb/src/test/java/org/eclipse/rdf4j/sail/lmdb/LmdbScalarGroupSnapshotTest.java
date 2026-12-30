@@ -89,6 +89,7 @@ class LmdbScalarGroupSnapshotTest {
 			out.writeInt(128);
 			out.writeLong(0);
 			out.writeLong(0);
+			out.writeBoolean(false); // No optional language, datatype or endpoint masks.
 			for (int point : new int[] { LEFT, RIGHT }) {
 				long prefix = (long) point << 48;
 				out.writeInt(12);

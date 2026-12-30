@@ -31,6 +31,18 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private final LmdbNativePagePredicate predicate;
 	private long[] bounds;
 	private int scalarBand;
+	private IntUnaryOperator groupGap;
+	private String groupMetric;
+	private long groupSkipped;
+
+	private void requireGroup(NativeAdjacency.GroupField field, String value, String metric) {
+		var probe = view.groupProbe(field, value);
+		if (probe != null) {
+			groupGap = limit -> probe.gap(nextScalarPage, limit);
+			groupMetric = metric;
+		}
+	}
+
 	private IntUnaryOperator scalarGap;
 	private int[] literalProbe;
 	private NativeLexicalProbe.WordTest wordTest;
@@ -491,7 +503,20 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	// A row cursor needs the same necessary conditions without adopting a weighted page reducer.
 	void requireLexicalEvidence(NativeLexicalOps operation) {
+		requireEndpoint(operation);
 		requireLiteralProbe(NativeLexicalProbe.compile(operation));
+	}
+
+	void requireEndpoint(NativeLexicalOps operation) {
+		if (operation.startsNeedle() != null) {
+			requireGroup(NativeAdjacency.GroupField.PREFIX, operation.startsNeedle(),
+					"lexicalGroupPrefixSkippedPagesActual");
+		} else {
+			var suffix = operation.rawSuffix();
+			if (suffix != null) {
+				requireGroup(NativeAdjacency.GroupField.SUFFIX, suffix, "lexicalGroupSuffixSkippedPagesActual");
+			}
+		}
 	}
 
 	void requireLiteralProbe(int[] probe) {
@@ -689,6 +714,11 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		this.reduceLengths = reduceLengths;
 		this.view = view;
 		this.row = row;
+		if (predicate != null && predicate.test() instanceof LmdbNativePagePredicate.Language language) {
+			requireGroup(NativeAdjacency.GroupField.LANGUAGE, language.tag(), "lexicalGroupLanguageSkippedPagesActual");
+		} else if (predicate != null && predicate.test() instanceof LmdbNativePagePredicate.DatatypeEquality type) {
+			requireGroup(NativeAdjacency.GroupField.DATATYPE, type.iri(), "lexicalGroupDatatypeSkippedPagesActual");
+		}
 		this.predicate = predicate;
 	}
 
@@ -707,6 +737,17 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			int skipped = pages.trySkipShardPages(scalarGap);
 			if (skipped > 0) {
 				skippedPrefixPages += skipped;
+				rejected += skipped;
+				reduced += pages.quadCount();
+				allMatch = false;
+				return -skipped;
+			}
+		}
+		if (groupGap != null) {
+			nextScalarPage = pageOrdinal;
+			int skipped = pages.trySkipShardPages(groupGap);
+			if (skipped > 0) {
+				groupSkipped += skipped;
 				rejected += skipped;
 				reduced += pages.quadCount();
 				allMatch = false;
@@ -1113,6 +1154,9 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		LmdbNativeExplain.addRuntimeMetric(target, "lexicalPagesAmbiguousActual", ambiguous);
 		LmdbNativeExplain.addRuntimeMetric(target, "lexicalPagesWithoutBoundsActual", unlearned);
 		LmdbNativeExplain.addRuntimeMetric(target, "lexicalPagesLearnedActual", learned);
+		if (groupMetric != null) {
+			LmdbNativeExplain.addRuntimeMetric(target, groupMetric, groupSkipped);
+		}
 		LmdbNativeExplain.addRuntimeMetric(target, "lexicalGroupsResolvedActual", groups);
 		LmdbNativeExplain.addRuntimeMetric(target, "lexicalRowsRejectedActual", reduced);
 	}

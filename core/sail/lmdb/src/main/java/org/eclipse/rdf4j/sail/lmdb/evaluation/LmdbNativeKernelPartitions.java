@@ -1538,6 +1538,15 @@ final class LmdbNativeKernelPartitions {
 		}
 
 		@Override
+		public GroupProbe groupProbe(GroupField field, String value) {
+			var probe = delegate.groupProbe(field, value);
+			return probe == null ? null
+					: (page, limit) -> page >= 0 && limit > 0 && page <= pageCount() - limit
+							? probe.gap(fromPage + page, limit)
+							: 0;
+		}
+
+		@Override
 		public int lexicalGroupSpan(long page) {
 			if (page < 0 || page >= pageCount()) {
 				return 0;

@@ -690,7 +690,12 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		Head(Fragment fragment, ImmutablePagedQuadCsfIndex.KeyDomain domain, int offset, int slot) {
 			this.slot = slot;
 			var groups = groups(slot);
-			firstPage = groups == null ? -1 : groups.plan(domain.pageCount());
+			var features = featurePlan(slot);
+			int offsetInPlane = features == null ? -1 : features.plan(domain.pageCount());
+			firstPage = groups == null ? offsetInPlane : groups.plan(domain.pageCount());
+			if (features != null && firstPage != offsetInPlane) {
+				throw new IllegalStateException("Inconsistent lexical page offsets");
+			}
 			characters = Fragment.collect(domain, offset, fragment.data.length);
 			this.fragment = fragment;
 			this.domain = domain;
@@ -875,6 +880,102 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	}
 
 	private ScalarGroups[] scalarGroups;
+	private FeaturePlan[] featurePlans;
+	private Charge featureDirectory;
+
+	// Each head reserves a range in sealed fragment order, before workers can run out of order.
+	private static final class FeaturePlan implements AutoCloseable {
+		final Charge scratch;
+		final int[] starts;
+		final int pages;
+		int planned;
+		LmdbGroupMasks masks;
+
+		private FeaturePlan(Charge scratch, int[] starts, int pages) {
+			this.scratch = scratch;
+			this.starts = starts;
+			this.pages = pages;
+		}
+
+		static FeaturePlan create(LmdbAdjacencyMemoryAccount account, ImmutablePagedQuadCsfIndex.KeyDomain domain) {
+			long pages = domain.pageCount();
+			if (pages <= 0 || pages > Integer.MAX_VALUE - LEXICAL_GROUP_PAGES) {
+				return null;
+			}
+			boolean split = !LmdbLexicalShardGroups.aligned(domain);
+			int count = split ? LmdbLexicalShardGroups.groupCount(domain)
+					: Math.ceilDiv((int) pages, LEXICAL_GROUP_PAGES);
+			var scratch = account.tryChargeLexicalMetadata(96L + (split ? 32L + 4L * (count + 1) : 0));
+			if (scratch == null) {
+				return null;
+			}
+			FeaturePlan plan = null;
+			try {
+				int[] starts = split ? new int[count + 1] : null;
+				if (split) {
+					LmdbLexicalShardGroups.fillGroupOffsets(domain, starts);
+				}
+				var result = new FeaturePlan(scratch, starts, (int) pages);
+				result.masks = LmdbGroupMasks.create(account, count);
+				if (result.masks != null) {
+					plan = result;
+				}
+				return plan;
+			} finally {
+				if (plan == null) {
+					scratch.close();
+				}
+			}
+		}
+
+		int plan(long count) {
+			int start = planned;
+			planned = Math.toIntExact(start + count);
+			return start;
+		}
+
+		void add(int page, LmdbGroupFeatures features) {
+			int group = LmdbLexicalShardGroups.groupForPage(starts, page);
+			int start = starts == null ? group * LEXICAL_GROUP_PAGES : starts[group];
+			masks.add(group, page - start, features);
+		}
+
+		@Override
+		public void close() {
+			if (masks != null) {
+				masks.close();
+			}
+			scratch.close();
+		}
+	}
+
+	private FeaturePlan featurePlan(int slot) {
+		return featurePlans == null ? null : featurePlans[slot];
+	}
+
+	private void prepareFeatures(LmdbInMemoryAdjacencyIndex base) {
+		if (!deferred || sealed == null || sealed.predicateCount() != winners.length / 4) {
+			return;
+		}
+		for (int slot = 1; slot < winners.length && !stop; slot += 2) {
+			if (literalSource(slot / 4, slot % 4) != 0) {
+				continue;
+			}
+			var domain = sealed.keyDomain(slot / 4, slot % 4);
+			if (domain.pageCount() == 0 || !hasLexicalValues(base, slot / 4, slot % 4)) {
+				continue;
+			}
+			if (featurePlans == null) {
+				featureDirectory = account.tryChargeLexicalMetadata(64L + 8L * winners.length);
+				if (featureDirectory == null) {
+					return;
+				}
+				featurePlans = new FeaturePlan[winners.length];
+			}
+			featurePlans[slot] = FeaturePlan.create(account, domain);
+		}
+	}
+
 	private Charge groupDirectory;
 
 	private ScalarGroups groups(int slot) {
@@ -884,9 +985,11 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	// STR can match an IRI, but these masks only describe complete string-literal pages.
 	// Inline short strings remain eligible. The exact kind and integer columns cover explicit objects only.
 	private static boolean needsScalarMasks(LmdbInMemoryAdjacencyIndex base, int p, int plane, long pages) {
-		if (pages < LEXICAL_GROUP_PAGES || LmdbAdjacencyPlane.isOutgoing(plane)) {
-			return false;
-		}
+		return pages >= LEXICAL_GROUP_PAGES && !LmdbAdjacencyPlane.isOutgoing(plane)
+				&& hasLexicalValues(base, p, plane);
+	}
+
+	private static boolean hasLexicalValues(LmdbInMemoryAdjacencyIndex base, int p, int plane) {
 		if (base == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT || base.planeStatistics() == null) {
 			return true;
 		}
@@ -950,6 +1053,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		scratch += bytes;
 		findLiteralSources();
 		prepareGroups(base);
+		prepareFeatures(base);
 		Comparator<Head> order = Comparator.comparingLong(head -> head.key);
 		if (sealed != null && LmdbLexicalCoverage.traceBuild()) {
 			var seen = new BitSet(LmdbLexicalCoverage.TRACE_SLOTS);
@@ -1056,7 +1160,11 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			key = input.cursor.rootAt(0);
 			iri = input.cursor.kindQuads(true, ValueIds.TERM_KIND_IRI) != 0;
 			input.bind(accumulator, languages, iri);
-			accumulator.collectPairs(!iri && input.finalPage >= 0 && groups(input.slot).pairs != null);
+			accumulator.collectGroupFeatures(!iri && input.finalPage >= 0 && featurePlan(input.slot) != null
+					? accumulator.groupFeatures()
+					: null);
+			accumulator.collectPairs(
+					!iri && input.finalPage >= 0 && groups(input.slot) != null && groups(input.slot).pairs != null);
 			accumulator.reset();
 			beforeDictionary = accumulator.dictionaryReads();
 			beforeInline = accumulator.inlineReads();
@@ -1077,6 +1185,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				return false;
 			}
 			var fragment = chunk.fragment;
+			if (accepted && !iri && chunk.finalPage >= 0 && featurePlan(chunk.slot) != null) {
+				featurePlan(chunk.slot).add(chunk.finalPage, accumulator.groupFeatures());
+			}
 			accepted &= !accumulator.hasUnprovenLiterals();
 			if (accepted && !iri && fragment.runs != null) {
 				fragment.collectPrefixes(chunk.offset, accumulator, groups(chunk.slot), chunk.finalPage);
@@ -1826,13 +1937,17 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 					boolean resources = iris + cursor.kindQuads(true, ValueIds.TERM_KIND_BNODE) == cursor.quads();
 					boolean iri = iris > 0 || resources;
 					chunk.bind(acc, languages, iri);
-					acc.collectPairs(!iri && chunk.finalPage >= 0 && groups(chunk.slot).pairs != null);
+					var features = !iri && chunk.finalPage >= 0 ? featurePlan(chunk.slot) : null;
+					acc.collectGroupFeatures(features == null ? null : acc.groupFeatures());
+					acc.collectPairs(!iri && chunk.finalPage >= 0 && groups(chunk.slot) != null
+							&& groups(chunk.slot).pairs != null);
 					acc.deferAsciiGrams(account);
 					physicalRoots += cursor.roots();
 					int result;
 					acc.beginWindow();
 					try {
-						result = reducePage(cursor, acc, fragment.data, offset, iris, resources);
+						result = reducePage(cursor, acc, fragment.data, offset, iris, resources, features,
+								chunk.finalPage);
 						if (!resources && (iri || result < 0)) {
 							int mixed = collectMixedPage(chunk, acc, languages, runs);
 							literals += mixed;
@@ -1899,6 +2014,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				acc.collectLanguages(null);
 				acc.collectCharacters(null);
 				acc.collectRuns(null);
+				acc.collectGroupFeatures(null);
 				reduce(acc);
 			}
 			synchronized (this) {
@@ -1937,7 +2053,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			throws IOException {
 		long iris = cursor.kindQuads(true, ValueIds.TERM_KIND_IRI);
 		int result = reducePage(cursor, acc, target, 0, iris,
-				iris + cursor.kindQuads(true, ValueIds.TERM_KIND_BNODE) == cursor.quads());
+				iris + cursor.kindQuads(true, ValueIds.TERM_KIND_BNODE) == cursor.quads(), null, -1);
 		return result > 0 || target[5] == -1;
 	}
 
@@ -1979,7 +2095,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 	// Return the visited root count, complemented for an unproven page. An IRI pass also visits blank
 	// nodes without fetching their dictionary records. The adaptive controller measures all visits.
 	private static int reducePage(ImmutablePagedQuadCsfIndex.PageCursor cursor, LmdbLexicalAccumulator acc,
-			long[] target, int offset, long iris, boolean resources) throws IOException {
+			long[] target, int offset, long iris, boolean resources, FeaturePlan features, int finalPage)
+			throws IOException {
 		boolean iri = iris > 0 || resources;
 		boolean compatible = iri || cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL) == cursor.quads();
 		int visited = 0;
@@ -2002,6 +2119,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		}
 		if (acc.unavailable()) {
 			return ~visited;
+		}
+		if (compatible && features != null) {
+			features.add(finalPage, acc.groupFeatures());
 		}
 		compatible &= !acc.hasUnprovenLiterals();
 		writePage(cursor, acc, target, offset, iris, resources, compatible, missing);
@@ -2423,6 +2543,11 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				if (prefixes != null) {
 					prefixes.sealLengths(table.plane(slot));
 				}
+				var features = featurePlan(slot);
+				if (features != null && features.planned == features.pages
+						&& table.takeGroupMasks(slot, features.pages, features.starts, features.masks)) {
+					features.masks = null;
+				}
 				if (source != 0) {
 					eligible += expected;
 					var original = table.plane(source);
@@ -2754,6 +2879,17 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				}
 			}
 			Throwable cleanup = releaseFragments();
+			if (featurePlans != null) {
+				for (var features : featurePlans) {
+					if (features != null) {
+						cleanup = close(cleanup, features::close);
+					}
+				}
+				featurePlans = null;
+			}
+			if (featureDirectory != null) {
+				cleanup = close(cleanup, featureDirectory::close);
+			}
 			if (scalarGroups != null) {
 				for (var groups : scalarGroups) {
 					if (groups != null) {

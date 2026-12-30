@@ -15,6 +15,7 @@ import java.util.HashSet;
 import java.util.function.LongBinaryOperator;
 import java.util.function.Predicate;
 
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.util.Literals;
@@ -24,6 +25,7 @@ import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.BinaryValueOperator;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
+import org.eclipse.rdf4j.query.algebra.Datatype;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.IsBNode;
 import org.eclipse.rdf4j.query.algebra.IsURI;
@@ -77,6 +79,17 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 	// Mask collisions can only send a page to the original expression.
 	private static boolean excludes(long[] bounds, int word, long bit) {
 		return bounds.length >= 12 && bounds[6] < 0 && (bounds[word] & bit) == 0;
+	}
+
+	record DatatypeEquality(String iri, int expectedTag) implements Test {
+		@Override
+		public int evaluate(long[] bounds, AdjacencyPageCursor page) {
+			int tag = page == null ? 0 : page.headerLiteralDatatypeTag(TermKindColumn.ROW);
+			if (tag == 0 || ValueIds.coreDatatypeForTag(tag) == CoreDatatype.NONE) {
+				return 0;
+			}
+			return tag == expectedTag ? 1 : -1;
+		}
 	}
 
 	record Language(int code, String tag) implements Test {
@@ -416,6 +429,12 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 			boolean left = cmp.getLeftArg() instanceof ValueConstant;
 			var operand = left ? cmp.getRightArg() : cmp.getLeftArg();
 			var constant = left ? cmp.getLeftArg() : cmp.getRightArg();
+			if (cmp.getOperator() == CompareOp.EQ && operand instanceof Datatype datatype
+					&& input(datatype.getArg(), slots, slot) && constant instanceof ValueConstant value
+					&& value.getValue() instanceof IRI iri) {
+				return new LmdbNativePagePredicate(false,
+						new DatatypeEquality(iri.stringValue(), ValueIds.coreDatatypeTag(CoreDatatype.from(iri))));
+			}
 			if (!(constant instanceof ValueConstant c) || !(c.getValue() instanceof Literal literal)) {
 				return null;
 			}

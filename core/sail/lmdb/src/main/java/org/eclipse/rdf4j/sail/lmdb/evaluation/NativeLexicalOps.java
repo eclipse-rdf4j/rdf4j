@@ -238,6 +238,12 @@ final class NativeLexicalOps {
 		};
 	}
 
+	String rawSuffix() {
+		return pipeline == null && kind == Kind.ENDS && needle.length > 0
+				? new String(needle, Math.max(0, needle.length - 4), Math.min(needle.length, 4))
+				: null;
+	}
+
 	String startsNeedle() {
 		return startsText;
 	}

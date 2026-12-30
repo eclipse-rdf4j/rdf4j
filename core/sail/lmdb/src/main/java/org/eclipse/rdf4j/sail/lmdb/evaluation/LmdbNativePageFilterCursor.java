@@ -291,6 +291,9 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 				if (cursor.program == null) {
 					return null;
 				}
+				if (incoming != null && incoming.pageOperation() != null) {
+					cursor.program.requireEndpoint(incoming.pageOperation());
+				}
 				// A cold necessary condition can eliminate whole spans before learning any row masks.
 				if (driver == null && evidence != null) {
 					if (evidence.left() == null) {
