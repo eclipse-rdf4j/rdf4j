@@ -72,6 +72,16 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	// The offsets point into the existing feature-major packed ranks. Bound probes use
 	// the owner's rank space even when another plane shares its IDs with different page cuts.
 	private record Slices(int[] ranks, long[] presence, int[] first, int[] offsets) {
+		int firstOffset(int feature, long groups) {
+			long before = Long.lowestOneBit(groups) - 1;
+			return offsets[first[feature] + Long.bitCount(presence[feature] & before)];
+		}
+
+		int endOffset(int feature, long groups) {
+			long through = (Long.highestOneBit(groups) << 1) - 1;
+			return offsets[first[feature] + Long.bitCount(presence[feature] & through)];
+		}
+
 		int group(int rank) {
 			int low = 0;
 			int high = ranks.length - 1;
@@ -1206,6 +1216,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		int start = 0;
 		int size = roots;
 		int driverFeature = -1;
+		int peerFeature = -1;
 		long groups = -1L;
 		int peer = 0;
 		int peerSize = roots;
@@ -1237,6 +1248,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 					}
 				}
 				if (count < size) {
+					peerFeature = driverFeature;
 					driverFeature = feature;
 					peer = start;
 					peerSize = size;
@@ -1244,6 +1256,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 					size = count;
 				} else if (at != start && count < peerSize) {
 					// Repeated windows and fingerprint collisions share the same list.
+					peerFeature = feature;
 					peer = at;
 					peerSize = count;
 				}
@@ -1254,6 +1267,15 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		if (!single && groups == 0) {
 			return new Probe(0, 0, 0, 0, (long) probes * (Integer.SIZE - Integer.numberOfLeadingZeros(features)), -1,
 					0);
+		}
+		// Keep contiguous ranges for resumable readers. Interior gaps remain conservative.
+		if (!single && slices != null && driverFeature >= 0) {
+			start = slices.firstOffset(driverFeature, groups);
+			size = slices.endOffset(driverFeature, groups) - start;
+			if (peerFeature >= 0) {
+				peer = slices.firstOffset(peerFeature, groups);
+				peerSize = slices.endOffset(peerFeature, groups) - peer;
+			}
 		}
 		// Preserve the small-array path. Larger drivers must rule out at least half the indexed roots
 		// before paying for individual incoming lookups and residual verification.

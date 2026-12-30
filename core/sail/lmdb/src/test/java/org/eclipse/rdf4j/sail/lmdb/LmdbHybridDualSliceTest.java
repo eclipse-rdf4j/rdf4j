@@ -19,9 +19,11 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.List;
+import java.util.function.Consumer;
 import java.util.stream.IntStream;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbHybridDirectory.Hits;
@@ -179,9 +181,51 @@ class LmdbHybridDualSliceTest {
 			assertNotNull(possible);
 			assertTrue(possible.test(compactId(200)));
 			assertFalse(possible.test(compactId(GROUP + 1)));
+			assertEquals(1, owner.profile("barn", true).maximumIds());
 			assertArrayEquals(new long[] { compactId(GROUP + 1) }, owner.candidates("barn", true));
 		}
 		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void finalPresenceBitAndUnsupportedDirectoryWidth() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		for (int groups : new int[] { 64, 65 }) {
+			int roots = groups * 128;
+			var fragments = new ArrayList<Consumer<Builder>>();
+			for (int i = 0; i < roots; i += 128) {
+				int first = i;
+				fragments.add(builder -> compactRows(builder, first, first + 128));
+			}
+			try (var base = CsfFragmentTestSupport.buildFragments(1, fragments, (nativeBytes, javaBytes) -> () -> {
+			}); var owner = LmdbCompactLiteralPostings.create(account, roots)) {
+				var keys = base.keyDomain(0, PLANE_INCOMING_EXPLICIT);
+				assertEquals(groups, LmdbLexicalShardGroups.groupCount(keys));
+				char[] common = "zzz".toCharArray();
+				char[] prefix = "bar".toCharArray();
+				char[] suffix = "arn".toCharArray();
+				char[] hit = "barn".toCharArray();
+				for (int i = 0; i < roots; i++) {
+					var term = i < 10 ? suffix : i < roots - 128 ? common : i == roots - 1 ? hit : prefix;
+					assertTrue(owner.add(compactId(i), term, term.length));
+				}
+				assertTrue(owner.seal());
+				long original = owner.bytes();
+				owner.indexGroups(keys);
+				assertArrayEquals(new long[] { compactId(roots - 1) }, owner.candidates("barn", true));
+				var probe = owner.exclusions("barn", true);
+				if (groups == Long.SIZE) {
+					assertNotNull(probe);
+					assertEquals(1, owner.profile("barn", true).maximumIds());
+					assertTrue(probe.test(compactId(0)));
+					assertFalse(probe.test(compactId(roots - 1)));
+				} else {
+					assertEquals(original, owner.bytes());
+					assertTrue(probe == null);
+				}
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
 	}
 
 	private static Slice lookup(List<Extent> shards, Scope target, int feature) {
