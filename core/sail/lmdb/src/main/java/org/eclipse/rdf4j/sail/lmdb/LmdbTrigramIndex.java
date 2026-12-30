@@ -1303,8 +1303,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					int start = longer.oppositeEnd(needle);
 					var peer = complementaryPosting(needle, start);
 					if (peer != null) {
+						var owner = longer.belongsTo(mixedRegions) ? mixedRegions : this.anchors;
 						return LmdbPostingTelemetry.observe(start == 0 ? "Prefix" : "Suffix",
-								complement(source, peer, checkpoint));
+								complement(source, peer, checkpoint, owner));
 					}
 				}
 				return source;
@@ -1344,7 +1345,13 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 			var mixed = cheaperMixedIntersection(needle, large, selected, checkpoint);
 			if (mixed != null) {
-				return LmdbPostingTelemetry.profileChoice(mixed.selection().open(visible));
+				var source = LmdbPostingTelemetry.profileChoice(mixed.selection().open(visible));
+				// The mixed window may only constrain a prefix. Keep the shortest folded
+				// posting as a witness when it has a single certified unsigned order.
+				var peer = large[0];
+				return source != null && peer.older == null && peer.ordered()
+						? complement(source, peer, checkpoint, mixedRegions)
+						: source;
 			}
 		}
 		// Even a single complete folded posting bounds the residual scan. The driver
@@ -1380,9 +1387,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	// Walk backwards within each increasing stretch so the existing descending
 	// cursor can serve all its IDs. Compact from the end to preserve source order.
-	private ToIntFunction<long[]> complement(ToIntFunction<long[]> source, Posting peer, Runnable checkpoint) {
+	private ToIntFunction<long[]> complement(ToIntFunction<long[]> source, Posting peer, Runnable checkpoint,
+			LmdbLexicalAnchors owner) {
 		var probe = new Frames();
-		var owner = anchors;
 		ToIntFunction<long[]> intersection = ids -> {
 			// A callback may close the view during a fully rejected batch. Keep both
 			// inputs alive across retries, then release them before returning to the caller.
@@ -1830,7 +1837,13 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 			var mixed = cheaperMixedIntersection(needle, large, selected, null);
 			if (mixed != null) {
-				return mixed.profile();
+				var price = mixed.profile();
+				// Price the tail order check without reading IDs during planning.
+				return driver.older != null ? price
+						: new LexicalPostingProfile(price.maximumIds(), price.minimumReads(), price.smallListEntries(),
+								price.sortUnits(), price.searchSteps() + driver.size
+										+ complementarySteps(price.maximumIds(), driver),
+								price.independentDriver());
 			}
 		}
 		return folded;

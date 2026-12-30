@@ -29,6 +29,50 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 class LmdbDispersedMixedTailTest {
 	@Test
 	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "true")
+	void mixedPrefixRetainsSelectiveFoldedEvidence() {
+		var account = new LmdbAdjacencyMemoryAccount(192L << 20);
+		try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 500_000)) {
+			int ordinal = 0;
+			String[] grams = { "cat", "ate", "ten", "eni", "nin" };
+			int[] sizes = { 35976, 83503, 24866, 17220, 24607 };
+			for (int g = 0; g < grams.length; g++) {
+				for (int i = 0; i < sizes[g] - 205; i++) {
+					// Include the leading separator so the wildcard *ca list also exceeds one batch.
+					addPrefix(index, ++ordinal, "x-" + grams[g] + " only " + i);
+				}
+			}
+			var hits = new HashSet<Long>();
+			for (int i = 0; i < 86; i++) {
+				hits.add(addPrefix(index, ++ordinal, "β-catenin " + i));
+			}
+			for (int i = 0; i < 119; i++) {
+				addPrefix(index, ++ordinal, "catenin " + i);
+			}
+			for (int i = 0; i < 130; i++) {
+				addPrefix(index, ++ordinal, "β-chain " + i);
+			}
+			index.sealWorker();
+			index.finishPublication();
+			assertThat(drain(index, "β-c")).hasSize(216);
+			assertThat(drain(index, "catenin")).hasSize(205);
+			assertThat(index.candidates("β-catenin", false)).isNull();
+			assertThat(index.profile("β-catenin", false).maximumIds()).isLessThan(4096);
+			assertThat(drain(index, "β-catenin")).as("chosen %s", index.profile("β-catenin", false))
+					.hasSize(hits.size())
+					.isEqualTo(hits);
+		} finally {
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	private static long addPrefix(LmdbTrigramIndex index, int ordinal, String label) {
+		long id = ValueIds.createCoreLiteralReferenceId(ordinal * 16, CoreDatatype.XSD.STRING);
+		index.add(id, label.toCharArray(), label.length(), 1L);
+		return id;
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "true")
 	void smallArrayDoesNotHideSelectiveMixedTail() {
 		var account = new LmdbAdjacencyMemoryAccount(192L << 20);
 		try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 500_000)) {
