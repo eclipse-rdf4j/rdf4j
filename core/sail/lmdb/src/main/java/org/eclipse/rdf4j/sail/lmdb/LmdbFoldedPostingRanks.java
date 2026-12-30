@@ -38,10 +38,22 @@ final class LmdbFoldedPostingRanks {
 		shifts = new int[count];
 	}
 
-	// Each stored membership change contributes either +1 or -1. A net
-	// displacement of -used proves that no new ID needs representation.
-	boolean onlyRemovalsFrom(LmdbCompactLiteralPostings original, long keys) {
-		return owner == original && shift == -used && owner.rootCount() - used == keys;
+	// Prove coverage from the bounded edit list. Deleted IDs never need a
+	// candidate. All insertions must be independently covered by corrections.
+	boolean coversDomain(LmdbCompactLiteralPostings original, long keys, LmdbLexicalChanges corrections) {
+		if (owner != original || owner.rootCount() + shift != keys) {
+			return false;
+		}
+		// Every edit contributes +1 or -1. Only deletions can sum to -used.
+		if (shift == -used) {
+			return true;
+		}
+		for (int i = 0; i < used; i++) {
+			if (ranks[i] >= 0 && !corrections.contains(edited[i] ^ Long.MIN_VALUE)) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	long rank(long id) {

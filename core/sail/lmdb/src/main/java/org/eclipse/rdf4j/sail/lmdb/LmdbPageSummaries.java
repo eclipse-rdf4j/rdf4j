@@ -406,11 +406,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 		var domain = base.keyDomain(slot / 4, slot % 4);
 		// Two corrected planes retain the same historical candidate payload. Each
 		// serializes its own exceptions and neither uses the other's live weights.
-		// Prove a subset without rescanning the lender for each borrower. The
+		// Check only changed IDs without rescanning the lender for each borrower. The
 		// companion writer still verifies the complete domain once at emission.
 		var compact = owner.compactPostings();
 		if (borrower.changes != null && !plane.changes.derived() && !borrower.changes.derived()
-				&& plane.foldedRanks != null && plane.foldedRanks.onlyRemovalsFrom(compact, domain.keyCount())
+				&& plane.foldedRanks != null
+				&& plane.foldedRanks.coversDomain(compact, domain.keyCount(), plane.changes)
 				&& LmdbCompactLiteralPostings.supportsDomain(domain.keyCount())
 				&& compact.coversDomain(compact.rootCount(), 0)) {
 			return true;
