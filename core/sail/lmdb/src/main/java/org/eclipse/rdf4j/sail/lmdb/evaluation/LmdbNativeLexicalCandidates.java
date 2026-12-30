@@ -660,17 +660,20 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		static PostingFilter open(PatternPlan pattern, NativeBooleanFilter filter, RowState row) throws IOException {
-			return open(pattern, filter, row, null);
+			return open(pattern, filter, row, null, null, 0);
 		}
 
-		static PostingFilter open(PatternPlan pattern, NativeBooleanFilter filter, RowState row, NativeBatch first)
-				throws IOException {
+		static PostingFilter openFresh(PatternPlan pattern, NativeBooleanFilter filter, RowState row, NativeBatch first,
+				boolean merge) throws IOException {
 			// A fresh label has just one producing predicate. A sole OR can reject
 			// joined rows only from its complete pair, never from an individual driver.
-			if (first != null && Start.junction(filter, true) && !Start.conjunction(filter)) {
-				return openJoined(pattern, null, filter, row, first, false);
+			if (Start.junction(filter, true) && !Start.conjunction(filter)) {
+				return openJoined(pattern, null, filter, row, first, merge);
 			}
-			return open(pattern, filter, row, first, null, 0);
+			var screen = open(pattern, filter, row, first, null, 0);
+			// Corrected postings cannot expose a single independent driver. Exhaust the bounded
+			// candidate stream, including corrections, before rejecting any joined object.
+			return screen != null ? screen : openJoined(pattern, null, filter, row, first, merge);
 		}
 
 		private static boolean sharedCandidate(LexicalPostingProfile profile) {
@@ -828,7 +831,9 @@ final class LmdbNativeLexicalCandidates {
 					|| row.encounterOrderRequired || row.directLmdbSweep || !LmdbAdjacencyAggregatePlan.enabled()) {
 				return null;
 			}
-			var choices = build == null ? null : anchors(filter, probe.o.slot);
+			var choices = build == null && Start.junction(filter, true) && !Start.conjunction(filter)
+					? null
+					: anchors(filter, probe.o.slot);
 			var metadata = row.source.accessMetadata();
 			if (metadata == null || metadata.scope() == null) {
 				return null;
@@ -837,6 +842,10 @@ final class LmdbNativeLexicalCandidates {
 			var right = build == null ? null
 					: JoinedPosting.choose(choices, metadata, build.p.constant, filter, probe.o.slot, row);
 			if (left == null && right == null) {
+				return null;
+			}
+			if (build == null && choices != null && (left.profile.independentDriver()
+					|| left.profile.maximumIds() > Long.SIZE)) {
 				return null;
 			}
 			long bytes = Union.BYTES + 256L + 2L * WINDOW * Long.BYTES;
@@ -852,7 +861,12 @@ final class LmdbNativeLexicalCandidates {
 						+ LmdbNativeStaticPrior.DEFAULT.expected(NativeScalarCosts.additionalFilter(filter));
 				double probeCost = sharedCost(left, first.selectedCount, distinct, residual, true);
 				double buildCost = sharedCost(right, first.selectedCount, distinct, residual, true);
-				if (Math.min(probeCost, buildCost) >= distinct * residual) {
+				double expected = distinct;
+				if (build == null && left.single != null && !left.profile.independentDriver()) {
+					// For one fresh object, match worthOpening's estimate of distinct joined values.
+					expected *= (double) first.selectedCount / Math.min(first.selectedCount, WINDOW);
+				}
+				if (Math.min(probeCost, buildCost) >= expected * residual) {
 					return null;
 				}
 				boolean fromBuild = buildCost < probeCost;
@@ -864,7 +878,8 @@ final class LmdbNativeLexicalCandidates {
 				}
 				String metric;
 				if (merge) {
-					metric = fromBuild ? "lexicalMergeRightPostingIdsActual" : "lexicalMergeLeftPostingIdsActual";
+					metric = build == null ? "lexicalMergeFreshPostingIdsActual"
+							: fromBuild ? "lexicalMergeRightPostingIdsActual" : "lexicalMergeLeftPostingIdsActual";
 				} else {
 					metric = build == null ? "lexicalHashFreshPostingIdsActual"
 							: fromBuild ? "lexicalHashBuildPostingIdsActual" : "lexicalHashProbePostingIdsActual";
@@ -1122,6 +1137,48 @@ final class LmdbNativeLexicalCandidates {
 				slot = (slot + 1) & (memo.length - 1);
 			}
 			return slot;
+		}
+
+		// Reuse the exact FILTER outcome only for one deterministic fresh operand. Posting
+		// positions identify candidates within this batch, never truth or dictionary ranks.
+		boolean verifyFresh(NativeBatch batch, int slot, RowState row, NativeBooleanFilter filter) {
+			if (sortedSize < 1 || sortedSize > Long.SIZE || batch.selectedCount < 2
+					|| filter.capabilities().requiresCompleteReads()
+					|| !(LmdbNativeStructuralPlan.inspect(filter) instanceof LmdbNativeCompiledBoolean scalar)
+					|| !scalar.reusableTextSlot(slot) || filter.batchReadMask() != scalar.requiredMask()) {
+				return false;
+			}
+			long known = 0;
+			long accepted = 0;
+			int kept = 0;
+			for (int i = 0; i < batch.selectedCount; i++) {
+				row.cancellation.poll(i);
+				int physical = batch.selection[i];
+				long id = batch.get(slot, physical);
+				int index = id > 0 ? Arrays.binarySearch(storage, 0, sortedSize, id) : -1;
+				long bit = index < 0 ? 0 : 1L << index;
+				boolean passes;
+				if ((known & bit) == 0) {
+					long previous = row.replaceSlot(slot, id);
+					try {
+						passes = filter.accept(row);
+					} finally {
+						row.replaceSlot(slot, previous);
+					}
+					known |= bit;
+					if (passes) {
+						accepted |= bit;
+					}
+				} else {
+					passes = (accepted & bit) != 0;
+					filter.recordPageOutcome(passes, 1);
+				}
+				if (passes) {
+					batch.selection[kept++] = physical;
+				}
+			}
+			batch.selectedCount = kept;
+			return true;
 		}
 
 		void screen(NativeBatch batch, int slot, RowState row, NativeBooleanFilter filter) {

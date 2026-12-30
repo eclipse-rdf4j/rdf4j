@@ -696,7 +696,8 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 				first = true;
 			}
 			if (first && sharedLabels == null) {
-				posting = LmdbNativeLexicalCandidates.PostingFilter.open(labels, filter, row, batch);
+				posting = LmdbNativeLexicalCandidates.PostingFilter.openFresh(labels, filter, row, batch,
+						join instanceof MergeJoinBatchCursor);
 			}
 			if (first && posting == null && batch.selectedCount >= 64
 					&& (sharedLabels == null || readMask == (1L << labels.o.slot))
@@ -727,6 +728,13 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 			}
 			if (posting != null) {
 				posting.screen(batch, labels.o.slot, row, filter);
+				if (sharedLabels == null && posting.verifyFresh(batch, labels.o.slot, row, filter)) {
+					NativeBatch.FILTER_BATCHES.incrementAndGet();
+					if (batch.selectedCount > 0) {
+						return batch.selectedCount;
+					}
+					continue;
+				}
 				if (batch.selectedCount == 0) {
 					continue;
 				}

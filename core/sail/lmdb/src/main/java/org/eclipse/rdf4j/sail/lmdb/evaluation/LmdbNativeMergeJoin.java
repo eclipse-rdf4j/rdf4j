@@ -516,14 +516,19 @@ final class LmdbNativeMergeJoin {
 
 		BatchCursor open(MultiJoinPlan plan, RowState row) {
 			var cursor = new MergeJoinBatchCursor(row, keyMask, keySeqSlots, left, right, maxRunRows);
-			if (plan.filters.length == 1 && right.plan.o.hasSlot() && !row.encounterOrderRequired
+			if (plan.filters.length == 1 && !row.encounterOrderRequired
 					&& !row.hashedExpressionDomains && !row.remainingDemand().bounded()
 					&& LmdbNativeStructuralPlan.cleanInput(row)) {
 				var condition = plan.filters[0];
-				if (condition.mask == (1L << right.plan.o.slot) && (condition.mask & keyMask) == 0
-						&& condition.filter.batchReadMask() == condition.mask
+				if ((condition.mask & keyMask) == 0 && condition.filter.batchReadMask() == condition.mask
 						&& JoinedObjectPosting.eligible(condition)) {
-					cursor.probeFilter = condition.filter;
+					if (right.plan.o.hasSlot() && condition.mask == (1L << right.plan.o.slot)) {
+						cursor.probeFilter = condition.filter;
+						return new FilterBatchCursor(cursor, condition.filter, row, condition.mask, right.plan);
+					}
+					if (left.plan.o.hasSlot() && condition.mask == (1L << left.plan.o.slot)) {
+						return new FilterBatchCursor(cursor, condition.filter, row, condition.mask, left.plan);
+					}
 				}
 			}
 			return FilterBatchCursor.wrapSharedKey(cursor, plan.filters, row, keyMask, left.plan, right.plan);
