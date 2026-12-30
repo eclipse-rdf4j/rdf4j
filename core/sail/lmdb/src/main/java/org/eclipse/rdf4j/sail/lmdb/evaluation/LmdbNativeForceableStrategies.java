@@ -78,6 +78,7 @@ public final class LmdbNativeForceableStrategies {
 
 	/** Earlier callers can still request a family and let the dispatcher choose among its variants. */
 	private static final Map<String, String> FAMILY_ALIASES = Map.of(
+			"structuralCount", "Scalar counts over ordered adjacency roots.",
 			LmdbNativeAttemptMetrics.PATH_PACKED_FTREE,
 			"Row production backed by the packed f-tree specialist structure.",
 			LmdbNativeAttemptMetrics.PATH_PACKED_FTREE_AGGREGATE,
@@ -140,6 +141,8 @@ public final class LmdbNativeForceableStrategies {
 		d.put(LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_TOP_K,
 				"Factorized ORDER BY + LIMIT, keeping only the top-K rows while scanning.");
 		// GROUP BY / aggregate dispatch (NativeGroupStep.evaluateArbitrated).
+		d.put(LmdbNativeStructuralCount.SERIAL, "Scalar counts over ordered adjacency roots.");
+		d.put(LmdbNativeStructuralCount.PARALLEL, "Scalar counts over disjoint adjacency root ranges.");
 		d.put(LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT,
 				"Scalar row counts over a statement pattern using exact source cardinalities.");
 		d.put(LmdbNativeAttemptMetrics.PATH_ADJACENCY_AGGREGATE,

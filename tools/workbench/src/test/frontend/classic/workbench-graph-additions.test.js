@@ -93,6 +93,21 @@ test('the Graph page of the repository', () => {
     assert.equal(graphAdditions.graphUrl(context), '/wb/repositories/my%20repo/graph');
 });
 
+// A second click on what was added opens the Graph page at it (graph-explorer/graph-additions.ts, focusRequest).
+test('the Graph page can be opened at the node an addition is about', () => {
+    assert.equal(graphAdditions.graphUrl(context, { kind: 'resource', term: '<urn:a?b&c>' }),
+        '/wb/repositories/my%20repo/graph?focus=%3Curn%3Aa%3Fb%26c%3E');
+    assert.equal(graphAdditions.graphUrl(context, { kind: 'node', term: '<urn:Type>' }),
+        '/wb/repositories/my%20repo/graph?focus=%3Curn%3AType%3E');
+    assert.equal(graphAdditions.graphUrl(context, { kind: 'statement', subject: '<urn:s>', predicate: '<urn:p>', object: '"o"' }),
+        '/wb/repositories/my%20repo/graph?focus=%3Curn%3As%3E');
+    // The results of a query are many nodes, and what is no term names none.
+    assert.equal(graphAdditions.graphUrl(context, { kind: 'query', query: 'CONSTRUCT WHERE { ?s ?p ?o }' }),
+        '/wb/repositories/my%20repo/graph');
+    assert.equal(graphAdditions.graphUrl(context, { kind: 'resource', term: 'not a term' }),
+        '/wb/repositories/my%20repo/graph');
+});
+
 
 test('queue producers isolate identical repository IDs by resolved server identity', () => {
     const storage = memoryStorage();

@@ -149,7 +149,7 @@ public class LmdbOrderedNumericIdsTest {
 		}
 		StoreProperties properties = new StoreProperties(dataDir);
 		properties.load();
-		assertThat(properties.getVersion()).isEqualTo("8");
+		assertThat(properties.getVersion()).isEqualTo("10");
 		assertThat(properties.usesOrderedNumericIds()).isTrue();
 	}
 

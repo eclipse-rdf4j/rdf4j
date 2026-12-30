@@ -12,12 +12,26 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.atMost;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
+import java.lang.management.ManagementFactory;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+
+import com.sun.management.ThreadMXBean;
 
 class LmdbAdjacencySupernodeRewriterTest {
 
@@ -154,6 +168,244 @@ class LmdbAdjacencySupernodeRewriterTest {
 			sourceCatalog.close();
 			contexts.close();
 			sourceArena.close();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void leadingInsertionsFillAllReservedSlotsAndPreserveTheTail() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 24);
+		try (var arena = new LmdbAdjacencyArena(1 << 20);
+				var contexts = LmdbAdjacencyContextCatalog.base(arena, new long[0]);
+				var base = LmdbAdjacencyArenaCatalog.of(arena)) {
+			long original = base.packHandle(0, encodeEvenNeighbors(arena, contexts, 64));
+			var old = new LmdbAdjacencyDeltaApplier.OldRun(base, contexts, original);
+			var edits = mutations(new long[] { 901, 902, 903 }, new boolean[] { true, true, true });
+			var rewrite = LmdbAdjacencySupernodeRewriter.plan(old, edits, contexts, 8, 1L << 20,
+					base.sourceRegistry());
+			var sizing = new LmdbAdjacencyArenaSizingPlan(1L << 20);
+			rewrite.plan(sizing);
+			sizing.seal();
+			var charge = account.tryCharge(MemoryKind.DELTA, sizing.capacityBytes());
+			assertThat(charge).isNotNull();
+			var target = new LmdbAdjacencyArena(sizing);
+			try (var owner = new LmdbAdjacencyDeltaArenaOwner(target, charge);
+					var next = LmdbAdjacencyArenaCatalog.composed(base, owner, rewrite.reusedSlices())) {
+				long handle = next.packHandle(1, rewrite.write(target, next));
+				assertThat(LmdbAdjacencyRunCodec.edgeCount(next, handle)).isEqualTo(67);
+				for (int i = 0; i < 67; i++) {
+					assertThat(LmdbAdjacencyRunCodec.neighborAt(next, handle, i))
+							.isEqualTo(i < 3 ? 901 + i : 1000 + 2 * (i - 3));
+				}
+				assertThat(LmdbAdjacencyRunCodec.neighborAt(base, original, 0)).isEqualTo(1000);
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void singlePersistentEditBoundsPlanningAllocation() {
+		var platform = ManagementFactory.getThreadMXBean();
+		assumeTrue(platform instanceof ThreadMXBean);
+		ThreadMXBean bean = (ThreadMXBean) platform;
+		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		try (var arena = new LmdbAdjacencyArena(1 << 20);
+				var contexts = LmdbAdjacencyContextCatalog.base(arena, new long[0]);
+				var base = LmdbAdjacencyArenaCatalog.of(arena)) {
+			long handle = base.packHandle(0, encodeEvenNeighbors(arena, contexts, 8192));
+			var old = new LmdbAdjacencyDeltaApplier.OldRun(base, contexts, handle);
+			var edit = mutations(new long[] { 9193 }, new boolean[] { true });
+			for (int pass = 0; pass < 2; pass++) {
+				long before = bean.getCurrentThreadAllocatedBytes();
+				long edges = 0;
+				for (int i = 0; i < 64; i++) {
+					var plan = LmdbAdjacencySupernodeRewriter.plan(old, edit, contexts, 4096, 1L << 20,
+							base.sourceRegistry());
+					edges += plan.edgeCount();
+				}
+				long bytes = (bean.getCurrentThreadAllocatedBytes() - before) / 64;
+				assertThat(edges).isEqualTo(64L * 8193);
+				if (pass == 1) {
+					assertThat(bytes).as("allocated bytes per 256-pair repair").isLessThan(18 * 1024);
+				}
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "65536,65289", "131072,65289", "262144,65289", "524288,65289", "524288,525289" })
+	void firstEditDoesNotEnumerateUntouchedRanges(int edges, long key) {
+		try (var arena = new LmdbAdjacencyArena(8L << 20);
+				var contexts = LmdbAdjacencyContextCatalog.base(arena, new long[0]);
+				var base = LmdbAdjacencyArenaCatalog.of(arena)) {
+			long handle = base.packHandle(0, encodeEvenNeighbors(arena, contexts, edges));
+			var old = new LmdbAdjacencyDeltaApplier.OldRun(base, contexts, handle);
+			var edit = mutations(new long[] { key }, new boolean[] { true });
+			var rewrite = LmdbAdjacencySupernodeRewriter.plan(old, edit, contexts, 256, 1L << 20,
+					base.sourceRegistry());
+			assertThat(rewrite.edgeCount()).isEqualTo(edges + 1L);
+			assertThat(rewrite.fenceProbes()).isLessThanOrEqualTo(32);
+			assertThat(rewrite.reusedSlices()).hasSizeLessThanOrEqualTo(2);
+			assertThat(rewrite.directoryBytes()).isLessThanOrEqualTo(256);
+			assertThat(rewrite.decodedPairs()).isLessThanOrEqualTo(256);
+			var sizing = new LmdbAdjacencyArenaSizingPlan(1L << 20);
+			rewrite.plan(sizing);
+			sizing.seal();
+			var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+			var charge = account.tryCharge(MemoryKind.DELTA, sizing.capacityBytes());
+			assertThat(charge).isNotNull();
+			var target = new LmdbAdjacencyArena(sizing);
+			try (var owner = new LmdbAdjacencyDeltaArenaOwner(target, charge);
+					var next = LmdbAdjacencyArenaCatalog.composed(base, owner, rewrite.reusedSlices())) {
+				long updated = next.packHandle(1, rewrite.write(target, next));
+				// Each persistent probe resolves a source arena, including the context check on equality.
+				// Count those reads without instrumenting static codec methods used by allocation tests.
+				var registry = spy(next.sourceRegistry());
+				var catalog = spy(next);
+				doReturn(registry).when(catalog).sourceRegistry();
+				long rank = LmdbAdjacencyRunCodec.lowerBound(catalog, contexts, updated, 0, key, 0);
+				verify(registry, atLeastOnce()).arena(anyInt());
+				verify(registry, atMost(32)).arena(anyInt());
+				assertThat(rank).isEqualTo((key - 999) / 2);
+				assertThat(LmdbAdjacencyRunCodec.neighborAt(next, updated, rank)).isEqualTo(key);
+				assertThat(LmdbAdjacencyRunCodec.neighborAt(base, handle, rank)).isEqualTo(key + 1);
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
+	void alternatingEditsReleaseUnreachableSourceHistory() {
+		checkAlternatingEdits(8192, 8);
+	}
+
+	@Test
+	void fullSizeLeavesReleaseUnreachableSourceHistory() {
+		checkAlternatingEdits(524288, 4096);
+	}
+
+	@Test
+	void nestedDirectoriesRetainOnlyReachableSources() {
+		checkAlternatingEdits(8192, 8, true);
+	}
+
+	private static void checkAlternatingEdits(int edges, int leafSize) {
+		checkAlternatingEdits(edges, leafSize, false);
+	}
+
+	@Test
+	void pinnedGenerationsRemainReadableAcrossRefusalAndRetirement() {
+		checkAlternatingEdits(8192, 8, true, 32);
+	}
+
+	@Test
+	void pinnedHubSourcesCrossRegistryChunkBeforeRefusalAndRetry() {
+		checkAlternatingEdits(8192, 8, true, 2);
+	}
+
+	private static void checkAlternatingEdits(int edges, int leafSize, boolean splitDirectory) {
+		checkAlternatingEdits(edges, leafSize, splitDirectory, 0);
+	}
+
+	private static void checkAlternatingEdits(int edges, int leafSize, boolean splitDirectory, int readerInterval) {
+		boolean pinReaders = readerInterval > 0;
+		boolean crossChunk = readerInterval == 2;
+		int edits = crossChunk ? 536 : 300;
+		record Reader(LmdbAdjacencyArenaCatalog catalog, long handle, long key) {
+			void verify() {
+				assertThat(LmdbAdjacencyRunCodec.neighborAt(catalog, handle, (key - 999) / 2)).isEqualTo(key);
+			}
+		}
+		var readers = new ArrayList<Reader>();
+		var account = new LmdbAdjacencyMemoryAccount(1L << 27);
+		try (var arena = new LmdbAdjacencyArena(8L << 20);
+				var contexts = LmdbAdjacencyContextCatalog.base(arena, new long[0]);
+				var base = LmdbAdjacencyArenaCatalog.of(arena)) {
+			var registry = base.sourceRegistry();
+			long initial = base.packHandle(0, encodeEvenNeighbors(arena, contexts, edges));
+			long handle = initial;
+			var latest = base;
+			try {
+				for (int i = 0; i < edits; i++) {
+					long key = 1001 + (i / 2 % 3) * (edges - 2L);
+					boolean add = (i & 1) == 0;
+					var old = new LmdbAdjacencyDeltaApplier.OldRun(latest, contexts, handle);
+					// Force a second directory level, then alternate edits at distant positions
+					// while releasing every prior catalog before writing the replacement.
+					int operations = splitDirectory && i < 2 ? 129 : 1;
+					long[] keys = new long[operations];
+					boolean[] additions = new boolean[operations];
+					Arrays.setAll(keys, index -> key + index * 64L);
+					Arrays.fill(additions, add);
+					var edit = mutations(keys, additions);
+					var rewrite = LmdbAdjacencySupernodeRewriter.plan(old, edit, contexts, leafSize, 1L << 20,
+							registry);
+					assertThat(rewrite.decodedPairs()).isLessThan(12L * leafSize * operations);
+					var sizing = new LmdbAdjacencyArenaSizingPlan(1L << 20);
+					rewrite.plan(sizing);
+					sizing.seal();
+					if (pinReaders && i == (crossChunk ? 520 : 200)) {
+						long live = account.totalChargedBytes();
+						int sources = registry.activeSourceCount();
+						if (crossChunk) {
+							assertThat(sources).isGreaterThan(256);
+						}
+						long refusals = account.refusedCount();
+						try (var pressure = account.tryCharge(MemoryKind.RETAINED_SNAPSHOT,
+								account.maxBytes() - live)) {
+							assertThat(pressure).isNotNull();
+							assertThat(account.tryCharge(MemoryKind.DELTA, sizing.capacityBytes())).isNull();
+							assertThat(account.refusedCount()).isEqualTo(refusals + 1);
+							readers.forEach(Reader::verify);
+							assertThat(registry.activeSourceCount()).isEqualTo(sources);
+						}
+						assertThat(account.totalChargedBytes()).isEqualTo(live);
+					}
+					var charge = account.tryCharge(MemoryKind.DELTA, sizing.capacityBytes());
+					assertThat(charge).isNotNull();
+					var target = new LmdbAdjacencyArena(sizing);
+					try (var owner = new LmdbAdjacencyDeltaArenaOwner(target, charge)) {
+						var next = LmdbAdjacencyArenaCatalog.composed(base, owner, rewrite.reusedSlices());
+						if (pinReaders && i % readerInterval == (crossChunk ? 1 : 3)) {
+							readers.add(new Reader(latest, handle, key));
+						} else if (latest != base) {
+							latest.close();
+						}
+						latest = next;
+						handle = latest.packHandle(1, rewrite.write(target, latest));
+					}
+					if (operations > 1) {
+						assertThat(LmdbAdjacencyRunCodec.persistentNode(latest, handle).level()).isPositive();
+					}
+					assertThat(LmdbAdjacencyRunCodec.edgeCount(latest, handle))
+							.isEqualTo(add ? edges + operations : edges);
+					assertThat(LmdbAdjacencyRunCodec.neighborAt(latest, handle, (key - 999) / 2))
+							.isEqualTo(add ? key : key + 1);
+					assertThat(registry.activeSourceCount()).as("live sources after edit %s", i)
+							.isLessThan(10 * (1 + readers.size()));
+				}
+				if (pinReaders) {
+					assertThat(readers).hasSize(crossChunk ? 268 : 10);
+					long live = account.totalChargedBytes();
+					for (var reader : readers) {
+						reader.verify();
+						reader.catalog().close();
+					}
+					readers.clear();
+					assertThat(account.totalChargedBytes()).isLessThan(live);
+					assertThat(registry.activeSourceCount()).isLessThan(10);
+				}
+				for (int i = 0; i < edges; i++) {
+					assertThat(LmdbAdjacencyRunCodec.neighborAt(latest, handle, i)).isEqualTo(1000 + 2L * i);
+				}
+			} finally {
+				for (var reader : readers) {
+					reader.catalog().close();
+				}
+				if (latest != base) {
+					latest.close();
+				}
+			}
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}

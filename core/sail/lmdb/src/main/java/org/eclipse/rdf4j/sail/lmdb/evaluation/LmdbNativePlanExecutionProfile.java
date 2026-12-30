@@ -1159,7 +1159,7 @@ final class LmdbNativePlanExecutionProfile {
 				}
 			}
 			return !(generic.descriptor.repeatable()
-					&& "REEVALUATE_PER_INPUT".equals(System.getProperty(GenericEvalPlan.FORCE_REUSE_MODE)));
+					&& row.properties().forceIslandReevaluation());
 		}
 		if (plan instanceof NativeGraphPlan graph) {
 			return graph.publishesReplay() && (graph.frameInputMask() & mask & ~row.boundMask()) == 0L;
@@ -1212,6 +1212,14 @@ final class LmdbNativePlanExecutionProfile {
 			}
 			if (selected != null) {
 				var scan = selected.scan().vector(1, 1);
+				if (selected.pinnedDegree()) {
+					// The pinned count already includes misses. Applying the average hit rate again
+					// would discard the exact population used to select this physical probe.
+					double exact = selected.scan().outputRows();
+					var direct = selected.work(exact, new LmdbNativeWork.RowBounds(exact, exact));
+					return (assigned ? direct : withFallbackBounds(direct, scan))
+							.plus(LmdbNativeCostVector.point(rowFeature(), exact));
+				}
 				boolean probe = selected.kind() == PhysicalAccessPlan.Kind.ADJACENCY_PROBE;
 				return keyedPrice(pattern, mask, hit, scan, probe, probe, !assigned);
 			}
@@ -1285,7 +1293,9 @@ final class LmdbNativePlanExecutionProfile {
 			}
 			prefixBounds = LmdbNativeCostVectors.productBounds(prefixBounds,
 					LmdbNativeCostVectors.rowBounds(child, row, mask));
-			prefixRows = multiply(prefixRows, childRows);
+			double product = externalRoot || i != 1 || !ordered.firstEdgeUnfiltered() ? Double.NaN
+					: LmdbNativeWork.prefixProduct(ordered.order, i, row, boundMask);
+			prefixRows = Double.isFinite(product) ? product : multiply(prefixRows, childRows);
 			assuredMask = assuredAfter(child, mask, assuredMask);
 			mask |= child.producedMask();
 			prefixProducedMask |= child.producedMask();

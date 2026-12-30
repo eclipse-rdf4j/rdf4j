@@ -22,6 +22,7 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -65,7 +66,7 @@ final class LmdbNativeJaninoAggregate {
 			return null;
 		}
 		lastDeclineReason = reason;
-		if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+		if (LmdbRuntimeProperties.active().janinoDebug()) {
 			System.err.println("[janino-aggregate] decline: " + reason);
 		}
 		return null;
@@ -74,7 +75,7 @@ final class LmdbNativeJaninoAggregate {
 	/** Builds a recognized, costed proposal without touching the store or scheduling compilation. */
 	static LmdbNativeStrategyProposal<List<BindingSet>> propose(MultiJoinPlan multiJoin, RowState row,
 			int[] groupSlots, AggregateSpec[] aggregates, NativeGroupIteration emitter, TupleExpr explainTarget) {
-		if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+		if (LmdbRuntimeProperties.active().janinoDebug()) {
 			System.err.println("[janino-aggregate] propose: children=" + multiJoin.children.length
 					+ " groupSlots=" + groupSlots.length + " aggregates=" + aggregates.length);
 		}

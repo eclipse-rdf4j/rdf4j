@@ -50,6 +50,7 @@ import org.eclipse.rdf4j.query.algebra.Filter.ConditionBindingScope;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.model.RdfTermKey;
 
@@ -70,7 +71,7 @@ import org.eclipse.rdf4j.sail.lmdb.model.RdfTermKey;
 @Experimental
 final class NativeExecutionContext implements AutoCloseable {
 	private static final ThreadLocal<NativeExecutionContext[]> BORROWED_PRODUCER_OWNERS = new ThreadLocal<>();
-	private static final WorkerContext NO_WORKER_CONTEXT = new WorkerContext(null, null);
+	private static final WorkerContext NO_WORKER_CONTEXT = new WorkerContext(null, null, null);
 	private static final QueryExecutionContext.Activation NO_WORKER_ACTIVATION = () -> {
 	};
 
@@ -118,22 +119,26 @@ final class NativeExecutionContext implements AutoCloseable {
 	static WorkerContext captureWorkerContext() {
 		QueryExecutionContext.ReplayContext context = QueryExecutionContext.captureReplayContext();
 		NativeExecutionContext[] borrowed = BORROWED_PRODUCER_OWNERS.get();
-		if (context == null && borrowed == null) {
+		LmdbRuntimeProperties properties = LmdbRuntimeProperties.current();
+		if (context == null && borrowed == null && properties == null) {
 			return NO_WORKER_CONTEXT;
 		}
 		if (context != null) {
 			context.checkActive();
 		}
-		return new WorkerContext(context, borrowed);
+		return new WorkerContext(context, borrowed, properties);
 	}
 
 	static final class WorkerContext {
 		private final QueryExecutionContext.ReplayContext context;
 		private final NativeExecutionContext[] borrowed;
+		private final LmdbRuntimeProperties properties;
 
-		private WorkerContext(QueryExecutionContext.ReplayContext context, NativeExecutionContext[] borrowed) {
+		private WorkerContext(QueryExecutionContext.ReplayContext context, NativeExecutionContext[] borrowed,
+				LmdbRuntimeProperties properties) {
 			this.context = context;
 			this.borrowed = borrowed;
+			this.properties = properties;
 		}
 
 		boolean ownsCancellation(Object owner) {
@@ -143,20 +148,23 @@ final class NativeExecutionContext implements AutoCloseable {
 		/** Called inside the worker's existing failure and source-cleanup guards. */
 		QueryExecutionContext.Activation activate() {
 			ProducerScope producer = ProducerScope.enter(borrowed);
+			var settings = properties == null ? null : properties.activateNative();
 			try {
 				QueryExecutionContext.Activation activation = context == null ? NO_WORKER_ACTIVATION
 						: context.activate();
-				if (producer == null) {
+				if (producer == null && settings == null) {
 					return activation;
 				}
 				return () -> {
 					Throwable failure = KernelRuntime.closeResource(activation, null);
+					failure = KernelRuntime.closeResource(settings, failure);
 					failure = KernelRuntime.closeResource(producer, failure);
 					if (failure != null) {
 						NativeContextClosingIteration.throwFailure(failure);
 					}
 				};
 			} catch (RuntimeException | Error failure) {
+				KernelRuntime.closeResource(settings, failure);
 				KernelRuntime.closeResource(producer, failure);
 				throw failure;
 			}
@@ -464,6 +472,7 @@ final class NativeExecutionContext implements AutoCloseable {
 	private int leaseCount;
 	/** Immutable ownership graph, not retained claims: cached producers must never keep their own owners alive. */
 	private volatile NativeExecutionContext[] leaseOwners;
+	final LmdbRuntimeProperties properties;
 
 	NativeExecutionContext() {
 		this(QueryExecutionPolicy.DEFAULT);
@@ -485,7 +494,8 @@ final class NativeExecutionContext implements AutoCloseable {
 		this.queryFrameOwner = this;
 		this.termOwner = this;
 		this.queryExecutionPolicy = policy;
-		this.valueResolutionCacheEnabled = !"false".equalsIgnoreCase(System.getProperty(NativeValueResolver.PROPERTY));
+		this.properties = LmdbRuntimeProperties.forEvaluation();
+		this.valueResolutionCacheEnabled = properties.computedValueResolutionCacheEnabled();
 		this.memoryOnlyRuntimeValues = memoryOnlyRuntimeValues;
 		this.runtimeValueLedger = runtimeValueLedger;
 	}
@@ -501,6 +511,7 @@ final class NativeExecutionContext implements AutoCloseable {
 		this.queryFrameOwner = parent.queryFrameOwner;
 		this.termOwner = this;
 		this.queryExecutionPolicy = parent.queryExecutionPolicy;
+		this.properties = parent.properties;
 		this.valueResolutionCacheEnabled = parent.valueResolutionCacheEnabled;
 		this.memoryOnlyRuntimeValues = memoryOnlyRuntimeValues;
 		this.runtimeValueLedger = null;
@@ -730,6 +741,7 @@ final class NativeExecutionContext implements AutoCloseable {
 		this.queryFrameOwner = this;
 		this.termOwner = shareTermSpace ? parent.termOwner : this;
 		this.queryExecutionPolicy = parent.queryExecutionPolicy;
+		this.properties = parent.properties;
 		this.valueResolutionCacheEnabled = parent.valueResolutionCacheEnabled;
 		this.memoryOnlyRuntimeValues = false;
 		this.runtimeValueLedger = null;
@@ -1481,7 +1493,8 @@ final class NativeExecutionContext implements AutoCloseable {
 
 	/** Performs terminal cleanup while this context's monitor is held. */
 	private RuntimeException closeResourcesLocked() {
-		try (NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.start("cleanup", cancellation)) {
+		try (var settings = properties.activateNative();
+				NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.start("cleanup", cancellation)) {
 			RuntimeException failure = closeResourcesUnmeasured();
 			if (failure == null) {
 				phase.complete();

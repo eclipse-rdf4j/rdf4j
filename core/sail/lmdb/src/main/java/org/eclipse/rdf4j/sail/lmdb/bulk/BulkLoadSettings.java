@@ -25,14 +25,14 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
  * <p>
  * The first six settings are structural: the staged files, the value dictionary and the assigned IDs are all built for
  * them, so a resumed load has to use the same ones or it produces a store that matches neither configuration. The final
- * capacity policies are also retained across resume, including already prepared generations. Other settings are
- * resource limits that only affect how the work is done, and a resumed load is free to change them.
+ * capacity policies and trusted-input choice are also retained across resume. The remaining settings are resource
+ * limits that only affect how the work is done, and a resumed load is free to change them.
  *
  * @param tripleIndexes           statement index specification
  * @param tripleTermIndexes       RDF-star term index specification
  * @param inlineLiterals          whether literal values are packed into IDs
  * @param orderedNumericIds       whether packed numeric IDs preserve numeric order
- * @param valueHashCache          whether hashes.dat is populated
+ * @param valueHashCache          whether the load requested a hash cache (value GC prevents population)
  * @param partitionCount          number of value partitions the staged files are laid out for
  * @param parserMode              parser selection used for staging
  * @param memoryBudgetBytes       working-memory budget
@@ -162,6 +162,9 @@ public record BulkLoadSettings(String tripleIndexes, String tripleTermIndexes, b
 		difference(differences, "inline-literals", recorded.inlineLiterals(), inlineLiterals);
 		difference(differences, "ordered-numeric-ids", recorded.orderedNumericIds(), orderedNumericIds);
 		difference(differences, "value-hash-cache", recorded.valueHashCache(), valueHashCache);
+		// Resuming from staged bytes skips parsing. Never silently reuse an unchecked input as a checked one.
+		difference(differences, "trusted-input", recorded.parserMode == LmdbBulkLoader.ParserMode.TRUSTED,
+				parserMode == LmdbBulkLoader.ParserMode.TRUSTED);
 		difference(differences, "partition-count", recorded.partitionCount(), partitionCount);
 		difference(differences, "value-capacity", recorded.valueCapacity(), valueCapacity);
 		difference(differences, "triple-capacity", recorded.tripleCapacity(), tripleCapacity);

@@ -19,16 +19,22 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
+import java.math.BigInteger;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
+import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
@@ -56,6 +62,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 import jdk.jfr.Recording;
 import jdk.jfr.consumer.RecordingFile;
@@ -111,6 +121,38 @@ class LmdbNativeGroupedLengthFoldTest {
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			assertThat(total(evaluate(connection, QUERY, false))).isEqualTo(9L);
 			assertThat(phases(connection, QUERY)).contains(FOLD, WEIGHTED).doesNotContain("spill");
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "3")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "3")
+	void weightedWorkersApplySeparatorsOnceAcrossInterleavedGroups() throws IOException {
+		try (var connection = repository.getConnection()) {
+			var factory = connection.getValueFactory();
+			var predicate = factory.createIRI(PREDICATE);
+			var graph = factory.createIRI("urn:extra");
+			connection.begin();
+			for (int group = 0; group < 7; group++) {
+				var key = factory.createIRI("urn:key:" + group);
+				connection.add(key, predicate, factory.createLiteral("😀", "fr"));
+				connection.add(key, predicate, factory.createLiteral("😀", "fr"), graph);
+				connection.add(key, predicate, factory.createLiteral("x" + group));
+				connection.add(key, predicate, factory.createLiteral(""));
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			// Each key contributes four code points and three two-code-point separators.
+			assertThat(total(evaluate(connection, QUERY, false))).isEqualTo(70L);
+			assertThat(phases(connection, QUERY)).containsOnlyOnce(FOLD, WEIGHTED, WEIGHTED + "-metadata");
+			// Reverse the grouping to exercise the worker path without incoming length metadata.
+			String reversed = QUERY.replace("?key <", "?value <").replace("> ?value", "> ?key");
+			assertThat(total(evaluate(connection, reversed, false))).isEqualTo(28L * 9 + (28 - 9) * 2);
+			assertThat(phases(connection, reversed)).containsOnlyOnce(FOLD, WEIGHTED, WEIGHTED + "-parallel");
+			assertThat(phases(connection, QUERY.replace("AS ?total) {", "AS ?total) FROM <urn:extra> {")))
+					.contains(FOLD)
+					.doesNotContain(WEIGHTED, WEIGHTED + "-parallel");
 		}
 	}
 
@@ -259,6 +301,41 @@ class LmdbNativeGroupedLengthFoldTest {
 	}
 
 	@Test
+	void firstPhaseRecordingCanOverlapNativeWarmup(@TempDir Path cold) throws Exception {
+		// A reused Surefire VM has already registered the event and cannot exercise cold registration.
+		String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+		for (int i = 0; i < 6; i++) {
+			Path output = cold.resolve("child-" + i + ".txt");
+			var child = new ProcessBuilder(java, "-XX:ActiveProcessorCount=" + (i % 3 + 1), "-Xmx512m",
+					"--enable-native-access=ALL-UNNAMED", "-cp", System.getProperty("java.class.path"),
+					getClass().getName(), Files.createDirectory(cold.resolve("store-" + i)).toString())
+							.redirectErrorStream(true)
+							.redirectOutput(output.toFile())
+							.start();
+			try {
+				assertThat(child.waitFor(60, TimeUnit.SECONDS)).isTrue();
+				assertThat(child.exitValue()).as("cold recording: %s", Files.readString(output)).isZero();
+			} finally {
+				if (child.isAlive()) {
+					child.destroyForcibly();
+					child.waitFor();
+				}
+			}
+		}
+	}
+
+	static void main(String[] args) throws IOException {
+		var fixture = new LmdbNativeGroupedLengthFoldTest();
+		fixture.directory = Path.of(args[0]);
+		fixture.setUp();
+		try {
+			fixture.reversibleEndpointLoadsAndProjectionAliasesUseTheSameFold();
+		} finally {
+			fixture.tearDown();
+		}
+	}
+
+	@Test
 	void reversibleEndpointLoadsAndProjectionAliasesUseTheSameFold() throws IOException {
 		try (var connection = repository.getConnection()) {
 			var factory = connection.getValueFactory();
@@ -272,7 +349,7 @@ class LmdbNativeGroupedLengthFoldTest {
 			connection.add(shared, predicate, secondKey);
 			connection.add(second, predicate, firstKey);
 			connection.commit();
-			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			boolean built = AdjacencyEngagementTestAccess.buildNow(store);
 
 			String query = """
 					SELECT (SUM(?length) AS ?total) {
@@ -283,8 +360,11 @@ class LmdbNativeGroupedLengthFoldTest {
 					    } }
 					}
 					""".formatted(PREDICATE);
-			assertThat(total(evaluate(connection, query, false))).isEqualTo(24L);
-			assertThat(phases(connection, query)).contains(FOLD, WEIGHTED).doesNotContain("spill");
+			var expected = evaluate(connection, query, false);
+			var observed = phases(connection, query, expected);
+			assertThat(built).isTrue();
+			assertThat(total(expected)).isEqualTo(24L);
+			assertThat(observed).contains(FOLD, WEIGHTED).doesNotContain("spill");
 		}
 	}
 
@@ -329,9 +409,254 @@ class LmdbNativeGroupedLengthFoldTest {
 	}
 
 	@Test
+	void weightedDomainProofAvoidsOpeningRunsEvenForEmptyLabels() throws IOException {
+		for (long sum : new long[] { 0L, 17L, Long.MAX_VALUE }) {
+			RowState row = exactCountedRuns(true);
+			when(row.source.adjacencyKeyDomainCardinality(7L, true)).thenReturn(OptionalLong.of(2L));
+			var incoming = row.source.newProbe(row.cursorCancellation()).adjacency(7L, false);
+			when(incoming.quadCount()).thenReturn(4L);
+			when(incoming.lexicalLengthSum(-1L)).thenReturn(sum);
+			try (var result = lengthFold().prepare(row).evaluate(row.base, row.cancellation)) {
+				assertThat(((Literal) result.next().getValue("total")).integerValue())
+						.isEqualTo(BigInteger.valueOf(sum).add(BigInteger.TWO));
+			}
+			verify(row.source, never()).prefixRuns(any(), anyLong(), anyLong(), anyLong(), anyLong(), eq(true), any(),
+					any());
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void partialLengthPagesDecodeOnlyResidualLabelsOrRestartOnIncompleteCoverage(boolean complete) throws IOException {
+		var row = exactCountedRuns(true);
+		var source = row.source;
+		var incoming = partialIncoming(row);
+		when(incoming.pageCount()).thenReturn(2L);
+		when(incoming.lexicalPageCount()).thenReturn(1L);
+		when(incoming.lexicalLengthSum(0L)).thenReturn(4L);
+		when(incoming.lexicalLengthSum(1L)).thenReturn(-1L);
+		var pages = mock(NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.class);
+		when(incoming.openPageCursor()).thenReturn(pages);
+		when(pages.advance()).thenReturn(true, complete, false);
+		when(pages.quadCount()).thenReturn(2L);
+		when(pages.rowCount()).thenReturn(1);
+		when(pages.rowAt(0)).thenReturn(16L);
+		when(pages.rowQuadCount(0)).thenReturn(2L);
+		var full = fullValueRuns(source);
+		var vf = SimpleValueFactory.getInstance();
+		when(source.lazyValue(eq(8L), anyInt())).thenReturn(vf.createLiteral("a😀"));
+		when(source.lazyValue(eq(16L), anyInt())).thenReturn(vf.createLiteral("é", "fr"));
+		try (var result = lengthFold().prepare(row).evaluate(row.base, row.cancellation)) {
+			assertThat(((Literal) result.next().getValue("total")).longValue()).isEqualTo(8L);
+		}
+		if (complete) {
+			verify(source, never()).lazyValue(eq(8L), anyInt());
+			verify(full, never()).next();
+			verify(pages).rowAt(0);
+		} else {
+			verify(source).lazyValue(eq(8L), anyInt());
+		}
+		verify(source).lazyValue(eq(16L), anyInt());
+		verify(pages).close();
+		verify(full).close();
+	}
+
+	private static NativeLmdbQuerySource.NativeAdjacency partialIncoming(RowState row) throws IOException {
+		var source = row.source;
+		when(source.adjacencyKeyDomainCardinality(7L, true)).thenReturn(OptionalLong.of(2L));
+		when(source.adjacencyKeyDomainCardinality(7L, false)).thenReturn(OptionalLong.of(2L));
+		var incoming = source.newProbe(row.cursorCancellation()).adjacency(7L, false);
+		when(incoming.supportsKeyEnumeration()).thenReturn(true);
+		when(incoming.keysImplyNonEmptyRuns()).thenReturn(true);
+		when(incoming.keyCount()).thenReturn(2L);
+		when(incoming.quadCount()).thenReturn(4L);
+		return incoming;
+	}
+
+	private static LmdbPrefixRunCursor fullValueRuns(NativeLmdbQuerySource source) throws IOException {
+		var full = mock(LmdbPrefixRunCursor.class);
+		when(source.prefixRuns(any(), anyLong(), anyLong(), anyLong(), anyLong(), eq(true), any(), any()))
+				.thenReturn(full);
+		when(full.next()).thenReturn(true, true, false);
+		when(full.runRowCount()).thenReturn(2L);
+		when(full.prefixValue(anyInt())).thenReturn(8L, 16L);
+		return full;
+	}
+
+	private enum PageEnd {
+		COMPLETE,
+		EARLY_EOF,
+		TRAILING_PAGE,
+		RESIDUAL_FAILURE
+	}
+
+	@ParameterizedTest
+	@EnumSource(PageEnd.class)
+	void splitValueRestartsOnlyFromAnUntouchedPrefixCursor(PageEnd end) throws IOException {
+		var row = exactCountedRuns(true);
+		var source = row.source;
+		var incoming = partialIncoming(row);
+		// The first value spans a summarized page and a residual page. Only the last page holds the second.
+		when(incoming.pageCount()).thenReturn(3L);
+		when(incoming.lexicalPageCount()).thenReturn(2L);
+		when(incoming.lexicalLengthSum(0L)).thenReturn(2L);
+		when(incoming.lexicalLengthSum(1L)).thenReturn(-1L);
+		when(incoming.lexicalLengthSum(2L)).thenReturn(2L);
+		var pages = mock(NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.class);
+		when(incoming.openPageCursor()).thenReturn(pages);
+		when(pages.advance()).thenReturn(true, true, end != PageEnd.EARLY_EOF, end == PageEnd.TRAILING_PAGE, false);
+		when(pages.quadCount()).thenReturn(1L, 1L, 2L);
+		when(pages.rowCount()).thenReturn(1);
+		when(pages.rowAt(0)).thenReturn(8L);
+		when(pages.rowQuadCount(0)).thenReturn(1L);
+		var full = fullValueRuns(source);
+		var vf = SimpleValueFactory.getInstance();
+		var failure = new IllegalStateException("residual label");
+		if (end == PageEnd.RESIDUAL_FAILURE) {
+			when(source.lazyValue(eq(8L), anyInt())).thenThrow(failure);
+		} else {
+			when(source.lazyValue(eq(8L), anyInt())).thenReturn(vf.createLiteral("a😀"));
+		}
+		when(source.lazyValue(eq(16L), anyInt())).thenReturn(vf.createLiteral("é", "fr"));
+		try (var result = lengthFold().prepare(row).evaluate(row.base, row.cancellation)) {
+			if (end == PageEnd.RESIDUAL_FAILURE) {
+				assertThatThrownBy(result::next).isSameAs(failure);
+			} else {
+				assertThat(((Literal) result.next().getValue("total")).longValue()).isEqualTo(8L);
+			}
+			assertThat(result.hasNext()).isFalse();
+		}
+		boolean restart = end == PageEnd.EARLY_EOF || end == PageEnd.TRAILING_PAGE;
+		verify(pages).rowAt(0);
+		verify(source, times(restart ? 2 : 1)).lazyValue(eq(8L), anyInt());
+		verify(source, times(restart ? 1 : 0)).lazyValue(eq(16L), anyInt());
+		verify(full, times(restart ? 3 : 0)).next();
+		verify(pages).close();
+		verify(full).close();
+	}
+
+	@Test
+	void partialPagesPreserveUnicodeGraphWeightsAndCommittedChanges() throws IOException {
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI(PREDICATE);
+			var graph = vf.createIRI("urn:extra");
+			connection.begin();
+			for (int i = 0; i < 4096; i++) {
+				var key = vf.createIRI("urn:key:" + (i % 23));
+				var value = vf.createLiteral("🌲é-label-" + i, "fr");
+				connection.add(key, predicate, value);
+				if (i % 7 == 0) {
+					connection.add(key, predicate, value, graph);
+				}
+			}
+			connection.add(vf.createIRI("urn:key:0"), predicate, vf.createLiteral(17));
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			assertThat(phases(connection, QUERY)).contains(WEIGHTED + "-pages");
+			String restricted = QUERY.replace("AS ?total) {", "AS ?total) FROM <urn:extra> {");
+			assertThat(phases(connection, restricted)).doesNotContain(WEIGHTED + "-pages");
+			try (var reader = repository.getConnection()) {
+				reader.begin(IsolationLevels.SNAPSHOT);
+				var old = evaluate(reader, QUERY, false);
+				assertThat(evaluate(reader, QUERY, true)).isEqualTo(old);
+				connection.begin();
+				connection.remove(vf.createIRI("urn:key:1"), predicate, vf.createLiteral("🌲é-label-1", "fr"));
+				connection.add(vf.createIRI("urn:key:1"), predicate, vf.createLiteral("🌲é-label-1-extra", "fr"));
+				connection.commit();
+				var fresh = evaluate(connection, QUERY, false);
+				assertThat(total(fresh)).isEqualTo(total(old) + 6L);
+				assertThat(evaluate(connection, QUERY, true)).isEqualTo(fresh);
+				assertThat(phases(reader, QUERY, old)).contains(WEIGHTED + "-pages");
+				assertThat(evaluate(reader, QUERY, true)).isEqualTo(old);
+				assertThat(evaluate(reader, QUERY, false)).isEqualTo(old);
+				reader.commit();
+				assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+				assertThat(phases(reader, QUERY)).contains(WEIGHTED + "-pages");
+				assertThat(evaluate(reader, QUERY, true)).isEqualTo(fresh);
+			}
+			connection.remove(vf.createIRI("urn:key:0"), predicate, vf.createLiteral("🌲é-label-0", "fr"));
+			assertThat(evaluate(connection, QUERY, true)).isEqualTo(evaluate(connection, QUERY, false));
+		}
+	}
+
+	@Test
 	void weightedCountsNeedAnImmutableViewInTheMeasuredDirection() throws IOException {
 		RowState row = exactCountedRuns(false);
 		assertThat(lengthFold().prepare(row).properties()).contains("grain=GROUP_VALUE_PAIR");
+	}
+
+	private static RowState twoWorkers(NativeLmdbQuerySource.ParallelSource first,
+			NativeLmdbQuerySource.ParallelSource second, LmdbPrefixRunCursor full) throws IOException {
+		RowState row = exactCountedRuns(true);
+		var source = row.source;
+		when(source.adjacencyKeyDomainCardinality(7L, false)).thenReturn(OptionalLong.of(2L));
+		var adjacency = source.newProbe(row.cursorCancellation()).adjacency(7L, false);
+		when(adjacency.supportsKeyEnumeration()).thenReturn(true);
+		when(adjacency.keysImplyNonEmptyRuns()).thenReturn(true);
+		when(adjacency.keyCount()).thenReturn(2L);
+		when(adjacency.keyAt(1L)).thenReturn(16L);
+		when(source.openParallelSources(2)).thenReturn(new NativeLmdbQuerySource.ParallelSource[] { first, second });
+		when(source.prefixRuns(any(), anyLong(), anyLong(), anyLong(), anyLong(), eq(true), any(), any()))
+				.thenReturn(full);
+		return row;
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
+	void unavailableWorkerLeavesTheSequentialCursorIntactForExactWideSums() throws IOException {
+		var first = mock(NativeLmdbQuerySource.ParallelSource.class);
+		var missing = mock(NativeLmdbQuerySource.ParallelSource.class);
+		var partial = mock(LmdbPrefixRunCursor.class);
+		when(first.prefixRuns(any(), anyLong(), anyLong(), anyLong(), anyLong(), eq(true), any(), any()))
+				.thenReturn(partial);
+		var full = mock(LmdbPrefixRunCursor.class);
+		RowState row = twoWorkers(first, missing, full);
+		when(row.source.exactPredicateCount(7L)).thenReturn(OptionalLong.of(Long.MAX_VALUE));
+		when(full.next()).thenReturn(true, true, false);
+		when(full.runRowCount()).thenReturn(Long.MAX_VALUE - 1L, 1L);
+		when(full.prefixValue(anyInt())).thenReturn(8L, 16L);
+		when(row.source.lazyValue(anyLong(), anyInt()))
+				.thenReturn(SimpleValueFactory.getInstance().createLiteral("x😀"));
+		try (var result = lengthFold().prepare(row).evaluate(row.base, row.cancellation)) {
+			var expected = BigInteger.valueOf(Long.MAX_VALUE)
+					.multiply(BigInteger.valueOf(3))
+					.subtract(BigInteger.valueOf(4));
+			assertThat(((Literal) result.next().getValue("total")).integerValue()).isEqualTo(expected);
+		}
+		verify(partial, never()).next();
+		verify(partial).close();
+		verify(first).close();
+		verify(missing).close();
+		verify(full).close();
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
+	void incompleteWorkerCoverageClosesEveryReaderWithoutReplaying() throws IOException {
+		var first = mock(NativeLmdbQuerySource.ParallelSource.class);
+		var second = mock(NativeLmdbQuerySource.ParallelSource.class);
+		var left = mock(LmdbPrefixRunCursor.class);
+		var right = mock(LmdbPrefixRunCursor.class);
+		var full = mock(LmdbPrefixRunCursor.class);
+		RowState row = twoWorkers(first, second, full);
+		when(first.prefixRuns(any(), anyLong(), anyLong(), anyLong(), anyLong(), eq(true), any(), any()))
+				.thenReturn(left);
+		when(second.prefixRuns(any(), anyLong(), anyLong(), anyLong(), anyLong(), eq(true), any(), any()))
+				.thenReturn(right);
+		when(right.seekTo(16L)).thenReturn(true);
+		// Both ranges are empty despite the proof of one nonempty root per range.
+		try (var result = lengthFold().prepare(row).evaluate(row.base, row.cancellation)) {
+			assertThatThrownBy(result::next).hasMessageContaining("did not cover its value roots");
+		}
+		verify(full, never()).next();
+		verify(full).close();
+		verify(left).close();
+		verify(right).close();
+		verify(first).close();
+		verify(second).close();
 	}
 
 	@Test
@@ -376,6 +701,7 @@ class LmdbNativeGroupedLengthFoldTest {
 		when(source.prefixRunPlan(any(), anyLong(), anyLong(), anyLong(), anyLong())).thenReturn(plan);
 		var immutable = mock(NativeLmdbQuerySource.NativeAdjacency.class);
 		when(immutable.pageCount()).thenReturn(1L);
+		when(immutable.lexicalLengthSum(-1L)).thenReturn(-1L);
 		var probe = mock(NativeLmdbQuerySource.NativeProbe.class);
 		when(probe.adjacency(7L, true)).thenReturn(immutable);
 		if (immutableIncoming) {
@@ -429,7 +755,11 @@ class LmdbNativeGroupedLengthFoldTest {
 	}
 
 	private List<String> phases(SailRepositoryConnection connection, String query) throws IOException {
-		List<BindingSet> expected = evaluate(connection, query, false);
+		return phases(connection, query, evaluate(connection, query, false));
+	}
+
+	private List<String> phases(SailRepositoryConnection connection, String query, List<BindingSet> expected)
+			throws IOException {
 		Path trace = directory.resolve("grouped-length.jfr");
 		try (Recording recording = new Recording()) {
 			recording.enable(NativeExecutionPhaseEvent.class).withThreshold(Duration.ZERO);

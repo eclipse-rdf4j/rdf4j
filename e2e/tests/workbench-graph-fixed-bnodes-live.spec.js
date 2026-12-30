@@ -193,7 +193,7 @@ async function addFromExplore(page, resourceReference) {
 	await waitForRoute(page, 'explore');
 	await expect(page.locator('#explore-resource-card')).toBeVisible();
 	await page.getByRole('button', { name: 'Add to graph' }).first().click();
-	await expect(page.getByRole('link', { name: 'Open graph' })).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Show in graph' })).toBeVisible();
 }
 
 function graphNode(graph, kind, label) {
@@ -324,7 +324,7 @@ test('a compact stored blank-node graph renders Alice inspector screenshots on d
 	} }`;
 	await runQuery(page, query);
 	await page.getByRole('button', { name: 'Add the results to the graph' }).click();
-	await expect(page.locator('.query-result-add-to-graph')).toContainText('Added to graph');
+	await expect(page.locator('.query-result-add-to-graph')).toContainText('Open graph');
 	const graph = await openGraphPage(page);
 	await expect(graph.locator('.graph-node')).toHaveCount(3, { timeout: 30000 });
 	await expect(graph.locator('.graph-node.blank')).toHaveCount(2);
@@ -560,7 +560,7 @@ test('stored CONSTRUCT results remain expandable while generated template blanks
 	await openQueryPage(page, REPOSITORY_ID);
 	await runQuery(page, storedQuery);
 	await page.getByRole('button', { name: 'Add the results to the graph' }).click();
-	await expect(page.locator('.query-result-add-to-graph')).toContainText('Added to graph');
+	await expect(page.locator('.query-result-add-to-graph')).toContainText('Open graph');
 	await openGraphPage(page);
 	const graph = page.locator('.graph-explorer');
 	const stored = graphNode(graph, 'blank', 'Alice');
@@ -577,7 +577,7 @@ test('stored CONSTRUCT results remain expandable while generated template blanks
 	await openQueryPage(syntheticPage, REPOSITORY_ID);
 	await runQuery(syntheticPage, `CONSTRUCT { [] <${NS}synthetic> "generated" } WHERE {}`);
 	await syntheticPage.getByRole('button', { name: 'Add the results to the graph' }).click();
-	await expect(syntheticPage.locator('.query-result-add-to-graph')).toContainText('Added to graph');
+	await expect(syntheticPage.locator('.query-result-add-to-graph')).toContainText('Open graph');
 	await openGraphPage(syntheticPage);
 	const syntheticGraph = syntheticPage.locator('.graph-explorer');
 	await expect(syntheticGraph.locator('.graph-node.blank')).toHaveCount(1);

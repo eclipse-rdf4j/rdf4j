@@ -23,7 +23,13 @@ if (process.env.E2E_BROWSER === 'firefox') {
     isolatedSpecs.push('workbench-graph-canvas-compositing', 'workbench-graph-explorer-consistency',
         'workbench-graph-zoom-renderer');
 }
-const isolatedTests = `@performance|(?:${isolatedSpecs.join('|')})\\.spec\\.js`;
+let isolatedTests = `@performance|(?:${isolatedSpecs.join('|')})\\.spec\\.js`;
+
+// These two graph workflows use many real pointer actions. On Tomcat a concurrent WebKit shard can exhaust
+// their whole-test budget while the controls are working. Match the project as well as the tag for all-browser runs.
+if (['docker-tomcat', 'docker', 'tomcat'].includes(process.env.E2E_SERVER_RUNTIME)) {
+    isolatedTests += '|^\\s*webkit\\s.*\\s@tomcat-webkit-isolated(?:\\s|$)';
+}
 
 const children = new Set();
 let interrupted = 0;

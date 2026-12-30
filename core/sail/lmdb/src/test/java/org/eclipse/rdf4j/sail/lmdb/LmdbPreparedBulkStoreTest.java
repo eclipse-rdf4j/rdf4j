@@ -77,6 +77,67 @@ class LmdbPreparedBulkStoreTest {
 	@TempDir
 	Path directory;
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void ordinaryAppendHonorsBulkFamilyBoundsAndUnusedPredicateSlots(boolean stale) throws Exception {
+		Path target = directory.resolve("family-bounds");
+		var config = new LmdbStoreConfig("spoc,psoc").setInlineLiterals(false);
+		// Both datatype IRIs are also predicates. No general IRI can mask an unsealed predicate window.
+		load(target, config, """
+				_:first <urn:p> "Alpha"^^<urn:p> .
+				<urn:p> <http://www.w3.org/2001/XMLSchema#string> <<( <urn:p> <urn:p> "Zulu" )>> .
+				""");
+
+		byte[] generation = LmdbCompatibilityFixtures.nativeGet(target, "gc_meta", ReferenceCountProof.GENERATION_KEY);
+		byte[] proof = LmdbCompatibilityFixtures.nativeGet(target, "gc_meta", ValueAllocationState.KEY);
+		var bounds = new ValueAllocationState();
+		assertTrue(bounds.restore(ByteBuffer.wrap(proof), generation, transactionIds(target).getFirst()));
+		assertEquals(65L, bounds.allocate(ValueIds.T_URI));
+		assertEquals(3L, bounds.allocate(ValueIds.T_LITERAL));
+		assertEquals(2L, bounds.allocate(ValueIds.T_BNODE));
+		assertEquals(2L, bounds.allocate(ValueIds.T_TRIPLE));
+		if (stale) {
+			mutateNativeValues(target);
+			assertFalse(bounds.restore(ByteBuffer.wrap(proof), generation, transactionIds(target).getFirst()));
+		}
+
+		var factory = SimpleValueFactory.getInstance();
+		var predicate = factory.createIRI("urn:p");
+		var generic = factory.createLiteral("Alpha", predicate);
+		var tagged = factory.createLiteral("Zulu");
+		var existing = factory.createTripleTerm(predicate, predicate, tagged);
+		var iri = factory.createIRI("urn:appended");
+		var blank = factory.createBNode("appended");
+		var literal = factory.createLiteral("new");
+		var term = factory.createTripleTerm(iri, predicate, literal);
+		var store = new LmdbStore(target.toFile(), config);
+		var repository = new SailRepository(store);
+		repository.init();
+		try (var connection = repository.getConnection()) {
+			var values = store.getBackingStore().valueStore();
+			long genericId = values.getId(generic);
+			long taggedId = values.getId(tagged);
+			long existingId = values.getId(existing);
+			assertEquals(ValueIds.T_LITERAL, ValueIds.getIdType(genericId));
+			assertEquals(ValueIds.T_CORE_LITERAL, ValueIds.getIdType(taggedId));
+			assertEquals(1L, ValueIds.referenceOrdinal(existingId));
+			connection.begin();
+			connection.add(blank, predicate, term);
+			connection.commit();
+			assertEquals(65L, ValueIds.referenceOrdinal(values.getId(iri)));
+			assertEquals(3L, ValueIds.referenceOrdinal(values.getId(literal)));
+			assertEquals(2L, ValueIds.referenceOrdinal(values.getId(blank)));
+			assertEquals(2L, ValueIds.referenceOrdinal(values.getId(term)));
+			assertEquals(generic, values.getValue(genericId));
+			assertEquals(tagged, values.getValue(taggedId));
+			assertEquals(existing, values.getValue(existingId));
+			assertTrue(connection.hasStatement(blank, predicate, term, false));
+			assertEquals(3L, connection.size());
+		} finally {
+			repository.shutDown();
+		}
+	}
+
 	@Test
 	void completesSmallMapPreparationBeforePublication() throws Exception {
 		StringBuilder input = new StringBuilder();

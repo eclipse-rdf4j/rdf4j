@@ -1,10 +1,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { classicCompilerOptions } = require('./workbench-scripts.js');
+const { temporaryScriptDirectory, classicCompilerOptions } = require('./workbench-scripts.js');
 
 const { createExploreBrowserHarness } = require('./explore-browser-harness.js');
 const { createListBrowserHarness } = require('./list-browser-harness.js');
@@ -50,7 +49,7 @@ async function waitFor(predicate) {
 }
 
 function compilePagingSource() {
-    const outputDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'rdf4j-paging-source-contract-'));
+    const outputDirectory = temporaryScriptDirectory('rdf4j-paging-source-contract-');
     const outputPath = path.join(outputDirectory, 'paging.js');
     const sourcePath = path.resolve(__dirname,
         '../../../main/frontend/classic/paging.ts');

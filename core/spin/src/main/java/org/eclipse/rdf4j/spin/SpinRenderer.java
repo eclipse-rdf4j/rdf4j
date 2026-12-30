@@ -71,7 +71,9 @@ import org.eclipse.rdf4j.query.algebra.IsURI;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Lang;
 import org.eclipse.rdf4j.query.algebra.LangDir;
+import org.eclipse.rdf4j.query.algebra.LangMatches;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.ListMemberOperator;
 import org.eclipse.rdf4j.query.algebra.Load;
 import org.eclipse.rdf4j.query.algebra.LocalName;
 import org.eclipse.rdf4j.query.algebra.MathExpr;
@@ -90,6 +92,7 @@ import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.Regex;
+import org.eclipse.rdf4j.query.algebra.SameTerm;
 import org.eclipse.rdf4j.query.algebra.Sample;
 import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
@@ -920,11 +923,19 @@ public class SpinRenderer {
 		}
 
 		@Override
+		public void meet(ListMemberOperator node) throws RDFHandlerException {
+			renderFunction(SpinWellKnownFunctions.IN, node.getArguments());
+		}
+
+		@Override
 		public void meet(Coalesce node) throws RDFHandlerException {
+			renderFunction(SP.COALESCE, node.getArguments());
+		}
+
+		private void renderFunction(IRI function, List<ValueExpr> args) throws RDFHandlerException {
 			Resource currentSubj = subject;
 			flushPendingStatement();
-			handler.handleStatement(valueFactory.createStatement(subject, RDF.TYPE, SP.COALESCE));
-			List<ValueExpr> args = node.getArguments();
+			handler.handleStatement(valueFactory.createStatement(subject, RDF.TYPE, function));
 			for (int i = 0; i < args.size(); i++) {
 				predicate = toArgProperty(i + 1);
 				args.get(i).visit(this);
@@ -1089,16 +1100,20 @@ public class SpinRenderer {
 		}
 
 		@Override
+		public void meet(LangMatches node) throws RDFHandlerException {
+			renderFunction(SpinWellKnownFunctions.LANG_MATCHES, List.of(node.getLeftArg(), node.getRightArg()));
+		}
+
+		@Override
+		public void meet(SameTerm node) throws RDFHandlerException {
+			renderFunction(SpinWellKnownFunctions.SAME_TERM, List.of(node.getLeftArg(), node.getRightArg()));
+		}
+
+		@Override
 		public void meet(Regex node) throws RDFHandlerException {
-			Resource currentSubj = subject;
-			flushPendingStatement();
-			handler.handleStatement(valueFactory.createStatement(subject, RDF.TYPE, SP.REGEX));
-			predicate = SP.ARG1_PROPERTY;
-			node.getLeftArg().visit(this);
-			predicate = SP.ARG2_PROPERTY;
-			node.getRightArg().visit(this);
-			subject = currentSubj;
-			predicate = null;
+			renderFunction(SP.REGEX, node.getFlagsArg() == null
+					? List.of(node.getLeftArg(), node.getRightArg())
+					: List.of(node.getLeftArg(), node.getRightArg(), node.getFlagsArg()));
 		}
 
 		@Override
@@ -1128,19 +1143,10 @@ public class SpinRenderer {
 
 		@Override
 		public void meet(FunctionCall node) throws RDFHandlerException {
-			Resource currentSubj = subject;
-			flushPendingStatement();
-			handler.handleStatement(valueFactory.createStatement(subject, RDF.TYPE, toValue(node)));
-			List<ValueExpr> args = node.getArgs();
-			for (int i = 0; i < args.size(); i++) {
-				predicate = toArgProperty(i + 1);
-				args.get(i).visit(this);
-			}
-			subject = currentSubj;
-			predicate = null;
+			renderFunction(toValue(node), node.getArgs());
 		}
 
-		private Value toValue(FunctionCall node) {
+		private IRI toValue(FunctionCall node) {
 			String funcName = node.getURI();
 			IRI funcUri = wellKnownFunctions.apply(funcName);
 			if (funcUri == null) {

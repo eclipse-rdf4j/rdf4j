@@ -40,8 +40,10 @@ export function collectionFooter(collection: CollectionCard): string | null {
   if (collection.status === "cycle") return "Cycle in list structure";
   if (collection.status === "ambiguous") return "Ambiguous list structure";
   if (collection.status === "partial") return "Continuation not loaded";
-  return collection.hiddenCount > 0
-    ? `${collection.hiddenCount.toLocaleString()}${collection.preview.length || collection.linkedCount ? " more" : ""} in details` : null;
+  // The items between two rows are counted by the divider there, so below the rows only those that follow count.
+  const last = collection.preview[collection.preview.length - 1];
+  const hidden = last ? collection.loadedCount - last.position : collection.hiddenCount;
+  return hidden > 0 ? `${hidden.toLocaleString()}${last || collection.linkedCount ? " more" : ""} in details` : null;
 }
 
 /** Literal quotes distinguish values from resource labels without adding separate graph nodes. */
@@ -60,6 +62,8 @@ export const COLLECTION_HEADER_HEIGHT = 40;
 export const COLLECTION_ROW_HEIGHT = 52;
 export const COLLECTION_MEMBER_LEFT = 43;
 export const COLLECTION_FOOTER_HEIGHT = 24;
+/** The divider between two rows whose items do not follow each other in the list. */
+export const COLLECTION_GAP_HEIGHT = 16;
 
 export const COLLECTION_DETAILS_ROW_HEIGHT = 52;
 export const COLLECTION_DETAILS_VIEW_HEIGHT = 260;

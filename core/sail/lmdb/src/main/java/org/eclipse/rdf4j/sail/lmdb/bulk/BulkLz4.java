@@ -31,7 +31,6 @@ import java.util.Objects;
 
 import net.jpountz.lz4.LZ4BlockInputStream;
 import net.jpountz.lz4.LZ4BlockOutputStream;
-import net.jpountz.lz4.LZ4Compressor;
 import net.jpountz.lz4.LZ4Factory;
 
 final class BulkLz4 {
@@ -294,6 +293,12 @@ final class BulkLz4 {
 			}
 			return fileExists;
 		}
+	}
+
+	/** Read inside a coordinator's already bound stream envelope. */
+	static ConcatenatedFrames openReservedFrames(Path path, BulkCodec codec, BulkTaskScheduler scheduler)
+			throws IOException {
+		return new ConcatenatedFrames(path, codec, scheduler, null, false);
 	}
 
 	static ConcatenatedFrames openConcatenated(Path path, BulkCodec codec) throws IOException {
@@ -627,19 +632,24 @@ final class BulkLz4 {
 		if (codec.kind() == BulkCodec.Kind.NONE) {
 			return java.util.Arrays.copyOf(bytes, length);
 		}
-		int blockBytes = Math.max(64, Math.min(BLOCK_BYTES, Integer.highestOneBit(Math.max(1, length - 1)) << 1));
 		java.io.ByteArrayOutputStream encoded = new java.io.ByteArrayOutputStream(length / 2 + 64);
+		frame(bytes, length, codec, encoded);
+		return encoded.toByteArray();
+	}
+
+	static void frame(byte[] bytes, int length, BulkCodec codec, OutputStream encoded) throws IOException {
+		int blockBytes = Math.max(64, Math.min(BLOCK_BYTES, Integer.highestOneBit(Math.max(1, length - 1)) << 1));
 		try (OutputStream output = compress(encoded, codec, blockBytes)) {
 			output.write(bytes, 0, length);
 		}
-		return encoded.toByteArray();
 	}
 
 	private static OutputStream compress(OutputStream raw, BulkCodec codec, int blockBytes) {
 		if (codec.kind() == BulkCodec.Kind.NONE) {
 			return raw;
 		}
-		return new LZ4BlockOutputStream(raw, blockBytes, compressor(codec));
+		// Numeric selections retain their configuration tokens, but every framed output uses fast LZ4.
+		return new LZ4BlockOutputStream(raw, blockBytes, LZ4.fastCompressor());
 	}
 
 	private static InputStream decompress(InputStream raw, BulkCodec codec) {
@@ -647,14 +657,6 @@ final class BulkLz4 {
 			return raw;
 		}
 		return new LZ4BlockInputStream(raw, LZ4.fastDecompressor());
-	}
-
-	private static LZ4Compressor compressor(BulkCodec codec) {
-		return switch (codec.kind()) {
-		case FAST -> LZ4.fastCompressor();
-		case HIGH -> LZ4.highCompressor(codec.level());
-		case NONE -> throw new IllegalStateException("Uncompressed output does not use a compressor");
-		};
 	}
 
 	/** Memory retained by one merge input, including buffered I/O and the largest framed decode buffers. */

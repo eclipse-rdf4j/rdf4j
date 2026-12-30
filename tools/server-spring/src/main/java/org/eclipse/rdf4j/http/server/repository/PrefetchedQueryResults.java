@@ -21,6 +21,7 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
+import org.eclipse.rdf4j.query.impl.WriterBindingSet;
 
 /**
  * Performs the first lazy query-result operations while a response heartbeat is active and replays the values to the
@@ -53,7 +54,8 @@ final class PrefetchedQueryResults {
 		return new PrefetchedGraphQueryResult(delegate);
 	}
 
-	private static final class PrefetchedTupleQueryResult implements TupleQueryResult, Utf8BindingSet.Source {
+	private static final class PrefetchedTupleQueryResult implements TupleQueryResult, Utf8BindingSet.Source,
+			WriterBindingSet.Source {
 
 		private final TupleQueryResult delegate;
 		private final List<String> bindingNames;
@@ -72,6 +74,13 @@ final class PrefetchedQueryResults {
 			} catch (RuntimeException e) {
 				closeAfterFailure(rows, e);
 				throw e;
+			}
+		}
+
+		@Override
+		public void enableWriterRows(WriterBindingSet view) {
+			if (delegate instanceof WriterBindingSet.Source source) {
+				source.enableWriterRows(view);
 			}
 		}
 

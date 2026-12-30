@@ -47,8 +47,14 @@ final class LmdbAdjacencyDeltaApplier {
 		final LmdbAdjacencyArenaCatalog catalog;
 		final ContextCatalog contexts;
 		final long handle;
+		final long distinctCount;
 
 		OldRun(LmdbAdjacencyArenaCatalog catalog, ContextCatalog contexts, long handle) {
+			this(catalog, contexts, handle, -1);
+		}
+
+		OldRun(LmdbAdjacencyArenaCatalog catalog, ContextCatalog contexts, long handle, long distinctCount) {
+			this.distinctCount = distinctCount;
 			this.catalog = catalog;
 			this.contexts = contexts;
 			this.handle = handle;
@@ -91,7 +97,7 @@ final class LmdbAdjacencyDeltaApplier {
 	private final long supernodeTargetBytes;
 	private final MemoryKind nativeOutputKind;
 	private final MemoryKind metadataOutputKind;
-	private final LmdbAdjacencyPlaneStatistics.UpdateBuilder planeStatistics = new LmdbAdjacencyPlaneStatistics.UpdateBuilder();
+	private final LmdbAdjacencyPlaneStatistics.UpdateBuilder planeStatistics;
 
 	private LmdbAdjacencyDeltaApplier(SealedDirectDelta sealed, LmdbInMemoryAdjacencyIndex base,
 			LmdbAdjacencyContextCatalog previousContexts, PreviousRows previousRows, LongPredicate covered,
@@ -99,6 +105,7 @@ final class LmdbAdjacencyDeltaApplier {
 			long supernodeTargetBytes, MemoryKind nativeOutputKind, MemoryKind metadataOutputKind) {
 		this.sealed = sealed;
 		this.base = base;
+		planeStatistics = new LmdbAdjacencyPlaneStatistics.UpdateBuilder(base.planeStatistics().tracksFanout());
 		this.previousContexts = previousContexts;
 		this.previousRows = previousRows;
 		this.covered = covered;
@@ -183,13 +190,14 @@ final class LmdbAdjacencyDeltaApplier {
 		}
 		plan.rewind();
 		sizingPlan.seal();
+		var statisticsUpdate = planeStatistics.build();
 		long reservedBytes = sizingPlan.capacityBytes();
+		long metadataBytes = LmdbAdjacencyDeltaGeneration.modeledJavaBytes(plan.changedRows);
 		Charge reservation = account.tryCharge(nativeOutputKind, reservedBytes);
 		if (reservation == null) {
 			throw new LmdbAdjacencyMemoryRefusedException(
 					"delta generation reservation of " + reservedBytes + " bytes refused");
 		}
-		long metadataBytes = LmdbAdjacencyDeltaGeneration.modeledJavaBytes(plan.changedRows);
 		Charge metadataReservation = account.tryCharge(metadataOutputKind, metadataBytes);
 		if (metadataReservation == null) {
 			reservation.close();
@@ -214,8 +222,9 @@ final class LmdbAdjacencyDeltaApplier {
 
 			// ---------------- subpass B: replay identical merges into the reserved arena ----------------
 			RowPlan emit = new RowPlan(0);
-			EmitState emitState = new EmitState(arena, catalog, extendedContexts);
+			EmitState emitState = new EmitState(arena, catalog, extendedContexts, Math.toIntExact(plan.changedRows));
 			mergeDirection(outgoing, true, extendedContexts, emit, plan, emitState, oldCursor);
+			int split = emitState.directory.size;
 			mergeDirection(incoming, false, extendedContexts, emit, plan, emitState, oldCursor);
 			if (emit.changedRows != plan.changedRows || emit.changedRunBytes != plan.changedRunBytes
 					|| plan.cursor != plan.size || plan.cachedChangedRowCursor != plan.cachedChangedRowCount) {
@@ -227,7 +236,7 @@ final class LmdbAdjacencyDeltaApplier {
 			}
 
 			// merge the two direction-sorted directory slices into one strictly sorted directory
-			Directory directory = emitState.directory.sortedCopy();
+			Directory directory = emitState.directory.merge(split);
 
 			long actualBytes = arena.capacityBytes();
 			if (actualBytes != reservedBytes) {
@@ -240,7 +249,7 @@ final class LmdbAdjacencyDeltaApplier {
 			try {
 				generation = new LmdbAdjacencyDeltaGeneration(sealed.revision(), arenaOwner, catalog,
 						generationMetadataCharge, directory.keys, directory.planes, directory.predicates,
-						directory.runRefs);
+						directory.runRefs, directory.distinctCounts);
 			} catch (RuntimeException | Error failure) {
 				// The generation constructor owns and closes all transferred resources if validation fails.
 				catalog = null;
@@ -248,7 +257,7 @@ final class LmdbAdjacencyDeltaApplier {
 				throw failure;
 			}
 			success = true;
-			return new Result(generation, extendedContexts, extraSelectedAfter, planeStatistics.build(),
+			return new Result(generation, extendedContexts, extraSelectedAfter, statisticsUpdate,
 					plan.structuralStats());
 		} finally {
 			if (!success && catalog != null) {
@@ -313,10 +322,16 @@ final class LmdbAdjacencyDeltaApplier {
 
 	private int[] sortedOrder(boolean outgoingDirection) {
 		int[] order = new int[sealed.eventCount];
-		for (int i = 0; i < order.length; i++) {
+		boolean sorted = true;
+		for (int i = 1; i < order.length; i++) {
 			order[i] = i;
+			if (sorted && compareEvents(i - 1, i, outgoingDirection) > 0) {
+				sorted = false;
+			}
 		}
-		mergeSort(order, new int[order.length], 0, order.length, outgoingDirection);
+		if (!sorted) {
+			mergeSort(order, new int[order.length], 0, order.length, outgoingDirection);
+		}
 		return order;
 	}
 
@@ -327,6 +342,9 @@ final class LmdbAdjacencyDeltaApplier {
 		int mid = (from + to) >>> 1;
 		mergeSort(values, scratch, from, mid, outgoingDirection);
 		mergeSort(values, scratch, mid, to, outgoingDirection);
+		if (compareEvents(values[mid - 1], values[mid], outgoingDirection) <= 0) {
+			return;
+		}
 		System.arraycopy(values, from, scratch, from, to - from);
 		int left = from;
 		int right = mid;
@@ -420,7 +438,7 @@ final class LmdbAdjacencyDeltaApplier {
 		}
 
 		void recordChanged(OldRun old, LmdbAdjacencyRunCodec.PreparedRun preparedRun,
-				LmdbAdjacencySupernodeRewriter.RewritePlan rewritePlan) {
+				LmdbAdjacencySupernodeRewriter.RewritePlan rewritePlan, long distinctCount) {
 			record(CHANGED);
 			if (preparedRun != null && preparedRun.totalBytes() <= preparedRunBudgetBytes - preparedRunBytes) {
 				preparedRunBytes = Math.addExact(preparedRunBytes, preparedRun.totalBytes());
@@ -432,7 +450,7 @@ final class LmdbAdjacencyDeltaApplier {
 			} else if (cachedChangedRowCount == cachedChangedRows.length) {
 				cachedChangedRows = Arrays.copyOf(cachedChangedRows, cachedChangedRows.length * 2);
 			}
-			cachedChangedRows[cachedChangedRowCount++] = new ChangedRow(old, preparedRun, rewritePlan);
+			cachedChangedRows[cachedChangedRowCount++] = new ChangedRow(old, preparedRun, rewritePlan, distinctCount);
 		}
 
 		byte consume() {
@@ -485,12 +503,14 @@ final class LmdbAdjacencyDeltaApplier {
 		final OldRun old;
 		final LmdbAdjacencyRunCodec.PreparedRun preparedRun;
 		final LmdbAdjacencySupernodeRewriter.RewritePlan rewritePlan;
+		final long distinctCount;
 
 		ChangedRow(OldRun old, LmdbAdjacencyRunCodec.PreparedRun preparedRun,
-				LmdbAdjacencySupernodeRewriter.RewritePlan rewritePlan) {
+				LmdbAdjacencySupernodeRewriter.RewritePlan rewritePlan, long distinctCount) {
 			this.old = old;
 			this.preparedRun = preparedRun;
 			this.rewritePlan = rewritePlan;
+			this.distinctCount = distinctCount;
 		}
 	}
 
@@ -498,10 +518,11 @@ final class LmdbAdjacencyDeltaApplier {
 		final LmdbAdjacencyArena arena;
 		final LmdbAdjacencyArenaCatalog catalog;
 		final LmdbAdjacencyContextCatalog contexts;
-		final Directory directory = new Directory();
+		final Directory directory;
 
 		EmitState(LmdbAdjacencyArena arena, LmdbAdjacencyArenaCatalog catalog,
-				LmdbAdjacencyContextCatalog contexts) {
+				LmdbAdjacencyContextCatalog contexts, int rows) {
+			directory = new Directory(rows);
 			this.arena = arena;
 			this.catalog = catalog;
 			this.contexts = contexts;
@@ -509,55 +530,55 @@ final class LmdbAdjacencyDeltaApplier {
 	}
 
 	private static final class Directory {
-		long[] keys = new long[8];
-		byte[] planes = new byte[8];
-		long[] predicates = new long[8];
-		long[] runRefs = new long[8];
+		final long[] keys;
+		final byte[] planes;
+		final long[] predicates;
+		final long[] runRefs;
+		final long[] distinctCounts;
 		int size;
 
-		void add(long key, int plane, long predicate, long runRef) {
-			if (size == keys.length) {
-				keys = Arrays.copyOf(keys, keys.length * 2);
-				planes = Arrays.copyOf(planes, planes.length * 2);
-				predicates = Arrays.copyOf(predicates, predicates.length * 2);
-				runRefs = Arrays.copyOf(runRefs, runRefs.length * 2);
-			}
+		Directory(int count) {
+			keys = new long[count];
+			planes = new byte[count];
+			predicates = new long[count];
+			runRefs = new long[count];
+			distinctCounts = new long[count];
+		}
+
+		void add(long key, int plane, long predicate, long runRef, long distinctCount) {
 			keys[size] = key;
 			planes[size] = (byte) plane;
 			predicates[size] = predicate;
 			runRefs[size] = runRef;
+			distinctCounts[size] = distinctCount;
 			size++;
 		}
 
-		/** Sorts by unsigned (rawKey, plane, rawPredicate); each direction pass appended in this order already. */
-		Directory sortedCopy() {
-			Integer[] order = new Integer[size];
-			for (int i = 0; i < size; i++) {
-				order[i] = i;
+		// The two streams never have the same plane. Predicate order is already final within each stream.
+		private boolean before(int a, int b) {
+			int cmp = Long.compareUnsigned(keys[a], keys[b]);
+			return cmp < 0 || cmp == 0 && planes[a] < planes[b];
+		}
+
+		Directory merge(int split) {
+			if (split == 0 || split == size || before(split - 1, split)) {
+				return this;
 			}
-			Arrays.sort(order, (a, b) -> {
-				int cmp = Long.compareUnsigned(keys[a], keys[b]);
-				if (cmp != 0) {
-					return cmp;
-				}
-				cmp = Byte.compare(planes[a], planes[b]);
-				if (cmp != 0) {
-					return cmp;
-				}
-				return Long.compareUnsigned(predicates[a], predicates[b]);
-			});
-			Directory sorted = new Directory();
-			sorted.keys = new long[size];
-			sorted.planes = new byte[size];
-			sorted.predicates = new long[size];
-			sorted.runRefs = new long[size];
+			Directory sorted = new Directory(size);
+			int left = 0;
+			int right = split;
+			while (left < split && right < size) {
+				int i = before(left, right) ? left++ : right++;
+				sorted.add(keys[i], planes[i], predicates[i], runRefs[i], distinctCounts[i]);
+			}
+			int from = left == split ? right : left;
+			int remaining = size - sorted.size;
+			System.arraycopy(keys, from, sorted.keys, sorted.size, remaining);
+			System.arraycopy(planes, from, sorted.planes, sorted.size, remaining);
+			System.arraycopy(predicates, from, sorted.predicates, sorted.size, remaining);
+			System.arraycopy(runRefs, from, sorted.runRefs, sorted.size, remaining);
+			System.arraycopy(distinctCounts, from, sorted.distinctCounts, sorted.size, remaining);
 			sorted.size = size;
-			for (int i = 0; i < size; i++) {
-				sorted.keys[i] = keys[order[i]];
-				sorted.planes[i] = planes[order[i]];
-				sorted.predicates[i] = predicates[order[i]];
-				sorted.runRefs[i] = runRefs[order[i]];
-			}
 			return sorted;
 		}
 	}
@@ -585,7 +606,8 @@ final class LmdbAdjacencyDeltaApplier {
 									|| LmdbAdjacencyRunCodec.structurallySliced(old.catalog, old.handle));
 					boolean foreign = old != null
 							&& old.catalog.sourceRegistry() != base.arenaCatalog().sourceRegistry();
-					if (structural && !foreign) {
+					if (structural && (!foreign || LmdbAdjacencySupernodeRewriter.canRebase(old,
+							base.arenaCatalog().sourceRegistry()))) {
 						planSupernodeRow(order, i, end, key, plane, predicate, outgoingDirection, old,
 								encodeContexts, plan);
 					} else {
@@ -604,7 +626,7 @@ final class LmdbAdjacencyDeltaApplier {
 					byte outcome = recorded.consume();
 					if (outcome == RowPlan.TOMBSTONE) {
 						plan.changedRows++;
-						emitState.directory.add(key, plane, predicate, 0);
+						emitState.directory.add(key, plane, predicate, 0, 0);
 					} else if (outcome == RowPlan.CHANGED) {
 						ChangedRow changed = recorded.consumeChangedRow();
 						if (changed.rewritePlan != null) {
@@ -612,12 +634,12 @@ final class LmdbAdjacencyDeltaApplier {
 							plan.changedRows++;
 							plan.changedRunBytes = Math.addExact(plan.changedRunBytes,
 									changed.rewritePlan.totalBytes());
-							emitState.directory.add(key, plane, predicate, ref);
+							emitState.directory.add(key, plane, predicate, ref, changed.distinctCount);
 						} else if (changed.preparedRun != null) {
 							LmdbAdjacencyRunCodec.Encoder.Result result = changed.preparedRun.write(emitState.arena);
 							plan.changedRows++;
 							plan.changedRunBytes = Math.addExact(plan.changedRunBytes, result.totalBytes);
-							emitState.directory.add(key, plane, predicate, result.rootRef);
+							emitState.directory.add(key, plane, predicate, result.rootRef, changed.distinctCount);
 						} else {
 							mergeRow(order, i, end, key, plane, predicate, outgoingDirection, changed.old,
 									oldCursor,
@@ -766,8 +788,7 @@ final class LmdbAdjacencyDeltaApplier {
 			return;
 		}
 		if (emitState == null && !planningReplay) {
-			long keyDelta = oldCount == 0 ? 1 : emitted == 0 ? -1 : 0;
-			planeStatistics.add(predicate, plane, Math.subtractExact(emitted, oldCount), keyDelta);
+			planeStatistics.transition(predicate, plane, oldCount, emitted);
 		}
 		if (emitted == 0) {
 			if (planningReplay) {
@@ -778,7 +799,7 @@ final class LmdbAdjacencyDeltaApplier {
 			if (emitState == null) {
 				plan.record(RowPlan.TOMBSTONE);
 			} else {
-				emitState.directory.add(key, plane, predicate, 0);
+				emitState.directory.add(key, plane, predicate, 0, 0);
 			}
 			return;
 		}
@@ -786,9 +807,9 @@ final class LmdbAdjacencyDeltaApplier {
 		plan.changedRows++;
 		plan.changedRunBytes = Math.addExact(plan.changedRunBytes, result.totalBytes);
 		if (emitState == null && !planningReplay) {
-			plan.recordChanged(old, result.preparedRun, null);
+			plan.recordChanged(old, result.preparedRun, null, encoder.distinctNeighborCount());
 		} else if (emitState != null) {
-			emitState.directory.add(key, plane, predicate, result.rootRef);
+			emitState.directory.add(key, plane, predicate, result.rootRef, encoder.distinctNeighborCount());
 		}
 	}
 
@@ -802,7 +823,7 @@ final class LmdbAdjacencyDeltaApplier {
 			return;
 		}
 		long oldCount = LmdbAdjacencyRunCodec.edgeCount(old.catalog, old.handle);
-		planeStatistics.add(predicate, plane, rewrite.edgeCount() - oldCount, rewrite.edgeCount() == 0 ? -1 : 0);
+		planeStatistics.transition(predicate, plane, oldCount, rewrite.edgeCount());
 		plan.changedRows++;
 		if (rewrite.tombstone()) {
 			plan.record(RowPlan.TOMBSTONE);
@@ -810,7 +831,117 @@ final class LmdbAdjacencyDeltaApplier {
 		}
 		plan.changedRunBytes = Math.addExact(plan.changedRunBytes, rewrite.totalBytes());
 		plan.recordStructural(rewrite);
-		plan.recordChanged(old, null, rewrite);
+		// The sizing catalog already includes newly introduced graphs. In a default-only store every
+		// (neighbor, context) pair is a distinct neighbor, including across shared slice boundaries.
+		long distinct = contexts.size() == 1 ? rewrite.edgeCount()
+				: updatedDistinctCount(old, mutations, key, plane, predicate);
+		plan.recordChanged(old, null, rewrite, distinct);
+	}
+
+	// Each touched neighbor contributes once even if its contexts span several shared leaves.
+	private long updatedDistinctCount(OldRun old, RowMutations mutations, long key, int plane, long predicate) {
+		long count = old.distinctCount;
+		if (count < 0 && old.catalog == base.arenaCatalog() && old.catalog.isCsfHandle(old.handle)) {
+			var domain = base.keyDomain(base.bindPredicate(predicate), plane);
+			long ordinal = domain.lowerBoundOrdinal(key);
+			var cursor = domain.cursor(ordinal, ordinal + 1);
+			if (!cursor.advance() || cursor.key() != key) {
+				throw new IllegalStateException("missing previous CSF row");
+			}
+			count = cursor.distinctNeighborCount();
+		}
+		if (count < 0) {
+			count = LmdbAdjacencyDeltaGeneration.countNeighbors(old.catalog, old.handle);
+		}
+		var run = new OldPairs(old);
+		long position = 0;
+		for (int i = 0; i < mutations.size();) {
+			long neighbor = mutations.neighborAt(i);
+			position = run.seek(position, neighbor);
+			boolean present = position < run.edgeCount() && run.neighborAt(position) == neighbor;
+			boolean remains = present;
+			boolean added = false;
+			do {
+				added |= mutations.addAt(i);
+				if (!added && remains && run.contextAt(position) == mutations.contextAt(i)) {
+					position++;
+					remains = position < run.edgeCount() && run.neighborAt(position) == neighbor;
+				}
+				i++;
+			} while (i < mutations.size() && mutations.neighborAt(i) == neighbor);
+			remains |= added;
+			if (present != remains) {
+				count += remains ? 1 : -1;
+			}
+		}
+		return count;
+	}
+
+	/**
+	 * Reads an old row forward in windows. A single pair costs as much to decode as everything before it on its page.
+	 */
+	private static final class OldPairs {
+		private static final int WINDOW = 4_096;
+		private final LmdbAdjacencyRunCodec.RunCursor run = new LmdbAdjacencyRunCodec.RunCursor();
+		private final ContextCatalog catalog;
+		private final long[] neighbors;
+		private final long[] contexts;
+		private long from;
+		private int size;
+
+		OldPairs(OldRun old) {
+			LmdbAdjacencyRunCodec.resolve(old.catalog, old.handle, run);
+			catalog = old.contexts;
+			int window = (int) Math.min(WINDOW, run.edgeCount());
+			neighbors = new long[window];
+			contexts = new long[window];
+		}
+
+		long edgeCount() {
+			return run.edgeCount();
+		}
+
+		long neighborAt(long ordinal) {
+			return neighbors[load(ordinal)];
+		}
+
+		long contextAt(long ordinal) {
+			return contexts[load(ordinal)];
+		}
+
+		private int load(long ordinal) {
+			if (ordinal < from || ordinal >= from + size) {
+				from = ordinal;
+				size = LmdbAdjacencyRunCodec.copy(catalog, run, ordinal, neighbors.length, neighbors, 0, contexts, 0);
+			}
+			return (int) (ordinal - from);
+		}
+
+		/** The first ordinal from {@code position} on whose neighbor is not below {@code neighbor}. */
+		long seek(long position, long neighbor) {
+			long low = position;
+			long high = edgeCount();
+			if (low < high) {
+				load(low);
+				boolean loaded = Long.compareUnsigned(neighbors[size - 1], neighbor) >= 0;
+				if (loaded) {
+					high = from + size - 1;
+				} else {
+					low = from + size;
+				}
+				while (low < high) {
+					long middle = (low + high) >>> 1;
+					long found = loaded ? neighbors[(int) (middle - from)]
+							: LmdbAdjacencyRunCodec.neighborAt(run, middle);
+					if (Long.compareUnsigned(found, neighbor) < 0) {
+						low = middle + 1;
+					} else {
+						high = middle;
+					}
+				}
+			}
+			return low;
+		}
 	}
 
 	private final class RowMutations implements LmdbAdjacencySupernodeRewriter.SortedMutationSource {

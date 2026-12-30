@@ -22,6 +22,7 @@ import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -36,6 +37,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDFS;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.impl.IteratingTupleQueryResult;
@@ -509,6 +511,30 @@ class GraphServletTest {
 
 		assertThat(response.getStatus()).isEqualTo(400);
 		assertThat(response.getContentAsString()).contains("resource").contains("100");
+	}
+
+	@Test
+	void aRepositoryThatDoesNotAnswerWithinTheQueryTimeoutTookTooLong() throws Exception {
+		// The HTTP client of a remote repository can give up just before the server reports its own timeout.
+		TupleQuery query = mock(TupleQuery.class);
+		when(query.evaluate()).thenThrow(
+				new QueryEvaluationException("Read timed out", new SocketTimeoutException("Read timed out")));
+		RepositoryConnection connection = mock(RepositoryConnection.class);
+		when(connection.getValueFactory()).thenReturn(SimpleValueFactory.getInstance());
+		when(connection.prepareTupleQuery(QueryLanguage.SPARQL, LAST_ALIAS)).thenReturn(query);
+		Repository remote = mock(Repository.class);
+		when(remote.getConnection()).thenReturn(connection);
+		GraphServlet servlet = newServlet(remote, "graph-max-query-length", "2000");
+		try {
+			MockHttpServletResponse response = new MockHttpServletResponse();
+
+			servlet.service(sparqlPost(LAST_ALIAS), response);
+
+			assertThat(response.getStatus()).isEqualTo(408);
+			assertThat(response.getContentAsString()).isEqualTo("Query evaluation took too long.");
+		} finally {
+			servlet.destroy();
+		}
 	}
 
 	@Test

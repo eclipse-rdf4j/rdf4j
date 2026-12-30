@@ -293,8 +293,12 @@ public class GraphServlet extends TransformationServlet {
 				failEvaluation(resp, HttpServletResponse.SC_REQUEST_TIMEOUT,
 						Objects.requireNonNullElse(e.getMessage(), "Query evaluation took too long."), e);
 			} catch (QueryEvaluationException e) {
-				failEvaluation(resp, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
-						"Query evaluation failed: " + e.getMessage(), e);
+				if (isResponseTimeout(e)) {
+					failEvaluation(resp, HttpServletResponse.SC_REQUEST_TIMEOUT, "Query evaluation took too long.", e);
+				} else {
+					failEvaluation(resp, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
+							"Query evaluation failed: " + e.getMessage(), e);
+				}
 			} catch (MalformedQueryException e) {
 				failEvaluation(resp, HttpServletResponse.SC_BAD_REQUEST, "Malformed query: " + e.getMessage(), e);
 			}
@@ -389,6 +393,19 @@ public class GraphServlet extends TransformationServlet {
 		resp.setCharacterEncoding(StandardCharsets.UTF_8.name());
 		resp.setHeader("Cache-Control", "no-store");
 		return new OriginJSONWriter(resp.getOutputStream(), factory);
+	}
+
+	/**
+	 * Whether the repository did not answer within the query timeout. The HTTP client of a remote repository waits no
+	 * longer than that, so it can give up just before the server reports its own timeout.
+	 */
+	private static boolean isResponseTimeout(Throwable failure) {
+		for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+			if (QueryServlet.isResponseTimeout(cause)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private static void failEvaluation(HttpServletResponse resp, int status, String message, RDF4JException e)

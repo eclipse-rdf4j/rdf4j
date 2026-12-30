@@ -500,7 +500,7 @@ test('a stored blank node retains its identity from Query through Explore into G
 	await expect(page.locator('#resource')).toHaveValue(resource);
 	await expectRoleRows(page, 'outgoing', 1);
 	await page.getByRole('button', { name: 'Add to graph' }).first().click();
-	const openGraph = page.getByRole('link', { name: 'Open graph' });
+	const openGraph = page.getByRole('button', { name: 'Show in graph' });
 	await expect(openGraph).toBeVisible();
 	health.expectNavigation();
 	await openGraph.click();

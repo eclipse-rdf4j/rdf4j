@@ -16,9 +16,11 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -36,12 +38,18 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongBinaryOperator;
 import java.util.function.LongPredicate;
 
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
 import org.eclipse.rdf4j.query.algebra.Bound;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.IsBNode;
+import org.eclipse.rdf4j.query.algebra.IsLiteral;
+import org.eclipse.rdf4j.query.algebra.Not;
+import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
@@ -67,6 +75,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Operand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Probe;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePageProof.OutcomeMask;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.WildcardAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
@@ -76,12 +85,223 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelWorkCounters;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbNativeProducerScheduleTest {
+	private static final long PAGE_ROOT = ValueIds.createId(ValueIds.T_URI, 10L);
+
+	@Test
+	void generatedWildcardMatchesStoredStringsWithoutExpressionDispatch() throws Exception {
+		var expression = LmdbNativeStringMatcherTest.predicate(FN.STARTS_WITH, Var.of("o"), "雪");
+		Kernel ir = stringKernel(expression);
+		assertNotNull(KernelCompilationTestSupport.compile(ir));
+		String source = LmdbNativeKernelEmitter.emit(ir);
+		assertTrue(source.contains("matchStoredString("), "matched and missed stored IDs must bypass testScalar");
+		assertFalse(source.contains("雪"), "the cached class must not own query constants");
+	}
+
+	@Test
+	void generatedWildcardFusesMixedBooleanTrees() throws Exception {
+		Kernel ir = stringKernel(new Not(new Or(new Not(new IsLiteral(Var.of("o"))),
+				new And(new Bound(Var.of("o")),
+						LmdbNativeStringMatcherTest.predicate(FN.CONTAINS, Var.of("o"), "needle")))));
+		assertNotNull(KernelCompilationTestSupport.compile(ir));
+		String source = LmdbNativeKernelEmitter.emit(ir);
+		assertTrue(source.contains("IdCapability.BOUND.test("), "a mixed tree must run the BOUND leaf directly");
+		assertTrue(source.contains("matchStoredString("));
+		assertFalse(source.contains("needle"));
+	}
+
+	private static Kernel stringKernel(ValueExpr expression) {
+		return stringKernel(directOnly(expression));
+	}
+
+	private static LmdbNativeCompiledBoolean directOnly(ValueExpr expression) {
+		var plan = NativeScalarPlan.create(expression, ignored -> 0, NativeScalarPlan.ResultKind.BOOLEAN, true,
+				0L, false, false);
+		return new LmdbNativeCompiledBoolean(1L, input -> {
+			throw new AssertionError("unexpected generic expression dispatch");
+		}, plan);
+	}
+
+	private static Kernel stringKernel(NativeBooleanFilter compiled) {
+		var filter = new FilterValue(0, new Operand[] { Operand.col(1) }, true,
+				compiled.pageProof(new int[] { 0 }), compiled.scalarBinding());
+		return new Kernel(3, List.of(
+				new EnumerateWildcard(0, false, LmdbWildcardPhysicalDemand.Demand.PAYLOAD, 1, 0, 2, -1, null, false),
+				filter), emit(0, 1, 2));
+	}
+
+	@Test
+	void generatedStringGuardsUseDictionaryBytesAndRebindConstants(@TempDir File directory) throws Exception {
+		try (var store = new LmdbNativeStringMatcherTest.ObservedStore(new File(directory, "kernel"), false);
+				var probe = new LmdbNativeStringMatcherTest.Probe(store)) {
+			var vf = SimpleValueFactory.getInstance();
+			long[] ids = store.insert(List.of(vf.createLiteral("雪" + "x".repeat(24) + "雪", "en"),
+					vf.createLiteral("東京" + "y".repeat(24) + "東京")));
+			for (IRI operation : List.of(FN.STARTS_WITH, FN.CONTAINS, FN.ENDS_WITH)) {
+				var first = directOnly(stringTree(operation, "雪"));
+				var second = directOnly(stringTree(operation, "東京"));
+				Kernel ir = stringKernel(first);
+				assertEquals(ir.shapeKey(), stringKernel(second).shapeKey(), "no string constant in the cached shape");
+				JaninoKernel execution = KernelCompilationTestSupport.compile(ir);
+				for (int match = 0; match < 2; match++) {
+					var hooks = probe.hooks(match == 0 ? first : second);
+					try {
+						var plane = new Adjacency(ids, new long[][] { { 100, 101 }, { 200, 201 } },
+								new long[][] { { 0, 0 }, { 0, 0 } });
+						var input = new Wildcard(new long[] { 7 }, new Adjacency[] { plane });
+						execution.bind(new KernelContext(new NativeAdjacency[0], new long[0], new long[0],
+								new long[0][], hooks, null, null, 16, null, null, new WildcardAdjacency[] { input }));
+						int neighbor = match == 0 ? 100 : 200;
+						assertEquals(List.of("[7, " + ids[match] + ", " + neighbor + "]",
+								"[7, " + ids[match] + ", " + (neighbor + 1) + "]"), fillRows(execution, ir.stride()));
+					} finally {
+						execution.close();
+						hooks.closeFilters();
+					}
+				}
+			}
+			probe.assertNoDecodedStrings();
+		}
+	}
+
+	private static ValueExpr stringTree(IRI operation, String needle) {
+		return new Not(new Or(new Not(new IsLiteral(Var.of("o"))),
+				new Not(LmdbNativeStringMatcherTest.predicate(operation, Var.of("o"), needle))));
+	}
+
+	@Test
+	void mixedFilterTreesReuseEveryOutcomeMask() {
+		for (int i = 0; i <= LmdbNativePageProof.ALL_OUTCOMES; i++) {
+			OutcomeMask left = OutcomeMask.ofBits(i);
+			assertSame(left, OutcomeMask.ofBits(i), "mixed masks must not be allocated on every ID");
+			for (int j = 0; j <= LmdbNativePageProof.ALL_OUTCOMES; j++) {
+				OutcomeMask right = OutcomeMask.ofBits(j);
+				var and = LmdbNativePageProof.and(left, right);
+				var or = LmdbNativePageProof.or(left, right);
+				assertSame(OutcomeMask.ofBits(and.bits()), and);
+				assertSame(OutcomeMask.ofBits(or.bits()), or);
+			}
+		}
+	}
+
+	@Test
+	void plannerSplitTreesKeepDirectStringGuards() throws Exception {
+		var left = directOnly(new IsLiteral(Var.of("o")));
+		var right = directOnly(LmdbNativeStringMatcherTest.predicate(FN.STARTS_WITH, Var.of("o"), "雪"));
+		for (boolean conjunction : List.of(true, false)) {
+			var combination = new BooleanCombinationFilter(left, right, conjunction);
+			Kernel ir = stringKernel(combination);
+			assertNotNull(KernelCompilationTestSupport.compile(ir));
+			assertTrue(LmdbNativeKernelEmitter.emit(ir).contains("matchStoredString("),
+					"the planner may split an otherwise eligible AND or OR");
+		}
+	}
+
+	@Test
+	void mixedTreesPreserveErrorNegationAndShortCircuiting() throws Exception {
+		var left = LmdbNativeStringMatcherTest.predicate(FN.STARTS_WITH, Var.of("o"), "x");
+		var right = LmdbNativeStringMatcherTest.predicate(FN.CONTAINS, Var.of("o"), "y");
+		for (boolean conjunction : List.of(true, false)) {
+			var ir = stringKernel(new Not(conjunction ? new And(left.clone(), right.clone())
+					: new Or(left.clone(), right.clone())));
+			var execution = KernelCompilationTestSupport.compile(ir);
+			try {
+				for (var a : List.of(OutcomeMask.TRUE, OutcomeMask.FALSE, OutcomeMask.ERROR)) {
+					for (var b : List.of(OutcomeMask.TRUE, OutcomeMask.FALSE, OutcomeMask.ERROR)) {
+						var input = wildcardFixture();
+						int[] leafCalls = new int[2];
+						var hooks = new PredicateHooks(id -> {
+							throw new AssertionError("unexpected exact callback");
+						}) {
+							@Override
+							public boolean supportsDirectScalarEvaluation() {
+								return true;
+							}
+
+							@Override
+							public int matchStoredString(int filterId, int site, long id) {
+								leafCalls[site]++;
+								return (site == 0 ? a : b).bits();
+							}
+						};
+						execution.bind(new KernelContext(new NativeAdjacency[0], new long[0], new long[0],
+								new long[0][], hooks, null, null, 16, null, null, new WildcardAdjacency[] { input }));
+						var combined = conjunction ? LmdbNativePageProof.and(a, b) : LmdbNativePageProof.or(a, b);
+						assertEquals(LmdbNativePageProof.not(combined).mayBeTrue() ? 10 : 0,
+								fillRows(execution, ir.stride()).size());
+						assertEquals(4, leafCalls[0], "once per root");
+						assertEquals(a == (conjunction ? OutcomeMask.FALSE : OutcomeMask.TRUE) ? 0 : 4, leafCalls[1]);
+						execution.close();
+					}
+				}
+			} finally {
+				execution.close();
+			}
+		}
+	}
+
+	@Test
+	void unsupportedOrOversizeTreesStayOnOriginalEvaluator() {
+		ValueExpr supported = LmdbNativeStringMatcherTest.predicate(FN.ENDS_WITH, Var.of("o"), "suffix");
+		for (ValueExpr other : List.of(new FunctionCall("urn:unregistered", Var.of("o")),
+				new IsBNode(new BNodeGenerator()))) {
+			assertFalse(LmdbNativeKernelEmitter.emit(stringKernel(new Or(supported.clone(), other)))
+					.contains("matchStoredString("));
+		}
+		ValueExpr deep = supported;
+		for (int i = 0; i < 70; i++) {
+			deep = new Not(deep);
+		}
+		assertFalse(LmdbNativeKernelEmitter.emit(stringKernel(deep)).contains("matchStoredString("));
+	}
+
+	@Test
+	void generatedProjectionCapturesGuaranteedWildcardColumnsDirectly() {
+		var producer = new EnumerateWildcard(0, false, LmdbWildcardPhysicalDemand.Demand.PAYLOAD,
+				1, 0, 2, -1, null, false);
+		var filter = new FilterValue(0, new Operand[] { Operand.col(1) }, true);
+		String source = LmdbNativeKernelEmitter.emit(new Kernel(3, List.of(producer, filter), emit(2, 0, 1)));
+		int start = source.indexOf("public boolean projectBound(");
+		assertTrue(start >= 0, "a fully bound filtered wildcard must emit its result projection");
+		String projection = source.substring(start, source.indexOf("\n        }", start));
+		for (int target = 0; target < 3; target++) {
+			assertTrue(projection.contains("captureBound(" + target + ","), "missing projection target " + target);
+		}
+		assertFalse(projection.contains("isBound("));
+		assertFalse(projection.contains("for ("));
+		assertFalse(projection.contains("while ("));
+	}
+
+	@Test
+	void generatedProjectionRequiresNamedGraphProofForAContextColumn() {
+		for (boolean named : List.of(false, true)) {
+			var producer = new EnumerateWildcard(0, true, LmdbWildcardPhysicalDemand.Demand.PAYLOAD,
+					0, 1, 2, 3, null, named);
+			String context = LmdbNativeKernelEmitter.emit(new Kernel(4, List.of(producer), emit(3, 1, 2)));
+			assertEquals(named, context.contains("public boolean projectBound("));
+			String terms = LmdbNativeKernelEmitter.emit(new Kernel(4, List.of(producer), emit(2, 0)));
+			assertTrue(terms.contains("public boolean projectBound("));
+		}
+	}
+
+	@Test
+	void generatedWildcardCompilesHeaderProofAtThePageBoundary() {
+		var proof = KernelTermKindProof.and(KernelTermKindProof.forKind(0, 1 << ValueIds.TERM_KIND_LITERAL),
+				KernelTermKindProof.not(KernelTermKindProof.forDatatype(0, 1)));
+		Kernel ir = new Kernel(3, List.of(
+				new EnumerateWildcard(0, false, LmdbWildcardPhysicalDemand.Demand.PAYLOAD, 1, 0, 2, -1, null, false),
+				new FilterValue(0, new Operand[] { Operand.col(1) }, true, proof)), emit(0, 1, 2));
+		String source = LmdbNativeKernelEmitter.emit(ir);
+		assertTrue(source.contains("headerLiteralDatatypeTag("), "missing compiled header datatype test");
+		assertTrue(source.contains("possibleTermKinds("), "missing compiled header kind test");
+	}
+
 	@ParameterizedTest(name = "compiled={0}")
 	@ValueSource(booleans = { false, true })
 	void theFirstVisibleRowDoesNotForceLaterRootContextAccess(boolean compiled) throws Exception {
@@ -150,7 +370,7 @@ class LmdbNativeProducerScheduleTest {
 	@CsvSource({ "false,false", "false,true", "true,false", "true,true" })
 	void commonContextCountsAndRootRejectionKeepPayloadWorkAtZero(boolean compiled, boolean rejected)
 			throws Exception {
-		Adjacency whole = new Adjacency(new long[] { 10 }, new long[][] { { 100, 100, 100, 100, 100,
+		Adjacency whole = new Adjacency(new long[] { PAGE_ROOT }, new long[][] { { 100, 100, 100, 100, 100,
 				100, 100, 100, 100, 100 } }, new long[][] { { 10, 10, 10, 10, 10, 10, 10, 10, 10, 10 } });
 		Wildcard source = new Wildcard(new long[] { 7 }, new Adjacency[] { whole },
 				new long[][] { { 10, 10, 10 }, { 10, 10, 10, 10, 10, 10, 10 } }, new CyclicBarrier(1),
@@ -175,15 +395,12 @@ class LmdbNativeProducerScheduleTest {
 	@ValueSource(booleans = { false, true })
 	void aRejectedPageKindProofKeepsWitnessAndTraversalPayloadWorkAtZero(boolean compiled) throws Exception {
 		Wildcard source = splitRootFixture(new CyclicBarrier(1), new AtomicInteger());
-		int rejectedKind = ValueIds.termKind(10L) == ValueIds.TERM_KIND_IRI
-				? ValueIds.TERM_KIND_LITERAL
-				: ValueIds.TERM_KIND_IRI;
 		PredicateHooks hooks = new PredicateHooks(ignored -> false);
 		Kernel ir = new Kernel(3, List.of(
 				new EnumerateWildcard(0, true, LmdbWildcardPhysicalDemand.Demand.PAYLOAD, 1, 0, 2, -1,
 						Operand.constant(0), false),
 				new FilterValue(0, new Operand[] { Operand.col(1) }, true,
-						KernelTermKindProof.forKind(0, 1 << rejectedKind))),
+						KernelTermKindProof.forKind(0, 1 << ValueIds.TERM_KIND_LITERAL))),
 				new Aggregate(new int[0], new AggregateOutput[] { AggregateOutput.countStar() }, null,
 						OutputMods.none()));
 		KernelWorkCounters work = executeWithWork(ir, source, hooks, compiled, List.of("[0]"));
@@ -199,11 +416,9 @@ class LmdbNativeProducerScheduleTest {
 	void pageRejectionCannotHideAnEarlierUnresolvedCallback(boolean compiled) throws Exception {
 		AtomicInteger pages = new AtomicInteger();
 		Wildcard source = splitRootFixture(new CyclicBarrier(1), pages);
-		int rowKind = ValueIds.termKind(10L);
-		int otherKind = rowKind == ValueIds.TERM_KIND_IRI ? ValueIds.TERM_KIND_LITERAL : ValueIds.TERM_KIND_IRI;
 		var unresolved = KernelTermKindProof.and(KernelTermKindProof.unknown(),
-				KernelTermKindProof.forKind(0, 1 << rowKind));
-		var rejected = KernelTermKindProof.forKind(0, 1 << otherKind);
+				KernelTermKindProof.forKind(0, 1 << ValueIds.TERM_KIND_IRI));
+		var rejected = KernelTermKindProof.forKind(0, 1 << ValueIds.TERM_KIND_LITERAL);
 		PredicateHooks hooks = new PredicateHooks(ignored -> true, ignored -> false);
 		Kernel ir = new Kernel(3, List.of(
 				new EnumerateWildcard(0, true, LmdbWildcardPhysicalDemand.Demand.PAYLOAD, 1, 0, 2, -1,
@@ -945,7 +1160,7 @@ class LmdbNativeProducerScheduleTest {
 	}
 
 	private static Wildcard splitRootFixture(CyclicBarrier pagesReady, AtomicInteger pageOpens) {
-		Adjacency wholeRoot = new Adjacency(new long[] { 10L },
+		Adjacency wholeRoot = new Adjacency(new long[] { PAGE_ROOT },
 				new long[][] { { 100, 100, 100, 100, 100, 100, 100, 100, 100, 100 } },
 				new long[][] { { 10, 0, 10, 0, 10, 10, 10, 0, 0, 10 } });
 		return new Wildcard(new long[] { 7L }, new Adjacency[] { wholeRoot },
@@ -1129,7 +1344,7 @@ class LmdbNativeProducerScheduleTest {
 		private static final long serialVersionUID = 1L;
 	}
 
-	private static final class PredicateHooks implements KernelHooks {
+	private static class PredicateHooks implements KernelHooks {
 		final LongPredicate[] predicates;
 		final int[] calls;
 		final List<String> arguments = new ArrayList<>();
@@ -1251,7 +1466,7 @@ class LmdbNativeProducerScheduleTest {
 
 				@Override
 				public long firstRow() {
-					return 10L;
+					return PAGE_ROOT;
 				}
 
 				@Override
@@ -1262,7 +1477,7 @@ class LmdbNativeProducerScheduleTest {
 				@Override
 				public long rowAt(int row) {
 					assertEquals(0, row);
-					return 10L;
+					return PAGE_ROOT;
 				}
 
 				@Override
@@ -1298,7 +1513,7 @@ class LmdbNativeProducerScheduleTest {
 
 				@Override
 				public int headerTermKindMask(TermKindColumn column) {
-					return KernelTermKindProof.maskForId(column == TermKindColumn.ROW ? 10L : 100L);
+					return KernelTermKindProof.maskForId(column == TermKindColumn.ROW ? PAGE_ROOT : 100L);
 				}
 
 				@Override

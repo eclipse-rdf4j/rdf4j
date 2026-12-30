@@ -18,8 +18,8 @@ import java.util.Objects;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 
 /**
- * The codec applied to one tier of the bulk loader's intermediate files: either LZ4's fast compressor, its high-ratio
- * compressor at an explicit level, or no compression at all. {@link BulkCompression} pairs one of these per tier.
+ * Each intermediate file is either raw or encoded with fast LZ4. Numeric selections preserve their requested level in
+ * configuration and progress reports, but use the same fast encoder.
  * <p>
  * Every LZ4-compressed file stays readable regardless of the level it was written at, because the block format records
  * what the decompressor needs. Only {@link Kind#NONE} is different in kind, since those files carry no LZ4 framing.
@@ -28,12 +28,12 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 public record BulkCodec(Kind kind, int level) {
 
 	/**
-	 * Lowest level accepted by {@code LZ4Factory.highCompressor(int)}.
+	 * Lowest numeric LZ4 selection accepted by the loader.
 	 */
 	public static final int MINIMUM_LEVEL = 1;
 
 	/**
-	 * Highest level accepted by {@code LZ4Factory.highCompressor(int)}.
+	 * Highest numeric LZ4 selection accepted by the loader.
 	 */
 	public static final int MAXIMUM_LEVEL = 17;
 
@@ -60,7 +60,7 @@ public record BulkCodec(Kind kind, int level) {
 	}
 
 	/**
-	 * LZ4's high-ratio compressor at {@code level}.
+	 * Numeric selection for fast LZ4. The level is retained for configuration round trips.
 	 *
 	 * @param level a compression level between {@value #MINIMUM_LEVEL} and {@value #MAXIMUM_LEVEL}
 	 */
@@ -104,7 +104,6 @@ public record BulkCodec(Kind kind, int level) {
 	}
 
 	private static void requireValidLevel(int level) {
-		// LZ4Factory.highCompressor(int) silently clamps out-of-range levels, so validate before it can hide a typo.
 		if (level < MINIMUM_LEVEL || level > MAXIMUM_LEVEL) {
 			throw new IllegalArgumentException(
 					"Compression level must be between " + MINIMUM_LEVEL + " and " + MAXIMUM_LEVEL + ", but was: "
@@ -123,7 +122,7 @@ public record BulkCodec(Kind kind, int level) {
 		FAST,
 		/** No compression at all. */
 		NONE,
-		/** LZ4's high-ratio compressor at an explicit level. */
+		/** Numeric LZ4 selection, written with the fast encoder. */
 		HIGH
 	}
 }

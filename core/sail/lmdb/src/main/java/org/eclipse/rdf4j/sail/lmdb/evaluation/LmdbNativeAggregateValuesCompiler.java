@@ -40,6 +40,7 @@ import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.SameTerm;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
@@ -124,7 +125,7 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 		if (exactValues == null) {
 			return null;
 		}
-		OptimizerExactDomain optimizerDomain = optimizerExactDomain(exactValues);
+		OptimizerExactDomain optimizerDomain = optimizerExactDomain(exactValues, join);
 		ConstantFilter domain = optimizerDomain == null ? null : optimizerDomain.filter;
 		if (domain == null) {
 			return null;
@@ -154,7 +155,7 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 		return left != null ? left : firstOptimizerExactValuesLeaf(join.getRightArg());
 	}
 
-	private OptimizerExactDomain optimizerExactDomain(BindingSetAssignment values) {
+	private OptimizerExactDomain optimizerExactDomain(BindingSetAssignment values, Join join) {
 		String variable = values.getBindingNames().iterator().next();
 		ArrayList<Long> ids = new ArrayList<>();
 		ArrayList<Value> queryValues = new ArrayList<>();
@@ -167,6 +168,10 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			logicalProbeCount++;
 			long id = idOf(value, layout.positionMask(variable));
 			if (id == UNKNOWN) {
+				if (!matchedByPattern(join, variable)) {
+					// A zero-length path can still relate this value to itself.
+					return null;
+				}
 				// A dictionary value absent from the current snapshot cannot match a statement. Dropping it is
 				// equivalent to the optimizer-produced VALUES join and keeps mixed present/missing domains useful.
 				continue;
@@ -179,6 +184,18 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 		}
 		ConstantFilter distinct = uniqueConstantFilter(variable, ids, queryValues);
 		return new OptimizerExactDomain(distinct, logicalProbeCount, distinct.ids.length < ids.size());
+	}
+
+	/** Whether every row of {@code expr} takes the variable from a statement. */
+	private static boolean matchedByPattern(TupleExpr expr, String variable) {
+		if (expr instanceof StatementPattern pattern) {
+			return pattern.getBindingNames().contains(variable);
+		}
+		if (expr instanceof Join join) {
+			return matchedByPattern(join.getLeftArg(), variable) || matchedByPattern(join.getRightArg(), variable);
+		}
+		return (expr instanceof Filter || expr instanceof Extension)
+				&& matchedByPattern(((UnaryTupleOperator) expr).getArg(), variable);
 	}
 
 	private DomainDrivenPlan compileJoinTreeWithoutExactValues(TupleExpr expr,
@@ -196,7 +213,7 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			if (left == null || right == null) {
 				return null;
 			}
-			if (right.driven && !left.driven && !dependsOn(join.getRightArg(), join.getLeftArg())) {
+			if (right.driven && !left.driven && !mustRunLeftFirst(join)) {
 				return new DomainDrivenPlan(SlotPlan.join(right.plan, left.plan), true);
 			}
 			return new DomainDrivenPlan(SlotPlan.join(left.plan, right.plan), left.driven || right.driven);
@@ -441,7 +458,7 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			if (left == null || right == null) {
 				return null;
 			}
-			if (right.driven() && !left.driven() && !dependsOn(join.getRightArg(), join.getLeftArg())) {
+			if (right.driven() && !left.driven() && !mustRunLeftFirst(join)) {
 				// the exact domain is the selective producer; inner joins commute, so lead with it
 				return new DomainDrivenPlan(SlotPlan.join(right.plan(), left.plan()), true);
 			}

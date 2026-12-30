@@ -70,11 +70,15 @@ public abstract class QueryResultView implements View {
 		}
 	}
 
+	private static boolean requestsBNodeOrigin(HttpServletRequest request, Object format) {
+		return (TupleQueryResultFormat.BINARY.equals(format) || RDFFormat.BINARY.equals(format))
+				&& BNodeOriginTransport.VERSION.equals(request.getHeader(BNodeOriginTransport.HEADER));
+	}
+
 	/** Configures the opt-in only for formats whose blank-node labels round-trip exactly. */
 	public static boolean negotiateBNodeOrigin(HttpServletRequest request, HttpServletResponse response,
 			Object format) {
-		boolean enabled = BNodeOriginTransport.VERSION.equals(request.getHeader(BNodeOriginTransport.HEADER))
-				&& (TupleQueryResultFormat.BINARY.equals(format) || RDFFormat.BINARY.equals(format));
+		boolean enabled = requestsBNodeOrigin(request, format);
 		if (enabled) {
 			response.setHeader(BNodeOriginTransport.HEADER, BNodeOriginTransport.VERSION);
 		}
@@ -83,7 +87,10 @@ public abstract class QueryResultView implements View {
 
 	public static UnaryOperator<Value> bNodeOriginMapper(RepositoryConnection connection, HttpServletRequest request,
 			HttpServletResponse response, Object format) {
-		return bNodeOriginMapper(connection == null ? null : connection.getValueFactory(), request, response, format);
+		if (connection == null || !requestsBNodeOrigin(request, format)) {
+			return null;
+		}
+		return originEncoder(connection.getValueFactory(), response);
 	}
 
 	/**
@@ -93,10 +100,15 @@ public abstract class QueryResultView implements View {
 	 */
 	public static UnaryOperator<Value> bNodeOriginMapper(ValueFactory factory, HttpServletRequest request,
 			HttpServletResponse response, Object format) {
+		return factory != null && requestsBNodeOrigin(request, format) ? originEncoder(factory, response) : null;
+	}
+
+	private static UnaryOperator<Value> originEncoder(ValueFactory factory, HttpServletResponse response) {
 		if (factory == null) {
 			return null;
 		}
-		return negotiateBNodeOrigin(request, response, format) ? BNodeOriginTransport.encoder(factory) : null;
+		response.setHeader(BNodeOriginTransport.HEADER, BNodeOriginTransport.VERSION);
+		return BNodeOriginTransport.encoder(factory);
 	}
 
 	/**
@@ -107,9 +119,8 @@ public abstract class QueryResultView implements View {
 	static UnaryOperator<Value> bNodeOriginMapper(Map model, HttpServletRequest request, HttpServletResponse response,
 			Object format) {
 		RepositoryConnection connection = (RepositoryConnection) model.get(CONNECTION_KEY);
-		ValueFactory factory = connection != null ? connection.getValueFactory()
-				: (ValueFactory) model.get(VALUE_FACTORY_KEY);
-		return bNodeOriginMapper(factory, request, response, format);
+		return connection != null ? bNodeOriginMapper(connection, request, response, format)
+				: bNodeOriginMapper((ValueFactory) model.get(VALUE_FACTORY_KEY), request, response, format);
 	}
 
 	private final Logger logger = LoggerFactory.getLogger(this.getClass());

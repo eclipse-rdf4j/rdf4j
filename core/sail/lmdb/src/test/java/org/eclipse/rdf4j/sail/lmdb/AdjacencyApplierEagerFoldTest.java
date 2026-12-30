@@ -23,6 +23,90 @@ import org.junit.jupiter.api.Test;
 class AdjacencyApplierEagerFoldTest {
 
 	@Test
+	void progressKeepsTheBurstOpenUntilTheFirstQuietInterval() {
+		try (Fixture fixture = new Fixture(false, true, true)) {
+			fixture.commit();
+			fixture.commit();
+			assertThat(fixture.scheduler.fireTimer()).isTrue();
+			fixture.scheduler.drain();
+			assertThat(fixture.workers.pending()).as("the burst is still active").isZero();
+			assertThat(fixture.applier.idle()).isFalse();
+			assertThat(fixture.scheduler.fireTimer()).isTrue();
+			fixture.scheduler.drain();
+			fixture.completeWorker();
+			assertThat(fixture.ops.foldedThrough).containsExactly(2L);
+			assertThat(fixture.applier.idle()).isTrue();
+		}
+	}
+
+	@Test
+	void progressCannotExtendTheOriginalDeadline() {
+		try (Fixture fixture = new Fixture(false, true, true)) {
+			fixture.commit();
+			for (int i = 0; i < 3; i++) {
+				fixture.commit();
+				assertThat(fixture.workers.pending()).isZero();
+				assertThat(fixture.scheduler.fireTimer()).isTrue();
+				fixture.scheduler.drain();
+			}
+			fixture.completeWorker();
+			assertThat(fixture.ops.foldedThrough).containsExactly(4L);
+			assertThat(fixture.applier.idle()).isTrue();
+		}
+	}
+
+	@Test
+	void smallPublicationsShareOneBoundedFoldWindow() {
+		try (Fixture fixture = new Fixture(false, true)) {
+			fixture.commit();
+			fixture.commit();
+			fixture.commit();
+			assertThat(fixture.applier.state().appliedRevision()).isEqualTo(3);
+			assertThat(fixture.visibleGenerationRevisions()).containsExactly(1L, 2L, 3L);
+			assertThat(fixture.workers.pending()).as("small publications share a window").isZero();
+			assertThat(fixture.applier.idle()).as("a scheduled fold still owes maintenance").isFalse();
+			assertThat(fixture.scheduler.fireTimer()).isTrue();
+			assertThat(fixture.scheduler.fireTimer()).as("publications do not restart the window").isFalse();
+			fixture.scheduler.drain();
+			fixture.completeWorker();
+			assertThat(fixture.ops.foldedThrough).containsExactly(3L);
+			assertThat(fixture.applier.state().overlays()).isNull();
+			assertThat(fixture.applier.idle()).isTrue();
+		}
+	}
+
+	@Test
+	void fullTierAndExplicitRequestsBypassTheWindowWithoutFlushingTheNextBatch() {
+		try (Fixture fixture = new Fixture(false, true)) {
+			for (int i = 0; i < 4; i++) {
+				fixture.commit();
+			}
+			fixture.completeWorker();
+			assertThat(fixture.ops.foldedThrough).containsExactly(4L);
+			fixture.commit();
+			assertThat(fixture.scheduler.fireTimer()).as("old window").isTrue();
+			fixture.scheduler.drain();
+			assertThat(fixture.workers.pending()).isZero();
+			fixture.applier.requestCompaction();
+			fixture.scheduler.drain();
+			fixture.completeWorker();
+			assertThat(fixture.ops.foldedThrough).containsExactly(4L, 5L);
+			fixture.commit();
+			fixture.commit();
+			fixture.applier.requestFold(1);
+			fixture.scheduler.drain();
+			fixture.completeWorker();
+			assertThat(fixture.ops.foldedThrough).containsExactly(4L, 5L, 6L);
+			assertThat(fixture.visibleGenerationRevisions()).containsExactly(7L);
+			fixture.scheduler.fireTimers();
+			fixture.scheduler.drain();
+			fixture.completeWorker();
+			assertThat(fixture.ops.foldedThrough).containsExactly(4L, 5L, 6L, 7L);
+			assertThat(fixture.applier.idle()).isTrue();
+		}
+	}
+
+	@Test
 	void oneFoldCollectsConcurrentPublicationsIntoOneFollowUp() {
 		try (Fixture fixture = new Fixture()) {
 			fixture.commit();
@@ -410,7 +494,28 @@ class AdjacencyApplierEagerFoldTest {
 		}
 
 		Fixture(boolean rangeFallback) {
+			this(rangeFallback, false);
+		}
+
+		Fixture(boolean rangeFallback, boolean coalesce) {
+			this(rangeFallback, coalesce, false);
+		}
+
+		Fixture(boolean rangeFallback, boolean coalesce, boolean burst) {
 			AdjacencyCompactionPolicy<Base, Overlays, Generation> policy = new AdjacencyCompactionPolicy<>() {
+				@Override
+				public long foldCheckMillis() {
+					return burst ? 1 : Long.MAX_VALUE;
+				}
+
+				@Override
+				public long foldDelayMillis(Base base, Overlays overlays) {
+					if (burst) {
+						return 3;
+					}
+					return coalesce && overlays.generations.size() < 4 ? 1 : 0;
+				}
+
 				@Override
 				public AdjacencyCompactionPlan select(Base base, Overlays overlays,
 						AdjacencyIndexOps<Base, Overlays, Generation> index) {

@@ -207,7 +207,7 @@ run_playwright() {
     export FONTCONFIG_FILE="${E2E_DIR}/fontconfig/fonts.conf"
   fi
 
-  E2E_BROWSER="$E2E_BROWSER" E2E_NEEDS_XVFB="$NEEDS_XVFB" node ./run-playwright.js
+  E2E_SERVER_RUNTIME="$SERVER_RUNTIME" E2E_BROWSER="$E2E_BROWSER" E2E_NEEDS_XVFB="$NEEDS_XVFB" node ./run-playwright.js
 }
 
 trap 'cleanup $?' EXIT

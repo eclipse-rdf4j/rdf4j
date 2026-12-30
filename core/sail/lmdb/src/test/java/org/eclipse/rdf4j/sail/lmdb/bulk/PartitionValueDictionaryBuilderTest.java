@@ -14,10 +14,13 @@ package org.eclipse.rdf4j.sail.lmdb.bulk;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -25,8 +28,10 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
@@ -38,12 +43,288 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class PartitionValueDictionaryBuilderTest {
 
 	@TempDir
 	Path temporaryDirectory;
+
+	@Test
+	void dictionaryPositionsCrossTwoGiBWithoutTruncation() {
+		long first = PartitionValueDictionary.nextDataOffset(0L, 1 << 30);
+		long second = PartitionValueDictionary.nextDataOffset(first, 1 << 30);
+		assertThat(second).isEqualTo((1L << 31) + 48L);
+		assertThatThrownBy(() -> PartitionValueDictionary.nextDataOffset(Long.MAX_VALUE - 24L, 1))
+				.isInstanceOf(ArithmeticException.class);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void indexesCollidingKeysWhileAssigningIds(boolean adaptive) throws Exception {
+		long budget = 1024L * 1024L;
+		var config = new LmdbStoreConfig("spoc");
+		var vf = SimpleValueFactory.getInstance();
+		// Three IRIs and their shared namespace occupy four of eight slots. Force probing across slot zero.
+		var terms = new ArrayList<IRI>();
+		for (int i = 0; i < 1024 && terms.size() < 4; i++) {
+			IRI iri = vf.createIRI("urn:collision:" + i);
+			long hash = CanonicalTermCodec.routeHash64(CanonicalTermCodec.encode(iri));
+			if (PartitionValueDictionary.slotIndex(hash, 8L) == 7L) {
+				terms.add(iri);
+			}
+		}
+		assertThat(terms).hasSize(4);
+		CanonicalStagedInput staged;
+		try (var stager = new CanonicalStatementStager(temporaryDirectory, config, 1, 8, budget,
+				BulkCompression.NONE)) {
+			stager.writeStatement(vf.createStatement(terms.get(0), terms.get(1), terms.get(2)));
+			staged = stager.stagedInput();
+		}
+		var dependencies = ValueDependencyCollector.collect(staged, temporaryDirectory, 1, 8, config,
+				BulkCompression.NONE, () -> false);
+		Path directory = temporaryDirectory.resolve("partition-dictionary");
+		Path data = PartitionValueDictionary.dataPath(directory, 0);
+		Path index = PartitionValueDictionary.indexPath(directory, 0);
+		var observed = new AtomicBoolean();
+		try (var scheduler = new BulkTaskScheduler(1, budget, 8)) {
+			// The entire fixture fits in the output buffer. A second pass over the closed file is too late.
+			BooleanSupplier probe = () -> {
+				try {
+					if (!observed.get() && Files.exists(index) && Files.exists(data) && Files.size(data) == 0L) {
+						int last = PartitionValueDictionary.INDEX_HEADER_BYTES
+								+ 7 * PartitionValueDictionary.INDEX_SLOT_BYTES;
+						if (ByteBuffer.wrap(Files.readAllBytes(index)).getLong(last + Long.BYTES) == 1L) {
+							if (adaptive) {
+								assertThat(scheduler.openFileHandles()).isEqualTo(2);
+							}
+							observed.set(true);
+						}
+					}
+				} catch (IOException e) {
+					throw new UncheckedIOException(e);
+				}
+				return false;
+			};
+			var dictionary = adaptive
+					? PartitionValueDictionaryBuilder.build(staged, dependencies, temporaryDirectory, 1, budget, 8,
+							config, BulkCompression.NONE, probe, scheduler,
+							new PartitionConcurrencyController(System::nanoTime))
+					: PartitionValueDictionaryBuilder.build(staged, dependencies, temporaryDirectory, 1, budget, 8,
+							config, BulkCompression.NONE, probe);
+			assertThat(observed.get()).as("first lookup slot populated during ID assignment").isTrue();
+			assertThat(dictionary.persistedValues()).isEqualTo(4L);
+			try (var reader = dictionary.openPartition(0)) {
+				dictionary.forEachEntry(entry -> assertThat(reader.lookup(entry.key())).isEqualTo(entry.id()));
+				assertThat(reader.lookup(CanonicalTermCodec.encode(terms.get(3)))).isZero();
+			}
+			assertThat(scheduler.openFileHandles()).isZero();
+			assertThat(scheduler.reservedFileDescriptors()).isZero();
+			assertThat(scheduler.reservedMemoryBytes()).isZero();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 16 })
+	void dictionaryClustersLiteralPrefixesAcrossHashPartitions(int budgetMiB) throws Exception {
+		long budget = budgetMiB * 1024L * 1024L;
+		var prefixes = budgetMiB == 1 ? List.of("A", "C", "東京") : List.of("Ca", "Co", "東京");
+		var config = new LmdbStoreConfig("spoc,psoc").setInlineLiterals(true);
+		var vf = SimpleValueFactory.getInstance();
+		var subject = vf.createIRI("urn:subject");
+		var predicate = vf.createIRI("urn:label");
+		Path workspace = Files.createDirectory(temporaryDirectory.resolve("staged"));
+		CanonicalStagedInput staged;
+		try (var stager = new CanonicalStatementStager(workspace, config, 4, 8, budget, BulkCompression.NONE)) {
+			for (int i = 0; i < 512; i++) {
+				for (String prefix : prefixes) {
+					var label = vf.createLiteral(prefix + " dictionary-backed label " + i);
+					stager.writeStatement(vf.createStatement(subject, predicate, label));
+				}
+				stager.writeStatement(vf.createStatement(subject, predicate, vf.createLiteral(i)));
+			}
+			staged = stager.stagedInput();
+		}
+		var dependencies = ValueDependencyCollector.collect(staged, workspace, 4, 8, config, BulkCompression.NONE,
+				() -> false);
+		var plan = PredicateIdPlan.build(staged, workspace,
+				BulkCompression.NONE.codecFor(BulkArtifact.PREDICATE_ID_PLAN), () -> false);
+		var serial = PartitionValueDictionaryBuilder.build(staged, dependencies,
+				Files.createDirectory(temporaryDirectory.resolve("serial")), 4, budget, 8, config,
+				BulkCompression.NONE, () -> false, plan);
+		try (var scheduler = new BulkTaskScheduler(3, budget, 8)) {
+			var adaptive = PartitionValueDictionaryBuilder.build(staged, dependencies,
+					Files.createDirectory(temporaryDirectory.resolve("adaptive")), 4, budget, 8, config,
+					BulkCompression.NONE, () -> false, plan, scheduler,
+					new PartitionConcurrencyController(System::nanoTime));
+			assertThat(dictionaryEntries(adaptive)).isEqualTo(dictionaryEntries(serial));
+		}
+		var ordinals = new ArrayList<Long>();
+		for (String prefix : prefixes) {
+			var group = new ArrayList<Long>();
+			for (int partition = 0; partition < 4; partition++) {
+				try (var reader = serial.openPartition(partition)) {
+					for (int i = 0; i < 512; i++) {
+						byte[] key = CanonicalTermCodec
+								.encode(vf.createLiteral(prefix + " dictionary-backed label " + i));
+						if (((int) CanonicalTermCodec.routeHash64(key) & 3) == partition) {
+							group.add(ValueIds.referenceOrdinal(reader.lookup(key)));
+						}
+					}
+				}
+			}
+			group.sort(null);
+			ordinals.addAll(group);
+		}
+		assertThat(ordinals).hasSize(512 * prefixes.size());
+		for (int i = 0; i < ordinals.size(); i++) {
+			assertThat(ordinals.get(i)).as("literal ordinal at %s", i).isEqualTo(i + 1L);
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "0, 0", "1, 0", "67108864, 0", "67108864, 1" })
+	void preparesAndAssignsDictionaryPartitionsConcurrentlyWithResidentIndexes(long cacheBytes, int fixedConcurrency)
+			throws Exception {
+		long budget = 64L * 1024 * 1024;
+		int partitions = 8;
+		int descriptors = 64;
+		var config = new LmdbStoreConfig("spoc,psoc").setInlineLiterals(true);
+		var compression = BulkCompression.FASTEST;
+		var vf = SimpleValueFactory.getInstance();
+		var predicate = vf.createIRI("urn:label");
+		Path staging = Files.createDirectory(temporaryDirectory.resolve("staged"));
+		CanonicalStagedInput staged;
+		try (var stager = new CanonicalStatementStager(staging, config, partitions, descriptors, budget, compression)) {
+			for (int i = 0; i < 512; i++) {
+				var subject = vf.createIRI("urn:subject:" + i);
+				stager.writeStatement(vf.createStatement(subject, predicate, vf.createLiteral("Ca label " + i)));
+				stager.writeStatement(vf.createStatement(subject, predicate, vf.createLiteral("Co label " + i, "en")));
+				stager.writeStatement(vf.createStatement(subject, predicate, vf.createLiteral(i)));
+			}
+			staged = stager.stagedInput();
+		}
+		var dependencies = ValueDependencyCollector.collect(staged, staging, partitions, descriptors, config,
+				compression, () -> false);
+		var plan = PredicateIdPlan.build(staged, staging, compression.codecFor(BulkArtifact.PREDICATE_ID_PLAN),
+				() -> false);
+		Path serial = Files.createDirectory(temporaryDirectory.resolve("serial"));
+		var reference = PartitionValueDictionaryBuilder.build(staged, dependencies, serial, partitions, budget,
+				descriptors, config, compression, () -> false, plan);
+		Path adaptive = Files.createDirectory(temporaryDirectory.resolve("adaptive"));
+		Path output = adaptive.resolve("partition-dictionary");
+		String property = "rdf4j.lmdb.bulk.dictionaryCacheBytes";
+		String previous = System.setProperty(property, Long.toString(cacheBytes));
+		try (var scheduler = new BulkTaskScheduler(2, budget, descriptors)) {
+			// Leaf generation already runs concurrently through runAdaptive. Only observe later ordered batches,
+			// and require distinct workers to reach the dictionary's own cancellation checks in each batch.
+			var active = new AtomicReference<ConcurrentWorkerOverlapProbe>();
+			var phases = new ArrayList<String>();
+			var observed = mock(BulkTaskScheduler.class, delegatesTo(scheduler));
+			doAnswer(invocation -> {
+				List<BulkTaskScheduler.Work<Object>> work = invocation.getArgument(0);
+				var probe = new ConcurrentWorkerOverlapProbe();
+				if (work.size() > 1) {
+					active.set(probe);
+				}
+				try {
+					var results = scheduler.runOrdered(work);
+					if (probe.observedDistinctWorkerOverlap()) {
+						phases.add(Files.exists(PartitionValueDictionary.dataPath(output, 0))
+								? "assignment"
+								: "preparation");
+					}
+					return results;
+				} finally {
+					active.set(null);
+				}
+			}).when(observed).runOrdered(anyList());
+			var controller = new PartitionConcurrencyController(() -> 0L, fixedConcurrency, null);
+			var actual = PartitionValueDictionaryBuilder.build(staged, dependencies, adaptive, partitions, budget,
+					descriptors, config, compression, () -> {
+						var probe = active.get();
+						return probe != null && probe.getAsBoolean();
+					}, plan, observed, controller);
+			assertThat(actual.allocationEnds()).isEqualTo(reference.allocationEnds());
+			assertThat(actual.persistedValues()).isEqualTo(reference.persistedValues());
+			assertThat(actual.inlineValues()).isEqualTo(reference.inlineValues());
+			Path expected = serial.resolve("partition-dictionary");
+			for (int partition = 0; partition < partitions; partition++) {
+				assertThat(Files.mismatch(PartitionValueDictionary.dataPath(expected, partition),
+						PartitionValueDictionary.dataPath(output, partition))).isEqualTo(-1);
+				assertThat(Files.mismatch(PartitionValueDictionary.indexPath(expected, partition),
+						PartitionValueDictionary.indexPath(output, partition))).isEqualTo(-1);
+			}
+			assertThat(scheduler.peakReservedMemoryBytes()).isLessThanOrEqualTo(budget);
+			assertThat(scheduler.peakReservedFileDescriptors()).isLessThanOrEqualTo(descriptors);
+			assertThat(scheduler.openFileHandles()).isZero();
+			assertThat(scheduler.reservedMemoryBytes()).isZero();
+			assertThat(scheduler.reservedFileDescriptors()).isZero();
+			if (cacheBytes == 0L || fixedConcurrency == 1) {
+				assertThat(phases).isEmpty();
+				assertThat(controller.peakActualActivePartitions()).isOne();
+			} else if (cacheBytes == 1L) {
+				// No two indexes fit, but merging the sorted runs does not need a mapping.
+				assertThat(phases).containsExactly("preparation");
+			} else {
+				assertThat(phases).as("dictionary stages with concurrent worker callbacks")
+						.containsExactly("preparation", "assignment");
+				assertThat(controller.peakActualActivePartitions()).isEqualTo(2);
+			}
+		} finally {
+			if (previous == null) {
+				System.clearProperty(property);
+			} else {
+				System.setProperty(property, previous);
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 3 })
+	void dictionaryOrdersLiteralPrefixesAcrossRunsWithoutLosingTies(int workers) throws Exception {
+		long budget = 1024L * 1024L;
+		var config = new LmdbStoreConfig("spoc,psoc").setInlineLiterals(false);
+		var vf = SimpleValueFactory.getInstance();
+		var subject = vf.createIRI("urn:subject");
+		var predicate = vf.createIRI("urn:label");
+		var literals = List.of(vf.createLiteral(""), vf.createLiteral("A"), vf.createLiteral("A\u0000"),
+				vf.createLiteral("Alfred is a longer label"), vf.createLiteral("Bob"),
+				vf.createLiteral("Carl"), vf.createLiteral("Carl", "en"), vf.createLiteral("Carl", "no"),
+				vf.createLiteral("Caroline"), vf.createLiteral("Éva"), vf.createLiteral("東京"), vf.createLiteral("😀"));
+		Path workspace = Files.createDirectory(temporaryDirectory.resolve("staged"));
+		CanonicalStagedInput staged;
+		try (var stager = new CanonicalStatementStager(workspace, config, 1, 8, budget, BulkCompression.NONE)) {
+			for (int i = 0; i < 5000; i++) {
+				stager.writeStatement(vf.createStatement(subject, predicate, literals.get(i % literals.size())));
+				stager.writeStatement(vf.createStatement(subject, predicate, vf.createLiteral("Z".repeat(128) + i)));
+			}
+			staged = stager.stagedInput();
+		}
+		var dependencies = ValueDependencyCollector.collect(staged, workspace, 1, 8, config, BulkCompression.NONE,
+				() -> false);
+		var plan = PredicateIdPlan.build(staged, workspace,
+				BulkCompression.NONE.codecFor(BulkArtifact.PREDICATE_ID_PLAN),
+				() -> false);
+		var directory = Files.createDirectory(temporaryDirectory.resolve("dictionary"));
+		try (var scheduler = new BulkTaskScheduler(workers, budget, 8)) {
+			var dictionary = workers == 1
+					? PartitionValueDictionaryBuilder.build(staged, dependencies, directory, 1, budget, 8, config,
+							BulkCompression.NONE, () -> false, plan)
+					: PartitionValueDictionaryBuilder.build(staged, dependencies, directory, 1, budget, 8, config,
+							BulkCompression.NONE, () -> false, plan, scheduler,
+							new PartitionConcurrencyController(System::nanoTime));
+			try (var reader = dictionary.openPartition(0)) {
+				long previous = 0;
+				for (var literal : literals) {
+					long id = reader.lookup(CanonicalTermCodec.encode(literal));
+					assertThat(ValueIds.referenceOrdinal(id)).as("ordinal of %s", literal).isGreaterThan(previous);
+					previous = ValueIds.referenceOrdinal(id);
+				}
+			}
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(ints = { 2, 3 })

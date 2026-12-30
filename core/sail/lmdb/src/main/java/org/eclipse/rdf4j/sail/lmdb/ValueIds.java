@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 
 /**
@@ -60,7 +61,9 @@ public class ValueIds {
 	public static final int CORE_LITERAL_DATATYPE_BITS = 6;
 	@Experimental
 	public static final long MAX_CORE_LITERAL_REFERENCE_ORDINAL = (1L << (56 - CORE_LITERAL_DATATYPE_BITS)) - 1L;
-	private static final long VALUE_MASK = (1L << 56) - 1L;
+	/** Low bits below the ordinal of a core literal reference: the ID type and the datatype tag. */
+	@InternalUseOnly
+	public static final int CORE_LITERAL_ORDINAL_SHIFT = 7 + CORE_LITERAL_DATATYPE_BITS;
 	private static final int CORE_LITERAL_DATATYPE_MASK = (1 << CORE_LITERAL_DATATYPE_BITS) - 1;
 	private static final CoreDatatype[] CORE_DATATYPES_BY_TAG = new CoreDatatype[CORE_LITERAL_DATATYPE_MASK + 1];
 	private static final byte[] XSD_TAGS = new byte[CoreDatatype.XSD.values().length];
@@ -200,6 +203,46 @@ public class ValueIds {
 		return Long.compare(getValue(leftId), getValue(rightId));
 	}
 
+	// Low byte of the decoded long. Bit seven participates in the payload of the two-alias encodings.
+	// The low signed byte of a descriptor is the logical type, followed by term kind and inline datatype.
+	private static final int UNKNOWN_TYPE = -2;
+	private static final int[] TYPE_INFO = new int[256];
+	// Descriptors of core literal references, indexed by the datatype tag.
+	private static final int[] CORE_LITERAL_INFO = new int[CORE_LITERAL_DATATYPE_MASK + 1];
+	static {
+		for (int code = 0; code < TYPE_INFO.length; code++) {
+			int type = (code & 1) != 0 ? T_DOUBLE : (code >>> 1) & 63;
+			int kind = switch (type) {
+			case T_PTR -> TERM_KIND_POINTER;
+			case T_URI -> TERM_KIND_IRI;
+			case T_BNODE -> TERM_KIND_BNODE;
+			case T_TRIPLE -> TERM_KIND_TRIPLE;
+			case T_LITERAL, T_DOUBLE, T_CORE_LITERAL -> TERM_KIND_LITERAL;
+			default -> type >= T_INTEGER && type <= T_ORD_NON_POSITIVE_INTEGER ? TERM_KIND_LITERAL : TERM_KIND_UNKNOWN;
+			};
+			TYPE_INFO[code] = kind == TERM_KIND_UNKNOWN ? UNKNOWN_TYPE & 255
+					: (type & 255) | (kind << 8) | (inlineTag(type) << 16);
+		}
+		for (int tag = 0; tag < CORE_LITERAL_INFO.length; tag++) {
+			CORE_LITERAL_INFO[tag] = CORE_DATATYPES_BY_TAG[tag] == null ? UNKNOWN_TYPE & 255
+					: T_CORE_LITERAL | (TERM_KIND_LITERAL << 8) | (tag << 16);
+		}
+	}
+
+	private static int typeInfo(long id) {
+		if (id == -1L) {
+			return UNKNOWN_TYPE & 255;
+		}
+		int info = TYPE_INFO[(int) id & 255];
+		int type = (byte) info;
+		// Every valid dictionary ID has a positive ordinal. Inline payloads, including zero, have their own codecs.
+		if (type == T_CORE_LITERAL) {
+			return id < 1L << CORE_LITERAL_ORDINAL_SHIFT ? UNKNOWN_TYPE & 255
+					: CORE_LITERAL_INFO[(int) (id >>> 7) & CORE_LITERAL_DATATYPE_MASK];
+		}
+		return id < 128L && type >= T_PTR && type <= T_TRIPLE ? UNKNOWN_TYPE & 255 : info;
+	}
+
 	/**
 	 * Returns the type section of the given id.
 	 *
@@ -207,10 +250,16 @@ public class ValueIds {
 	 * @return The id's type.
 	 */
 	public static int getIdType(long id) {
-		if (isDouble(id)) {
-			return T_DOUBLE;
-		}
-		return (int) ((id >> 1) & 0x3F);
+		return (byte) typeInfo(id);
+	}
+
+	/**
+	 * Type bits paired with {@link #getValue(long)} when rebuilding raw IDs with {@link #createId}, whether or not the
+	 * ID is valid. Odd IDs require the separate double path.
+	 */
+	@InternalUseOnly
+	public static int physicalType(long id) {
+		return (id & 1) == 0 ? (int) (id >>> 1) & 63 : id == -1L ? UNKNOWN_TYPE : T_DOUBLE;
 	}
 
 	/**
@@ -236,7 +285,7 @@ public class ValueIds {
 
 	/**
 	 * Creates a stored-literal reference carrying a stable core-datatype tag, or {@code 0} when the datatype is not a
-	 * core datatype or the ordinary ValueStore ordinal does not fit beside the six-bit tag.
+	 * core datatype or the ordinal does not fit beside the six-bit tag.
 	 */
 	@Experimental
 	public static long createCoreLiteralReferenceId(long ordinal, CoreDatatype datatype) {
@@ -249,23 +298,23 @@ public class ValueIds {
 
 	@Experimental
 	public static boolean isCoreLiteralReference(long id) {
-		return !isDouble(id) && getIdType(id) == T_CORE_LITERAL;
+		return getIdType(id) == T_CORE_LITERAL;
 	}
 
 	@Experimental
 	public static boolean isLiteralReference(long id) {
-		if (isDouble(id)) {
-			return false;
-		}
 		int type = getIdType(id);
 		return type == T_LITERAL || type == T_CORE_LITERAL;
 	}
 
-	/** Original ValueStore ordinal, with any core-datatype tag removed. */
+	/** Original ValueStore ordinal for a dictionary reference or pointer, or zero for a non-addressable ID. */
 	@Experimental
 	public static long referenceOrdinal(long id) {
-		long value = getValue(id) & VALUE_MASK;
-		return isCoreLiteralReference(id) ? value >>> CORE_LITERAL_DATATYPE_BITS : value;
+		int type = getIdType(id);
+		if (type == T_CORE_LITERAL) {
+			return id >>> CORE_LITERAL_ORDINAL_SHIFT;
+		}
+		return type >= T_PTR && type <= T_TRIPLE ? id >>> 7 : 0L;
 	}
 
 	@Experimental
@@ -273,14 +322,23 @@ public class ValueIds {
 		if (!isCoreLiteralReference(id)) {
 			return CoreDatatype.NONE;
 		}
-		int tag = (int) (getValue(id) & CORE_LITERAL_DATATYPE_MASK);
+		int tag = encodedCoreDatatypeTag(id);
+		return coreDatatypeForTag(tag);
+	}
+
+	/** Reverse the stable encoded datatype tag without assuming the tag is registered. */
+	@InternalUseOnly
+	public static CoreDatatype coreDatatypeForTag(int tag) {
+		if (tag <= 0 || tag >= CORE_DATATYPES_BY_TAG.length) {
+			return CoreDatatype.NONE;
+		}
 		CoreDatatype datatype = CORE_DATATYPES_BY_TAG[tag];
 		return datatype == null ? CoreDatatype.NONE : datatype;
 	}
 
 	@Experimental
 	public static int coreDatatypeTagOfCoreLiteral(long id) {
-		return isCoreLiteralReference(id) ? (int) (getValue(id) & CORE_LITERAL_DATATYPE_MASK) : 0;
+		return isCoreLiteralReference(id) ? encodedCoreDatatypeTag(id) : 0;
 	}
 
 	/**
@@ -289,16 +347,12 @@ public class ValueIds {
 	 */
 	@Experimental
 	public static int encodedCoreDatatypeTag(long id) {
-		if (isCoreLiteralReference(id)) {
-			return coreDatatypeTagOfCoreLiteral(id);
-		}
-		if (id == -1L) {
-			return 0;
-		}
-		if (isDouble(id)) {
-			return coreDatatypeTag(CoreDatatype.XSD.DOUBLE);
-		}
-		CoreDatatype datatype = switch (getIdType(id)) {
+		return typeInfo(id) >>> 16;
+	}
+
+	private static int inlineTag(int type) {
+		CoreDatatype datatype = switch (type) {
+		case T_DOUBLE -> CoreDatatype.XSD.DOUBLE;
 		case T_DECIMAL -> CoreDatatype.XSD.DECIMAL;
 		case T_FLOAT -> CoreDatatype.XSD.FLOAT;
 		case T_INTEGER, T_ORD_INTEGER -> CoreDatatype.XSD.INTEGER;
@@ -327,20 +381,7 @@ public class ValueIds {
 	/** RDF term category available from the ID without materializing the value. */
 	@Experimental
 	public static int termKind(long id) {
-		if (id == -1L) {
-			return TERM_KIND_UNKNOWN;
-		}
-		if (isDouble(id)) {
-			return TERM_KIND_LITERAL;
-		}
-		return switch (getIdType(id)) {
-		case T_PTR -> TERM_KIND_POINTER;
-		case T_URI -> TERM_KIND_IRI;
-		case T_LITERAL, T_CORE_LITERAL -> TERM_KIND_LITERAL;
-		case T_BNODE -> TERM_KIND_BNODE;
-		case T_TRIPLE -> TERM_KIND_TRIPLE;
-		default -> isInlined(id) ? TERM_KIND_LITERAL : TERM_KIND_UNKNOWN;
-		};
+		return (typeInfo(id) >>> 8) & 255;
 	}
 
 	@Experimental
@@ -372,7 +413,8 @@ public class ValueIds {
 	 * @return <code>true</code> if the value is inlined, else <code>false</code>
 	 */
 	public static boolean isInlined(long id) {
-		return isDouble(id) || getIdType(id) >= T_INTEGER;
+		int type = getIdType(id);
+		return type == T_DOUBLE || type >= T_INTEGER && type <= T_ORD_NON_POSITIVE_INTEGER;
 	}
 
 	/**
@@ -385,9 +427,6 @@ public class ValueIds {
 	 */
 	@Experimental
 	public static boolean isReference(long id) {
-		if (isDouble(id)) {
-			return false;
-		}
 		int type = getIdType(id);
 		return type >= T_URI && type <= T_CORE_LITERAL;
 	}
@@ -400,6 +439,6 @@ public class ValueIds {
 	 * @return <code>true</code> if the value is an inlined double, else <code>false</code>
 	 */
 	public static boolean isDouble(long value) {
-		return (value & 1L) != 0;
+		return (value & 1L) != 0 && value != -1L;
 	}
 }

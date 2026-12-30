@@ -1,7 +1,7 @@
 # Canonical IRI format fixtures
 
 These stores were written by independent binaries built from their actual source commits. The current implementation
-supports the released format 2 and format 8. Experimental formats 6 and 7 are unsupported.
+supports the released format 2 and format 10. Experimental formats 6 to 9 are unsupported.
 
 | Asset | Purpose | Original writer | Persisted format | Producer commit |
 | --- | --- | --- | --- | --- |
@@ -71,7 +71,7 @@ scripts/verify-canonical-iri-compatibility.sh
 
 The script pins the original commit and uses a separate checkout and Maven repository. The process tests alternate
 current and release writers, clear with the current writer, and reopen with the release writer. They also compare
-every persistent file around the release's rejection of format 8, covering both an ordinary canonical store and an
+every persistent file around the release's rejection of format 10, covering both an ordinary canonical store and an
 actual empty interrupted-initial-import marker.
 
 The optional pre-change format-6 binary is useful as an independent performance baseline and to prove that its bulk

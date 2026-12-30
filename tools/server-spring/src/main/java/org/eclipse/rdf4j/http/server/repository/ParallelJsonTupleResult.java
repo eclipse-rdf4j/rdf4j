@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
 import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
+import org.eclipse.rdf4j.query.impl.WriterBindingSet;
 import org.eclipse.rdf4j.query.resultio.TupleQueryResultWriter;
 import org.eclipse.rdf4j.query.resultio.sparqljson.CompactJsonBatch;
 import org.eclipse.rdf4j.query.resultio.sparqljson.SPARQLResultsJSONWriter;
@@ -70,7 +71,7 @@ final class ParallelJsonTupleResult {
 			return;
 		}
 		var json = (SPARQLResultsJSONWriter) writer;
-		try (var rows = QueryResults.reportingIterator(result)) {
+		try (var cursor = QueryResults.reportingIterator(result)) {
 			boolean automatic = "auto".equals(System.getProperty(WORKERS_PROPERTY, "auto"));
 			int workers = automatic ? MAX_WORKERS : Integer.getInteger(WORKERS_PROPERTY, 0);
 			int processors = automatic ? availableProcessors.getAsInt() : 0;
@@ -80,7 +81,7 @@ final class ParallelJsonTupleResult {
 			}
 			List<String> names = result.getBindingNames();
 			json.startQueryResult(names);
-			Utf8BindingSet.enable(result, json);
+			var rows = WriterBindingSet.forWriter(result, json, cursor);
 			if (workers == 0) {
 				writeSerialTail(rows, json);
 			} else {
@@ -133,6 +134,7 @@ final class ParallelJsonTupleResult {
 			int limit,
 			DoubleSupplier cpuLoad) {
 		int literalSamples = 0;
+		var tail = limit > 1 && writer.acceptsWriterBatches() ? new WriterBindingSet.Batch() : null;
 		for (int rows = 1; rows <= limit; rows++) {
 			if (!result.hasNext()) {
 				return -1;
@@ -150,6 +152,11 @@ final class ParallelJsonTupleResult {
 				}
 			}
 			writer.handleSolution(row);
+			// Keep the sampled row and the admission boundary on the ordinary cursor.
+			if (tail != null && row instanceof WriterBindingSet) {
+				int available = Math.min(limit - rows, BATCH_ROWS - 1 - rows % BATCH_ROWS);
+				rows += writeBufferedTail(result, writer, tail, available);
+			}
 		}
 		return literalSamples;
 	}
@@ -259,13 +266,12 @@ final class ParallelJsonTupleResult {
 					window = workers;
 				} else if (source.serial) {
 					// Earlier batches have reached the client. Emit the rejected row before advancing the iterator.
-					writer.handleSolution(source.next);
 					// Restarting workers for short rows can cost more than encoding the remaining rows directly.
-					if (automatic && !source.byteLimited) {
+					boolean finishSerially = automatic && !source.byteLimited;
+					source.writeRejected(writer, finishSerially);
+					if (finishSerially) {
 						return false;
 					}
-					source.next = null;
-					source.serial = false;
 					window = 1;
 				}
 			}
@@ -279,9 +285,24 @@ final class ParallelJsonTupleResult {
 	}
 
 	private static void writeSerialTail(CloseableIteration<BindingSet> result, SPARQLResultsJSONWriter writer) {
+		var tail = writer.acceptsWriterBatches() ? new WriterBindingSet.Batch() : null;
 		while (result.hasNext()) {
-			writer.handleSolution(result.next());
+			BindingSet row = result.next();
+			writer.handleSolution(row);
+			if (tail != null && row instanceof WriterBindingSet) {
+				writeBufferedTail(result, writer, tail, BATCH_ROWS);
+			}
 		}
+	}
+
+	private static int writeBufferedTail(CloseableIteration<BindingSet> result, SPARQLResultsJSONWriter writer,
+			WriterBindingSet.Batch tail, int limit) {
+		int count = WriterBindingSet.pullBatch(result, tail, limit);
+		if (count > 0) {
+			writer.handleBatch(tail);
+			tail.clear();
+		}
+		return count;
 	}
 
 	private static Batch await(FutureTask<Batch> job) {
@@ -301,6 +322,8 @@ final class ParallelJsonTupleResult {
 	private static final class Source {
 		private final CloseableIteration<BindingSet> result;
 		private BindingSet next;
+		private final WriterBindingSet.Batch tail = new WriterBindingSet.Batch();
+		private int first;
 		private boolean serial;
 		private boolean exhausted;
 		private boolean byteLimited;
@@ -313,9 +336,39 @@ final class ParallelJsonTupleResult {
 			return !serial && !exhausted;
 		}
 
+		void writeRejected(SPARQLResultsJSONWriter writer, boolean finishSerially) {
+			if (next != null) {
+				writer.handleSolution(next);
+				next = null;
+			} else {
+				// The iterator has already surrendered this tail. Keep it ahead of every future pull.
+				int end = finishSerially ? tail.size() : first + 1;
+				writer.handleBatch(tail, first, end);
+				advanceTail(end);
+			}
+			serial = false;
+		}
+
+		private void advanceTail(int end) {
+			if (end == tail.size()) {
+				tail.clear();
+				first = 0;
+			} else {
+				first = end;
+			}
+		}
+
 		void capture(CompactJsonBatch rows) {
-			boolean retry = next != null;
+			boolean retry = next != null || first < tail.size();
 			while (rows.size() < BATCH_ROWS) {
+				if (first < tail.size()) {
+					advanceTail(rows.add(tail, first));
+					if (first < tail.size()) {
+						serial = rows.size() == 0;
+						break;
+					}
+					continue;
+				}
 				if (next == null) {
 					if (!result.hasNext()) {
 						exhausted = true;
@@ -327,6 +380,9 @@ final class ParallelJsonTupleResult {
 					// Retain just this row on the owning thread while earlier batches drain.
 					serial = rows.size() == 0;
 					break;
+				}
+				if (next instanceof WriterBindingSet && rows.size() < BATCH_ROWS) {
+					WriterBindingSet.pullBatch(result, tail, BATCH_ROWS - rows.size());
 				}
 				next = null;
 			}

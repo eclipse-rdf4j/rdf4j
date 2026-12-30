@@ -16,8 +16,10 @@ import jdk.jfr.Description;
 import jdk.jfr.Enabled;
 import jdk.jfr.Event;
 import jdk.jfr.EventType;
+import jdk.jfr.FlightRecorder;
 import jdk.jfr.Label;
 import jdk.jfr.Name;
+import jdk.jfr.Registered;
 import jdk.jfr.StackTrace;
 
 /** Coarse inclusive execution spans, enabled through JFR settings without changing query policy. */
@@ -27,8 +29,19 @@ import jdk.jfr.StackTrace;
 @Category({ "RDF4J", "LMDB" })
 @StackTrace(false)
 @Enabled(false)
+@Registered(false)
 final class NativeExecutionPhaseEvent extends Event {
-	private static final EventType TYPE = EventType.getEventType(NativeExecutionPhaseEvent.class);
+	// A recording can start concurrently with query warmup. Register from the first static method call,
+	// after this event class is fully initialized and visible to the recorder's settings update.
+	private static final class Registration {
+		private static final EventType TYPE;
+
+		static {
+			FlightRecorder.register(NativeExecutionPhaseEvent.class);
+			TYPE = EventType.getEventType(NativeExecutionPhaseEvent.class);
+		}
+	}
+
 	private static final ThreadLocal<Long> CURRENT_EVALUATION = new ThreadLocal<>();
 	private static final ThreadLocal<NativeCancellationToken> CURRENT_CANCELLATION = new ThreadLocal<>();
 	private static final ThreadLocal<InputOwner> CURRENT_INPUT = new ThreadLocal<>();
@@ -61,7 +74,7 @@ final class NativeExecutionPhaseEvent extends Event {
 	}
 
 	static Span startNestedDetached(String phase) {
-		if (!TYPE.isEnabled()) {
+		if (!Registration.TYPE.isEnabled()) {
 			return Span.DISABLED;
 		}
 		NativeCancellationToken owner = CURRENT_CANCELLATION.get();
@@ -70,16 +83,17 @@ final class NativeExecutionPhaseEvent extends Event {
 
 	/** One inclusive lifetime across interleaved work and cursor yields, without an ambient lexical scope. */
 	static Coalesced coalesced(String phase, NativeCancellationToken cancellation) {
-		return TYPE.isEnabled() ? new Coalesced(phase, cancellation) : Coalesced.DISABLED;
+		return Registration.TYPE.isEnabled() ? new Coalesced(phase, cancellation) : Coalesced.DISABLED;
 	}
 
 	static Span startNested(String phase, NativeLmdbQuerySource source) {
-		return TYPE.isEnabled() ? startNested(phase, NativeCancellationToken.forSource(source)) : Span.DISABLED;
+		return Registration.TYPE.isEnabled() ? startNested(phase, NativeCancellationToken.forSource(source))
+				: Span.DISABLED;
 	}
 
 	/** Captures the owner itself so a continuation cannot rebind either half of the diagnostic identity. */
 	static Identity captureIdentity(NativeLmdbQuerySource source) {
-		if (!TYPE.isEnabled()) {
+		if (!Registration.TYPE.isEnabled()) {
 			return null;
 		}
 		NativeCancellationToken current = CURRENT_CANCELLATION.get();
@@ -87,7 +101,7 @@ final class NativeExecutionPhaseEvent extends Event {
 	}
 
 	static Span startDetached(String phase, Identity identity) {
-		if (!TYPE.isEnabled() || identity == null) {
+		if (!Registration.TYPE.isEnabled() || identity == null) {
 			return Span.DISABLED;
 		}
 		return startDetached(phase, identity.cancellation);
@@ -101,11 +115,11 @@ final class NativeExecutionPhaseEvent extends Event {
 
 	/** One owner per fused input lifetime. Actual operators activate their inclusive stage at first open. */
 	static InputOwner inputOwner(NativeCancellationToken cancellation) {
-		return TYPE.isEnabled() ? new InputOwner(cancellation) : InputOwner.DISABLED;
+		return Registration.TYPE.isEnabled() ? new InputOwner(cancellation) : InputOwner.DISABLED;
 	}
 
 	static InputScope inputScope(NativeCancellationToken cancellation) {
-		if (!TYPE.isEnabled()) {
+		if (!Registration.TYPE.isEnabled()) {
 			return InputScope.DISABLED;
 		}
 		InputOwner active = CURRENT_INPUT.get();
@@ -116,7 +130,7 @@ final class NativeExecutionPhaseEvent extends Event {
 	}
 
 	static Span inputStage(String phase, NativeCancellationToken cancellation) {
-		if (!TYPE.isEnabled()) {
+		if (!Registration.TYPE.isEnabled()) {
 			return Span.DISABLED;
 		}
 		InputOwner owner = CURRENT_INPUT.get();
@@ -129,7 +143,7 @@ final class NativeExecutionPhaseEvent extends Event {
 
 	/** Activation without a cursor fallback, for operators already enclosed by an input owner. */
 	static void activateInput(String phase, NativeCancellationToken cancellation) {
-		if (TYPE.isEnabled()) {
+		if (Registration.TYPE.isEnabled()) {
 			InputOwner owner = CURRENT_INPUT.get();
 			if (owner != null && owner.cancellation.evaluationId() == cancellation.evaluationId()) {
 				owner.activate(phase);
@@ -140,7 +154,7 @@ final class NativeExecutionPhaseEvent extends Event {
 	/** Fused instructions have no row-cursor wrapper; classify their actual bound input once per invocation. */
 	static void kernelInput(LmdbNativeKernelIr.Kernel kernel, LmdbNativeKernelBindings bindings,
 			NativeCancellationToken cancellation) {
-		if (!TYPE.isEnabled()) {
+		if (!Registration.TYPE.isEnabled()) {
 			return;
 		}
 		LmdbNativeKernelIr.Requirements resources = kernel.requirements;
@@ -283,7 +297,7 @@ final class NativeExecutionPhaseEvent extends Event {
 	}
 
 	private static Span start(String phase, NativeCancellationToken cancellation, boolean nested, boolean lexical) {
-		if (!TYPE.isEnabled()) {
+		if (!Registration.TYPE.isEnabled()) {
 			return Span.DISABLED;
 		}
 		NativeExecutionPhaseEvent event = new NativeExecutionPhaseEvent();
@@ -343,7 +357,7 @@ final class NativeExecutionPhaseEvent extends Event {
 	}
 
 	static void mark(String phase, NativeCancellationToken cancellation, String outcome) {
-		if (TYPE.isEnabled()) {
+		if (Registration.TYPE.isEnabled()) {
 			NativeExecutionPhaseEvent event = new NativeExecutionPhaseEvent();
 			event.evaluationId = cancellation.evaluationId();
 			event.ownerThreadId = cancellation.ownerThreadId();

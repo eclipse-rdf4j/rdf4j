@@ -57,6 +57,8 @@ class LmdbLexicalCheckpointTest {
 	private static final TripleTerm INNER = VF.createTripleTerm(VF.createIRI("urn:old:inner"), P,
 			VF.createLiteral("old"));
 	private static final TripleTerm OUTER = VF.createTripleTerm(VF.createIRI("urn:old:outer"), P, INNER);
+	private static final Statement OTHER_FAMILIES = VF.createStatement(VF.createBNode("checkpoint"),
+			P, VF.createLiteral("unpublished", VF.createIRI("urn:checkpoint:datatype")));
 	private static final Set<Statement> SEED = Set.of(
 			VF.createStatement(VF.createIRI("urn:old:1"), P, VF.createLiteral("one")),
 			VF.createStatement(VF.createIRI("urn:old:2"), P, VF.createLiteral("two"), GRAPH),
@@ -162,6 +164,10 @@ class LmdbLexicalCheckpointTest {
 				if (term) {
 					writer.add(VF.createIRI("urn:new:owner"), P, NEW_TERM, GRAPH);
 				}
+				if (cleanup != null) {
+					// The first blank node has a lower ordinal than the previously allocated IRIs.
+					writer.add(OTHER_FAMILIES);
+				}
 				for (int i = firstRow; i < ROWS; i++) {
 					writer.add(row(i));
 				}
@@ -242,6 +248,9 @@ class LmdbLexicalCheckpointTest {
 					assertTrue(status.backgroundWorkPending(), "checkpoint cleanup is still blocked by the reader");
 					assertTrue(values.getId(row(firstRow).getSubject()) > 0);
 					assertTrue(values.getId(row(FIRST_LARGE).getObject()) > 0);
+					assertTrue(ValueIds.isCoreLiteralReference(values.getId(row(FIRST_LARGE).getObject())));
+					assertTrue(values.getId(OTHER_FAMILIES.getSubject()) > 0);
+					assertEquals(ValueIds.T_LITERAL, ValueIds.getIdType(values.getId(OTHER_FAMILIES.getObject())));
 				}
 				Set<Statement> remaining = new HashSet<>(SEED);
 				assertTrue(remaining.remove(escaped));
@@ -280,6 +289,8 @@ class LmdbLexicalCheckpointTest {
 				assertFalse(values.hasCheckpointRanges(), "all checkpoint ranges should drain");
 				assertEquals(LmdbValue.UNKNOWN_ID, values.getId(subject));
 				assertEquals(LmdbValue.UNKNOWN_ID, values.getId(literal));
+				assertEquals(LmdbValue.UNKNOWN_ID, values.getId(OTHER_FAMILIES.getSubject()));
+				assertEquals(LmdbValue.UNKNOWN_ID, values.getId(OTHER_FAMILIES.getObject()));
 			}
 			verify(reopened, committed);
 			if (!publish) {
