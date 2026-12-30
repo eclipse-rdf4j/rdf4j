@@ -220,7 +220,9 @@ mounted into the lit-html outlet by `main.tsx` (`window.workbench.graphExplorer.
 `classic/workbenchRoutes.ts`). It talks only to the Workbench: `transport.ts` posts one SPARQL query per request
 to `GraphServlet` (`/repositories/<id>/graph`) and receives SPARQL Results JSON (`CONSTRUCT` and `DESCRIBE` results
 arrive as `?source ?predicate ?target` rows), so the Workbench session carries the server credentials and the
-deployment policy (`query-execution`, `menu.item.graph.visible`) applies.
+deployment policy (`query-execution`, `menu.item.graph.visible`) applies. If evaluation times out before the response
+is committed, this graph endpoint returns HTTP 504 with `X-Workbench-Error: query-timeout`, not HTTP 408 (which
+browsers may retry as an incomplete request). A 504 without the marker can come from a gateway.
 
 - `npm run dev` in `tools/workbench` serves `src/main/frontend/dev/index.html?repository=<id>` against a server-boot on
   port 8080 (`/rdf4j-workbench` and `/rdf4j-server` are proxied), with hot reload of the island.

@@ -251,13 +251,14 @@ class GraphServletEvaluationTest {
 	// Failures before the response starts get their own status; after it, the response cannot be taken back.
 
 	@Test
-	void aTimeoutBeforeTheResultAnswersRequestTimeoutAsText() throws Exception {
+	void aTimeoutBeforeTheResultAnswersMarkedGatewayTimeoutAsText() throws Exception {
 		servlet();
 		when(tupleQuery.evaluate()).thenThrow(new QueryInterruptedException("Query evaluation took 30 s"));
 
 		MockHttpServletResponse response = run(post(SELECT));
 
-		assertThat(response.getStatus()).isEqualTo(408);
+		assertThat(response.getStatus()).isEqualTo(504);
+		assertThat(response.getHeader("X-Workbench-Error")).isEqualTo("query-timeout");
 		assertThat(response.getContentType()).startsWith("text/plain");
 		assertThat(response.getContentAsString()).isEqualTo("Query evaluation took 30 s");
 	}
@@ -269,19 +270,21 @@ class GraphServletEvaluationTest {
 
 		MockHttpServletResponse response = run(post(SELECT));
 
-		assertThat(response.getStatus()).isEqualTo(408);
+		assertThat(response.getStatus()).isEqualTo(504);
+		assertThat(response.getHeader("X-Workbench-Error")).isEqualTo("query-timeout");
 		assertThat(response.getContentAsString()).isEqualTo("Query evaluation took too long.");
 	}
 
 	@Test
-	void aTimeoutWhileWaitingForTheFirstRowAnswersRequestTimeoutAndClosesTheResult() throws Exception {
+	void aTimeoutWhileWaitingForTheFirstRowAnswersMarkedGatewayTimeoutAndClosesTheResult() throws Exception {
 		servlet();
 		TupleQueryResult result = failingTuples(0, new QueryInterruptedException("first row took too long"));
 		when(tupleQuery.evaluate()).thenReturn(result);
 
 		MockHttpServletResponse response = run(post(SELECT));
 
-		assertThat(response.getStatus()).isEqualTo(408);
+		assertThat(response.getStatus()).isEqualTo(504);
+		assertThat(response.getHeader("X-Workbench-Error")).isEqualTo("query-timeout");
 		assertThat(response.getContentAsString()).isEqualTo("first row took too long");
 		verify(result).close();
 	}
@@ -298,6 +301,7 @@ class GraphServletEvaluationTest {
 		MockHttpServletResponse response = run(request);
 
 		assertThat(response.getStatus()).isEqualTo(500);
+		assertThat(response.getHeader("X-Workbench-Error")).isNull();
 		assertThat(response.getContentAsString()).isEqualTo("Query evaluation failed: store unavailable");
 		assertThat(response.getCookie("query-timeout")).as("the option cookie survives the failure").isNotNull();
 		assertThat(response.getCookie("query-timeout").getValue()).isEqualTo("9");
@@ -314,6 +318,7 @@ class GraphServletEvaluationTest {
 
 		assertThat(response.getStatus()).isEqualTo(500);
 		assertThat(response.getContentType()).startsWith("text/plain");
+		assertThat(response.getHeader("X-Workbench-Error")).isNull();
 		assertThat(response.getContentAsString()).isEqualTo("Query evaluation failed: store unavailable");
 		verify(result).close();
 	}
@@ -341,12 +346,13 @@ class GraphServletEvaluationTest {
 				.hasMessage("late timeout");
 
 		assertThat(response.isCommitted()).isTrue();
+		assertThat(response.getHeader("X-Workbench-Error")).isNull();
 		assertThat(response.getStatus()).isEqualTo(200);
 		assertThat(response.getContentAsString()).startsWith("{");
 	}
 
 	@Test
-	void aTimeoutAfterTheFirstRowsButBeforeTheResponseIsCommittedStillAnswersRequestTimeout() throws Exception {
+	void aTimeoutAfterTheFirstRowsButBeforeTheResponseIsCommittedStillAnswersMarkedGatewayTimeout() throws Exception {
 		servlet();
 		TupleQueryResult result = failingTuples(3, new QueryInterruptedException("timed out after three rows"));
 		when(tupleQuery.evaluate()).thenReturn(result);
@@ -371,7 +377,8 @@ class GraphServletEvaluationTest {
 
 		servlet.service(post(SELECT), response);
 
-		assertThat(response.getStatus()).isEqualTo(408);
+		assertThat(response.getStatus()).isEqualTo(504);
+		assertThat(response.getHeader("X-Workbench-Error")).isEqualTo("query-timeout");
 		assertThat(response.getContentType()).startsWith("text/plain");
 		assertThat(response.getContentAsString()).isEqualTo("timed out after three rows");
 		verify(result).close();

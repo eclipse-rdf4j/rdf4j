@@ -211,11 +211,15 @@ export async function queryRepository(
   });
   if (!response.ok) {
     const detail = body.trim();
-    const message = STATUS_MESSAGES[response.status] ?? `The Workbench returned HTTP ${response.status}.`;
+    const queryTimedOut = response.status === 408
+      || (response.status === 504 && response.headers.get("X-Workbench-Error") === "query-timeout");
+    const message = (queryTimedOut ? STATUS_MESSAGES[408] : STATUS_MESSAGES[response.status])
+      ?? `The Workbench returned HTTP ${response.status}.`;
     throw new QueryFailure(
       detail && detail.length < 2000 && !detail.startsWith("<") && !SAID_IN_FULL.includes(response.status) ? `${message} ${detail}` : message,
       response.status,
       Number(response.headers.get("retry-after") ?? 0) * 1000,
+      queryTimedOut,
     );
   }
   // Another tab can change the server cookie while this graph remains open. Never mix its new results with this

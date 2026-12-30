@@ -530,7 +530,8 @@ class GraphServletTest {
 
 			servlet.service(sparqlPost(LAST_ALIAS), response);
 
-			assertThat(response.getStatus()).isEqualTo(408);
+			assertThat(response.getStatus()).isEqualTo(504);
+			assertThat(response.getHeader("X-Workbench-Error")).isEqualTo("query-timeout");
 			assertThat(response.getContentAsString()).isEqualTo("Query evaluation took too long.");
 		} finally {
 			servlet.destroy();
@@ -563,7 +564,8 @@ class GraphServletTest {
 
 			// Sixty seconds in all (graph-max-query-timeout): three evaluations of 25 seconds use them up, each
 			// with what was left when it started, and the fourth is not started.
-			assertThat(response.getStatus()).isEqualTo(408);
+			assertThat(response.getStatus()).isEqualTo(504);
+			assertThat(response.getHeader("X-Workbench-Error")).isEqualTo("query-timeout");
 			verify(query, times(3)).evaluate();
 			ArgumentCaptor<Integer> seconds = ArgumentCaptor.forClass(Integer.class);
 			verify(query, atLeastOnce()).setMaxExecutionTime(seconds.capture());

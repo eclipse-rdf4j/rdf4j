@@ -290,11 +290,11 @@ public class GraphServlet extends TransformationServlet {
 					writeSolutions((TupleQuery) query, resp, factory, limit);
 				}
 			} catch (QueryInterruptedException e) {
-				failEvaluation(resp, HttpServletResponse.SC_REQUEST_TIMEOUT,
+				failEvaluation(resp, HttpServletResponse.SC_GATEWAY_TIMEOUT,
 						Objects.requireNonNullElse(e.getMessage(), "Query evaluation took too long."), e);
 			} catch (QueryEvaluationException e) {
 				if (isResponseTimeout(e)) {
-					failEvaluation(resp, HttpServletResponse.SC_REQUEST_TIMEOUT, "Query evaluation took too long.", e);
+					failEvaluation(resp, HttpServletResponse.SC_GATEWAY_TIMEOUT, "Query evaluation took too long.", e);
 				} else {
 					failEvaluation(resp, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
 							"Query evaluation failed: " + e.getMessage(), e);
@@ -415,6 +415,11 @@ public class GraphServlet extends TransformationServlet {
 		}
 		// Only the body is discarded: the option cookies written before the query ran stay with the answer.
 		resp.resetBuffer();
+		if (status == HttpServletResponse.SC_GATEWAY_TIMEOUT) {
+			// The request arrived: it was evaluation that timed out. Browsers may replay a delayed 408 before
+			// exposing it as a network failure. Distinguish our response from a gateway's unmarked 504.
+			resp.setHeader("X-Workbench-Error", "query-timeout");
+		}
 		reject(resp, status, message);
 	}
 

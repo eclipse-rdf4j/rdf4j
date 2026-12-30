@@ -25,7 +25,7 @@ const withFetch = async (fetch, run) => {
 };
 const failure = (fetch, signal) => withFetch(fetch, () => queryRepository("/wb/repositories/r/graph", "SELECT * {}", signal)
   .then(() => assert.fail("answered"), (error) => error));
-const answering = (status, body) => async () => new Response(body, { status });
+const answering = (status, body, headers) => async () => new Response(body, { status, headers });
 
 test("a browser's own words for a lost connection never reach the user", async () => {
   // Chrome, Firefox and Safari each say something else.
@@ -52,6 +52,12 @@ test("each answer of the server is explained once, without its status number", a
   const timeout = await failure(answering(408, "Query evaluation took too long."));
   assert.equal(timeout.message, "The query took too long and was stopped. Ask for less, or try again.");
   assert.equal(repositoryUnreached(timeout), false, "it ran: running it again unasked would take as long");
+  const stopped = await failure(answering(504, "The deadline expired.", { "X-Workbench-Error": "query-timeout" }));
+  assert.equal(stopped.status, 504);
+  assert.equal(stopped.message, timeout.message);
+  assert.equal(repositoryUnreached(stopped), false);
+  const gateway = await failure(answering(504, "Query evaluation took too long."));
+  assert.ok(repositoryUnreached(gateway), "without the marker the words of a proxy do not identify a query timeout");
   const failed = await failure(answering(500, "Query evaluation failed: disk is full"));
   assert.equal(failed.message, "The repository could not run the query. Query evaluation failed: disk is full");
   for (const status of [502, 504]) {

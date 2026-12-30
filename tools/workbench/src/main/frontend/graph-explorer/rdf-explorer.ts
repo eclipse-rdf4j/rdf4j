@@ -681,7 +681,7 @@ export class RdfExplorer {
               try {
                 reply = await this.query(pattern, signal, { resource: terms });
               } catch (error) {
-                if (terms.length < 2 || signal?.aborted || !(error instanceof QueryFailure) || error.status !== 408) throw error;
+                if (terms.length < 2 || signal?.aborted || !(error instanceof QueryFailure) || !error.queryTimedOut) throw error;
                 const half = Math.ceil(terms.length / 2);
                 await bound(terms.slice(0, half));
                 this.ruleBatch.set(rule.key, Math.min(half, this.ruleBatch.get(rule.key) ?? BOUND_RESOURCES));
