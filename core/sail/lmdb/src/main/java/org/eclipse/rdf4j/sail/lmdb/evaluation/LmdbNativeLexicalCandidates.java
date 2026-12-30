@@ -2610,6 +2610,7 @@ final class LmdbNativeLexicalCandidates {
 					: 0D;
 			double replayCost = 0D;
 			var offers = new Posting[size];
+			boolean needsBatch = false;
 			long capacity = LIMIT;
 			for (int i = 0; i < size; i++) {
 				row.cursorCancellation().checkpointNow();
@@ -2643,9 +2644,10 @@ final class LmdbNativeLexicalCandidates {
 					return false;
 				}
 				var profile = metadata.lexicalPostings(predicate, recipe.needle(), recipe.mode() == CaseMode.LOWER);
-				if (!Union.valid(profile) || !smallPosting(profile) || profile.maximumIds() > capacity) {
+				if (!Union.valid(profile) || !boundedPosting(profile, row) || profile.maximumIds() > capacity) {
 					return false;
 				}
+				needsBatch |= profile.minimumReads() > 0;
 				double cost = Anchors.price(profile, additional, decodes) + open;
 				if (!(cost < scan && cost < remaining)) {
 					return false;
@@ -2660,6 +2662,22 @@ final class LmdbNativeLexicalCandidates {
 				capacity -= profile.maximumIds();
 				offers[i] = new Posting(recipe, profile);
 			}
+			// The total retained ID and handle ceiling is already reserved. Reuse one
+			// temporary input batch across all terms and release it before producing rows.
+			long scratch = needsBatch ? 32L + LIMIT * (long) Long.BYTES : 0;
+			if (needsBatch && !memory.tryGrowIfAvailable(scratch)) {
+				return false;
+			}
+			try {
+				return prepareLists(predicate, offers, needsBatch ? new long[LIMIT] : null);
+			} finally {
+				if (needsBatch) {
+					memory.release(scratch);
+				}
+			}
+		}
+
+		private boolean prepareLists(long predicate, Posting[] offers, long[] batch) throws IOException {
 			probe = row.source.newProbe(row.cursorCancellation());
 			view = probe.adjacency(predicate, false);
 			if (view == null) {
@@ -2668,13 +2686,12 @@ final class LmdbNativeLexicalCandidates {
 			for (int i = 0; i < size; i++) {
 				row.cursorCancellation().checkpointNow();
 				var offer = offers[i];
-				var recipe = offer.recipe;
-				long[] ids = view.lexicalCandidates(recipe.needle(), recipe.mode() == CaseMode.LOWER);
-				if (ids == null || ids.length > offer.profile.maximumIds()) {
+				long[] ids = new long[(int) offer.profile.maximumIds()];
+				int count = offer.append(view, row, ids, 0, batch);
+				if (count < 0) {
 					return false;
 				}
-				// A provider can reuse its output array for the next needle.
-				lists[i] = resolveHandles(view, row, ids.clone(), ids.length, LIMIT, false);
+				lists[i] = resolveHandles(view, row, ids, count, LIMIT, false);
 				if (lists[i] == null) {
 					return false;
 				}
@@ -3891,7 +3908,7 @@ final class LmdbNativeLexicalCandidates {
 
 		private static long accumulate(Anchors search, RowState row, boolean batch,
 				NativeLmdbQuerySource.AccessMetadata metadata, long id, LmdbNativeCostVector.Builder work) {
-			var posting = search.choose(metadata, id, profile -> !batch || wildcardPosting(profile, row));
+			var posting = search.choose(metadata, id, profile -> !batch || boundedPosting(profile, row));
 			return posting == null ? 0 : accumulate(posting.profile, row, batch, id, work);
 		}
 
@@ -3971,7 +3988,7 @@ final class LmdbNativeLexicalCandidates {
 				&& profile.maximumIds() <= LIMIT;
 	}
 
-	static boolean wildcardPosting(LexicalPostingProfile profile, RowState row) {
+	static boolean boundedPosting(LexicalPostingProfile profile, RowState row) {
 		// Reconcile a priced, bounded correction stream only for a full drain.
 		// Early-stop requests retain the direct array path.
 		return smallPosting(profile) || PostingFilter.sharedCandidate(profile) && !profile.independentDriver()

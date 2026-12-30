@@ -3489,7 +3489,7 @@ final class LmdbWildcardPredicateBatch {
 				return false;
 			}
 			var posting = search.choose(metadata, predicate(),
-					profile -> LmdbNativeLexicalCandidates.wildcardPosting(profile, row));
+					profile -> LmdbNativeLexicalCandidates.boundedPosting(profile, row));
 			if (posting == null || posting.profile().maximumIds() >= plane.keyCount()
 					|| !memory.claim(posting.wildcardBytes())) {
 				return false;

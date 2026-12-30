@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -111,6 +112,7 @@ class LmdbHybridCorrectionRestartTest {
 					checkWildcard(writer, phase, route);
 				}
 				checkValues(writer, phase);
+				checkNeedles(writer, phase);
 				assertThat(plane.correctionIndex).as(phase).isNotNull();
 				assertThat(owner.hasCompactPostings()).as(phase).isTrue();
 			} finally {
@@ -178,6 +180,42 @@ class LmdbHybridCorrectionRestartTest {
 		var root = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 		assertThat(work(root, "lexicalCandidateScansActual")).as("%s VALUES %s", phase, root).isEqualTo(3);
 		assertThat(work(root, "lexicalCandidateIdsActual")).isEqualTo(4);
+	}
+
+	private static void checkNeedles(RepositoryConnection writer, String phase) {
+		String where = " WHERE { VALUES ?needle { 'helmet' 'zzz' 'survivor' 'helmet' } ?s <" + RDF.VALUE
+				+ "> ?o FILTER(CONTAINS(STR(?o), ?needle)) }";
+		var select = (SailTupleQuery) writer.prepareTupleQuery("SELECT ?needle ?o" + where);
+		var count = (SailTupleQuery) writer.prepareTupleQuery("SELECT (COUNT(*) AS ?n)" + where);
+		var grouped = (SailTupleQuery) writer.prepareTupleQuery("SELECT ?needle (COUNT(*) AS ?n)" + where
+				+ " GROUP BY ?needle");
+		var queries = List.of(select, count, grouped);
+		for (var query : queries) {
+			query.setIncludeInferred(false);
+			query.setLmdbResultCacheRequested(false);
+		}
+		try (var rows = select.evaluate()) {
+			List<Value> oldHit = List.of(VF.createLiteral("helmet"), SURVIVOR);
+			List<Value> newHit = List.of(VF.createLiteral("helmet"), LAST);
+			assertThat(rows.stream().map(r -> List.of(r.getValue("needle"), r.getValue("o"))).toList())
+					.containsExactlyInAnyOrder(oldHit, oldHit, newHit, newHit,
+							List.of(VF.createLiteral("survivor"), SURVIVOR));
+		}
+		try (var rows = count.evaluate()) {
+			assertThat(rows.next().getValue("n").stringValue()).isEqualTo("5");
+			assertThat(rows.hasNext()).isFalse();
+		}
+		try (var rows = grouped.evaluate()) {
+			assertThat(rows.stream()
+					.map(r -> List.of(r.getValue("needle").stringValue(), r.getValue("n").stringValue()))
+					.toList()).containsExactlyInAnyOrder(List.of("helmet", "4"), List.of("survivor", "1"));
+		}
+		for (var query : queries) {
+			var root = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(work(root, "lexicalCandidateScansActual")).as("%s needles %s", phase, query)
+					.isEqualTo(3);
+			assertThat(work(root, "lexicalCandidateIdsActual")).isEqualTo(3);
+		}
 	}
 
 	private static void seed(File directory) {
