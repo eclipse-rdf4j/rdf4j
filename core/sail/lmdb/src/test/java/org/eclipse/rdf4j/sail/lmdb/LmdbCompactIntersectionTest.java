@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.File;
+import java.nio.file.Files;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -72,6 +73,11 @@ class LmdbCompactIntersectionTest {
 			if (restored) {
 				assertThat(base.lexicalDiagnostics()).contains("lexical=restored");
 				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			} else {
+				// Lexical publication precedes the asynchronous checkpoint write.
+				var image = dir.toPath().resolve("adjacency.snapshot");
+				assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(image)
+						&& direct.checkpointIdleForTest(), 30, TimeUnit.SECONDS)).isTrue();
 			}
 			for (boolean limited : new boolean[] { false, true }) {
 				var query = (SailTupleQuery) c.prepareTupleQuery(QUERY + (limited ? " LIMIT 1" : ""));
