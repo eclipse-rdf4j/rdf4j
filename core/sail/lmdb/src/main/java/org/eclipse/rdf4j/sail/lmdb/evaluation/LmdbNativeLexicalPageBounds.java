@@ -347,12 +347,22 @@ final class LmdbNativeLexicalPageBounds {
 	}
 
 	static PatternPlan countPattern(FilterPlan input, AggregateSpec[] aggregates, RowState row) {
-		if (aggregates.length != 1 || aggregates[0].kind != AggKind.COUNT || aggregates[0].distinct
+		return countPattern(input, aggregates, row, false);
+	}
+
+	private static PatternPlan countPattern(FilterPlan input, AggregateSpec[] aggregates, RowState row,
+			boolean allowDistinctObjects) {
+		if (aggregates.length != 1 || aggregates[0].kind != AggKind.COUNT
 				|| !(input.arg instanceof PatternPlan pattern) || !LmdbNativeValueRunExtrema.unrestricted(pattern)
 				|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return null;
 		}
 		var count = aggregates[0];
+		// cleanInput proves canonical backing IDs, so an incoming object key identifies one RDF term.
+		if (count.distinct && (!allowDistinctObjects || count.slot != pattern.o.slot
+				|| input.filterMask != (1L << pattern.o.slot))) {
+			return null;
+		}
 		if (!count.isWildcardCount()
 				&& (count.slot < 0 || count.slot != pattern.o.slot && count.slot != pattern.s.slot)) {
 			return null;
@@ -757,10 +767,11 @@ final class LmdbNativeLexicalPageBounds {
 		if (input.arg instanceof LeftJoinPlan) {
 			return joinedCount(input, aggregates, row);
 		}
-		var pattern = countPattern(input, aggregates, row);
+		var pattern = countPattern(input, aggregates, row, true);
 		if (pattern == null) {
 			return null;
 		}
+		boolean distinct = aggregates[0].distinct;
 		boolean bySubject = pattern.s.hasSlot() && input.filterMask == (1L << pattern.s.slot);
 		int slot = bySubject ? pattern.s.slot : pattern.o.slot;
 		var predicate = LmdbNativePagePredicate.compile(input.filter, slot);
@@ -789,6 +800,9 @@ final class LmdbNativeLexicalPageBounds {
 		var union = recipe == null && !bySubject && input.filterMask == 1L << slot
 				? LmdbNativeLexicalCandidates.union(input.filter, slot, row, pattern.p.constant)
 				: choice == null ? null : choice.preferred();
+		if (distinct && recipe == null && union == null) {
+			return null;
+		}
 		if (trigram == 0 && recipe != null) {
 			trigram = LmdbNativeLexicalCandidates.foldedCountKey(input.filter, recipe);
 		}
@@ -826,7 +840,9 @@ final class LmdbNativeLexicalPageBounds {
 				// A direct lexical filter contributes one boolean per statement, even when
 				// the same delimiter occurs several times in a matching label.
 				if (!prefixPages && (recipe != null || union != null || postings || measure != null || trigram != 0)) {
-					long hits = union == null && trigram != 0 ? view.trigramCount(trigram) : -1;
+					// Learned totals and page reductions count statements. Only the verified posting cursor
+					// yields each visible incoming object once, independently of its fanout.
+					long hits = !distinct && union == null && trigram != 0 ? view.trigramCount(trigram) : -1;
 					if (hits < 0 && (recipe != null || union != null)) {
 						var candidates = union != null ? union.resolve(view, row)
 								: LmdbNativeLexicalCandidates.resolvePage(view, recipe, row,
@@ -836,11 +852,12 @@ final class LmdbNativeLexicalPageBounds {
 							candidates.useLanguageMembership(pattern, guard, row);
 							long total = 0;
 							while (candidates.advance(view, row, slot, input.filter)) {
-								total = Math.addExact(total, candidates.weight());
+								total = Math.addExact(total, distinct ? 1 : candidates.weight());
 							}
 							// The unrestricted direct count has drained the complete candidate superset.
 							// Teach the exact expression only after checking every survivor and its weight.
-							if (union == null && trigram != 0 && !bySubject && input.filterMask == (1L << slot)
+							if (!distinct && union == null && trigram != 0 && !bySubject
+									&& input.filterMask == (1L << slot)
 									&& (candidates.streamed() || LmdbNativeLexicalCandidates.Start.unrestricted(row))) {
 								row.cancellation.check();
 								view.publishTrigramCount(trigram, total);
@@ -848,6 +865,9 @@ final class LmdbNativeLexicalPageBounds {
 							LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicatePostingCountsActual", 1);
 							return BigInteger.valueOf(total);
 						}
+					}
+					if (distinct) {
+						return null;
 					}
 					String metric;
 					if (postings && hits < 0) {
@@ -870,6 +890,9 @@ final class LmdbNativeLexicalPageBounds {
 					if (predicate == null) {
 						return null;
 					}
+				}
+				if (distinct) {
+					return null;
 				}
 				var exact = predicate != null && predicate.test() instanceof LmdbNativePagePredicate.Language tag ? tag
 						: null;
