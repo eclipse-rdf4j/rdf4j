@@ -100,6 +100,8 @@ class LmdbHybridCorrectionRestartTest {
 				assertThat(plane.changes.exceptionCount()).as(phase).isEqualTo(ADDITIONS);
 				assertThat(plane.changes.contains(values.getId(LAST))).as(phase).isTrue();
 				checkRows(writer, phase, List.of(SURVIVOR, LAST));
+				checkRows(writer, phase + " union", List.of(SURVIVOR, LAST),
+						"CONTAINS(STR(?o), 'survivor') || CONTAINS(STR(?o), 'helmet-new')");
 				assertThat(plane.correctionIndex).as(phase).isNotNull();
 				assertThat(owner.hasCompactPostings()).as(phase).isTrue();
 			} finally {
@@ -110,8 +112,12 @@ class LmdbHybridCorrectionRestartTest {
 	}
 
 	private static void checkRows(RepositoryConnection writer, String phase, List<Literal> expected) {
+		checkRows(writer, phase, expected, "CONTAINS(STR(?o), 'helmet')");
+	}
+
+	private static void checkRows(RepositoryConnection writer, String phase, List<Literal> expected, String filter) {
 		var query = (SailTupleQuery) writer.prepareTupleQuery(
-				"SELECT ?o WHERE { ?s <" + RDF.VALUE + "> ?o FILTER(CONTAINS(STR(?o), 'helmet')) }");
+				"SELECT ?o WHERE { ?s <" + RDF.VALUE + "> ?o FILTER(" + filter + ") }");
 		query.setIncludeInferred(false);
 		query.setLmdbResultCacheRequested(false);
 		query.setForcedLmdbExecutionStrategy("nestedLoop");

@@ -4538,7 +4538,7 @@ final class LmdbNativeLexicalCandidates {
 						use == UnionUse.DUAL ? UnionUse.DUAL_PAIR : UnionUse.STANDALONE);
 				return extend(filter, slot, row, predicate, pair, left == null ? right : left, use.allowCorrections());
 			}
-			return union(filter, slot, row, predicate, left, right, use.allowCorrections());
+			return union(filter, slot, row, predicate, left, right, use);
 		}
 		var plan = scalarPlan(expression, slot);
 		return plan != null && plan.expression() instanceof Or or
@@ -4551,13 +4551,13 @@ final class LmdbNativeLexicalCandidates {
 		var nested = or.getLeftArg() instanceof Or ? or.getLeftArg() : or.getRightArg();
 		if (use.canExtend() && nested instanceof Or inner) {
 			var pair = union(filter, slot, row, predicate, necessaryRecipe(inner.getLeftArg(), plan, slot),
-					necessaryRecipe(inner.getRightArg(), plan, slot), use.allowCorrections());
+					necessaryRecipe(inner.getRightArg(), plan, slot), use);
 			var leaf = inner == or.getLeftArg() ? or.getRightArg() : or.getLeftArg();
 			return extend(filter, slot, row, predicate, pair, necessaryRecipe(leaf, plan, slot),
 					use.allowCorrections());
 		}
 		return union(filter, slot, row, predicate, necessaryRecipe(or.getLeftArg(), plan, slot),
-				necessaryRecipe(or.getRightArg(), plan, slot), use.allowCorrections());
+				necessaryRecipe(or.getRightArg(), plan, slot), use);
 	}
 
 	// Only extend a mandatory conjunct, never the standalone or streaming driver. All three
@@ -4583,7 +4583,7 @@ final class LmdbNativeLexicalCandidates {
 	}
 
 	private static Union union(NativeBooleanFilter filter, int slot, RowState row, long predicate, Recipe left,
-			Recipe right, boolean boundedStreams) {
+			Recipe right, UnionUse use) {
 		var proof = filter.capabilities();
 		if (left == null || right == null || proof.effects() != EffectClass.PURE
 				|| proof.correlationReads() != 1L << slot || !proof.replaySafe()) {
@@ -4603,6 +4603,10 @@ final class LmdbNativeLexicalCandidates {
 		if (!Union.valid(second) || first.maximumIds() > Long.MAX_VALUE - second.maximumIds()) {
 			return null;
 		}
+		// Standalone corrected pairs can share smallUnion's reserved batch.
+		// Avoid draining independent streams or delaying a bounded request.
+		boolean boundedStreams = use.allowCorrections() || use == UnionUse.STANDALONE
+				&& !row.remainingDemand().bounded() && !first.independentDriver() && !second.independentDriver();
 		if (first.minimumReads() == 0 && second.minimumReads() == 0
 				|| boundedStreams && first.maximumIds() + second.maximumIds() <= LIMIT) {
 			return first.maximumIds() + second.maximumIds() > LIMIT ? null

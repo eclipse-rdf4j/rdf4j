@@ -577,8 +577,11 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			if (tail != null && tail.maximumIds() <= BATCH_SIZE - residuals) {
 				long bound = tail.maximumIds() + residuals;
 				long sort = residuals == 0 ? 0 : bound * (Long.SIZE - Long.numberOfLeadingZeros(bound));
+				// Even two array-backed lists need a batch read to reconcile corrections
+				// and suppress stale base hits. Zero would advertise a direct array.
+				long reads = Math.max(1L, base.minimumReads() + tail.minimumReads());
 				return new LexicalPostingProfile(base.maximumIds() + bound,
-						base.minimumReads() + tail.minimumReads(), base.smallListEntries() + tail.smallListEntries(),
+						reads, base.smallListEntries() + tail.smallListEntries(),
 						base.sortUnits() + tail.sortUnits() + sort, base.searchSteps() + tail.searchSteps() + residuals
 								+ base.maximumIds() * (Integer.SIZE - Integer.numberOfLeadingZeros(previous))
 								+ traversalSteps(incoming, 1),
