@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.Exists;
+import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TripleRef;
@@ -148,6 +149,35 @@ public class FedXPlanCloneTest {
 		assertThat(tripleRef.getParentNode()).isSameAs(original);
 		assertThat(statement.getParentNode()).isSameAs(original);
 		assertThat(copy.getExecutionDataset()).isSameAs(executionDataset);
+	}
+
+	@Test
+	public void serviceCloneOwnsTheWrappedService() {
+		QueryInfo query = mock(QueryInfo.class);
+		Service service = new Service(Var.of("endpoint"),
+				new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o")), "?s ?p ?o", null, null, false);
+		FedXService original = new FedXService(service, query);
+		service.setParentNode(original);
+
+		FedXService copy = original.clone();
+
+		assertThat(copy.getQueryInfo()).isSameAs(query);
+		assertThat(copy.getNumberOfTriplePatterns()).isEqualTo(1);
+		Service copied = copy.getService();
+		assertThat(copied).isNotSameAs(service).isEqualTo(service);
+		assertThat(copied.getParentNode()).isSameAs(copy);
+		assertThat(original.getService()).isSameAs(service);
+		assertThat(service.getParentNode()).isSameAs(original);
+
+		StatementPattern copiedPattern = (StatementPattern) copied.getServiceExpr();
+		copiedPattern.getSubjectVar()
+				.replaceWith(Var.of("s", SimpleValueFactory.getInstance().createIRI("urn:s")));
+		copied.getServiceRef()
+				.replaceWith(Var.of("endpoint", SimpleValueFactory.getInstance().createIRI("urn:endpoint")));
+		assertThat(copiedPattern.getSubjectVar().hasValue()).isTrue();
+		assertThat(copied.getServiceRef().hasValue()).isTrue();
+		assertThat(((StatementPattern) service.getServiceExpr()).getSubjectVar().hasValue()).isFalse();
+		assertThat(service.getServiceRef().hasValue()).isFalse();
 	}
 
 	@Test
