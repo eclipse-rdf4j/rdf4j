@@ -110,8 +110,19 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		if (plan == null) {
 			return null;
 		}
-		var tree = MaskTree.compile(plan, slot, plan.expression(), MaskTree.MAX_LEAVES, memory);
+		var tree = MaskTree.compile(plan, slot, plan.expression(), MaskTree.MAX_LEAVES, new Exclusions(memory));
 		return tree != null && tree.canSkipPrefix() ? tree : null;
+	}
+
+	// Looking through unsupported conjuncts must not turn a four-mask screen into an
+	// unbounded traversal. Cap both recursion and total visits, including rejected arms.
+	private static final class Exclusions {
+		final Reservation memory;
+		int remaining = 8 * MaskTree.MAX_LEAVES;
+
+		Exclusions(Reservation memory) {
+			this.memory = memory;
+		}
 	}
 
 	MaskTree evidenceMask() {
@@ -291,21 +302,34 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		}
 
 		private static MaskTree compile(NativeScalarPlan plan, int slot, ValueExpr expression, int budget,
-				Reservation exclusionMemory) {
+				Exclusions exclusions) {
+			if (exclusions != null && exclusions.remaining-- <= 0) {
+				return null;
+			}
+			Reservation exclusionMemory = exclusions == null ? null : exclusions.memory;
 			if (expression instanceof And || expression instanceof Or) {
-				if (budget < 2) {
+				// With one slot left an exclusion can still retain a necessary conjunct.
+				// Exact learned masks and disjunctions always require both operands.
+				boolean partial = exclusions != null && expression instanceof And;
+				if (budget < 2 && !partial) {
 					return null;
 				}
 				var binary = (BinaryValueOperator) expression;
-				var left = compile(plan, slot, binary.getLeftArg(), budget - 1, exclusionMemory);
-				// One impossible conjunct rules out a FILTER match. Never drop an alternative
-				// from a union or use a partial expression to certify a positive result.
-				boolean partial = exclusionMemory != null && expression instanceof And;
+				long before = exclusions != null && !partial ? exclusionMemory.bytes() : 0;
+				var left = compile(plan, slot, binary.getLeftArg(), Math.max(1, budget - 1), exclusions);
 				if (left == null) {
-					return partial ? compile(plan, slot, binary.getRightArg(), budget - 1, exclusionMemory) : null;
+					return partial ? compile(plan, slot, binary.getRightArg(), budget, exclusions) : null;
 				}
-				var right = compile(plan, slot, binary.getRightArg(), budget - left.leaves, exclusionMemory);
+				if (partial && left.leaves == budget) {
+					return left;
+				}
+				var right = compile(plan, slot, binary.getRightArg(), budget - left.leaves, exclusions);
 				if (right == null) {
+					if (exclusions != null && !partial) {
+						// The other OR arm is unknown. Return its sibling's scratch before
+						// considering the next mandatory condition.
+						exclusionMemory.release(exclusionMemory.bytes() - before);
+					}
 					return partial ? left : null;
 				}
 				return new MaskTree(0, left, right, left.leaves + right.leaves, expression instanceof Or,

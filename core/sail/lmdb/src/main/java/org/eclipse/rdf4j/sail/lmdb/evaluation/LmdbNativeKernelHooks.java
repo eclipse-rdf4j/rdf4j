@@ -748,8 +748,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			if (peerMemory != null) {
 				peerMask = LmdbNativeStructuralFilter.exclusionMask(hook.source.filter, hook.argSlots[0], peerMemory);
 			}
-			if (peerMask == null || peerMask.folded() != null
-					&& !LmdbLiteralPostingLookup.mayExcludeFolded(peerView, peerMask.folded().minimumLength())) {
+			if (peerMask == null || !mayRejectLabel()) {
 				retirePeer();
 				return false;
 			}
@@ -779,6 +778,33 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			peerSamples = peerMisses = 0;
 		}
 		return rejected;
+	}
+
+	private boolean mayRejectLabel() {
+		if (peerMask.folded() != null) {
+			return LmdbLiteralPostingLookup.mayExcludeFolded(peerView, peerMask.folded().minimumLength());
+		}
+		// A compound exclusion may hide a folded leaf behind a language or prefix condition.
+		// Only preflight a short, already partitioned plane. Row-level proofs can reject
+		// individual IDs even on a page with no gap.
+		if (peerMask.left() == null || peerView.hasDeferredCounts() || !pageOnly(peerMask)) {
+			return true;
+		}
+		long pages = peerView.pageCount();
+		if (pages <= 0 || pages >= NativeLmdbQuerySource.NativeAdjacency.LEXICAL_GROUP_PAGES) {
+			return true;
+		}
+		for (int page = 0; page < pages; page++) {
+			if (peerMask.gap(peerView, page, 1) > 0) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static boolean pageOnly(LmdbNativeStructuralFilter.MaskTree mask) {
+		return mask.left() == null ? mask.key() == 0 && mask.probe() == null
+				: pageOnly(mask.left()) && pageOnly(mask.right());
 	}
 
 	private void retirePeer() {
