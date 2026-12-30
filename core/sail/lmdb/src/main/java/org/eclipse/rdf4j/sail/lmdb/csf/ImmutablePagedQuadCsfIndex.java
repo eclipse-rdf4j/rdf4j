@@ -6704,6 +6704,25 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return owner.firstPage(owner.shardForPage(start + (int) page)) - start;
 		}
 
+		/** End of the consecutive slice strictly inside one page. The fence keys may have continuations. */
+		@InternalUseOnly
+		public int pageInteriorEnd(long page, long[] ids, int from, int end) {
+			if (page < 0 || page >= pageCount()) {
+				return from;
+			}
+			int global = pageStart(owner.partitionStart(partition)) + (int) page;
+			int index = owner.shardForPage(global);
+			var shard = owner.shardAt(index);
+			int local = global - owner.firstPage(index);
+			long first = shard.pageFirstRow(local);
+			long last = shard.pageLastRow(local);
+			while (from < end && Long.compareUnsigned(ids[from], first) > 0
+					&& Long.compareUnsigned(ids[from], last) < 0) {
+				from++;
+			}
+			return from;
+		}
+
 		/** First physical page whose unsigned upper key fence reaches key, or pageCount() if none. */
 		@InternalUseOnly
 		public long firstPageEndingAtOrAfter(long key) {

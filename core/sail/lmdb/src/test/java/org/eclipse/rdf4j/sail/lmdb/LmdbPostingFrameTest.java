@@ -262,7 +262,15 @@ class LmdbPostingFrameTest {
 				System.out.printf("%s posting IDs=%d root probes=%d skipped frames=%d%n", expression, ids, roots,
 						skipped);
 				costs.assertThat(ids).as(expression + " posting IDs").isBetween(1L, 8193L);
-				costs.assertThat(roots).as(expression + " visible roots").isEqualTo(ids);
+				long avoided = work(plan, "lexicalPostingRangeSkippedIdsActual");
+				costs.assertThat(roots + avoided).as(expression + " accounted roots").isEqualTo(ids);
+				if (decoded && ids > 1025) {
+					costs.assertThat(avoided)
+							.as(expression + " rejected page interiors")
+							.isGreaterThanOrEqualTo((ids - 1025) * 9 / 10);
+				} else {
+					costs.assertThat(avoided).isZero();
+				}
 				costs.assertThat(roots).as(expression + " root probes").isBetween(1L, 8193L);
 				costs.assertThat(skipped * 4096 + ids).as(expression + " full stream").isEqualTo(65537L);
 				costs.assertThat(skipped).as(expression + " skipped frames").isBetween(14L, 16L);

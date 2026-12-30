@@ -30,6 +30,12 @@ public final class LmdbLiteralPostingLookup {
 		return view instanceof LmdbDecodedNativeAdjacency decoded ? decoded.literalPostingLookup() : null;
 	}
 
+	/** A changed or unproven incoming domain cannot extend a page rejection to other IDs. */
+	public static int rejectedPageEnd(NativeAdjacency view, long page, long[] ids, int from, int end) {
+		var keys = view instanceof LmdbObjectSummaryAdjacency local ? local.lexicalKeys() : null;
+		return keys == null ? from : keys.pageInteriorEnd(page, ids, from, end);
+	}
+
 	/** Admission hint for a single folded mask on a pinned peer. Never certifies a match or a miss. */
 	public static boolean mayExcludeFolded(NativeAdjacency view, int minimum) {
 		if (!(view instanceof LmdbObjectSummaryAdjacency local) || local.base == null) {

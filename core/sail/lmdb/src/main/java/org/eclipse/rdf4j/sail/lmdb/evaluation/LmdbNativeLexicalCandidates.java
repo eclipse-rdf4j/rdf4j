@@ -6252,6 +6252,19 @@ final class LmdbNativeLexicalCandidates {
 				filter.recordPageOutcome(false, feedbackRows(copies));
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
 						excluded ? "lexicalPostingMaskRejectsActual" : "lexicalLanguageMembershipRejectsActual", 1);
+				// Reuse only a whole-page lexical proof. Never extend a learned row decision.
+				// Keep the next cancellation boundary and do not count physical IDs as weighted rows.
+				if (excluded && !endpointMiss && batches != null && !checkedBatch && lazyRank == null
+						&& lazyLane == null && index + 1 < size && !row.remainingDemand().bounded()) {
+					int from = index + 1;
+					int end = LmdbLiteralPostingLookup.rejectedPageEnd(view, position >>> 32, ids, from,
+							Math.min(size, (index | 255) + 1));
+					if (end > from) {
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingRangeSkippedIdsActual",
+								end - from);
+						index = end - 1;
+					}
+				}
 				continue;
 			}
 			return true;
