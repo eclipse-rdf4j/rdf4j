@@ -35,12 +35,13 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 /**
- * M-F1: standalone ZeroLengthPath ({@code p?} paths) compiles natively. Bound side = identity bind (no store
- * consultation — the term need not occur in any statement); both-free enumerates distinct graph nodes occurring as
- * subjects or objects in the active scope (never the whole dictionary, so predicate-only IRIs and dictionary-resident
- * but statement-absent terms never appear); every test is differential against the generic arm. The
- * unbound-graph-variable shape stays on the hosted floor (recorded: the generic arm dedups by node with a
- * first-statement graph binding, which the umbrella's per-(graph,node) reading contradicts — native abstains).
+ * M-F1: standalone ZeroLengthPath ({@code p?} paths) compiles natively. A term written in the path is an identity bind
+ * (no store consultation — the term need not occur in any statement); a variable that is bound elsewhere must hold a
+ * node of the active scope; both-free enumerates distinct graph nodes occurring as subjects or objects in the active
+ * scope (never the whole dictionary, so predicate-only IRIs and dictionary-resident but statement-absent terms never
+ * appear); every test is differential against the generic arm. The unbound-graph-variable shape stays on the hosted
+ * floor (recorded: the generic arm dedups by node with a first-statement graph binding, which the umbrella's
+ * per-(graph,node) reading contradicts — native abstains).
  */
 public class LmdbNativeZeroLengthPathTest {
 
