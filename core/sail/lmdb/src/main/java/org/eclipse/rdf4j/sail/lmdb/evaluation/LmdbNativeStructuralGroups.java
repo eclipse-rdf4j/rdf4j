@@ -39,7 +39,12 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountKernel.Grou
 record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStructuralCount producer,
 		Bridge bridge, LmdbNativeIntegerPairCount pairs, double work, LmdbNativeCostQuote quote) {
 
-	private record Bridge(long predicate, boolean outgoing, FilterPlan labels) {
+	private static final int SUBJECT_LIMIT = 4096;
+
+	private record SubjectPosting(long predicate, int slot, LmdbNativeLexicalCandidates.Posting posting) {
+	}
+
+	private record Bridge(long predicate, boolean outgoing, FilterPlan labels, SubjectPosting subjects) {
 	}
 
 	static LmdbNativeWeightedTopK.Result tryWeightedTopK(NativeGroupIteration owner, RowState row) throws IOException {
@@ -186,7 +191,7 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 					labels = filter;
 				}
 			}
-			return prepare(roots, new Bridge(edge.p.constant, edge.s.slot == root, labels), row, aggregates);
+			return prepare(roots, new Bridge(edge.p.constant, edge.s.slot == root, labels, null), row, aggregates);
 		}
 		return null;
 	}
@@ -397,35 +402,94 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 		}
 	}
 
-	// The bridge consumes ascending unsigned roots. Stage one subject per matching quad, including
-	// repeated contexts, before advancing the bridge at all. A declined trial can still use the scan.
-	private boolean projectPostings(NativeGroupIteration owner, RowState row, Projection projection)
-			throws IOException {
+	static LmdbNativeStructuralGroups prepare(NativeGroupIteration owner, RowState row) {
+		var groups = prepare(owner.arg, owner.groupSlots, owner.aggregates, row);
+		return groups == null || groups.bridge == null ? groups : groups.pricePostings(owner, row);
+	}
+
+	// Quote the same snapshot-local posting that will drive projection. Never open the
+	// stream while pricing. The ordinary producer remains available on preflight refusal.
+	private LmdbNativeStructuralGroups pricePostings(NativeGroupIteration owner, RowState row) {
 		var input = bridge.labels;
 		if (input == null || owner.havingCondition != null || owner.rankedOutput != null
 				|| row.remainingDemand().bounded() || !input.filter.capabilities().replaySafe()) {
-			return false;
+			return this;
 		}
 		var pattern = LmdbNativeLexicalPageBounds.countPattern(input, owner.aggregates, row);
 		if (pattern == null || pattern.s.slot != plan.rootSlot() || input.filterMask != (1L << pattern.o.slot)) {
-			return false;
+			return this;
 		}
 		int slot = pattern.o.slot;
 		long predicate = pattern.p.constant;
 		var anchors = LmdbNativeLexicalCandidates.anchors(input.filter, slot);
 		var metadata = anchors == null ? null : row.source.accessMetadata();
 		if (metadata == null || metadata.scope() == null) {
-			return false;
+			return this;
 		}
-		int limit = 4096;
-		var posting = anchors.choose(metadata, predicate, profile -> profile.maximumIds() <= limit);
+		var posting = anchors.choose(metadata, predicate,
+				profile -> profile.maximumIds() >= 0 && profile.maximumIds() <= SUBJECT_LIMIT);
+		if (posting == null) {
+			return this;
+		}
+		var profile = posting.profile();
+		long ids = profile.maximumIds();
+		double subjects = ids * row.source.meanFanOut(predicate, false).orElse(1D);
+		if (!Double.isFinite(subjects) || subjects < 0 || subjects > SUBJECT_LIMIT) {
+			return this;
+		}
+		var residual = NativeScalarCosts.additionalFilter(input.filter);
+		var costs = LmdbNativeCostVector.builder()
+				.add(Feature.OPEN, 1)
+				.add(Feature.SCANNED_ROW, profile.minimumReads() + (double) profile.smallListEntries())
+				.add(Feature.MEMBERSHIP_TEST, profile.searchSteps())
+				.add(Feature.SORT_N_LOG2_N,
+						profile.sortUnits() + subjects * Math.ceil(Math.log(Math.max(1, subjects)) / Math.log(2)))
+				.add(Feature.ADJACENCY_PROBE, ids)
+				.add(Feature.INTERPRETED_ROW, ids)
+				.add(residual.scale(ids));
+		if (profile.ordinalGaps() > 0 && residual.expected(Feature.DECODED_ROW) > 0) {
+			costs.add(Feature.LEXICAL_ORDINAL_GAP, profile.ordinalGaps());
+		}
 		var prior = LmdbNativeStaticPrior.DEFAULT;
-		if (posting == null || posting.subjectPrice() + prior.coefficient(Feature.OPEN)
-				+ posting.profile().maximumIds()
-						* prior.expected(NativeScalarCosts.additionalFilter(input.filter)) >= prior
-								.expected(producer.quote(1).startup())) {
+		if (prior.expected(costs.build()) >= prior.expected(producer.quote(1).startup())) {
+			return this;
+		}
+		// The ordered bridge may walk every key but only expands matching subjects.
+		long keys = row.source.adjacencyKeyDomainCardinality(bridge.predicate, true).orElse(-1);
+		if (keys < 0) {
+			return this;
+		}
+		double rows = Math.min(keys, subjects) * row.source.meanFanOut(bridge.predicate, true).orElse(1D);
+		var expected = costs.add(Feature.OPEN, 1)
+				.add(Feature.BATCH_ROW, keys)
+				.add(Feature.GROUP_UPDATE, rows)
+				.build();
+		// Refusal can still pay for a complete scan. No estimate is a cardinality proof.
+		var bounded = LmdbNativeCostVector.builder();
+		for (var feature : Feature.values()) {
+			if (expected.high(feature) > 0 || quote.startup().high(feature) > 0) {
+				bounded.add(feature, 0, expected.expected(feature), Double.POSITIVE_INFINITY);
+			}
+		}
+		var selected = new Bridge(bridge.predicate, bridge.outgoing, input,
+				new SubjectPosting(predicate, slot, posting));
+		return new LmdbNativeStructuralGroups(plan, producer, selected, null, keys + rows + subjects + ids,
+				new LmdbNativeCostQuote(bounded.build(), LmdbNativeCostVector.zero(), Double.NaN, false, true));
+	}
+
+	// The bridge consumes ascending unsigned roots. Stage one subject per matching quad, including
+	// repeated contexts, before advancing the bridge at all. A declined trial can still use the scan.
+	private boolean projectPostings(NativeGroupIteration owner, RowState row, Projection projection)
+			throws IOException {
+		var selected = bridge.subjects;
+		if (selected == null) {
 			return false;
 		}
+		int limit = SUBJECT_LIMIT;
+		var posting = selected.posting;
+		long predicate = selected.predicate;
+		int slot = selected.slot;
+		var input = bridge.labels;
 		// Include sort scratch. The joined reader independently checks both candidate count and
 		// total reverse fanout before evaluating a single residual on this pinned incoming plane.
 		long bytes = LmdbNativeLexicalCandidates.WORKSPACE_BYTES + 2L * limit * Long.BYTES + 64L;

@@ -53,7 +53,16 @@ class LmdbGroupedPostingJoinTest {
 		check(directory, 4097);
 	}
 
+	@Test
+	void pricesPostingProjectionAcrossLowFanoutSubjects(@TempDir File directory) throws Exception {
+		check(directory, 0, true);
+	}
+
 	private static void check(File directory, int contexts) throws Exception {
+		check(directory, contexts, false);
+	}
+
+	private static void check(File directory, int contexts, boolean spread) throws Exception {
 		var seed = new SailRepository(new LmdbStore(directory, config(false)));
 		try (var connection = seed.getConnection()) {
 			var vf = connection.getValueFactory();
@@ -64,7 +73,12 @@ class LmdbGroupedPostingJoinTest {
 			connection.begin();
 			for (int i = 0; i < 65536; i++) {
 				String text = i < 4923 ? "ord" : i < 5000 ? "ford" : i < 56000 ? "for" : "filler";
-				connection.add(i % 2 == 0 ? a : b, label, vf.createLiteral(text + "-" + i, "en"));
+				boolean noise = spread && !text.equals("ford");
+				var subject = noise ? vf.createIRI("urn:other:" + i) : (i % 2 == 0 ? a : b);
+				connection.add(subject, label, vf.createLiteral(text + "-" + i, "en"));
+				if (noise) {
+					connection.add(subject, tag, vf.createIRI("urn:noise"));
+				}
 			}
 			connection.add(a, label, vf.createLiteral("ford-4925", "en"));
 			connection.add(a, label, vf.createLiteral("ford-extra", "en"));
@@ -116,6 +130,9 @@ class LmdbGroupedPostingJoinTest {
 				assertThat(work(plan, "structuralCountPageNeighborsActual")).isZero();
 				assertThat(work(plan, "groupedPostingSubjectsActual")).isEqualTo(contexts == 0 ? 2 : 3);
 				assertThat(work(plan, "lexicalCandidateIdsActual")).isBetween(77L, 4096L);
+				if (spread) {
+					assertThat(work(plan, "nativeRowTermDomainEvaluationsActual")).isBetween(77L, 4096L);
+				}
 			}
 		} finally {
 			repo.shutDown();

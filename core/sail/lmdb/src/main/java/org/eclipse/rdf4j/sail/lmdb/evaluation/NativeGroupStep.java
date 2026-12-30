@@ -1768,7 +1768,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			var structural = plan == null ? LmdbNativeWeightedTree.tryCreate(arg, groupSlots, aggregates, row)
 					: LmdbNativeStructuralCount.prepare(plan, row.source);
 			if (groupSlots.length == 1 || groupSlots.length == 2) {
-				var groups = LmdbNativeStructuralGroups.prepare(arg, groupSlots, aggregates, row);
+				var groups = LmdbNativeStructuralGroups.prepare(this, row);
 				if (groups != null) {
 					String tag = LmdbNativeStructuralCount.SERIAL;
 					arbiter.offer(tag, () -> estimatedProposal(() -> groups.execute(this, row, metrics, 1),
