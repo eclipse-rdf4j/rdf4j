@@ -65,7 +65,7 @@ class LmdbAdjacencyDeltaGenerationSearchTest {
 			long key = Long.MAX_VALUE - 255 + i;
 			long predicate = switch (i) {
 			case 0, 511 -> Long.MIN_VALUE;
-			case 1, 256, 510 -> 2;
+			case 1, 126, 256, 384, 510 -> 2;
 			case 3 -> 3;
 			case 4 -> 4;
 			default -> 5;
@@ -90,6 +90,52 @@ class LmdbAdjacencyDeltaGenerationSearchTest {
 			assertThat(generation.incomingRows(6)).isNull();
 			assertThat(generation.metadataBytes())
 					.isLessThan(LmdbAdjacencyDeltaGeneration.modeledJavaBytes(rows.size()));
+		}
+	}
+
+	@Test
+	void sparseMixedPredicatesVisitOnlyTheirOwnEdits() {
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var rows = new ArrayList<Row>();
+		for (int i = 0; i < 4096; i++) {
+			long predicate = switch (i) {
+			case 0, 2048, 4095 -> 1;
+			case 1, 1000, 2000, 4094 -> 2;
+			default -> 3;
+			};
+			rows.add(new Row(i, incoming, predicate, i == 2048 || i == 2000 ? 1 : 0));
+		}
+		try (var fixture = new GenerationFixture(rows)) {
+			var three = fixture.generation.incomingRows(1);
+			assertThat(three.visits()).isEqualTo(3);
+			assertThat(new int[] { three.rowAt(0), three.rowAt(1), three.rowAt(2) })
+					.containsExactly(0, 2048, 4095);
+			var four = fixture.generation.incomingRows(2);
+			assertThat(four.visits()).isEqualTo(4);
+			assertThat(new int[] { four.rowAt(0), four.rowAt(1), four.rowAt(2), four.rowAt(3) })
+					.containsExactly(1, 1000, 2000, 4094);
+		}
+	}
+
+	@Test
+	void incomingOffsetsDoNotTruncateAtPackedLimit() {
+		for (int count : new int[] { Short.MAX_VALUE, Short.MAX_VALUE + 1 }) {
+			var rows = new ArrayList<Row>(count);
+			for (int i = 0; i < count; i++) {
+				long predicate = i >= count - 6 && i <= count - 3 ? 1 : i == count - 1 || i == 0 ? 2 : 3;
+				rows.add(new Row(i, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate, 0));
+			}
+			try (var fixture = new GenerationFixture(rows)) {
+				var four = fixture.generation.incomingRows(1);
+				assertThat(four.span()).isEqualTo(count > Short.MAX_VALUE);
+				assertThat(four.visits()).isEqualTo(4);
+				for (int i = 0; i < 4; i++) {
+					assertThat(four.rowAt(i)).isEqualTo(count - 6 + i);
+				}
+				var pair = fixture.generation.incomingRows(2);
+				assertThat(pair.visits()).isEqualTo(2);
+				assertThat(pair.rowAt(1)).isEqualTo(count - 1);
+			}
 		}
 	}
 
@@ -287,7 +333,7 @@ class LmdbAdjacencyDeltaGenerationSearchTest {
 
 	private static final class GenerationFixture implements AutoCloseable {
 
-		private final LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		private final LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(4L << 20);
 		private final LmdbAdjacencyArena baseArena = new LmdbAdjacencyArena(REGION_BYTES);
 		private final LmdbAdjacencyDeltaGeneration generation;
 

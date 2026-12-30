@@ -187,15 +187,7 @@ final class LmdbAdjacencyDeltaGeneration {
 				int predicate = Arrays.binarySearch(touchedPredicates, rowPredicates[i]);
 				touchedPredicatePlanes[predicate] |= (byte) planeMask;
 				if (trackIncoming && rowPlanes[i] == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
-					int offset = 2 * (predicates + predicate);
-					int first = predicateBounds[offset];
-					if (first == 0) {
-						predicateBounds[offset] = i + 1;
-					} else if (first > 0 && first != predicateBounds[offset + 1]) {
-						// Three or more rows. The endpoints alone no longer suffice.
-						predicateBounds[offset] = -first;
-					}
-					predicateBounds[offset + 1] = i + 1;
+					recordIncoming(2 * (predicates + predicate), i + 1);
 				}
 				if (runRefs[i] != 0) {
 					if (rowPlanes[i] == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
@@ -411,13 +403,45 @@ final class LmdbAdjacencyDeltaGeneration {
 		return rows > 256 && predicates > 1 && predicates <= rows / 2;
 	}
 
-	record IncomingRows(int first, int last, boolean endpointsOnly) {
+	// One-based offsets leave zero for an empty slot. In small generations the
+	// two high halves can store the second and third offsets. The first sign
+	// bit stays free to mark a dense span, even at the largest packed offset.
+	private void recordIncoming(int offset, int position) {
+		int first = predicateBounds[offset];
+		int last = predicateBounds[offset + 1];
+		if (first == 0) {
+			predicateBounds[offset] = position;
+		} else if (first > 0 && first != last) {
+			if (rowKeys.length > Short.MAX_VALUE) {
+				predicateBounds[offset] = -first;
+			} else if (first <= Short.MAX_VALUE) {
+				predicateBounds[offset] = first | (last << 16);
+			} else if (last <= Short.MAX_VALUE) {
+				position |= last << 16;
+			} else {
+				// Fifth row. Include the complete interior from here on.
+				predicateBounds[offset] = -(first & 0xffff);
+			}
+		}
+		predicateBounds[offset + 1] = position;
+	}
+
+	record IncomingRows(int first, int second, int third, int last, boolean span) {
 		int visits() {
-			return endpointsOnly && first != last ? 2 : last - first + 1;
+			if (span) {
+				return last - first + 1;
+			}
+			return first == last ? 1 : third >= 0 ? 4 : second >= 0 ? 3 : 2;
 		}
 
 		int rowAt(int index) {
-			return endpointsOnly && index != 0 ? last : first + index;
+			if (span || index == 0) {
+				return first + index;
+			}
+			if (index == 1 && second >= 0) {
+				return second;
+			}
+			return index == 2 && third >= 0 ? third : last;
 		}
 	}
 
@@ -432,7 +456,15 @@ final class LmdbAdjacencyDeltaGeneration {
 		}
 		int offset = 2 * (count + ordinal);
 		int first = predicateBounds[offset];
-		return first == 0 ? null : new IncomingRows(Math.abs(first) - 1, predicateBounds[offset + 1] - 1, first > 0);
+		if (first == 0) {
+			return null;
+		}
+		int last = predicateBounds[offset + 1];
+		if (first < 0 || rowKeys.length > Short.MAX_VALUE) {
+			return new IncomingRows(Math.abs(first) - 1, -1, -1, last - 1, first < 0);
+		}
+		return new IncomingRows((first & 0xffff) - 1, (first >>> 16) - 1, (last >>> 16) - 1,
+				(last & 0xffff) - 1, false);
 	}
 
 	/** Covers live explicit object rows in this generation only. */

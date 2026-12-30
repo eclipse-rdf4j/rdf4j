@@ -67,10 +67,16 @@ class LmdbLargeLexicalOverlayTest {
 		verifyOverlay(true, Writes.MIXED, directory);
 	}
 
+	@Test
+	void fourMixedEditsKeepRareAnchorAndCheckResiduals(@TempDir File directory) throws Exception {
+		verifyOverlay(true, Writes.FOUR, directory);
+	}
+
 	private enum Writes {
 		LABEL_ONLY,
 		SEPARATE,
-		MIXED
+		MIXED,
+		FOUR
 	}
 
 	private static void verifyOverlay(boolean overflow, Writes writes, File directory) throws Exception {
@@ -152,14 +158,17 @@ class LmdbLargeLexicalOverlayTest {
 					assertThatThrownBy(() -> cursor.applyAsInt(batch)).isInstanceOf(CancellationException.class);
 					direct.pauseApplierForTest(true);
 					try {
-						// Replace one label in the final commit. Its two incoming rows and
-						// one outgoing row fill the remaining three directory slots.
+						// The replaced label uses two incoming rows and one outgoing row.
+						boolean four = writes == Writes.FOUR;
 						long revision = start + 2;
 						writer.begin();
 						if (writes != Writes.LABEL_ONLY) {
 							var other = VF.createIRI("urn:other");
-							for (int i = 0; i < LIMIT - 4; i++) {
+							for (int i = 0; i < LIMIT - (four ? 6 : 4); i++) {
 								writer.add(ITEM, other, VF.createLiteral("other-" + i));
+								if (four && (i == 1000 || i == 3000)) {
+									writer.add(ITEM, LABEL, VF.createLiteral("other-" + i));
+								}
 							}
 							if (writes == Writes.SEPARATE) {
 								writer.commit();
@@ -175,8 +184,10 @@ class LmdbLargeLexicalOverlayTest {
 						assertThat(state.baseRevision()).isEqualTo(start + 1);
 						assertThat(state.overlays().latestRowCount())
 								.isEqualTo(writes == Writes.LABEL_ONLY ? 3 : LIMIT);
-						checkIndexedCorrections(writer, direct, predicate, baseBound, writes == Writes.MIXED ? 2 : 3);
-						check(writer, direct, predicate, Stage.SEALED_AND_LIVE, BASE, LAST);
+						checkIndexedCorrections(writer, direct, predicate, baseBound,
+								four ? 4 : writes == Writes.MIXED ? 2 : 3);
+						check(writer, direct, predicate, four ? Stage.SEALED_AND_FOUR : Stage.SEALED_AND_LIVE, BASE,
+								LAST);
 						var pinned = old.lexicalCandidateBatches("helmet", false, null);
 						assertThat(pinned.applyAsInt(batch)).isOne();
 						assertThat(batch[0]).isEqualTo(extra);
@@ -215,9 +226,10 @@ class LmdbLargeLexicalOverlayTest {
 		var explanation = query.explain(Explanation.Level.Telemetry);
 		assertThat(explanation.toString()).contains("LEXICAL_CANDIDATES");
 		var metrics = explanation.toGenericPlanNode();
-		assertThat(metrics.getLongMetricActual("lexicalCandidateIdsActual")).as("base and folded hit plus new ID")
-				.isEqualTo(edited ? 3 : 2);
-		assertThat(metrics.getLongMetricActual("lexicalProbeValuesVerifiedActual")).isEqualTo(2);
+		int residuals = relevant == 4 ? 2 : 0;
+		assertThat(metrics.getLongMetricActual("lexicalCandidateIdsActual")).as("base, folded and live IDs")
+				.isEqualTo((edited ? 3 : 2) + residuals);
+		assertThat(metrics.getLongMetricActual("lexicalProbeValuesVerifiedActual")).isEqualTo(2 + residuals);
 		try (var pin = direct.acquire(direct.publishedStateForTest().appliedRevision())) {
 			var price = direct.lexicalPostings(pin, predicate, true, "helmet", false);
 			assertThat(price).isNotNull();
@@ -236,7 +248,8 @@ class LmdbLargeLexicalOverlayTest {
 		LIVE_OVERFLOW(LIMIT + 2),
 		SEALED_LIMIT_AND_LIVE(LIMIT + 2),
 		SEALED(LIMIT + 2),
-		SEALED_AND_LIVE(LIMIT + 3);
+		SEALED_AND_LIVE(LIMIT + 3),
+		SEALED_AND_FOUR(LIMIT + 5);
 
 		final int candidates;
 
@@ -299,7 +312,8 @@ class LmdbLargeLexicalOverlayTest {
 			assertThat(n).isZero();
 			assertThat(seen).as(stage.name()).hasSize(stage.candidates);
 			// The sealed set retains the deleted ID, but visibility must reject it before verification.
-			assertThat(visible).isEqualTo(stage == Stage.SEALED_AND_LIVE ? stage.candidates - 1 : stage.candidates);
+			boolean deleted = stage == Stage.SEALED_AND_LIVE || stage == Stage.SEALED_AND_FOUR;
+			assertThat(visible).isEqualTo(deleted ? stage.candidates - 1 : stage.candidates);
 			if (stage == Stage.LIVE_LIMIT) {
 				// The outgoing row also contributes to the conservative directory bound.
 				assertThat(state.overlays().latestRowCount()).isEqualTo(LIMIT + 1);
