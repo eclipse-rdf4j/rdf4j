@@ -1686,7 +1686,9 @@ final class LmdbNativeFactorizedRows {
 				return;
 			}
 			checkedWideProbe = true;
-			if (membership != null || coldMembership != null || postingFilter != null || !freshObjectFilter()) {
+			// Learned membership still needs a reverse lookup per object. Let a selective posting
+			// reject misses before that lookup, leaving membership and the residual for survivors.
+			if (coldMembership != null || postingFilter != null || !freshObjectFilter()) {
 				return;
 			}
 			postingFilter = LmdbNativeLexicalCandidates.PostingFilter.openFactorized(pattern, filters[0], row, rows);

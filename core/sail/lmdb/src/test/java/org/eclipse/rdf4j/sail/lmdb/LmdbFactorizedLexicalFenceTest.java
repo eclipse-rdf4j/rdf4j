@@ -203,11 +203,12 @@ class LmdbFactorizedLexicalFenceTest {
 			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(initialBytes);
 
 			if (matchesFirst) {
-				var learn = (SailTupleQuery) c.prepareTupleQuery("""
+				String learnQuery = """
 						SELECT ?s (COUNT(*) AS ?n) WHERE {
 						  ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), 'ford'))
 						} GROUP BY ?s
-						""");
+						""";
+				var learn = (SailTupleQuery) c.prepareTupleQuery(learnQuery);
 				learn.setIncludeInferred(false);
 				learn.setLmdbResultCacheRequested(false);
 				try (var rows = learn.evaluate()) {
@@ -224,8 +225,29 @@ class LmdbFactorizedLexicalFenceTest {
 				assertThat(learnedExpected).isEmpty();
 				var learned = query.explain(Explanation.Level.Telemetry);
 				assertThat(learned.toJson()).contains("strategy: factorizedRows");
-				assertThat(MappedPostingFixture.work(learned.toGenericPlanNode(),
-						"lexicalMembershipProbesActual")).isEqualTo(65536L);
+				var learnedRoot = learned.toGenericPlanNode();
+				assertThat(MappedPostingFixture.work(learnedRoot, "lexicalMembershipProbesActual")).isEqualTo(77L);
+				assertThat(MappedPostingFixture.work(learnedRoot, "lexicalPostingRejectsActual")).isEqualTo(65459L);
+				assertThat(MappedPostingFixture.work(learnedRoot, "nativeRowTermDomainEvaluationsActual")).isZero();
+
+				// The broader gram has no affordable tiny posting. Reuse the completed membership
+				// result for the second tag even when this is the only available screen.
+				var broadLearn = (SailTupleQuery) c.prepareTupleQuery(learnQuery.replace("ford", "ord"));
+				broadLearn.setIncludeInferred(false);
+				broadLearn.setLmdbResultCacheRequested(false);
+				try (var rows = broadLearn.evaluate()) {
+					assertThat(rows.stream().map(row -> row.getValue("n").stringValue()).toList())
+							.containsExactlyInAnyOrder("6000", "1");
+				}
+				var broad = (SailTupleQuery) c.prepareTupleQuery("SELECT ?t ?o " + where.replace("ford", "ord"));
+				broad.setIncludeInferred(false);
+				broad.setLmdbResultCacheRequested(false);
+				try (var rows = broad.evaluate()) {
+					assertThat(rows.stream().count()).isEqualTo(12000L);
+				}
+				var broadRoot = broad.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				assertThat(MappedPostingFixture.work(broadRoot, "lexicalPostingFiltersActual")).isZero();
+				assertThat(MappedPostingFixture.work(broadRoot, "lexicalMembershipProbesActual")).isEqualTo(65536L);
 				assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(initialBytes);
 			}
 		} finally {
