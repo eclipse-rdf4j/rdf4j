@@ -86,6 +86,22 @@ class LmdbRejectedPagePostingTest {
 				long predicate = store.getBackingStore().valueStore().getId(c.getValueFactory().createIRI("urn:label"));
 				try (var pin = direct.acquire(base.baseRevision());
 						var view = direct.adjacency(pin, predicate, false, true)) {
+					var keys = base.keyDomain(base.bindPredicate(predicate),
+							LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+					var pages = keys.pageCursor();
+					assertThat(pages.advance()).isTrue();
+					long first = pages.firstRoot();
+					long last = pages.lastRoot();
+					long a = pages.rootAt(1);
+					long b = pages.rootAt(2);
+					assertThat(pages.advance()).isTrue();
+					// Descending IDs and duplicate probes are legal. A fence or outside ID must
+					// stop the skip, even if the following candidate belongs to the rejected page.
+					for (long stop : new long[] { first, last, pages.rootAt(1), Long.MIN_VALUE }) {
+						long[] ids = { stop, b, a, b, stop, a };
+						assertThat(LmdbLiteralPostingLookup.rejectedPageEnd(view, 0, ids, 1, ids.length)).isEqualTo(4);
+						assertThat(LmdbLiteralPostingLookup.rejectedPageEnd(view, 0, ids, 1, 3)).isEqualTo(3);
+					}
 					for (String n : List.of(SELECTIVE, "abc", "def", "ghi", "ØЖ東م2026", "öÆ京", "ÅƏ神")) {
 						var expected = new BitSet(N);
 						for (int i = 0; i < N; i++) {
