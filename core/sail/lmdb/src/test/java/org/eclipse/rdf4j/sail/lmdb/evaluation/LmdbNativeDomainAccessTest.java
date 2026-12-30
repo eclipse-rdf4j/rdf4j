@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -23,6 +24,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
+import java.util.OptionalLong;
 import java.util.Set;
 
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessCapabilities;
@@ -33,11 +35,40 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 import org.junit.jupiter.api.Test;
 
 class LmdbNativeDomainAccessTest {
 	private static final long KEY = 17L;
 	private static final long PREDICATE = 301L;
+
+	@Test
+	void standaloneDirectionCannotReplaceACertifiedEnumerationOrBoundLookup() {
+		var source = source();
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(PREDICATE), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, null, "", null, 10_000D,
+				LmdbNativeFactorizedQuoteTest.coveringProfile(100_000L));
+		var row = LmdbNativeFactorizedQuoteTest.row(source);
+		var object = mock(NativeBooleanFilter.class);
+		when(object.capabilities()).thenReturn(new NativePredicateCapabilities(2L, EffectClass.PURE, false,
+				true, true, false, false));
+		var filter = new FilterPlan(pattern, object, 2L);
+		var join = new MultiJoinPlan(new SlotPlan[] { pattern }, new MaskedFilter[] { new MaskedFilter(object, 2L) });
+		try {
+			// No statistics means no physical override. On the same numbers, only the unassigned filter
+			// may override direction. The multi-join already owns a certified forward access.
+			assertNull(LmdbNativeFilteredScan.choose(filter, row, 0L, 0L));
+			when(source.adjacencyKeyDomainCardinality(PREDICATE, true)).thenReturn(OptionalLong.of(10_000L));
+			when(source.adjacencyKeyDomainCardinality(PREDICATE, false)).thenReturn(OptionalLong.of(1L));
+			assertFalse(LmdbNativeFilteredScan.choose(filter, row, 0L, 0L).bySubject());
+			assertEquals(1, AccessAssignment.certifiedRows(join, row, Set.of()).plans().size());
+			assertNull(LmdbNativeFilteredScan.choose(join, row, 0L, 0L));
+			row.bind(0, KEY);
+			assertNull(LmdbNativeFilteredScan.choose(filter, row, 0L, 0L));
+		} finally {
+			row.memoryScope.close();
+		}
+	}
 
 	@Test
 	void domainDeclineReranksBeforeAnyScanRead() throws IOException {

@@ -85,8 +85,8 @@ class LmdbInitialRunImportTest {
 				addSubjects(writer, 0, 3_000);
 				assertThat(backing.isInitialRunImportActive()).as("the first NONE write claims the run import")
 						.isTrue();
-				assertThat(new File(directory, ".lmdb-initial-import-v8.incomplete"))
-						.as("a format-8 import must identify its own generation on disk")
+				assertThat(new File(directory, ".lmdb-initial-import-v10.incomplete"))
+						.as("a format-10 import must identify its own generation on disk")
 						.isFile();
 				assertThat(new File(directory, ".lmdb-initial-import-v7.incomplete")).doesNotExist();
 				writer.commit();

@@ -22,6 +22,9 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /** Native row projection that preserves physical cells until their typed scalar consumer runs. */
 final class NativeRowsResultCursor implements NativeResultCursor {
+	// An empty mapping still contributes a solution. Only null signals exhaustion.
+	private static final NativeResultRow EMPTY = new NativeResultRow(new String[0], new NativeResultCell[0]);
+
 	private final NativeRowsStep step;
 	private final NativeLmdbQuerySource source;
 	private final BindingSet base;
@@ -193,7 +196,7 @@ final class NativeRowsResultCursor implements NativeResultCursor {
 					continue;
 				}
 				remainingCopies = distinctPlan == null ? copies : 1L;
-				repeated = project();
+				repeated = observedColumns != null && observedColumns.isEmpty() ? EMPTY : project();
 			}
 			if (remainingOffset != 0L) {
 				long skip = Math.min(remainingOffset, remainingCopies);

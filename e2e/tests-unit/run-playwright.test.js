@@ -16,7 +16,7 @@ const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 const test = require('node:test');
 
-function run(shardExit = 0, mergeExit = 0, display = false, testCount = 6, filters = [], browser = 'webkit') {
+function run(shardExit = 0, mergeExit = 0, display = false, testCount = 6, filters = [], browser = 'webkit', runtime = 'spring-boot') {
     const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'rdf4j-playwright-runner-'));
     const trace = path.join(temporary, 'commands.jsonl');
     fs.writeFileSync(path.join(temporary, 'npx'), `#!${process.execPath}
@@ -57,7 +57,7 @@ exec "$@"
             RUNNER_TRACE: trace, SHARD_EXIT: String(shardExit), MERGE_EXIT: String(mergeExit),
             RUNNER_TEST_COUNT: String(testCount),
             RUNNER_EXPECTED_STARTS: String(filters.length ? 1 : 2),
-            E2E_SHARDS: '2', E2E_BROWSER: browser, E2E_NEEDS_XVFB: String(display) },
+            E2E_SHARDS: '2', E2E_BROWSER: browser, E2E_SERVER_RUNTIME: runtime, E2E_NEEDS_XVFB: String(display) },
         encoding: 'utf8', timeout: 20000
     });
     const events = fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').trim().split('\n').map(JSON.parse) : [];
@@ -110,6 +110,24 @@ test('Firefox WebGL specs run in the isolated phase and stay out of both concurr
                 browser === 'firefox', `${browser} ${spec}`);
         }
         assert.equal(matches.test(`${browser} tests/workbench-graph-collections.spec.js example`), false);
+    }
+});
+
+test('only tagged Tomcat WebKit cases move from functional shards to the isolated phase', () => {
+    for (const runtime of ['spring-boot', 'docker-tomcat', 'docker', 'tomcat']) {
+        // An unfiltered project selection must keep the Chromium and Firefox copies on the functional shards.
+        const { outcome, events } = run(0, 0, false, 6, [], '', runtime);
+        assert.equal(outcome.status, 0, outcome.stdout + outcome.stderr);
+        const [first, second, isolated] = events.filter(event => event.type === 'start');
+        const selection = isolated.args.find(arg => arg.startsWith('--grep=')).slice('--grep='.length);
+        assert.ok([first, second].every(event => event.args.includes(`--grep-invert=${selection}`)));
+        const matches = new RegExp(selection);
+        for (const project of ['chromium', 'firefox', 'webkit']) {
+            const title = `${project} tests/workbench-graph-persistence.spec.js saved graph`;
+            assert.equal(matches.test(`${title} @tomcat-webkit-isolated`), runtime !== 'spring-boot' && project === 'webkit');
+            assert.equal(matches.test(title), false);
+            assert.equal(matches.test(`${title} @tomcat-webkit-isolated-other`), false);
+        }
     }
 });
 

@@ -80,9 +80,8 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	private final ConcurrentLinkedQueue<Runnable> inbox = new ConcurrentLinkedQueue<>();
 	private final Set<AdjacencyState<B, O>> liveStates = ConcurrentHashMap.newKeySet();
 	private final Set<AdjacencyRetentionHold> holds = ConcurrentHashMap.newKeySet();
-	/** Busy-wait budget before a waiter parks: spins, then yields (see {@link #awaitApplied}). */
-	static final int SPINS_BEFORE_YIELD = 2_048;
-	static final int SPINS_BEFORE_PARK = SPINS_BEFORE_YIELD + 64;
+	/** After a short spin, wait for publication. A scheduler yield can outlast the entire fold. */
+	private static final int SPINS_BEFORE_PARK = 16_384;
 
 	private final ReentrantLock waitLock = new ReentrantLock();
 	private final Condition changed = waitLock.newCondition();
@@ -100,6 +99,8 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	private volatile boolean droppedBaseForRebuild;
 	private volatile boolean retryScheduled;
 	private volatile boolean foldRetryScheduled;
+	/** Identity only. No base or generation is pinned while a burst accumulates. */
+	private volatile Object foldWindow;
 	private volatile long prepareInFlight = -1;
 	private volatile boolean compactionInFlight;
 	/** A completed fold retains its premise until the current preparation can publish against it. */
@@ -308,11 +309,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			if (state.appliedRevision() >= revision) {
 				return true;
 			}
-			if (spin < SPINS_BEFORE_YIELD) {
-				Thread.onSpinWait();
-			} else {
-				Thread.yield();
-			}
+			Thread.onSpinWait();
 		}
 		waitLock.lock();
 		try {
@@ -548,7 +545,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			return false;
 		}
 		if (rebuildRequested || closeRequested || compactionRequested || foldRequested || buildInFlight
-				|| prepareInFlight >= 0 || compactionInFlight) {
+				|| prepareInFlight >= 0 || foldWindow != null || compactionInFlight) {
 			return false;
 		}
 		return inbox.isEmpty() && !runningUnit;
@@ -682,7 +679,10 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			while (last < head && last + 1 < state.gapFromRevision() && last - next + 1 < MAX_COALESCED_RECORDS) {
 				Record candidate = log.record(last + 1);
 				Kind candidateKind = candidate == null ? null : candidate.sealedKind();
-				if (candidateKind == null || candidateKind == Kind.OVERFLOWED) {
+				// Reclamation can give the same raw quad a different label. Keep its deletion and
+				// reinsertion in separate generations so they cannot cancel and leave stale page summaries.
+				if (candidateKind == null || candidateKind == Kind.OVERFLOWED
+						|| !record.sharesValueAssociation(candidate)) {
 					break;
 				}
 				if (candidateKind == Kind.DELTA) {
@@ -772,11 +772,11 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 							+ " failed: " + describe(outcome.failure()));
 			return;
 		}
-		ops.retainBase(current.base());
 		int previousCount = generationCount(current);
 		O appended = ops.append(current.overlays(), generation);
 		// a prepared delta with no covered rows yields no generation: the overlays are unchanged
 		int appendedCount = appended == null ? 0 : ops.generationCount(appended);
+		ops.retainBase(current.base());
 		publish(new AdjacencyState<>(nextEpoch(), current.base(), appended, revision, current.gapFromRevision(),
 				current.minSnapshotRevision(), Status.SERVING, current.phase(), current.reason(),
 				this::onStateReleased),
@@ -876,6 +876,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	}
 
 	private void startRebuild() {
+		foldWindow = null;
 		AdjacencyState<B, O> current = published.get();
 		if (current.base() != null && !ops.secondBaseFits(current.base())) {
 			droppedBaseForRebuild = true;
@@ -992,6 +993,36 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	// compaction
 	// ------------------------------------------------------------------
 
+	private void awaitFoldWindow(long delayMillis) {
+		if (foldWindow != null) {
+			return;
+		}
+		Object window = new Object();
+		foldWindow = window;
+		long budget = Math.min(delayMillis, MAX_FOLD_RETRY_MILLIS);
+		scheduleFoldCheck(window, budget, scheduler.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budget));
+	}
+
+	private void scheduleFoldCheck(Object window, long remainingMillis, long deadline) {
+		// Capture a scalar revision only. A timer must never extend the lifetime of a snapshot.
+		long revision = published.get().appliedRevision();
+		long checkMillis = Math.min(remainingMillis, Math.max(1, policy.foldCheckMillis()));
+		scheduler.schedule(() -> enqueue(() -> {
+			if (foldWindow != window) {
+				return;
+			}
+			long remaining = Math.min(remainingMillis - checkMillis,
+					TimeUnit.NANOSECONDS.toMillis(deadline - scheduler.nanoTime()));
+			if (remaining > 0 && published.get().appliedRevision() > revision) {
+				scheduleFoldCheck(window, remaining, deadline);
+				return;
+			}
+			foldWindow = null;
+			compactionRequested = true;
+			considerCompaction();
+		}), checkMillis);
+	}
+
 	private void considerCompaction() {
 		if (compactionInFlight || buildInFlight || closed || suspended) {
 			return;
@@ -1013,7 +1044,15 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 					.fold(foldRequestedPrefix <= 0 ? count : Math.min(foldRequestedPrefix, count));
 		} else {
 			plan = policy.select(state.base(), state.overlays(), ops);
+			if (!compactionRequested && plan.type() == AdjacencyCompactionPlan.Type.FOLD) {
+				long delayMillis = policy.foldDelayMillis(state.base(), state.overlays());
+				if (delayMillis > 0) {
+					awaitFoldWindow(delayMillis);
+					return;
+				}
+			}
 		}
+		foldWindow = null;
 		compactionRequested = false;
 		if (plan.type() == AdjacencyCompactionPlan.Type.NONE
 				|| (foldRetryScheduled && plan.type() != AdjacencyCompactionPlan.Type.RANGE)) {
@@ -1123,7 +1162,14 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			afterPublish();
 			return;
 		}
-		O remaining = ops.removePrefix(current.overlays(), plan.prefixCount());
+		O remaining;
+		try {
+			remaining = ops.removePrefix(current.overlays(), plan.prefixCount());
+		} catch (RuntimeException | Error failure) {
+			// The candidate still owns its base until the suffix is ready for publication.
+			ops.releaseBase(fold.base());
+			throw failure;
+		}
 		publish(new AdjacencyState<>(nextEpoch(), fold.base(), remaining, current.appliedRevision(),
 				current.gapFromRevision(), Math.max(current.minSnapshotRevision(), fold.foldedThroughRevision()),
 				Status.SERVING, current.phase(), current.reason(), this::onStateReleased),
@@ -1158,6 +1204,9 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	private void publish(AdjacencyState<B, O> next, Transition transition) {
 		AdjacencyState<B, O> previous = published.get();
 		ops.beforePublish(previous.overlays(), next.overlays(), transition);
+		if (previous.base() != next.base() || next.status() != Status.SERVING) {
+			foldWindow = null;
+		}
 		liveStates.add(next);
 		published.set(next);
 		ops.afterPublish(previous.overlays(), next.overlays(), transition);

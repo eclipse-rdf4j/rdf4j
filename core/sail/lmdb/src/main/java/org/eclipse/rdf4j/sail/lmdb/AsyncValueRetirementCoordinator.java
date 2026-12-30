@@ -16,6 +16,7 @@ import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
@@ -115,7 +116,7 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 	private final int stagingProducerLimit;
 	private int producerContainerCapacity;
 	private final long maxCandidates;
-	private int baseBuffers;
+	private long baseBufferSlots;
 	private int admissionSpillers;
 	private final long admissionTimeoutNanos;
 	private final long shutdownTimeoutNanos;
@@ -419,9 +420,9 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 		long neededSlots = Math.max(0, retainedCandidateSlots() + batchSize - maxCandidates);
 		for (Candidates candidates : queue) {
 			if (candidates.file == null && !candidates.workerOwned && !candidates.admissionSpilling) {
-				long bytes = (candidates.baselineBuffer ? (long) batchSize * Long.BYTES : 0)
+				long bytes = (long) candidates.baselineSlots * Long.BYTES
 						+ candidates.segments * segmentBytes;
-				long slots = (candidates.baselineBuffer ? batchSize : 0) + candidates.segments * segmentSize;
+				long slots = candidates.baselineSlots + candidates.segments * segmentSize;
 				if (bytes > largestBytes) {
 					largest = candidates;
 					largestBytes = bytes;
@@ -630,6 +631,12 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 				candidates.discardBuffers();
 			}
 			if (candidates.committedCount != 0L) {
+				// No producer can append after detach. Keep only the actual first segment charged.
+				if (candidates.baselineSlots != 0) {
+					int slots = candidates.head.data.capacity() / Long.BYTES;
+					baseBufferSlots -= candidates.baselineSlots - slots;
+					candidates.baselineSlots = slots;
+				}
 				queue.addLast(candidates);
 				queueGeneration++;
 				changed.signalAll();
@@ -758,7 +765,7 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 						boolean completed = false;
 						lock.lock();
 						try {
-							candidates.readCount += count;
+							queue.acknowledge(count);
 							candidates.releaseAcknowledgedSegments();
 							acknowledgedCandidates += count;
 							if (candidates.readCount == candidates.committedCount) {
@@ -1230,6 +1237,8 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 		private Candidates first;
 		private Candidates last;
 		private int size;
+		// Sum of committedCount - readCount under the queue lock. Spilling changes storage, not this balance.
+		private long pending;
 
 		void addLast(Candidates candidates) {
 			candidates.queuePrevious = last;
@@ -1241,6 +1250,24 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 			}
 			last = candidates;
 			size++;
+			pending = LmdbUtil.saturatedAdd(pending, candidates.committedCount - candidates.readCount);
+		}
+
+		void acknowledge(int count) {
+			first.readCount += count;
+			subtractPending(count);
+		}
+
+		private void subtractPending(long count) {
+			if (pending < Long.MAX_VALUE) {
+				pending -= count;
+				return;
+			}
+			// Saturation loses the excess. Reconstruct the remaining total only in that case.
+			pending = 0;
+			for (Candidates stream = first; stream != null; stream = stream.queueNext) {
+				pending = LmdbUtil.saturatedAdd(pending, stream.committedCount - stream.readCount);
+			}
 		}
 
 		Candidates peekFirst() {
@@ -1260,6 +1287,7 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 			}
 			removed.queueNext = removed.queuePrevious = null;
 			size--;
+			subtractPending(removed.committedCount - removed.readCount);
 			return removed;
 		}
 
@@ -1328,7 +1356,7 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 		private boolean completionRequested;
 		private boolean ready;
 		private boolean completionReleased;
-		private boolean baselineBuffer;
+		private int baselineSlots;
 		private Candidates queueNext;
 		private Candidates queuePrevious;
 		private boolean workerOwned;
@@ -1341,7 +1369,13 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 		private long memoryOffset;
 		private long segments;
 		private Path file;
-		private FileChannel output;
+		/**
+		 * Deliberately not a {@link FileChannel}. An interrupt closes an interruptible channel under its owner, and
+		 * cancellation is exactly when the owning transaction must still truncate this file back to its committed
+		 * prefix. Spilling is a bounded local write, so it leaves the interrupt for the caller's own cancellation
+		 * points.
+		 */
+		private RandomAccessFile output;
 		private FileChannel inputChannel;
 		private boolean validated;
 		private long count;
@@ -1359,14 +1393,23 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 		}
 
 		private void initializeBuffer() {
-			head = tail = new Segment(batchSize);
+			// A single statement deletion contributes at most four IDs. Reserve the entire batch
+			// while writable so that expanding the first segment never needs fresh admission.
+			head = tail = new Segment(Math.min(4, batchSize));
 			buffer = head.data;
-			baselineBuffer = true;
-			baseBuffers++;
+			baselineSlots = batchSize;
+			baseBufferSlots += baselineSlots;
 		}
 
 		/** Reserve before allocation, under the same lock used by metrics and producer admission. */
 		private boolean grow() {
+			if (head == tail && !head.extra && buffer.capacity() / Long.BYTES < batchSize) {
+				Segment full = new Segment(batchSize);
+				full.data.put(buffer.flip());
+				head = tail = full;
+				buffer = full.data;
+				return true;
+			}
 			lock.lock();
 			try {
 				long futureActive = Math.max(0,
@@ -1470,11 +1513,12 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 		private void spoolCommittedPrefix() throws IOException {
 			materializeCommittedPrefix();
 			if (output == null) {
-				output = FileChannel.open(file, StandardOpenOption.WRITE);
+				output = openOutput(false);
 			}
-			output.truncate(committedCount * Long.BYTES);
+			truncateOutput();
 			spoolObserver.observe(SpoolEvent.DATA_FORCE, file);
-			output.force(true);
+			// Only shutdown forces, and it closes this handle next whether or not its channel survives the force.
+			output.getChannel().force(true);
 			spoolObserver.observe(SpoolEvent.DATA_FORCED, file);
 			output.close();
 			output = null;
@@ -1495,20 +1539,17 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 					Files.createDirectories(directory);
 					if (file == null) {
 						file = directory.resolve(UUID.randomUUID() + ".ids");
-						output = FileChannel.open(file, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+						output = openOutput(true);
 					} else {
-						output = FileChannel.open(file, StandardOpenOption.WRITE);
+						output = openOutput(false);
 					}
 				}
-				output.position((count - size) * Long.BYTES);
+				output.seek((count - size) * Long.BYTES);
 				for (Segment segment = head; segment != null; segment = segment.next) {
 					// Do not mutate committed in-memory prefixes until every write succeeds. Rollback must still
 					// be able to retain an earlier checkpoint after a partially written first spill.
-					ByteBuffer data = segment.data.duplicate();
-					data.flip();
-					while (data.hasRemaining()) {
-						output.write(data);
-					}
+					ByteBuffer data = segment.data;
+					output.write(data.array(), data.arrayOffset(), data.position());
 				}
 			} catch (IOException failure) {
 				if (firstSpill) {
@@ -1545,8 +1586,7 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 		public void clear() {
 			try {
 				if (output != null) {
-					output.truncate(committedCount * Long.BYTES);
-					output.position(committedCount * Long.BYTES);
+					truncateOutput();
 				}
 				if (file == null) {
 					long remaining = committedCount - memoryOffset;
@@ -1663,12 +1703,28 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 				if (released.extra) {
 					segments--;
 					extraSegments--;
-				} else if (baselineBuffer) {
-					baselineBuffer = false;
-					baseBuffers--;
+				} else {
+					releaseBaseline();
 				}
 			}
 			readSegment = null;
+		}
+
+		private RandomAccessFile openOutput(boolean create) throws IOException {
+			if (create) {
+				Files.createFile(file);
+			} else if (!Files.isRegularFile(file)) {
+				throw new NoSuchFileException(file.toString());
+			}
+			return new RandomAccessFile(file.toFile(), "rw");
+		}
+
+		/** Never extends a short stream, which the worker must still reject as partial. Every spill seeks first. */
+		private void truncateOutput() throws IOException {
+			long committedBytes = committedCount * Long.BYTES;
+			if (output.length() > committedBytes) {
+				output.setLength(committedBytes);
+			}
 		}
 
 		private void closeOutput() {
@@ -1691,15 +1747,17 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 			}
 		}
 
+		private void releaseBaseline() {
+			baseBufferSlots -= baselineSlots;
+			baselineSlots = 0;
+		}
+
 		private void discardBuffers() {
 			lock.lock();
 			try {
 				extraSegments -= segments;
 				segments = 0;
-				if (baselineBuffer) {
-					baselineBuffer = false;
-					baseBuffers--;
-				}
+				releaseBaseline();
 				buffer = null;
 				head = tail = readSegment = null;
 				changed.signalAll();
@@ -1790,11 +1848,7 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 	}
 
 	private long queuedCandidates() {
-		long queued = 0;
-		for (Candidates candidates : queue) {
-			queued = LmdbUtil.saturatedAdd(queued, candidates.committedCount - candidates.readCount);
-		}
-		return queued;
+		return queue.pending;
 	}
 
 	/** Waiters/spill owners share the conservative per-stream bookkeeping allowance, never an uncharged slot. */
@@ -1816,11 +1870,11 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 				+ (long) Math.max(reservations + spooledReservations,
 						waitingProducers + pressureWaiters + admissionSpillers)
 						* (PRODUCER_OVERHEAD - PRODUCER_CONTAINER_BYTES)
-				+ (long) baseBuffers * batchSize * Long.BYTES + extraSegments * segmentBytes;
+				+ baseBufferSlots * Long.BYTES + extraSegments * segmentBytes;
 	}
 
 	private long retainedCandidateSlots() {
-		return (long) batchSize * (baseBuffers + WORKER_CANDIDATE_SLOTS) + extraSegments * segmentSize;
+		return baseBufferSlots + (long) batchSize * WORKER_CANDIDATE_SLOTS + extraSegments * segmentSize;
 	}
 
 	private void updateHighWater() {

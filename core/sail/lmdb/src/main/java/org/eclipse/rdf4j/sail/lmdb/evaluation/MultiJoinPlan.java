@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.util.Arrays;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 @Experimental
@@ -28,7 +29,7 @@ final class MultiJoinPlan implements SlotPlan {
 
 	/** Kill switch for the factorization-aware sinking reorder used by the factorized strategies. */
 	static boolean sinkEnabled() {
-		return !"false".equals(System.getProperty("rdf4j.lmdb.factorizedSink.enabled"));
+		return LmdbRuntimeProperties.active().factorizedSinkEnabled();
 	}
 
 	final SlotPlan[] children;
@@ -92,11 +93,11 @@ final class MultiJoinPlan implements SlotPlan {
 	@Override
 	public LmdbNativeFactorCursor openFactors(RowState row, long scalarDemand) throws IOException {
 		LmdbNativeFactorCursor grouped = LmdbNativePackedFtree.openFactors(this, row);
-		if (grouped != null || !LmdbNativeFactorRows.enabled() || row.encounterOrderRequired)
+		if (grouped != null || !row.properties().factorTransportEnabled() || row.encounterOrderRequired)
 			return grouped;
 		// Preserve the existing wildcard, then merge, then hash batch preference. Unsupported grouped
 		// outputs remain valid scalar factor producers; borrowing must not disable an applicable shortcut.
-		int capacity = NativeBatch.configuredRows();
+		int capacity = row.properties().nativeBatchRows();
 		BatchCursor merge = LmdbWildcardPredicateBatch.tryOpenPayload(this, row, capacity);
 		if (merge == null)
 			merge = LmdbNativeMergeJoin.tryOpen(this, row, capacity);
@@ -180,10 +181,25 @@ final class MultiJoinPlan implements SlotPlan {
 		long initialBoundMask = row.boundMask() | guaranteedMask;
 		long loweringOnlyMask = guaranteedMask & ~row.boundMask();
 		OrderedPlan incumbent = derive(initialBoundMask, false);
-		if (loweringOnlyMask == 0L || children.length < 2 || !canReorderForLowering(row, initialBoundMask)) {
+		if (children.length < 2 || loweringOnlyMask == 0L && !pricesCorrelatedStar(row, initialBoundMask)
+				|| !canReorderForLowering(row, initialBoundMask)) {
 			return incumbent;
 		}
 		return costedLoweringOrder(row, initialBoundMask, incumbent);
+	}
+
+	// At top level only reconsider an unrestricted, correlated edge pair followed by an independent third arm.
+	// The result is snapshot-specific and must never enter the mask-only order cache.
+	private boolean pricesCorrelatedStar(RowState row, long mask) {
+		if (children.length != 3 || filters.length != 0 || !(children[2] instanceof PatternPlan third)
+				|| !third.plainPredicate() || !third.s.hasSlot() || !third.o.hasSlot()
+				|| (third.producedMask() & mask) != 0 || !(children[0] instanceof PatternPlan first)
+				|| first.p.constant == third.p.constant) {
+			return false;
+		}
+		long shared = first.producedMask() & children[1].producedMask();
+		return shared != 0 && (third.producedMask() & (first.producedMask() | children[1].producedMask())) == shared
+				&& Double.isFinite(LmdbNativeAdjacencyOverlap.expectedProduct(first, children[1], row, mask));
 	}
 
 	private boolean canReorderForLowering(RowState row, long initialBoundMask) {
@@ -322,8 +338,7 @@ final class MultiJoinPlan implements SlotPlan {
 			row.runtimePlan.actualOrder(plan.order);
 		}
 		SlotPlan[] ordered = plan.order;
-		RowCursor cursor = ordered[0].open(row);
-		cursor = applyFilters(cursor, plan.filterDepth, 0, row);
+		RowCursor cursor = openFirst(ordered[0], plan.filterDepth, row);
 		long leftProduced = ordered[0].producedMask();
 		for (int i = 1; i < upToExclusive; i++) {
 			cursor = new JoinCursor(cursor, ordered[i], row, leftProduced);
@@ -331,6 +346,27 @@ final class MultiJoinPlan implements SlotPlan {
 			leftProduced |= ordered[i].producedMask();
 		}
 		return cursor;
+	}
+
+	/** Only the first scheduled predicate can move into the producer without crossing another filter. */
+	private RowCursor openFirst(SlotPlan first, int[] depths, RowState row) throws IOException {
+		RowCursor cursor = null;
+		for (int i = 0; i < depths.length; i++) {
+			if (depths[i] != 0) {
+				continue;
+			}
+			if (cursor == null) {
+				if (first instanceof PatternPlan && row.boundMask() == 0L && SlotPlan.encounterOrderReplaySafe(this)) {
+					cursor = LmdbNativePageFilterCursor.tryOpen(first, filters[i].filter, filters[i].mask, row);
+				}
+				if (cursor != null) {
+					continue;
+				}
+				cursor = first.open(row);
+			}
+			cursor = new FilterCursor(cursor, filters[i].filter, row);
+		}
+		return cursor == null ? first.open(row) : cursor;
 	}
 
 	/**
@@ -754,6 +790,15 @@ final class MultiJoinPlan implements SlotPlan {
 		final FilterPlacementEnvelope[] placement;
 		/** Number of trailing children the sink displaced from their compiler position; 0 for the plain order. */
 		final int sunkCount;
+
+		boolean firstEdgeUnfiltered() {
+			for (int depth : filterDepth) {
+				if (depth <= 0) {
+					return false;
+				}
+			}
+			return true;
+		}
 
 		OrderedPlan(SlotPlan[] order, int[] filterDepth) {
 			this(order, filterDepth, new FilterPlacementEnvelope[filterDepth.length], 0);
@@ -1237,9 +1282,9 @@ final class JoinPlan implements SlotPlan {
 		if (exact != null) {
 			return exact.innerRows();
 		}
-		double correlated = LmdbNativeAdjacencyOverlap.exactPair(left, right, row, boundMask);
-		if (Double.isFinite(correlated)) {
-			return correlated;
+		double product = LmdbNativeAdjacencyOverlap.expectedProduct(left, right, row, boundMask);
+		if (Double.isFinite(product)) {
+			return product;
 		}
 		double leftRows = LmdbNativeWork.rowsOut(left, row, boundMask);
 		if (Double.isNaN(leftRows)) {

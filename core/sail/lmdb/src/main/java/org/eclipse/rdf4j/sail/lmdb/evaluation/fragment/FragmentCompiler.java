@@ -234,7 +234,10 @@ public final class FragmentCompiler {
 						: PredicateStatus.FALSE;
 			}
 			if (op == FragmentCompareOp.EQ || op == FragmentCompareOp.NE) {
-				if (left == right && !ValueIds.isDouble(left)) {
+				if (left == right) {
+					if (!IdCapability.equalsItself(left)) {
+						return PredicateStatus.ESCAPE;
+					}
 					return op == FragmentCompareOp.EQ ? PredicateStatus.TRUE : PredicateStatus.FALSE;
 				}
 				if (IdCapability.IDENTITY_SAFE.test(left) && IdCapability.IDENTITY_SAFE.test(right)) {

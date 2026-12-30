@@ -112,7 +112,7 @@ async function addAliceFromExplore(page) {
     await page.goto(`${repositoryPageUrl(REPOSITORY_ID, 'explore')}?resource=${encodeURIComponent(`<${ALICE}>`)}`);
     await waitForRoute(page, 'explore');
     await page.getByRole('button', { name: 'Add to graph' }).first().click();
-    return page.getByRole('link', { name: 'Open graph' });
+    return page.getByRole('button', { name: 'Show in graph' });
 }
 
 test.beforeEach(async ({ page }) => {
@@ -224,7 +224,7 @@ test('Add to graph on the Query page adds the statements of a CONSTRUCT query', 
     await openQueryPage(page, REPOSITORY_ID, { viewport: false });
     await runQuery(page, 'PREFIX ex: <http://example.org/store/> CONSTRUCT { ?s ex:worksFor ?o } WHERE { ?s ex:worksFor ?o }');
     await page.getByRole('button', { name: 'Add the results to the graph' }).click();
-    await expect(page.locator('.query-result-add-to-graph')).toContainText('Added to graph');
+    await expect(page.locator('.query-result-add-to-graph')).toContainText('Open graph');
 
     const explorer = await openGraphPage(page);
     await expect(node(explorer, 'Bob')).toBeAttached({ timeout: 30000 });

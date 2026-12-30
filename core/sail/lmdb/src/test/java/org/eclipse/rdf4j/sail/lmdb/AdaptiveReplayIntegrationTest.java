@@ -458,7 +458,8 @@ class AdaptiveReplayIntegrationTest {
 
 	@Test
 	void consumedValueCommitFailurePoisonsBothWritersAndInvalidatesCachedIds() throws Exception {
-		try (PairedStores stores = new PairedStores(directory, largeConfig().setValueHashCacheEnabled(true))) {
+		try (PairedStores stores = new PairedStores(directory,
+				largeConfig().setValueEvictionInterval(0).setValueHashCacheEnabled(true))) {
 			stores.warm();
 			stores.begin();
 			Value subject = stores.values.createIRI("urn:cached-input");

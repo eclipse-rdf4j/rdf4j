@@ -489,7 +489,7 @@ final class BulkTaskScheduler implements AutoCloseable {
 			throw new IllegalArgumentException("scheduler limits must be positive");
 		}
 		workerLimit = workers;
-		queuedTaskLimit = workers;
+		queuedTaskLimit = maximumOutstandingTaskCount(workers) - workers;
 		memoryLimitBytes = memoryBudgetBytes;
 		fileDescriptorLimit = maxOpenFiles;
 		int schedulerId = SCHEDULER_IDS.incrementAndGet();
@@ -633,6 +633,11 @@ final class BulkTaskScheduler implements AutoCloseable {
 
 	int maximumOutstandingTaskCount() {
 		return workerLimit + queuedTaskLimit;
+	}
+
+	static int maximumOutstandingTaskCount(int workers) {
+		// One running task and one queued task per worker.
+		return Math.multiplyExact(workers, 2);
 	}
 
 	boolean isWorkerThread() {
@@ -1128,10 +1133,7 @@ final class BulkTaskScheduler implements AutoCloseable {
 				while (!sourceFinished && outstanding.size() < completionCapacity) {
 					Throwable schedulerFailure = firstFailure();
 					if (schedulerFailure != null) {
-						if (schedulerFailure instanceof CancellationException cancellation) {
-							throw cancellation;
-						}
-						throw new IOException("bulk task scheduler failed", schedulerFailure);
+						throw adaptiveFailure(schedulerFailure);
 					}
 					boolean drainCompletion = false;
 					if (pendingRequest == null) {
@@ -1195,14 +1197,11 @@ final class BulkTaskScheduler implements AutoCloseable {
 						finishPreparedAfterFailure(execution, failure);
 						closeLeaseAfterFailure(lease, failure);
 						Throwable underlyingFailure = firstFailure();
-						if (underlyingFailure instanceof CancellationException cancellation) {
-							throw cancellation;
-						}
 						if (underlyingFailure != null) {
-							if (underlyingFailure != failure) {
+							if (underlyingFailure != failure && !(underlyingFailure instanceof CancellationException)) {
 								underlyingFailure.addSuppressed(failure);
 							}
-							throw new IOException("bulk task scheduler failed", underlyingFailure);
+							throw adaptiveFailure(underlyingFailure);
 						}
 						throw failure;
 					}
@@ -1231,10 +1230,7 @@ final class BulkTaskScheduler implements AutoCloseable {
 					failure = finished.failure();
 				}
 				if (failure != null) {
-					if (failure instanceof CancellationException cancellation) {
-						throw cancellation;
-					}
-					throw new IOException("adaptive bulk task failed", failure);
+					throw adaptiveFailure(failure);
 				}
 				if (finished.result() == null) {
 					throw new IOException("adaptive worker completed without a result");
@@ -1295,6 +1291,14 @@ final class BulkTaskScheduler implements AutoCloseable {
 			}
 			throw new IOException("adaptive bulk-work coordination failed", failure);
 		}
+	}
+
+	// A worker failure can reach the coordinator during admission or through the completion queue.
+	private static IOException adaptiveFailure(Throwable failure) {
+		if (failure instanceof CancellationException cancellation) {
+			throw cancellation;
+		}
+		return new IOException("adaptive bulk task failed", failure);
 	}
 
 	private ResourceLease tryReserveAdaptiveRequest(AdaptiveWorkRequest<?> request) throws IOException {

@@ -233,6 +233,13 @@ namespace workbench {
             return { url: currentRoute.url, viewId: currentRoute.viewId, repositoryId: currentRoute.repositoryId };
         }
 
+        /** Give the page shown another address, in its history entry and wherever the page is remembered by it. */
+        export function replaceUrl(url: string): void {
+            const windowObject: any = window;
+            windowObject.history.replaceState(windowObject.history.state, '', url);
+            currentRoute.url = new URL(url, currentRoute.url).href;
+        }
+
         /** Capture the displayed route instance; even a kept page restored later is a new operation owner. */
         export function captureFormOwner(form: HTMLFormElement): workbench.FormOwner {
             const owner = currentRoute;

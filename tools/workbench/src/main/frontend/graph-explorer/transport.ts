@@ -133,18 +133,40 @@ export function explorePageUrl(basePath: string, repositoryId: string, resource:
   return `${(basePath || "").replace(/\/+$/, "")}/repositories/${encodeURIComponent(repositoryId)}/explore?resource=${encodeURIComponent(resource)}`;
 }
 
+const UNREACHABLE = "The Workbench could not be reached. Check your connection and that the server is running.";
+const UPLOAD_LOST = "The connection to the Workbench was lost, so it is not known whether the statements were uploaded. " +
+  "Look in the repository before you upload them again.";
+const NO_ANSWER = "The Workbench did not get an answer from the server. Try again in a moment.";
+
+/** fetch, with a lost connection said in our words: each browser has its own ("Failed to fetch", "Load failed"). */
+async function send(url: string, init: RequestInit, lost = UNREACHABLE): Promise<{ response: Response; body: string }> {
+  try {
+    const response = await fetch(url, init);
+    return { response, body: await response.text() };
+  } catch (error) {
+    if (init.signal?.aborted || (error as Error)?.name === "AbortError") throw error;
+    throw new QueryFailure(lost, 0);
+  }
+}
+
 const STATUS_MESSAGES: Record<number, string> = {
   400: "The repository rejected the query.",
+  401: "You are signed out of the server. Reload this page and sign in again.",
   403: "Query execution is disabled by the Workbench policy.",
   404: "The repository was not found.",
-  408: "The query took too long.",
+  408: "The query took too long and was stopped. Ask for less, or try again.",
   413: "The query is too long for the Workbench.",
+  500: "The repository could not run the query.",
+  502: NO_ANSWER,
   503: "The Workbench policy is invalid; the administrator must fix workbench.properties.",
+  504: NO_ANSWER,
 };
+/** Statuses whose message says it all: what the server adds repeats it. */
+const SAID_IN_FULL = [408, 502, 504];
 
 /** Direct/standalone mounts obtain the same authoritative identity as the normal page-model route. */
 export async function resolveServerIdentity(endpoint: string, signal?: AbortSignal): Promise<string> {
-  const response = await fetch(endpoint, {
+  const { response } = await send(endpoint, {
     headers: { accept: "application/vnd.rdf4j.workbench+ndjson" },
     credentials: "same-origin",
     cache: "no-store",
@@ -176,7 +198,7 @@ export async function queryRepository(
   const csrfToken = csrfTokenFor(endpoint);
   const bound = String(new URLSearchParams(
     Object.entries(bindings ?? {}).flatMap(([name, terms]) => terms.map((term) => [`$${name}`, term]))));
-  const response = await fetch(bound ? `${endpoint}${endpoint.includes("?") ? "&" : "?"}${bound}` : endpoint, {
+  const { response, body } = await send(bound ? `${endpoint}${endpoint.includes("?") ? "&" : "?"}${bound}` : endpoint, {
     method: "POST",
     headers: {
       accept: "application/sparql-results+json",
@@ -187,12 +209,11 @@ export async function queryRepository(
     credentials: "same-origin",
     signal,
   });
-  const body = await response.text();
   if (!response.ok) {
     const detail = body.trim();
     const message = STATUS_MESSAGES[response.status] ?? `The Workbench returned HTTP ${response.status}.`;
     throw new QueryFailure(
-      detail && detail.length < 2000 && !detail.startsWith("<") ? `${message} ${detail}` : message,
+      detail && detail.length < 2000 && !detail.startsWith("<") && !SAID_IN_FULL.includes(response.status) ? `${message} ${detail}` : message,
       response.status,
       Number(response.headers.get("retry-after") ?? 0) * 1000,
     );
@@ -218,7 +239,7 @@ export type RdfDocument = { bindings: SparqlResponse["results"]["bindings"]; for
  */
 export async function readRdfDocument(endpoint: string, text: string, signal?: AbortSignal, serverIdentity?: string): Promise<RdfDocument> {
   const csrfToken = csrfTokenFor(endpoint);
-  const response = await fetch(`${endpoint}${endpoint.includes("?") ? "&" : "?"}parse=document`, {
+  const { response, body } = await send(`${endpoint}${endpoint.includes("?") ? "&" : "?"}parse=document`, {
     method: "POST",
     headers: {
       accept: "application/sparql-results+json",
@@ -229,7 +250,6 @@ export async function readRdfDocument(endpoint: string, text: string, signal?: A
     credentials: "same-origin",
     signal,
   });
-  const body = await response.text();
   if (!response.ok) {
     const detail = body.trim();
     const explained = (response.status === 400 || response.status === 413) && detail && detail.length < 2000 && !detail.startsWith("<");
@@ -283,7 +303,7 @@ export async function uploadRdf(endpoint: string, nquads: string, signal?: Abort
   // The Workbench reads a multipart form's fields only up to its content part, so the content goes last.
   form.append("Content-Type", "application/n-quads");
   form.append("content", new Blob([nquads], { type: "application/n-quads" }), "add-to-graph.nq");
-  const response = await fetch(endpoint, {
+  const { response, body } = await send(endpoint, {
     method: "POST",
     headers: {
       accept: "application/vnd.rdf4j.workbench+ndjson",
@@ -294,11 +314,10 @@ export async function uploadRdf(endpoint: string, nquads: string, signal?: Abort
     // The servlet acknowledges a write itself; a redirect comes from something else (a sign-in proxy) and is no success.
     redirect: "manual",
     signal,
-  });
+  }, UPLOAD_LOST);
   if (response.type === "opaqueredirect") {
     throw new QueryFailure("The Workbench did not confirm the upload: it answered with a redirect. Reload this page and try again.", 0);
   }
-  const body = await response.text();
   if (response.ok && response.headers.get("X-Workbench-Write") === "done") {
     if (serverIdentity && response.headers.get("X-Workbench-Server-Identity") !== serverIdentity) {
       throw new QueryFailure("The statements were uploaded, but the RDF4J server connection changed. Reload this page to reconnect.", 409);

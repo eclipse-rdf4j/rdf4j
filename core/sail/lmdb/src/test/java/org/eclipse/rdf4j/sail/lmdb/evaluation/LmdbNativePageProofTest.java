@@ -23,13 +23,137 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePageProof.possibl
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePageProof.termKindFilterOutcomes;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import org.codehaus.janino.ExpressionEvaluator;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.HasLang;
+import org.eclipse.rdf4j.query.algebra.HasLangDir;
+import org.eclipse.rdf4j.query.algebra.IsNumeric;
+import org.eclipse.rdf4j.query.algebra.Lang;
+import org.eclipse.rdf4j.query.algebra.LangMatches;
+import org.eclipse.rdf4j.query.algebra.ValueConstant;
+import org.eclipse.rdf4j.query.algebra.ValueExpr;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePageProof.OutcomeMask;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelProjectionCursor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 import org.junit.jupiter.api.Test;
 
 class LmdbNativePageProofTest {
+
+	private static KernelTermKindProof proof(ValueExpr expression) {
+		return NativeScalarPlan.create(expression, name -> 0, NativeScalarPlan.ResultKind.BOOLEAN, false,
+				0L, false, false).termKindProof(new int[] { 0 });
+	}
+
+	@Test
+	void numericProofRejectsNonnumericPagesWithoutInferringValidLexicalForms() {
+		var numeric = proof(new IsNumeric(Var.of("o")));
+		int literal = 1 << ValueIds.TERM_KIND_LITERAL;
+		var page = HeaderPageCursor.withMasks(2, 3, literal, literal);
+		for (int grain : new int[] { KernelProjectionCursor.ROOT, KernelProjectionCursor.FIBER }) {
+			var reader = numeric.pageReader(new int[] { grain });
+			page.tag = ValueIds.coreDatatypeTag(CoreDatatype.XSD.STRING);
+			assertEquals(OutcomeMask.FALSE_BIT, reader.evaluate(10L, page));
+			for (var type : new CoreDatatype[] { CoreDatatype.XSD.INTEGER, CoreDatatype.XSD.BYTE,
+					CoreDatatype.XSD.FLOAT, CoreDatatype.XSD.DOUBLE, CoreDatatype.NONE }) {
+				page.tag = ValueIds.coreDatatypeTag(type);
+				int outcomes = reader.evaluate(10L, page);
+				assertEquals(OutcomeMask.TRUE_BIT | OutcomeMask.FALSE_BIT,
+						outcomes & (OutcomeMask.TRUE_BIT | OutcomeMask.FALSE_BIT));
+			}
+		}
+		assertEquals(OutcomeMask.FALSE_BIT, numeric.evaluate(i -> 1 << ValueIds.TERM_KIND_IRI));
+	}
+
+	@Test
+	void languageProofRejectsPagesWithoutInventingLanguageTags() {
+		int literal = 1 << ValueIds.TERM_KIND_LITERAL;
+		var page = HeaderPageCursor.withMasks(2, 3, literal, literal);
+		for (String range : new String[] { "en", "EN-gb", "*", "" }) {
+			var value = new ValueConstant(SimpleValueFactory.getInstance().createLiteral(range));
+			var language = proof(new LangMatches(new Lang(Var.of("o")), value));
+			var reader = language.pageReader(new int[] { KernelProjectionCursor.FIBER });
+			page.tag = ValueIds.coreDatatypeTag(CoreDatatype.XSD.STRING);
+			assertEquals(range.isEmpty() ? OutcomeMask.TRUE_BIT : OutcomeMask.FALSE_BIT, reader.evaluate(10L, page));
+			for (var type : new CoreDatatype[] { CoreDatatype.RDF.LANGSTRING, CoreDatatype.RDF.DIRLANGSTRING,
+					CoreDatatype.NONE }) {
+				page.tag = ValueIds.coreDatatypeTag(type);
+				int outcomes = reader.evaluate(10L, page);
+				assertEquals(OutcomeMask.TRUE_BIT | OutcomeMask.FALSE_BIT,
+						outcomes & (OutcomeMask.TRUE_BIT | OutcomeMask.FALSE_BIT));
+			}
+			assertEquals(OutcomeMask.ERROR_BIT, language.evaluate(i -> 1 << ValueIds.TERM_KIND_IRI));
+		}
+	}
+
+	@Test
+	void negatedLanguagePresencePreservesDisabledTripleErrors() {
+		for (var expression : new ValueExpr[] { new HasLang(Var.of("o")), new HasLangDir(Var.of("o")) }) {
+			var negated = KernelTermKindProof.not(proof(expression));
+			assertEquals(OutcomeMask.TRUE_BIT, negated.evaluate(i -> 1 << ValueIds.TERM_KIND_IRI));
+			assertEquals(OutcomeMask.TRUE_BIT | OutcomeMask.ERROR_BIT,
+					negated.evaluate(i -> 1 << ValueIds.TERM_KIND_TRIPLE));
+		}
+	}
+
+	@Test
+	void orderedIntegerEvidenceNeverAppliesToRootsOrIncomingIds() {
+		var numeric = proof(new IsNumeric(Var.of("o")));
+		int literal = 1 << ValueIds.TERM_KIND_LITERAL;
+		var page = HeaderPageCursor.withMasks(2, 3, literal, literal);
+		page.ordered = true;
+		var root = numeric.pageReader(new int[] { KernelProjectionCursor.ROOT });
+		var neighbor = numeric.pageReader(new int[] { KernelProjectionCursor.FIBER });
+		assertEquals(OutcomeMask.TRUE_BIT, neighbor.evaluate(10L, page));
+		assertEquals(LmdbNativePageProof.ALL_OUTCOMES, root.evaluate(10L, page));
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setOrderedNumericIds(true));
+		int[] physical = { KernelProjectionCursor.ROOT };
+		long id = ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS + 1);
+		assertEquals(OutcomeMask.TRUE_BIT, numeric.idReader(physical, i -> id, format).evaluate());
+		assertEquals(LmdbNativePageProof.ALL_OUTCOMES, numeric.idReader(physical, i -> id, null).evaluate());
+		assertEquals(LmdbNativePageProof.ALL_OUTCOMES, numeric.idReader(new int[] { KernelProjectionCursor.INPUT },
+				i -> id, format).evaluate());
+		var disabled = LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setOrderedNumericIds(false));
+		assertEquals(LmdbNativePageProof.ALL_OUTCOMES, numeric.idReader(physical, i -> id, disabled).evaluate());
+		long reference = ValueIds.createCoreLiteralReferenceId(1, CoreDatatype.XSD.INT);
+		assertEquals(LmdbNativePageProof.ALL_OUTCOMES, numeric.idReader(physical, i -> reference, format).evaluate());
+	}
+
+	@Test
+	void generatedHeaderExpressionsAgreeWithTheInterpreter() throws Exception {
+		int literal = 1 << ValueIds.TERM_KIND_LITERAL;
+		int iri = 1 << ValueIds.TERM_KIND_IRI;
+		var filter = KernelTermKindProof.and(KernelTermKindProof.forKind(0, literal),
+				KernelTermKindProof.not(KernelTermKindProof.forDatatype(0, 1)));
+		for (var proof : new KernelTermKindProof[] { filter, KernelTermKindProof.forDatatype(0, 2),
+				KernelTermKindProof.or(filter, KernelTermKindProof.unknown()), KernelTermKindProof.forNumeric(0),
+				KernelTermKindProof.forLanguage(0, false, true), KernelTermKindProof.forLanguage(0, true, false) }) {
+			for (int grain : new int[] { KernelProjectionCursor.ROOT, KernelProjectionCursor.FIBER,
+					KernelProjectionCursor.PLANE, KernelProjectionCursor.QUAD, KernelProjectionCursor.INPUT }) {
+				int[] layout = { grain };
+				var reader = proof.pageReader(layout);
+				var generated = new ExpressionEvaluator();
+				generated.setExpressionType(int.class);
+				generated.setParameters(new String[] { "predicate", "page" },
+						new Class<?>[] { long.class, AdjacencyPageCursor.class });
+				generated.cook(proof.pageExpression(layout, "predicate", "page"));
+				for (int mask : new int[] { literal, iri, literal | iri, ALL_TERM_KINDS }) {
+					var page = HeaderPageCursor.withMasks(1, 1, mask, literal);
+					for (int tag : new int[] { 0, 1, 2, 999, ValueIds.coreDatatypeTag(CoreDatatype.RDF.LANGSTRING),
+							ValueIds.coreDatatypeTag(CoreDatatype.XSD.INTEGER) }) {
+						page.tag = tag;
+						assertEquals(reader.evaluate(10L, page), generated.evaluate(new Object[] { 10L, page }));
+					}
+				}
+			}
+		}
+	}
 
 	@Test
 	void exactHeaderMasksCoverEveryRdfTermKindInBothOrientations() {
@@ -126,6 +250,18 @@ class LmdbNativePageProofTest {
 		private final Integer rowMask;
 		private final Integer neighborMask;
 		private int neighborPayloadCalls;
+		private int tag;
+		private boolean ordered;
+
+		@Override
+		public boolean headerOrderedIntegerNeighbors() {
+			return ordered;
+		}
+
+		@Override
+		public int headerLiteralDatatypeTag(TermKindColumn column) {
+			return headerTermKindMask(column) == 1 << ValueIds.TERM_KIND_LITERAL ? tag : 0;
+		}
 
 		private HeaderPageCursor(int rows, int fibers) {
 			this(rows, fibers, null, null);

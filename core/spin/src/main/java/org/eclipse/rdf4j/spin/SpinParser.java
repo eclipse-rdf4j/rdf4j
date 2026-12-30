@@ -94,7 +94,9 @@ import org.eclipse.rdf4j.query.algebra.IsURI;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Lang;
 import org.eclipse.rdf4j.query.algebra.LangDir;
+import org.eclipse.rdf4j.query.algebra.LangMatches;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.ListMemberOperator;
 import org.eclipse.rdf4j.query.algebra.Load;
 import org.eclipse.rdf4j.query.algebra.LocalName;
 import org.eclipse.rdf4j.query.algebra.MathExpr;
@@ -114,6 +116,7 @@ import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.Regex;
+import org.eclipse.rdf4j.query.algebra.SameTerm;
 import org.eclipse.rdf4j.query.algebra.Sample;
 import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
@@ -1411,23 +1414,18 @@ public class SpinParser {
 				patternTypes.put(r, Iterations.asSet(TripleSources.getObjectURIs(r, RDF.TYPE, store)));
 			}
 
-			// first process filters
-			TupleExpr currentNode = tupleNode;
-			SingletonSet nextNode = new SingletonSet();
-			tupleNode = nextNode;
+			List<Resource> filters = new ArrayList<>();
 			for (Iterator<Map.Entry<Resource, Set<IRI>>> iter = patternTypes.entrySet().iterator(); iter.hasNext();) {
 				Map.Entry<Resource, Set<IRI>> entry = iter.next();
 				if (entry.getValue().contains(SP.FILTER_CLASS)) {
-					visitFilter(entry.getKey());
+					filters.add(entry.getKey());
 					iter.remove();
 				}
 			}
-			currentNode.replaceWith(tupleNode);
-			tupleNode = nextNode;
 
 			// then binds
-			currentNode = tupleNode;
-			nextNode = new SingletonSet();
+			TupleExpr currentNode = tupleNode;
+			SingletonSet nextNode = new SingletonSet();
 			tupleNode = nextNode;
 			for (Iterator<Map.Entry<Resource, Set<IRI>>> iter = patternTypes.entrySet().iterator(); iter.hasNext();) {
 				Map.Entry<Resource, Set<IRI>> entry = iter.next();
@@ -1443,6 +1441,12 @@ public class SpinParser {
 			for (Iterator<Map.Entry<Resource, Set<IRI>>> iter = patternTypes.entrySet().iterator(); iter.hasNext();) {
 				Map.Entry<Resource, Set<IRI>> entry = iter.next();
 				visitPattern(entry.getKey(), entry.getValue(), groupRoot.getArg());
+			}
+
+			for (Resource filter : filters) {
+				Value expr = TripleSources.singleValue(filter, SP.EXPRESSION_PROPERTY, store);
+				ValueExpr condition = visitExpression(expr);
+				groupRoot.setArg(new Filter(groupRoot.getArg(), condition));
 			}
 
 			TupleExpr groupExpr = groupRoot.getArg();
@@ -1669,12 +1673,6 @@ public class SpinParser {
 			}
 		}
 
-		private void visitFilter(Resource r) throws RDF4JException {
-			Value expr = TripleSources.singleValue(r, SP.EXPRESSION_PROPERTY, store);
-			ValueExpr valueExpr = visitExpression(expr);
-			tupleNode = new Filter(tupleNode, valueExpr);
-		}
-
 		private void visitBind(Resource r) throws RDF4JException {
 			Value expr = TripleSources.singleValue(r, SP.EXPRESSION_PROPERTY, store);
 			ValueExpr valueExpr = visitExpression(expr);
@@ -1756,6 +1754,14 @@ public class SpinParser {
 							String.format("Invalid number of arguments for function: %s", func));
 				}
 				expr = new MathExpr(args.get(0), args.get(1), mathOp);
+			} else if (SpinWellKnownFunctions.SAME_TERM.equals(func)
+					|| SpinWellKnownFunctions.LANG_MATCHES.equals(func)) {
+				List<ValueExpr> args = getArgs(r, func, SP.ARG1_PROPERTY, SP.ARG2_PROPERTY);
+				if (args.size() != 2) {
+					throw new MalformedSpinException("Invalid number of arguments for function: " + func);
+				}
+				expr = SpinWellKnownFunctions.SAME_TERM.equals(func) ? new SameTerm(args.get(0), args.get(1))
+						: new LangMatches(args.get(0), args.get(1));
 			} else if (SP.AND.equals(func)) {
 				List<ValueExpr> args = getArgs(r, func, SP.ARG1_PROPERTY, SP.ARG2_PROPERTY);
 				if (args.size() != 2) {
@@ -1853,6 +1859,18 @@ public class SpinParser {
 							String.format("Invalid number of arguments for function: %s", func));
 				}
 				expr = new If(args.get(0), args.get(1), args.get(2));
+			} else if (SpinWellKnownFunctions.IN.equals(func)) {
+				List<ValueExpr> args = getArgs(r, func);
+				expr = switch (args.size()) {
+				case 0 -> throw new MalformedSpinException("Missing left operand for IN");
+				case 1 -> new ValueConstant(BooleanLiteral.FALSE);
+				case 2 -> new Compare(args.get(0), args.get(1), CompareOp.EQ);
+				default -> {
+					ListMemberOperator in = new ListMemberOperator();
+					in.setArguments(args);
+					yield in;
+				}
+				};
 			} else if (SP.COALESCE.equals(func)) {
 				List<ValueExpr> args = getArgs(r, func);
 				expr = new Coalesce(args);
@@ -2026,26 +2044,23 @@ public class SpinParser {
 			} else {
 				args = parseArguments(func, store).keySet();
 			}
-			Map<IRI, ValueExpr> argBindings = new HashMap<>();
-			if (!args.isEmpty()) {
-				for (IRI arg : args) {
-					Value value = TripleSources.singleValue(r, arg, store);
-					if (value != null) {
-						ValueExpr argValue = visitExpression(value);
-						argBindings.put(arg, argValue);
+			if (args.isEmpty()) {
+				List<ValueExpr> values = new ArrayList<>();
+				for (int i = 1;; i++) {
+					Value value = TripleSources.singleValue(r, toArgProperty(i), store);
+					if (value == null) {
+						return values;
 					}
+					values.add(visitExpression(value));
 				}
-			} else {
-				Value value;
-				int i = 1;
-				do {
-					IRI arg = toArgProperty(i++);
-					value = TripleSources.singleValue(r, arg, store);
-					if (value != null) {
-						ValueExpr argValue = visitExpression(value);
-						argBindings.put(arg, argValue);
-					}
-				} while (value != null);
+			}
+
+			Map<IRI, ValueExpr> argBindings = new HashMap<>();
+			for (IRI arg : args) {
+				Value value = TripleSources.singleValue(r, arg, store);
+				if (value != null) {
+					argBindings.put(arg, visitExpression(value));
+				}
 			}
 
 			List<ValueExpr> argValues = new ArrayList<>(argBindings.size());

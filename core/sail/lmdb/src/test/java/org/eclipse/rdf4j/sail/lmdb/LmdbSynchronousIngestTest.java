@@ -2003,7 +2003,7 @@ class LmdbSynchronousIngestTest {
 
 	private static void assertVisible(RepositoryConnection observer, Set<Statement> statements) {
 		for (Statement statement : statements) {
-			assertTrue(observer.hasStatement(statement, false));
+			assertTrue(observer.hasStatement(statement, false), () -> "Missing statement " + statement);
 		}
 	}
 

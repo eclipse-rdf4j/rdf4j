@@ -26,6 +26,12 @@ final class SpinWellKnownFunctions {
 
 	private static final FunctionRegistry functionRegistry = FunctionRegistry.getInstance();
 
+	static final IRI IN = valueFactory.createIRI(SP.NAMESPACE, "in");
+
+	static final IRI LANG_MATCHES = valueFactory.createIRI(SP.NAMESPACE, "langMatches");
+
+	static final IRI SAME_TERM = valueFactory.createIRI(SP.NAMESPACE, "sameTerm");
+
 	static final SpinWellKnownFunctions INSTANCE = new SpinWellKnownFunctions();
 
 	private final BiMap<String, IRI> stringToUri = HashBiMap.create(64);

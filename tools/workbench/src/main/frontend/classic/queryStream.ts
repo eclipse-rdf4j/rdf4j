@@ -6094,7 +6094,7 @@ namespace workbench {
                 toolbar.appendChild(header);
                 var actions = createElement(this.document, 'div',
                     'workbench-action-toolbar__actions query-result-toolbar__actions');
-                this.addToGraphButton = this.createButton('', () => this.addResultsToGraph());
+                this.addToGraphButton = this.createButton('', (event: any) => this.addResultsToGraph(event));
                 this.addToGraphButton.className = 'query-result-add-to-graph workbench-action workbench-action--secondary';
                 this.addToGraphButton.setAttribute('title', 'Run this query on the Graph page and add its statements');
                 // Its label, like Full screen's, gives way to the icon on phones (the button keeps its aria-label).
@@ -6249,6 +6249,7 @@ namespace workbench {
                     addToGraph: this.options.graphContext
                         ? (term: RdfTerm, title?: string) => addResourceToGraph(this.options.graphContext, term, title)
                         : undefined,
+                    showInGraph: (term: RdfTerm, event: any) => showResourceInGraph(this.options.graphContext, term, event),
                     layout: initialLayout,
                     wrap: initialWrap,
                     showDatatypes: initialShowDatatypes,
@@ -7344,21 +7345,30 @@ namespace workbench {
                 return this.options.graphContext && query ? String(query) : '';
             }
 
-            /** Queues the query for the Graph page, which runs it and adds its statements. */
-            private addResultsToGraph(): void {
+            /** Queues the query for the Graph page, which runs it and adds its statements; then opens that page. */
+            private addResultsToGraph(event: any): void {
                 var additions = (workbench as any).graphAdditions;
                 var query = this.graphQueryText();
-                if (!additions || !query || !additions.addAndTell(this.options.graphContext, { kind: 'query', query: query },
-                        'the results of this query')) {
+                if (!additions || !query) {
                     return;
                 }
-                this.addToGraphButton.classList.add('is-added');
-                this.addToGraphButton.textContent = 'Added to graph';
-                decorateWithWorkbenchIcon(this.addToGraphButton, 'graph', 'The results are added to the graph');
-                this.addToGraphButton.setAttribute('title', 'Added. Open the Graph page to see the statements');
+                var addition = { kind: 'query', query: query };
+                var button = this.addToGraphButton;
+                if (button.classList.contains('is-added')) {
+                    additions.open(this.options.graphContext, addition, event);
+                    return;
+                }
+                if (!additions.addAndTell(this.options.graphContext, addition, 'the results of this query')) {
+                    return;
+                }
+                button.classList.add('is-added');
+                button.querySelector('.query-result-add-to-graph__label').textContent = 'Open graph';
+                decorateWithWorkbenchIcon(button, 'graph', 'Open graph');
+                button.setAttribute('title', 'The results are added. Open the Graph page to see them');
+                additions.celebrate(button);
             }
 
-            private createButton(label: string, callback: () => void): any {
+            private createButton(label: string, callback: (event: any) => void): any {
                 var button = createElement(this.document, 'button');
                 button.type = 'button';
                 button.textContent = label;
@@ -8025,6 +8035,8 @@ namespace workbench {
              * Absent where the Graph page is unavailable.
              */
             addToGraph?: (term: RdfTerm, title?: string) => boolean;
+            /** Opens the Graph page at an IRI that was added: what the button does from then on. */
+            showInGraph?: (term: RdfTerm, event: any) => void;
         }
 
         var resultTableSequence = 0;
@@ -8062,6 +8074,11 @@ namespace workbench {
             return additions.addAndTell(context, { kind: 'resource', term: resource }, title || resource) > 0;
         }
 
+        /** Opens the Graph page of `context` at a resource that addResourceToGraph queued for it. */
+        export function showResourceInGraph(context: any, term: RdfTerm, event: any): void {
+            (workbench as any).graphAdditions.open(context, { kind: 'resource', term: exploreResource(unpackTerm(term)) }, event);
+        }
+
         /**
          * The RDF result table shared by the Query page and every page that lists statements: the header, the table
          * or records layout (chosen automatically from readable column widths), column widths, wrapping, cells with
@@ -8093,6 +8110,8 @@ namespace workbench {
             private document: any;
             private source: ResultTableSource;
             private options: ResultTableOptions;
+            /** The resources this table added to the graph, as exploreResource names them. */
+            private addedToGraph: { [resource: string]: boolean } = {};
             private floatingViewport: any;
             private maxDomRows: number;
             /** Whether the owner shows rows at all (not for a boolean answer or a failure without rows). */
@@ -8850,22 +8869,41 @@ namespace workbench {
                 return button;
             }
 
-            /** The "Add to graph" button after an IRI: it turns into a check once the IRI is queued. */
+            /**
+             * The "Add to graph" button after an IRI. Once the IRI is queued it stays marked, wherever and whenever this
+             * table draws the IRI again, and shows it on the Graph page.
+             */
             private addToGraphButton(term: RdfTerm, title: string): any {
                 var button = createElement(this.document, 'button',
                     'resource-add-to-graph workbench-action workbench-action--ghost workbench-action--icon');
                 button.setAttribute('type', 'button');
+                var key = exploreResource(unpackTerm(term));
+                var mark = () => {
+                    button.classList.add('is-added');
+                    button.setAttribute('aria-label', 'Show ' + title + ' in the graph');
+                    button.setAttribute('title', 'Show in graph');
+                };
                 button.setAttribute('title', 'Add to graph');
                 decorateWithWorkbenchIcon(button, 'graph', 'Add ' + title + ' to graph');
+                if (this.addedToGraph[key]) {
+                    mark();
+                }
                 button.addEventListener('click', (event: any) => {
                     if (event && typeof event.preventDefault === 'function') {
                         event.preventDefault();
                         event.stopPropagation();
                     }
-                    if (this.options.addToGraph && this.options.addToGraph(term, title)) {
-                        button.classList.add('is-added');
-                        button.setAttribute('aria-label', title + ' is added to the graph');
-                        button.setAttribute('title', 'Added to graph');
+                    if (this.addedToGraph[key]) {
+                        if (this.options.showInGraph) {
+                            this.options.showInGraph(term, event);
+                        }
+                    } else if (this.options.addToGraph && this.options.addToGraph(term, title)) {
+                        this.addedToGraph[key] = true;
+                        mark();
+                        var additions = (workbench as any).graphAdditions;
+                        if (additions) {
+                            additions.celebrate(button);
+                        }
                     }
                 }, false);
                 return button;

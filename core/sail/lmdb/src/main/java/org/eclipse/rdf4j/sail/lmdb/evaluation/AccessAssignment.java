@@ -21,11 +21,19 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.PhysicalAccessPlanner.AccessReques
 
 /** Immutable choices for one ordinary serial producer order. Other shapes retain their normal arbiter. */
 record AccessAssignment(List<PhysicalAccessPlan> plans, MultiJoinPlan rowJoin,
-		LmdbNativeHashJoin.KernelHashPlan rowHash) {
+		LmdbNativeHashJoin.KernelHashPlan rowHash, Boolean standaloneBySubject) {
 	static final AccessAssignment EMPTY = new AccessAssignment(List.of());
 
 	AccessAssignment(List<PhysicalAccessPlan> plans) {
 		this(plans, null, null);
+	}
+
+	AccessAssignment(List<PhysicalAccessPlan> plans, MultiJoinPlan rowJoin, LmdbNativeHashJoin.KernelHashPlan rowHash) {
+		this(plans, rowJoin, rowHash, null);
+	}
+
+	static AccessAssignment standalone(LmdbNativeFilteredScan scan) {
+		return scan == null ? EMPTY : new AccessAssignment(List.of(), null, null, scan.bySubject());
 	}
 
 	AccessAssignment {

@@ -13,7 +13,7 @@
 import { GRAPH_WIDTH, GRAPH_HEIGHT, NODE_MIN_WIDTH, NODE_MAX_WIDTH, NODE_TEXT_LEFT, NODE_TEXT_RIGHT } from "./graph-config.ts";
 import type { Graph, EdgeLabelPlacement, GraphNode, GraphEdge, PointerPosition, GraphBox, EdgeCurve, EdgeRoute } from "./graph-types.ts";
 import type { CollectionCard, CollectionPreviewItem, CollectionRowPort } from "./graph-collections.ts";
-import { COLLECTION_FOOTER_HEIGHT, COLLECTION_HEADER_HEIGHT, COLLECTION_MEMBER_LEFT, COLLECTION_ROW_HEIGHT, collectionFooter, collectionMemberLabel, collectionSummary } from "./collection-presentation.ts";
+import { COLLECTION_FOOTER_HEIGHT, COLLECTION_GAP_HEIGHT, COLLECTION_HEADER_HEIGHT, COLLECTION_MEMBER_LEFT, COLLECTION_ROW_HEIGHT, collectionFooter, collectionMemberLabel, collectionSummary } from "./collection-presentation.ts";
 import { MIN_GRAPH_ZOOM, boxBounds } from "./graph-viewport.ts";
 import { SpatialGrid, type Bounds } from "./spatial-grid.ts";
 import {quadraticBounds, quadraticIntersectsBounds, segmentIntersectsBounds} from './graph-curve-collision.ts';
@@ -24,6 +24,7 @@ type NodePresentation = {
   label: string;
   collection?: {
     rows: readonly (CollectionPreviewItem & { text: string; y: number })[];
+    gaps: readonly CollectionGap[];
     footer: string | null;
     footerY: number;
   };
@@ -114,6 +115,24 @@ function measureNodePresentation(node: Pick<GraphNode, "label" | "kind">): NodeP
   };
 }
 
+/** A divider for the items between two rows: a line on either side of three dots and the number of hidden items. */
+export type CollectionGap = { y: number; text: string; dots: readonly number[]; textX: number; lines: readonly (readonly [from: number, to: number])[] };
+const GAP_DOT_STEP = 5;
+const GAP_TEXT_SPACE = 8;
+const GAP_LINE_SPACE = 10;
+
+function collectionGap(hidden: number, y: number, width: number): CollectionGap {
+  const text = `${hidden.toLocaleString()} hidden`;
+  // Estimated for a 12 px label; the divider's text is 10.5 px.
+  const textWidth = estimatedNodeLabelWidth(text) * 10.5 / 12;
+  const left = (width - (2 * GAP_DOT_STEP + GAP_TEXT_SPACE + textWidth)) / 2;
+  const textX = left + 2 * GAP_DOT_STEP + GAP_TEXT_SPACE;
+  return {
+    y, text, textX, dots: [0, 1, 2].map((dot) => left + dot * GAP_DOT_STEP),
+    lines: [[0, left - GAP_LINE_SPACE], [textX + textWidth + GAP_LINE_SPACE, width]],
+  };
+}
+
 function measureCollectionPresentation(collection: CollectionCard): NodePresentation {
   const title = collectionSummary(collection);
   const footer = collectionFooter(collection);
@@ -123,19 +142,27 @@ function measureCollectionPresentation(collection: CollectionCard): NodePresenta
   }
   if (footer) contentWidth = Math.max(contentWidth, estimatedNodeLabelWidth(footer) + NODE_TEXT_LEFT + NODE_TEXT_RIGHT);
   const width = Math.min(NODE_MAX_WIDTH, Math.max(224, contentWidth));
-  const rows = collection.preview.map((row, index) => ({
-    ...row,
-    text: ellipsizeNodeLabel(collectionMemberLabel(row), width - COLLECTION_MEMBER_LEFT - NODE_TEXT_RIGHT),
-    y: COLLECTION_HEADER_HEIGHT + index * COLLECTION_ROW_HEIGHT,
-  }));
+  const gaps: CollectionGap[] = [];
+  let bottom = COLLECTION_HEADER_HEIGHT;
+  const rows = collection.preview.map((row, index) => {
+    const hidden = index ? row.position - collection.preview[index - 1].position - 1 : 0;
+    if (hidden > 0) {
+      gaps.push(collectionGap(hidden, bottom, width));
+      bottom += COLLECTION_GAP_HEIGHT;
+    }
+    const y = bottom;
+    bottom += COLLECTION_ROW_HEIGHT;
+    return { ...row, text: ellipsizeNodeLabel(collectionMemberLabel(row), width - COLLECTION_MEMBER_LEFT - NODE_TEXT_RIGHT), y };
+  });
   return {
     width,
-    height: COLLECTION_HEADER_HEIGHT + rows.length * COLLECTION_ROW_HEIGHT + (footer ? COLLECTION_FOOTER_HEIGHT : 0),
+    height: bottom + (footer ? COLLECTION_FOOTER_HEIGHT : 0),
     label: ellipsizeNodeLabel(title, width - NODE_TEXT_LEFT - NODE_TEXT_RIGHT),
     collection: {
       rows,
+      gaps,
       footer: footer ? ellipsizeNodeLabel(footer, width - NODE_TEXT_LEFT - NODE_TEXT_RIGHT) : null,
-      footerY: COLLECTION_HEADER_HEIGHT + rows.length * COLLECTION_ROW_HEIGHT + 16,
+      footerY: bottom + 16,
     },
   };
 }
@@ -763,10 +790,16 @@ function steppedPath(points: readonly PointerPosition[]) {
 
 const sameCentre = (a: PointerPosition, b: PointerPosition) => Math.abs(a.x - b.x) <= 0.5 && Math.abs(a.y - b.y) <= 0.5;
 
+/** How far below the top of its card a port is: in the middle of the row of a list position, or of the header. */
+export function collectionPortOffset(node: Pick<GraphNode, "label" | "kind" | "collection">, position?: number) {
+  const row = position === undefined ? undefined : graphNodePresentation(node).collection?.rows.find((item) => item.position === position);
+  return row ? row.y + COLLECTION_ROW_HEIGHT / 2 : COLLECTION_HEADER_HEIGHT / 2;
+}
+
 /** Canvas coordinates of a list position, on whichever side faces the other endpoint. */
 function rowPort(node: GraphNode, side: number, row?: CollectionRowPort) {
   const { width, height } = graphNodeSize(node);
-  const y = row ? COLLECTION_HEADER_HEIGHT + (row.position - 0.5) * COLLECTION_ROW_HEIGHT : COLLECTION_HEADER_HEIGHT / 2;
+  const y = collectionPortOffset(node, row?.position);
   return { x: (node.x ?? 0) + side * width / 2, y: (node.y ?? 0) - height / 2 + y };
 }
 
