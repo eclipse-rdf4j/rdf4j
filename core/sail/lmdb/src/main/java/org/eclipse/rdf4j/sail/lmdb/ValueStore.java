@@ -14028,7 +14028,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			stamp = txnManager.lockManager().readLock();
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
-			throw new SailException("Interrupted while resolving a ValueStore snapshot value", e);
+			throw new InterruptedSailException("Interrupted while resolving a ValueStore snapshot value", e);
 		}
 		try {
 			synchronized (snapshot.txnRef()) {

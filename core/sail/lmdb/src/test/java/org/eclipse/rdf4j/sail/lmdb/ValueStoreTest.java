@@ -128,6 +128,7 @@ import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.sail.InterruptedSailException;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
@@ -219,6 +220,32 @@ public class ValueStoreTest {
 		assertFalse(format.usesCoreDatatypeLiteralReferences());
 		assertFalse(format.usesCanonicalLanguageTags());
 		return new ValueStore(directory, properties, config, false, null, format, false);
+	}
+
+	@Test
+	void interruptedResolutionOfASnapshotValueKeepsItsType() throws Exception {
+		IRI iri = Values.iri("urn:interrupted-resolution");
+		valueStore.startTransaction(true);
+		long id = valueStore.storeValue(iri);
+		valueStore.commit();
+		try (ValueStore.ReadSnapshotReservation reservation = valueStore.reserveReadSnapshot();
+				ValueStore.ReadSnapshot snapshot = reservation.start()) {
+			LmdbValue value = valueStore.getLazyValue(snapshot, id);
+			var barrier = valueStore.getTxnManager().lockManager();
+			long writer = barrier.writeLock();
+			try {
+				Thread.currentThread().interrupt();
+				InterruptedSailException failure = assertThrows(InterruptedSailException.class,
+						() -> valueStore.resolveValue(snapshot, id, value));
+				assertInstanceOf(InterruptedException.class, failure.getCause());
+				assertTrue("the caller still finds its interrupt", Thread.interrupted());
+			} finally {
+				Thread.interrupted();
+				barrier.unlockWrite(writer);
+			}
+			assertTrue(valueStore.resolveValue(snapshot, id, value));
+			assertEquals(iri, value);
+		}
 	}
 
 	@Test

@@ -31,6 +31,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -45,6 +46,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 
+import org.eclipse.rdf4j.common.concurrent.locks.StampedLongAdderLockManager;
 import org.eclipse.rdf4j.common.concurrent.locks.diagnostics.ConcurrentCleaner;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.InterruptingTimeLimit;
@@ -1945,6 +1947,86 @@ class LmdbForegroundFilterSamplingEpochTest {
 		});
 	}
 
+	/**
+	 * The writer takes the barrier after the first sampled row, so the next one waits. Planning lends the sampler its
+	 * own view; there the writer stays until the estimate is there. A view of the sampler's own is only released once
+	 * the writer has ended, so that writer ends when the sampler closes its cursor.
+	 */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void samplingLimitEndsAWaitOfTheRecordCursorWithoutASample(boolean borrowedView) throws Exception {
+		withSamplingStore(samplingConfig(SHORT_SAMPLING_MILLIS, true, false, 0L), (sail, pause, stats, filter) -> {
+			CursorSample sample = sampleBehindTheWriter(sail, pause, stats, filter, borrowedView);
+
+			assertNull(sample.failure(), () -> "An optional sample must not fail the estimate: " + sample.failure());
+			assertEquals(-1.0d, sample.estimate().passRatio(), 0.0d,
+					"A sample whose own limit ended the read gives no evidence");
+			assertFalse(sample.interrupted(), "The limit's own interrupt must not reach the caller");
+			assertEquals(1L, sample.cuts(), "The planning must know that its answer depended on the wall clock");
+			assertAllReaderPermitsReturned(sail);
+		});
+	}
+
+	private record CursorSample(PatternFilterSampleEstimate estimate, Throwable failure, boolean interrupted,
+			long cuts) {
+	}
+
+	private static CursorSample sampleBehindTheWriter(ProbeLmdbStore sail, SamplingPause pause,
+			LmdbFilterSelectivityStats stats, Filter filter, boolean borrowedView) throws Exception {
+		LmdbSailStore backing = sail.getBackingStore();
+		StampedLongAdderLockManager barrier = sail.tripleStore().getTxnManager().lockManager();
+		AtomicLong writer = new AtomicLong();
+		Runnable endWriter = () -> {
+			long stamp = writer.getAndSet(0L);
+			if (stamp != 0L) {
+				barrier.unlockWrite(stamp);
+			}
+		};
+		AtomicBoolean waited = new AtomicBoolean();
+		CompletableFuture<CursorSample> sampled = new CompletableFuture<>();
+		stats.setSamplingViewSupplier(() -> backing.beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ, null));
+		// The writer ends before the executor waits for its thread, also when an assertion below fails.
+		try (ExecutorService sampler = Executors.newSingleThreadExecutor(); SailClosable writerEnd = endWriter::run) {
+			Future<?> sampling = sampler.submit(() -> {
+				pause.afterCursorRow.set(() -> {
+					writer.set(CompletableFuture.supplyAsync(() -> holdBarrier(barrier)).join());
+					waited.set(true);
+				});
+				if (!borrowedView) {
+					pause.beforeCursorClose.set(endWriter);
+				}
+				try (LmdbSailStore.DatasetAdmission planning = borrowedView
+						? backing.beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ, null)
+						: null) {
+					long cuts = LmdbPlanningWallClockCuts.count();
+					PatternFilterSampleEstimate estimate = null;
+					Throwable failure = null;
+					try {
+						estimate = stats.estimateFilterPass(filter, (StatementPattern) filter.getArg());
+					} catch (RuntimeException | Error thrown) {
+						failure = thrown;
+					}
+					sampled.complete(new CursorSample(estimate, failure, Thread.interrupted(),
+							LmdbPlanningWallClockCuts.count() - cuts));
+				}
+			});
+			CursorSample result = sampled.get(20, TimeUnit.SECONDS);
+			assertTrue(waited.get(), "The sample must have read its first row from a record cursor");
+			endWriter.run();
+			sampling.get(10, TimeUnit.SECONDS);
+			return result;
+		}
+	}
+
+	private static long holdBarrier(StampedLongAdderLockManager barrier) {
+		try {
+			return barrier.writeLock();
+		} catch (InterruptedException failure) {
+			Thread.currentThread().interrupt();
+			throw new IllegalStateException(failure);
+		}
+	}
+
 	private interface SamplingStoreTest {
 		void run(ProbeLmdbStore sail, SamplingPause pause, LmdbFilterSelectivityStats stats, Filter filter)
 				throws Exception;
@@ -2142,6 +2224,8 @@ class LmdbForegroundFilterSamplingEpochTest {
 		private final ThreadLocal<IOException> snapshotReservationFailure = new ThreadLocal<>();
 		private final ThreadLocal<Runnable> beforeReaderAdmissionWait = new ThreadLocal<>();
 		private final ThreadLocal<Runnable> afterNativeCommit = new ThreadLocal<>();
+		private final ThreadLocal<Runnable> afterCursorRow = new ThreadLocal<>();
+		private final ThreadLocal<Runnable> beforeCursorClose = new ThreadLocal<>();
 		private final Map<Long, String> resolvedValues = new ConcurrentHashMap<>();
 		private final CountDownLatch rowRead = new CountDownLatch(1);
 		private final CountDownLatch release = new CountDownLatch(1);
@@ -2208,6 +2292,14 @@ class LmdbForegroundFilterSamplingEpochTest {
 
 		private String resolvedValue(long id) {
 			return resolvedValues.get(id);
+		}
+
+		private static void runOnce(ThreadLocal<Runnable> hook) {
+			Runnable action = hook.get();
+			hook.remove();
+			if (action != null) {
+				action.run();
+			}
 		}
 
 		private void pauseAfterRead(long[] row) {
@@ -2353,12 +2445,14 @@ class LmdbForegroundFilterSamplingEpochTest {
 					long[] row = delegate.next();
 					if (row != null) {
 						pause.pauseAfterRead(row);
+						SamplingPause.runOnce(pause.afterCursorRow);
 					}
 					return row;
 				}
 
 				@Override
 				public void close() {
+					SamplingPause.runOnce(pause.beforeCursorClose);
 					delegate.close();
 				}
 			};

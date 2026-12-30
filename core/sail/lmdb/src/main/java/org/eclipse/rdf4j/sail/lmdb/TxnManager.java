@@ -46,6 +46,7 @@ import java.util.function.LongFunction;
 import java.util.function.LongSupplier;
 
 import org.eclipse.rdf4j.common.concurrent.locks.StampedLongAdderLockManager;
+import org.eclipse.rdf4j.sail.InterruptedSailException;
 import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.LmdbUtil.Transaction;
@@ -285,7 +286,7 @@ final class TxnManager {
 		} catch (InterruptedException e) {
 			releaseReaderPermit(readerPermit);
 			Thread.currentThread().interrupt();
-			throw new SailException("Interrupted while acquiring read lock", e);
+			throw new InterruptedSailException("Interrupted while acquiring read lock", e);
 		} catch (RuntimeException | Error e) {
 			releaseReaderPermit(readerPermit);
 			throw e;
@@ -875,7 +876,7 @@ final class TxnManager {
 		} catch (InterruptedException e) {
 			releaseReaderPermit(permit);
 			Thread.currentThread().interrupt();
-			throw new SailException("Interrupted while acquiring read lock", e);
+			throw new InterruptedSailException("Interrupted while acquiring read lock", e);
 		} catch (RuntimeException | Error e) {
 			releaseReaderPermit(permit);
 			throw e;
@@ -953,7 +954,7 @@ final class TxnManager {
 		} catch (InterruptedException e) {
 			releaseReaderPermit(permit);
 			Thread.currentThread().interrupt();
-			throw new SailException("Interrupted while acquiring read lock", e);
+			throw new InterruptedSailException("Interrupted while acquiring read lock", e);
 		} catch (RuntimeException | Error failure) {
 			releaseReaderPermit(permit);
 			throw failure;

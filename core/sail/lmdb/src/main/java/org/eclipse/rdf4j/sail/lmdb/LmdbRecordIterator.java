@@ -37,6 +37,7 @@ import java.util.Arrays;
 import org.eclipse.rdf4j.common.concurrent.locks.StampedLongAdderLockManager;
 import org.eclipse.rdf4j.common.iteration.CancellationSignal;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.sail.InterruptedSailException;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
@@ -281,8 +282,7 @@ class LmdbRecordIterator implements RecordIterator {
 		try {
 			readStamp = txnLockManager.readLock();
 		} catch (InterruptedException e) {
-			Thread.currentThread().interrupt();
-			throw new SailException(e);
+			throw interruptedWait(e);
 		}
 		MDBVal key = null;
 		MDBVal value = null;
@@ -425,7 +425,7 @@ class LmdbRecordIterator implements RecordIterator {
 		try {
 			readStamp = txnLockManager.readLock();
 		} catch (InterruptedException e) {
-			throw new SailException(e);
+			throw interruptedWait(e);
 		}
 		try {
 			return nextWithTxnReadLockHeld();
@@ -628,7 +628,7 @@ class LmdbRecordIterator implements RecordIterator {
 		try {
 			readStamp = txnLockManager.readLock();
 		} catch (InterruptedException e) {
-			throw new SailException(e);
+			throw interruptedWait(e);
 		}
 		try {
 			synchronized (txnRef.nativeReadMonitor()) {
@@ -1019,13 +1019,7 @@ class LmdbRecordIterator implements RecordIterator {
 
 	/** Releases all resources of a retained iterator. Idempotent; must be called by the retaining owner. */
 	void dispose() {
-		long stamp;
-		try {
-			stamp = txnLockManager.readLock();
-		} catch (InterruptedException e) {
-			Thread.currentThread().interrupt();
-			throw new SailException(e);
-		}
+		long stamp = readLockForRelease();
 		try {
 			synchronized (txnRef.nativeReadMonitor()) {
 				if (disposed) {
@@ -1037,7 +1031,7 @@ class LmdbRecordIterator implements RecordIterator {
 				freeResources();
 			}
 		} finally {
-			txnLockManager.unlockRead(stamp);
+			unlockAfterRelease(stamp);
 		}
 	}
 
@@ -1054,8 +1048,7 @@ class LmdbRecordIterator implements RecordIterator {
 		try {
 			readStamp = txnLockManager.readLock();
 		} catch (InterruptedException e) {
-			Thread.currentThread().interrupt();
-			throw new SailException(e);
+			throw interruptedWait(e);
 		}
 		try {
 			synchronized (txnRef.nativeReadMonitor()) {
@@ -1158,6 +1151,37 @@ class LmdbRecordIterator implements RecordIterator {
 			}
 		} finally {
 			txnLockManager.unlockRead(readStamp);
+		}
+	}
+
+	/** The type by which the owner of a time limit, or of a cancelled query, recognizes its own interrupt. */
+	private static InterruptedSailException interruptedWait(InterruptedException interrupt) {
+		Thread.currentThread().interrupt();
+		return new InterruptedSailException(interrupt);
+	}
+
+	/**
+	 * The shared barrier for a release of this iterator's native resources, or 0 when an interrupt ended the wait for
+	 * it. The cleanup of a cancelled read then goes on beside the writer that keeps the barrier: every change of a read
+	 * transaction runs under the monitor that the caller takes next, and LMDB lets a cursor of a read transaction be
+	 * closed before or after that transaction ends. {@link Txn#close()} does not take the barrier either. A cursor of a
+	 * write transaction belongs to the writer's own bookkeeping, so its release has to be asked for again.
+	 */
+	private long readLockForRelease() {
+		try {
+			return txnLockManager.readLock();
+		} catch (InterruptedException e) {
+			InterruptedSailException interrupted = interruptedWait(e);
+			if (!txnRef.isReadOnly()) {
+				throw interrupted;
+			}
+			return 0L;
+		}
+	}
+
+	private void unlockAfterRelease(long stamp) {
+		if (stamp != 0L) {
+			txnLockManager.unlockRead(stamp);
 		}
 	}
 
@@ -1264,15 +1288,7 @@ class LmdbRecordIterator implements RecordIterator {
 	}
 
 	private void closeInternal(boolean maybeCalledAsync, boolean currentThreadHasReadLock) {
-		long stamp = 0;
-		if (!currentThreadHasReadLock) {
-			try {
-				stamp = txnLockManager.readLock();
-			} catch (InterruptedException e) {
-				Thread.currentThread().interrupt();
-				throw new SailException(e);
-			}
-		}
+		long stamp = currentThreadHasReadLock ? 0L : readLockForRelease();
 		try {
 			synchronized (txnRef.nativeReadMonitor()) {
 				if (!closed) {
@@ -1287,9 +1303,7 @@ class LmdbRecordIterator implements RecordIterator {
 				}
 			}
 		} finally {
-			if (!currentThreadHasReadLock) {
-				txnLockManager.unlockRead(stamp);
-			}
+			unlockAfterRelease(stamp);
 		}
 	}
 

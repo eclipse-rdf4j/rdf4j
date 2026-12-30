@@ -60,6 +60,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.common.iteration.InterruptingTimeLimit;
+import org.eclipse.rdf4j.sail.InterruptedSailException;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.LmdbUtil.Transaction;
 import org.junit.jupiter.api.Test;
@@ -115,6 +116,62 @@ public class TxnManagerTest {
 				}
 				assertFalse(fixture.manager.lockManager().isReaderActive());
 			}
+		}
+	}
+
+	private enum ReaderStart {
+		OWNED {
+			@Override
+			void read(TxnManager manager) throws IOException {
+				manager.createReadTxn().close();
+			}
+		},
+		CALLBACK {
+			@Override
+			void read(TxnManager manager) throws IOException {
+				manager.doWith((stack, txn) -> txn);
+			}
+		},
+		SCOPED {
+			@Override
+			void read(TxnManager manager) throws IOException {
+				manager.tryDoWith((stack, txn) -> txn, () -> () -> {
+				});
+			}
+		};
+
+		abstract void read(TxnManager manager) throws IOException;
+	}
+
+	@ParameterizedTest
+	@EnumSource(ReaderStart.class)
+	void interruptedWaitForTheNativeWriterKeepsItsType(ReaderStart start, @TempDir Path dataDir) throws Exception {
+		try (ReaderFixture fixture = new ReaderFixture(dataDir, TxnManager.Mode.RESET);
+				ExecutorService executor = Executors.newSingleThreadExecutor()) {
+			int permits = fixture.manager.availableOrdinaryPermits();
+			AtomicReference<Thread> readerThread = new AtomicReference<>();
+			AtomicReference<Throwable> failure = new AtomicReference<>();
+			CountDownLatch started = new CountDownLatch(1);
+			long writeStamp = fixture.manager.lockManager().writeLock();
+			try {
+				Future<Boolean> reader = executor.submit(() -> {
+					readerThread.set(Thread.currentThread());
+					started.countDown();
+					failure.set(assertThrows(Throwable.class, () -> start.read(fixture.manager)));
+					return Thread.interrupted();
+				});
+				assertTrue(started.await(5, TimeUnit.SECONDS));
+				awaitWaitingIn(readerThread.get(), TxnManager.class.getName(), "acquireReadBarrierInterruptibly");
+				readerThread.get().interrupt();
+
+				assertTrue(reader.get(5, TimeUnit.SECONDS), "The caller must still find its interrupt");
+				assertInstanceOf(InterruptedSailException.class, failure.get());
+				assertInstanceOf(InterruptedException.class, failure.get().getCause());
+			} finally {
+				fixture.manager.lockManager().unlockWrite(writeStamp);
+			}
+			assertEquals(permits, fixture.manager.availableOrdinaryPermits());
+			assertFalse(fixture.manager.lockManager().isReaderActive());
 		}
 	}
 

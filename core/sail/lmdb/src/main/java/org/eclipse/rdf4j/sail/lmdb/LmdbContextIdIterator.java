@@ -26,6 +26,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 
 import org.eclipse.rdf4j.common.concurrent.locks.StampedLongAdderLockManager;
+import org.eclipse.rdf4j.sail.InterruptedSailException;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.lwjgl.PointerBuffer;
@@ -76,7 +77,7 @@ class LmdbContextIdIterator implements Closeable {
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
 			freeBuffers();
-			throw new SailException("Interrupted while opening a context cursor", e);
+			throw new InterruptedSailException("Interrupted while opening a context cursor", e);
 		}
 		long openedCursor = 0;
 		try {
@@ -109,7 +110,7 @@ class LmdbContextIdIterator implements Closeable {
 			readStamp = txnLockManager.readLock();
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
-			throw new SailException("Interrupted while reading a context cursor", e);
+			throw new InterruptedSailException("Interrupted while reading a context cursor", e);
 		}
 		try {
 			synchronized (txnRef) {
@@ -202,7 +203,7 @@ class LmdbContextIdIterator implements Closeable {
 					locked = true;
 				} catch (InterruptedException e) {
 					Thread.currentThread().interrupt();
-					throw new SailException(e);
+					throw new InterruptedSailException(e);
 				}
 			}
 			try {
