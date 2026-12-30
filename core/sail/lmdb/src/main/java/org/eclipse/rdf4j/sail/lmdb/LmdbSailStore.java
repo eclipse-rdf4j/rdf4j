@@ -11465,6 +11465,19 @@ class LmdbSailStore implements SailStore {
 		}
 	}
 
+	/**
+	 * A pinned reader may still hold queued retirements back: its release owes the next drain. Publish that before the
+	 * readers are looked at again. If the reader is already gone, its release found no mark, and
+	 * {@link #snapshotReleased()} starts the drain from here. Only the drain takes the mark back. A commit that saw no
+	 * reader must leave it alone, because another commit can have published it for a reader that pinned since.
+	 */
+	void leaveRetirementsToReaderRelease() {
+		if (valueStore.hasRetiredIds()) {
+			retirementDeferredByReader = true;
+			snapshotReleased();
+		}
+	}
+
 	/** Runs only after the application attempt has released its read views and logical writer admission. */
 	void completePostCommitValueMaintenance() {
 		try {
@@ -11475,15 +11488,19 @@ class LmdbSailStore implements SailStore {
 				return;
 			}
 			if (valueStore.hasRetiredIds()) {
-				// Publish the owed wake-up before looking at the readers, so a reader that releases in between sees it.
-				retirementDeferredByReader = true;
 				long horizon = deferValueGcForPinnedReaders()
 						? tripleStore.getTxnManager().minPinnedSnapshotRevision()
 						: Long.MAX_VALUE;
-				if (horizon == Long.MAX_VALUE) {
-					retirementDeferredByReader = false;
+				boolean heldByReader = horizon != Long.MAX_VALUE;
+				valueStore.afterPostCommitReaderCheckForTest();
+				try {
+					// A reader can also pin after the check above and hold this batch back.
+					heldByReader |= recoverRetiredValueIds(horizon, false) == RetirementDrain.HELD_BY_READER;
+				} finally {
+					if (heldByReader) {
+						leaveRetirementsToReaderRelease();
+					}
 				}
-				recoverRetiredValueIds(horizon, false);
 			}
 		} catch (IOException | RuntimeException failure) {
 			logger.warn("Unable to reclaim retired LMDB value IDs; durable intents remain for a later retry", failure);

@@ -18495,6 +18495,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	void beforeDurableRetirementBatchForTest() {
 	}
 
+	/** Inert seam in the maintenance after a commit, between its look for pinned readers and what it does with that. */
+	void afterPostCommitReaderCheckForTest() {
+	}
+
 	/** Inert seam after the durable retirement drain task has left its loop and cleared its ownership. */
 	void durableRetirementDrainEndedForTest() {
 	}

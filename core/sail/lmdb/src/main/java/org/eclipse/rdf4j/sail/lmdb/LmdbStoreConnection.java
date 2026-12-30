@@ -813,6 +813,12 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			(c, attempt) -> c.releaseAdjacencyWrite(),
 			(c, attempt) -> c.completeTransactionAdmission(),
 			(c, attempt) -> c.lmdbStore.getBackingStore().rebuildAfterInitialNoneImport(),
+			(c, attempt) -> {
+				if (c.noneCheckpointPublished) {
+					// The removals of a committed checkpoint survive the rollback, and so do their retirements.
+					c.lmdbStore.getBackingStore().leaveRetirementsToReaderRelease();
+				}
+			},
 			(c, attempt) -> c.notifyNoneCheckpointRollback()
 	};
 
