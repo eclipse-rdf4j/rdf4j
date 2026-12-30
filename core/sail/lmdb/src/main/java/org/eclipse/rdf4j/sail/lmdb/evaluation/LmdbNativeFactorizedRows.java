@@ -1629,6 +1629,13 @@ final class LmdbNativeFactorizedRows {
 		}
 
 		boolean mayReuseFilter(RowState row) {
+			// A fresh predicate has no single posting owner. The optional object memo depends on
+			// sampled repetition and is disabled for bounded demand. Price the residual until then.
+			if (role == ROLE_ENUM && freshObjectFilter() && pattern.p.hasSlot() && !pattern.p.isConstant()
+					&& filters[0].batchReadMask() == 1L << pattern.o.slot
+					&& Arrays.binarySearch(freshSlots, pattern.p.slot) >= 0) {
+				return false;
+			}
 			return pairMask != 0 || freshObjectFilter() && filters[0].capabilities().replaySafe()
 					&& (LmdbNativeLexicalCandidates.anchors(filters[0], pattern.o.slot) != null
 							|| LmdbNativeStructuralFilter.learnedMask(pattern, filters[0], row) != null);

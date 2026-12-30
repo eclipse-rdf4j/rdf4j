@@ -167,7 +167,7 @@ final class LmdbWildcardPredicateBatch {
 			LmdbNativeWork.RowBounds edgeBounds = LmdbNativeCostVectors.rowBounds(shape.wildcard, row, boundMask);
 			return priceContinuation(shape, row, null, LmdbNativePlanExecutionProfile
 					.profile(shape.wildcard, row, boundMask, LmdbNativePlanExecutionProfile.Mode.BATCH)
-					.plus(estimateFilterWork(shape, edges, edgeBounds)), edges, edgeBounds);
+					.plus(estimateFilterWork(shape, row, edges, edgeBounds)), edges, edgeBounds);
 		}
 		ShapeCost batchedPrefix = shapeCost(matchPrefix(shape.prefix, row), row);
 		double prefixRows = batchedPrefix == null ? LmdbNativeWork.rowsOut(shape.prefix, row, boundMask)
@@ -220,7 +220,7 @@ final class LmdbWildcardPredicateBatch {
 								LmdbNativeCostVector.upperMultiply(inputBounds.high(), planes))))
 				.plus(LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.BATCH_ROW, delivered,
 						deliveredBounds))
-				.plus(estimateFilterWork(shape, delivered, deliveredBounds));
+				.plus(estimateFilterWork(shape, row, delivered, deliveredBounds));
 		if (shape.demand == Demand.PAYLOAD && shape.adaptiveDirection) {
 			double candidates = prefixRows * candidateFanOut(shape, row, predicateBound, perNode);
 			streaming = streaming.plus(LmdbNativeCostVectors.boundedRows(
@@ -267,7 +267,18 @@ final class LmdbWildcardPredicateBatch {
 		return fixedDegree <= variableKeys ? fixedDegree : variableDegree;
 	}
 
-	private static LmdbNativeCostVector estimateFilterWork(Shape shape, double rows, LmdbNativeWork.RowBounds bounds) {
+	private static LmdbNativeCostVector estimateFilterWork(Shape shape, RowState row, double rows,
+			LmdbNativeWork.RowBounds bounds) {
+		// A joined prefix can replay the same payload for several bindings. Charge the actual
+		// residual expression on each delivery, just as the expanding and factorized routes do.
+		if (shape.demand == Demand.PAYLOAD && shape.prefix instanceof MultiJoinPlan && shape.bySubject
+				&& shape.suffix == null && shape.filters.length == 1 && shape.wildcard.o.hasSlot()
+				&& shape.filters[0].mask == 1L << shape.wildcard.o.slot
+				&& ((row.boundMask() | shape.prefix.producedMask())
+						& ((1L << shape.predicateSlot) | shape.filters[0].mask)) == 0) {
+			return LmdbNativePlanExecutionProfile.nativeFilter(shape.filters[0].filter, row,
+					row.boundMask() | shape.edgeMask(), rows, bounds);
+		}
 		return shape.filters.length == 0 ? LmdbNativeCostVector.zero()
 				: LmdbNativeCostVectors
 						.repeated(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.INTERPRETED_ROW,
