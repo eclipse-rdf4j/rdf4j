@@ -3080,7 +3080,7 @@ final class LmdbNativePackedFtree {
 				if (fallbackRoot)
 					return true;
 				EdgeRuntime edge = runtime.primaryEdges[split.ordinal];
-				remaining = edge.bind(rootId);
+				remaining = edge.bindPrimary(rootId, split, runtime.row);
 				rawOffset = 0;
 				inputAt = inputEnd = 0;
 				borrowedInput = false;
@@ -3550,7 +3550,7 @@ final class LmdbNativePackedFtree {
 					at = end = 0;
 					offset = 0L;
 					borrowed = false;
-					remaining = edge.bind(parent);
+					remaining = edge.bindPrimary(parent, node, runtime.row);
 					if (remaining == NativeLmdbQuerySource.NativeAdjacency.NOT_COVERED) {
 						if (probe == null)
 							probe = runtime.row.source.newProbe(runtime.row.cursorCancellation());
@@ -3704,6 +3704,7 @@ final class LmdbNativePackedFtree {
 		RootProducer roots;
 		final PatternRuntime[] constantPatterns;
 		final EdgeRuntime[] primaryEdges;
+		private long postingRejects;
 		final EdgeRuntime[][] constraintEdges;
 		final UnaryRuntime[][] unaryRuntimes;
 		final WitnessRuntime[][] witnessRuntimes;
@@ -4103,7 +4104,7 @@ final class LmdbNativePackedFtree {
 					continue;
 				}
 				long primaryKey = parent.value(parentLane);
-				long runSize = primary.bind(primaryKey);
+				long runSize = primary.bindPrimary(primaryKey, node, row);
 				int acceptedForParent;
 				if (runSize == NativeLmdbQuerySource.NativeAdjacency.NOT_COVERED) {
 					acceptedForParent = buildNodeFromStore(chunk, node, parentLane, primary, constraints, unary);
@@ -4601,6 +4602,12 @@ final class LmdbNativePackedFtree {
 			if (node.directFilter != null) {
 				return node.directFilter.test(value);
 			}
+			EdgeRuntime edge = primaryEdges[node.ordinal];
+			if (edge != null && edge.postingFilter != null && edge.postingFilter.rejects(value)) {
+				postingRejects++;
+				node.filters[0].filter.recordPageOutcome(false, 1);
+				return false;
+			}
 			int mark = row.mark();
 			try {
 				for (int i = 0; i < plan.fixedSlots.length; i++) {
@@ -4666,6 +4673,10 @@ final class LmdbNativePackedFtree {
 						for (EdgeRuntime edge : edges)
 							failure = closeEdge(edge, failure);
 					}
+				}
+				if (postingRejects != 0) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingRejectsActual",
+							postingRejects);
 				}
 				if (failure instanceof RuntimeException problem)
 					throw problem;
@@ -5463,6 +5474,8 @@ final class LmdbNativePackedFtree {
 		final ContextSpan scanSpan = new ContextSpan();
 		final NativeLmdbQuerySource.NativeAdjacency.BoundRunCursor cursor;
 		final boolean ordered;
+		private boolean checkedPosting;
+		private LmdbNativeLexicalCandidates.PostingFilter postingFilter;
 		BorrowedFactorBatch.Source borrowedSource;
 		boolean borrowedSourceOpened;
 		BorrowedFactorBatch packedGroups;
@@ -5505,6 +5518,25 @@ final class LmdbNativePackedFtree {
 
 		long bind(long parent) {
 			return cursor == null ? NativeLmdbQuerySource.NativeAdjacency.NOT_COVERED : cursor.bind(parent);
+		}
+
+		// Price a single observed window. The screen depends only on the child object and the
+		// pinned predicate, so it survives parent changes. Every survivor still runs the filter.
+		private long bindPrimary(long parent, NodePlan node, RowState row) throws IOException {
+			long size = bind(parent);
+			if (size >= RUN_COPY_WINDOW && !checkedPosting) {
+				checkedPosting = true;
+				if (bySubject && pattern.o.slot == node.slot && node.directFilter == null
+						&& node.filters.length == 1 && node.filters[0].mask == (1L << node.slot)
+						&& node.constraintEdges.length == 0 && node.unary.length == 0 && node.witnesses.length == 0) {
+					postingFilter = LmdbNativeLexicalCandidates.PostingFilter.openFactorized(pattern,
+							node.filters[0].filter, row, RUN_COPY_WINDOW);
+					if (postingFilter != null) {
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
+					}
+				}
+			}
+			return size;
 		}
 
 		void contextSpan(long offset, long size, ContextSpan target) {
@@ -5581,7 +5613,7 @@ final class LmdbNativePackedFtree {
 		}
 
 		void close() {
-			try {
+			try (var posting = postingFilter) {
 				if (cursor != null)
 					cursor.close();
 			} finally {
