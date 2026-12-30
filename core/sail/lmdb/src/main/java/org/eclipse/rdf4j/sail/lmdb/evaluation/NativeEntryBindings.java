@@ -139,6 +139,21 @@ final class NativeEntryBindings extends AbstractBindingSet implements GraphFrame
 				&& bindings.hasBinding(name) && sameSpelling(frame.getValue(name), bindings.getValue(name));
 	}
 
+	/** The values of a frame that an EXISTS around it puts in the place of the variables of its body. */
+	static BindingSet entryTerms(BindingSet frame) {
+		if (!(frame instanceof NativeEntryBindings entry) || entry.entryTerms.isEmpty()) {
+			return EmptyBindingSet.getInstance();
+		}
+		if (entry.entryTerms.containsAll(entry.values.getBindingNames())) {
+			return entry;
+		}
+		QueryBindingSet terms = new QueryBindingSet(entry.entryTerms.size());
+		for (String name : entry.entryTerms) {
+			terms.setBinding(name, entry.values.getValue(name));
+		}
+		return terms;
+	}
+
 	/** Whether an EXISTS puts the value of this name in the place of the variable. */
 	boolean isEntryTerm(String name) {
 		return entryTerms.contains(name);

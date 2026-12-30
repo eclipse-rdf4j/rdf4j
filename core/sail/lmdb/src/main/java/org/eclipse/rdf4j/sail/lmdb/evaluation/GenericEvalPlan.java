@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -28,7 +29,11 @@ import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Difference;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.Service;
+import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
@@ -86,6 +91,10 @@ final class GenericEvalPlan implements SlotPlan {
 	private final boolean serviceJoinOperand;
 	/** Whether the island is part of an EXISTS body, whose current row is substituted and is no request input. */
 	private final boolean substitutedEntry;
+	/** Whether the terms of that row have to be put in the place of the variables of the island's operands. */
+	private final boolean substitutedOperands;
+	/** The structural context for each set of names that a row has supplied. */
+	private final Map<Set<String>, QueryEvaluationContext> substitutedContexts = new ConcurrentHashMap<>();
 
 	GenericEvalPlan(GenericSubplanDescriptor descriptor, String nodeName, int[] outSlots, String[] outNames,
 			java.util.Set<String> varNames, LmdbNativeEvaluationStrategy strategy,
@@ -113,6 +122,7 @@ final class GenericEvalPlan implements SlotPlan {
 		this.compileContext = compileContext;
 		this.serviceJoinOperand = serviceJoinOperand;
 		this.substitutedEntry = substitutedEntry;
+		this.substitutedOperands = substitutedEntry && hasOperands(descriptor.pinnedExpr());
 	}
 
 	@Override
@@ -269,6 +279,16 @@ final class GenericEvalPlan implements SlotPlan {
 	}
 
 	private QueryEvaluationStep prepare(NativeExecutionContext execution) {
+		if (substitutedOperands) {
+			// Every probe of a native EXISTS has an execution of its own, so this step serves one row.
+			BindingSet terms = NativeEntryBindings.entryTerms(execution.entryFrame());
+			if (!terms.isEmpty()) {
+				QueryEvaluationContext substituted = execution.genericContext(substitutedContext(terms), strategy);
+				return descriptor.precompileSubstituted(strategy, terms,
+						copy -> materializedDifference != null ? strategy.genericPrecompile(copy, substituted)
+								: strategy.precompile(copy, substituted));
+			}
+		}
 		QueryEvaluationContext scoped = execution
 				.genericContext(compileContext, strategy);
 		if (materializedDifference != null) {
@@ -280,6 +300,21 @@ final class GenericEvalPlan implements SlotPlan {
 		// through to generic preparation inside the same call; the island's write-back contract is identical either
 		// way, and interior recursion keeps claiming fragments exactly as the generic host does.
 		return descriptor.precompile(strategy, scoped);
+	}
+
+	/** The context keeps only the names of the terms, and an execution keeps a view of each context it is given. */
+	private QueryEvaluationContext substitutedContext(BindingSet terms) {
+		return substitutedContexts.computeIfAbsent(Set.copyOf(terms.getBindingNames()),
+				names -> QueryEvaluationContext.withSubstitutionBindings(compileContext, terms));
+	}
+
+	/**
+	 * Whether the island consists of operators that evaluate operands of their own. A single pattern, path, block or
+	 * function call reads the row it gets as input, and a SERVICE sends its own text.
+	 */
+	private static boolean hasOperands(QueryModelNode expression) {
+		return expression instanceof BinaryTupleOperator
+				|| expression instanceof UnaryTupleOperator && !(expression instanceof Service);
 	}
 
 	/**

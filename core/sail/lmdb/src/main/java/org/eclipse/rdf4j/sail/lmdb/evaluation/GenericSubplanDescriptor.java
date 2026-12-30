@@ -20,7 +20,9 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.Difference;
+import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Lateral;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
@@ -32,6 +34,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.MinusQueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.BindingAssignerOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 
@@ -190,6 +193,22 @@ final class GenericSubplanDescriptor {
 			}
 		});
 		return implementations;
+	}
+
+	/**
+	 * Prepares an operand of an EXISTS body for one row, with the terms of that row in the place of the variables: what
+	 * the ordinary EXISTS does with its whole body. The row as input is not enough, because an operator may hand only a
+	 * part of its input to an operand, as a MINUS does that is itself an operand.
+	 */
+	QueryEvaluationStep precompileSubstituted(LmdbNativeEvaluationStrategy strategy, BindingSet terms,
+			Function<TupleExpr, QueryEvaluationStep> compiler) {
+		return precompileCopy(pinnedExpr(), strategy, copy -> {
+			// The copy gets an EXISTS of its own, because a tree without a parent is prepared as a whole query: its
+			// input would be input of the request, which every sub-select may read, also one that does not project it.
+			TupleExpr operand = new Exists(copy).getSubQuery();
+			BindingAssignerOptimizer.substituteInScope(operand, terms);
+			return compiler.apply(operand);
+		});
 	}
 
 	private QueryEvaluationStep precompileCopy(TupleExpr original, LmdbNativeEvaluationStrategy strategy,
