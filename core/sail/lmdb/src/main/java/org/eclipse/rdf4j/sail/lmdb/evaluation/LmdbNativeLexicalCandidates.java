@@ -2637,7 +2637,7 @@ final class LmdbNativeLexicalCandidates {
 			return false;
 		}
 
-		// Each complete VALUES row determines every grouping key. Neither label endpoint can
+		// Each complete request row determines every grouping key. Neither label endpoint can
 		// distinguish groups, so count the matching incoming runs without enumerating subjects.
 		static boolean countGroups(MultiJoinPlan join, RowState row, int[] groups, NativeGroupTable table)
 				throws IOException {
@@ -2656,10 +2656,24 @@ final class LmdbNativeLexicalCandidates {
 					break;
 				}
 			}
+			if (capacity == 0 && join.children.length == 2 && join.filters.length == 1
+					&& join.children[0] instanceof PatternPlan left && join.children[1] instanceof PatternPlan right) {
+				var condition = join.filters[0];
+				var search = searchPlan(condition.filter, condition.mask);
+				if (search == null) {
+					return false;
+				}
+				// The RHS identifies the request edge independently of join order. Opening the cursor
+				// checks disjoint bindings and caps stored occurrences (including contexts) at one word.
+				var requests = left.o.slot == search.slot ? left : right;
+				if (requests.o.slot == search.slot && (requests.producedMask() & keys) == keys) {
+					capacity = Long.SIZE;
+				}
+			}
 			if (capacity == 0 || capacity > (Integer.MAX_VALUE - 8) / (groups.length + 1)) {
 				return false;
 			}
-			// Stage at most one combined weight per VALUES row. Release the posting reservation before
+			// Stage at most one combined weight per request row. Release the posting reservation before
 			// the normal group table claims its own arena and canonicalizes the RDF terms.
 			int width = groups.length + 1;
 			long bytes = 128L + (termCapacity(capacity) + (long) capacity * width) * Long.BYTES;

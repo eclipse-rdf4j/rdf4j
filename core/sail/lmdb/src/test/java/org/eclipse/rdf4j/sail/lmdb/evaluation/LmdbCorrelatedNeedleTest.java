@@ -704,6 +704,20 @@ class LmdbCorrelatedNeedleTest {
 			assertAll(() -> assertWork(rowWork, 2, 4), () -> assertWork(countWork, 2, 4),
 					() -> assertThat(rowWork).contains("LEXICAL_CANDIDATES[direction=object-to-subject]"),
 					() -> assertThat(countWork).containsPattern("predicatePostingCountsActual=1\\b"));
+
+			String request = "SELECT ?request (COUNT(*) AS ?n)" + body + " GROUP BY ?request";
+			String needle = "SELECT ?needle (COUNT(*) AS ?n)" + body + " GROUP BY ?needle";
+			var byRequest = check(actual, generic, request, 3);
+			var byNeedle = check(actual, generic, needle, 2);
+			assertThat(check(actual, generic, "SELECT ?s (COUNT(*) AS ?n)" + body + " GROUP BY ?s", 3))
+					.doesNotContain("predicatePostingCountsActual=");
+			assertThat(check(actual, generic, "SELECT ?o (COUNT(*) AS ?n)" + body + " GROUP BY ?o", 2))
+					.doesNotContain("predicatePostingCountsActual=");
+			assertThat(check(actual, generic, request.replace("urn:search", "urn:repeated"), 64))
+					.doesNotContain("predicatePostingCountsActual=");
+			assertAll(() -> assertWork(byRequest, 2, 4), () -> assertWork(byNeedle, 2, 4),
+					() -> assertThat(byRequest).containsPattern("predicatePostingCountsActual=1\\b"),
+					() -> assertThat(byNeedle).containsPattern("predicatePostingCountsActual=1\\b"));
 		} finally {
 			try {
 				repository.shutDown();
