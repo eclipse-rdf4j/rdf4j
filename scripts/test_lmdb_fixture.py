@@ -162,6 +162,25 @@ def capture(path):
 
 
 class MixedPostingProof(unittest.TestCase):
+    def test_initial_supplement_progress_requires_completion_before_save(self):
+        built = 'Built in-memory adjacency structures: repository=/db, pass3SourceVisits=42,'
+        progress = 'Adjacency posting repair progress: repository=/db workers=12 keys=10'
+        done = 'Adjacency lexical supplements: owners=2 keys=14 dictionaryReads=12 retainedBytes=180 elapsedMillis=5'
+        saved = 'Saved LMDB adjacency checkpoint for /db at revision 0 in 4 ms: statements=21'
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root) / 'build.log'
+
+            def proof(*lines):
+                log.write_text('\n'.join((built, *lines)))
+                return lmdb_fixture._proof(log, '/db', False, 21, False)
+
+            self.assertIsNone(proof(progress, done, saved))
+            for lines in [(progress, saved), (progress, saved, done), (done, progress, saved),
+                          (progress.replace('/db', '/other'), done, saved),
+                          (progress, done, 'postingRepairReads=10', saved)]:
+                with self.subTest(lines=lines), self.assertRaisesRegex(ValueError, 'posting rebuild'):
+                    proof(*lines)
+
     """Exercise the three observer records without allocating a large repository."""
 
     def setUp(self):

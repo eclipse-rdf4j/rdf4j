@@ -96,6 +96,7 @@ def _image(db, state, validation, key):
 
 def _proof(log, store, restore, count, companion, *, prepare=False):
     extensions, progress = [], False
+    supplement_pending = False
     opened, saved, built, postings = [], [], [], []
     with log.open(errors='replace') as output:
         for line in output:
@@ -103,7 +104,18 @@ def _proof(log, store, restore, count, companion, *, prepare=False):
                 postings.append(line)
             if 'Saved LMDB adjacency posting repair for ' in line:
                 extensions.append(line)
-            if 'Adjacency posting repair progress:' in line or 'postingRepairReads=' in line:
+            if 'Adjacency posting repair progress:' in line:
+                # Initial supplements share the repair scanner. Only a completed
+                # build phase can explain these events before the first save.
+                if not restore and not saved and f'Adjacency posting repair progress: repository={store} ' in line:
+                    supplement_pending = True
+                else:
+                    progress = True
+            if supplement_pending and not saved and re.search(
+                    r'Adjacency lexical supplements: owners=[1-9]\d* keys=[1-9]\d* dictionaryReads=\d+ '
+                    r'retainedBytes=\d+ elapsedMillis=\d+\s*$', line):
+                supplement_pending = False
+            if 'postingRepairReads=' in line:
                 progress = True
             if 'Restored LMDB adjacency checkpoint for ' in line:
                 opened.append(line)
@@ -111,7 +123,7 @@ def _proof(log, store, restore, count, companion, *, prepare=False):
                 saved.append(line)
             if 'Built in-memory adjacency structures:' in line:
                 built.append(line)
-    seeds.require(not extensions and not progress or prepare and companion and len(extensions) == 1
+    seeds.require(not extensions and not progress and not supplement_pending or prepare and companion and len(extensions) == 1
                   and f'for {store} at revision 0 in ' in extensions[0], 'unexpected posting rebuild')
     seeds.require(len(built) == 1 and f'repository={store},' in built[0], 'missing unique build evidence')
     visits = re.findall(r'\bpass3SourceVisits=(\d+)\b', built[0])
