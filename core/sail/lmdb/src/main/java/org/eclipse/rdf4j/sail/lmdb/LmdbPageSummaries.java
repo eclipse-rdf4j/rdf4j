@@ -1004,6 +1004,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 							plane.bytes += pending[source].bytes();
 						} else if (typed && compact[source] != null) {
 							plane.bytes += compact[source].bytes();
+							if (plane.changes != null && i % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+								capture.restoreBorrower(i, compact[source], plane.changes);
+							}
 						}
 					}
 					if (typed && i % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && corrections[i / 4] != null) {

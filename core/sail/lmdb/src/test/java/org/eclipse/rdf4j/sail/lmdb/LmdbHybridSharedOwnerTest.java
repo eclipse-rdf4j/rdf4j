@@ -47,6 +47,17 @@ class LmdbHybridSharedOwnerTest {
 	@ValueSource(booleans = { false, true })
 	void untouchedSiblingRetainsCompactPostingsAfterRepresentativeLosesLiteral(boolean replay, @TempDir File directory)
 			throws Exception {
+		verifyFold(replay, directory, false);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void borrowerRetainsIndependentRanksAfterLosingLiteral(boolean replay, @TempDir File directory)
+			throws Exception {
+		verifyFold(replay, directory, true);
+	}
+
+	private static void verifyFold(boolean replay, File directory, boolean editBorrower) throws Exception {
 		seed(directory);
 		var image = directory.toPath().resolve("adjacency.snapshot");
 		IRI representative = RDF.VALUE;
@@ -66,10 +77,13 @@ class LmdbHybridSharedOwnerTest {
 				assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(image)
 						&& direct.checkpointIdleForTest(), 30, TimeUnit.SECONDS)).isTrue();
 				var values = backing.valueStore();
-				if (open == 0
-						&& base.bindPredicate(values.getId(RDF.FIRST)) < base.bindPredicate(values.getId(RDF.VALUE))) {
-					representative = RDF.FIRST;
-					sibling = RDF.VALUE;
+				if (open == 0) {
+					boolean firstIsOwner = base.bindPredicate(values.getId(RDF.FIRST)) < base
+							.bindPredicate(values.getId(RDF.VALUE));
+					if (firstIsOwner != editBorrower) {
+						representative = RDF.FIRST;
+						sibling = RDF.VALUE;
+					}
 				}
 				long changed = base.bindPredicate(values.getId(representative));
 				long untouched = base.bindPredicate(values.getId(sibling));
@@ -78,8 +92,8 @@ class LmdbHybridSharedOwnerTest {
 					var source = LmdbLexicalChanges.postings(base.eager(changed, PLANE_INCOMING_EXPLICIT));
 					assertThat(source.hasCompactPostings()).isTrue();
 					assertThat(source).isSameAs(control);
-					assertThat(base.eager(untouched, PLANE_INCOMING_EXPLICIT).postingOrigin())
-							.isEqualTo(changed * 4 + PLANE_INCOMING_EXPLICIT);
+					assertThat(base.eager(Math.max(changed, untouched), PLANE_INCOMING_EXPLICIT).postingOrigin())
+							.isEqualTo(Math.min(changed, untouched) * 4 + PLANE_INCOMING_EXPLICIT);
 					long removed = values.getId(REMOVED);
 					assertThat(ValueIds.isLiteralReference(removed)).isTrue();
 					checkRows(writer, representative, true, REMOVED, SURVIVOR);
@@ -115,6 +129,18 @@ class LmdbHybridSharedOwnerTest {
 					checkRows(writer, representative, false, SURVIVOR);
 					checkRows(writer, sibling, true, REMOVED, SURVIVOR);
 					assertThat(control.hasCompactPostings()).isTrue();
+					try (var pin = direct.acquire(base.baseRevision());
+							var view = direct.adjacency(pin, values.getId(representative), false, true)) {
+						var lookup = LmdbLiteralPostingLookup.borrow(view);
+						assertThat(lookup).as("restored rank lookup for edited predicate").isNotNull();
+						long removed = values.getId(REMOVED);
+						assertThat(lookup.applyAsLong(removed)).isEqualTo(view.find(removed));
+						var domain = base.keyDomain(changed, PLANE_INCOMING_EXPLICIT);
+						for (long rank = 0; rank < domain.keyCount(); rank++) {
+							long id = domain.keyAt(rank);
+							assertThat(lookup.applyAsLong(id)).isEqualTo(view.find(id));
+						}
+					}
 				}
 			} finally {
 				repo.shutDown();

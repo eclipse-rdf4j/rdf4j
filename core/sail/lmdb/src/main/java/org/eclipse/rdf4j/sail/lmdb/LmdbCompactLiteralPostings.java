@@ -720,7 +720,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		return matchesDomain(domain, changes, null);
 	}
 
-	private boolean matchesDomain(KeyDomain domain, LmdbLexicalChanges changes, LmdbFoldedPostingRanks ranks)
+	boolean matchesDomain(KeyDomain domain, LmdbLexicalChanges changes, LmdbFoldedPostingRanks ranks)
 			throws IOException {
 		long keys = domain.keyCount();
 		if (!plausible(roots, ordinalMask, keys, changes)) {
