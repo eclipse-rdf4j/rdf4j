@@ -94,7 +94,7 @@ class LmdbDynamicNeedleScreenTest {
 				check(writer, reference, "SELECT *" + body, false);
 				check(writer, reference, "SELECT (COUNT(*) AS ?n)" + body, true);
 				if (!extra) {
-					for (String route : List.of("factorizedRows", "irKernel", "irKernelInterpreted")) {
+					for (String route : List.of("factorizedRows", "irKernel", "irKernelInterpreted", "nestedLoop")) {
 						cancel(writer, "SELECT *" + body, route);
 					}
 					check(writer, reference, "SELECT *" + body.replace("urn:search", "urn:other"), false);
@@ -141,7 +141,7 @@ class LmdbDynamicNeedleScreenTest {
 			try (var rows = expected.evaluate()) {
 				var truth = QueryResults.asList(rows);
 				assertThat(truth).hasSize(requests);
-				for (String route : List.of("irKernel", "irKernelInterpreted", "factorizedRows")) {
+				for (String route : List.of("irKernel", "irKernelInterpreted", "factorizedRows", "nestedLoop")) {
 					long baseline = LmdbQueryMemoryManager.process().usedBytes();
 					var actual = (SailTupleQuery) writer.prepareTupleQuery(text);
 					actual.setIncludeInferred(false);
@@ -157,7 +157,7 @@ class LmdbDynamicNeedleScreenTest {
 				}
 				// The same predicate's mean degree looks large, but every requested subject
 				// has just one label. These screens cannot pay for more openings.
-				for (String route : List.of("irKernel", "irKernelInterpreted")) {
+				for (String route : List.of("irKernel", "irKernelInterpreted", "nestedLoop")) {
 					var actual = (SailTupleQuery) writer.prepareTupleQuery(text.replace("urn:search", "urn:other"));
 					actual.setIncludeInferred(false);
 					actual.setLmdbResultCacheRequested(false);
@@ -166,7 +166,8 @@ class LmdbDynamicNeedleScreenTest {
 						assertThat(QueryResults.asList(results)).hasSize(requests);
 					}
 					var root = actual.explain(Explanation.Level.Telemetry).toGenericPlanNode();
-					assertThat(work(root, "lexicalPostingFiltersActual")).as(route).isLessThanOrEqualTo(64);
+					assertThat(work(root, "lexicalPostingFiltersActual")).as(route)
+							.isLessThanOrEqualTo(route.equals("nestedLoop") ? 0 : 64);
 					assertThat(work(root, "lexicalPostingRejectsActual")).as(route).isZero();
 				}
 			}
@@ -227,11 +228,12 @@ class LmdbDynamicNeedleScreenTest {
 						assertThat(rejected).as(name).isGreaterThanOrEqualTo(4L * DECOYS);
 					}
 				}
-				if (selected.equals("factorizedRows") && text.contains("urn:other")) {
+				boolean screenedRows = selected.equals("factorizedRows") || selected.equals("nestedLoop");
+				if (screenedRows && text.contains("urn:other")) {
 					assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).as(name)
 							.isGreaterThanOrEqualTo(DECOYS);
 					assertThat(work(root, "lexicalPostingRejectsActual")).as(name).isGreaterThanOrEqualTo(DECOYS);
-				} else if (selected.equals("factorizedRows")) {
+				} else if (screenedRows) {
 					assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).as(name).isLessThan(100);
 					assertThat(work(root, "lexicalPostingRejectsActual")).as(name).isGreaterThanOrEqualTo(4L * DECOYS);
 					assertThat(work(root, "lexicalPostingFiltersActual")).as(name).isPositive();

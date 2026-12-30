@@ -525,6 +525,10 @@ final class MultiJoinPlan implements SlotPlan {
 				screen = null;
 				if (order != null) {
 					filtered.membershipLabels = membershipProducer(order, depth, filters[i].mask);
+					if (filtered.joinedPosting == null && cursor instanceof JoinCursor join
+							&& !row.remainingDemand().bounded()) {
+						filtered.joinedPosting = FilterCursor.JoinedPosting.boundNeedle(filters[i], join);
+					}
 				}
 				cursor = filtered;
 			}

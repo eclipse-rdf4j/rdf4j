@@ -559,16 +559,20 @@ final class FilterCursor implements FactorizedRowCursor {
 		private final PatternPlan labels;
 		private final long driverRows;
 		private final LmdbNativeLexicalCandidates.Anchors choices;
+		private final LmdbNativeLexicalCandidates.NeedleValues.Search search;
+		private long needle;
 		private int remaining = SAMPLE;
 		private long occupied;
 		private long previous;
 		private boolean rejected;
 		private LmdbNativeLexicalCandidates.PostingFilter posting;
 
-		private JoinedPosting(PatternPlan labels, long driverRows, LmdbNativeLexicalCandidates.Anchors choices) {
+		private JoinedPosting(PatternPlan labels, long driverRows, LmdbNativeLexicalCandidates.Anchors choices,
+				LmdbNativeLexicalCandidates.NeedleValues.Search search) {
 			this.labels = labels;
 			this.driverRows = driverRows;
 			this.choices = choices;
+			this.search = search;
 		}
 
 		static JoinedPosting prepare(MaskedFilter condition, MultiJoinPlan.OrderedPlan plan) {
@@ -582,12 +586,52 @@ final class FilterCursor implements FactorizedRowCursor {
 			}
 			var choices = LmdbNativeLexicalCandidates.anchors(start.filter(), start.labels().o.slot);
 			return choices == null ? null
-					: new JoinedPosting(start.labels(), start.check().population.objectDegree(), choices);
+					: new JoinedPosting(start.labels(), start.check().population.objectDegree(), choices, null);
+		}
+
+		static JoinedPosting boundNeedle(MaskedFilter condition, JoinCursor join) {
+			var labels = join.patternRight;
+			if (labels == null || join.replaySlots != null || Long.bitCount(condition.mask) != 2
+					|| !LmdbNativeValueRunExtrema.unrestrictedObjects(labels)
+					|| !condition.filter.capabilities().replaySafe()) {
+				return null;
+			}
+			var search = LmdbNativeLexicalCandidates.NeedleValues.searchPlan(condition.filter, condition.mask);
+			if (search == null || (condition.mask & (1L << labels.o.slot)) == 0
+					|| (labels.producedMask() & (1L << search.slot())) != 0) {
+				return null;
+			}
+			return new JoinedPosting(labels, 0, null, search);
+		}
+
+		// The right cursor already buffered these rows under the current prefix. Only open
+		// a screen for a sustained probe, and never reuse a rejection across request terms.
+		private void rebind(RowState row, NativeBooleanFilter filter, JoinCursor join, long term) throws IOException {
+			if (posting != null) {
+				posting.close();
+				posting = null;
+			}
+			needle = 0;
+			previous = 0;
+			if (term <= 0 || join.patternBatchRows != JoinCursor.PATTERN_BATCH_ROWS) {
+				return;
+			}
+			needle = term;
+			posting = LmdbNativeLexicalCandidates.PostingFilter.openFactorized(labels, filter, row,
+					join.patternBatchRows, search);
+			if (posting != null) {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
+			}
 		}
 
 		boolean rejects(RowState row, NativeBooleanFilter filter, RowCursor input) throws IOException {
 			long id = row.slots[labels.o.slot];
-			if (remaining > 0) {
+			if (search != null) {
+				long term = row.slots[search.slot()];
+				if (term != needle) {
+					rebind(row, filter, (JoinCursor) input, term);
+				}
+			} else if (remaining > 0) {
 				// Count occupied buckets as a conservative distinct-ID sample, not a membership proof.
 				if (id > 0) {
 					occupied |= 1L << ((id * 0x9e3779b97f4a7c15L) >>> 58);
