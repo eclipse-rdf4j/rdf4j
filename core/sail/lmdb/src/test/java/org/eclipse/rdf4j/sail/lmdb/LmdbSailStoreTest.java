@@ -2083,27 +2083,17 @@ public class LmdbSailStoreTest {
 		assertEquals(128 * 1024, budget.reservedStatements());
 	}
 
+	/** How an import waits for the capacity is the subject of {@link LmdbImportBudgetWaitTest}. */
 	@Test
-	void alignedWriteBudgetAppliesBackpressureUntilCapacityIsReleased() throws Exception {
+	void alignedWriteBudgetAppliesBackpressureUntilCapacityIsReleased() {
 		LmdbSailStore.AlignedWriteBudget budget = new LmdbSailStore.AlignedWriteBudget(256);
-		CountDownLatch reserving = new CountDownLatch(1);
-		CountDownLatch reserved = new CountDownLatch(1);
-		budget.reserve(256);
-		Thread blocked = Thread.startVirtualThread(() -> {
-			try {
-				reserving.countDown();
-				budget.reserve(256);
-				reserved.countDown();
-			} catch (InterruptedException e) {
-				Thread.currentThread().interrupt();
-			}
-		});
-		assertTrue(reserving.await(1, TimeUnit.SECONDS));
-		assertFalse(reserved.await(50, TimeUnit.MILLISECONDS));
+		assertTrue(budget.tryReserve(256));
+		assertFalse(budget.tryReserve(256));
+		assertFalse(budget.tryReserve(1));
+		assertEquals(256, budget.reservedStatements());
 		budget.release(256);
-		assertTrue(reserved.await(1, TimeUnit.SECONDS));
+		assertTrue(budget.tryReserve(256));
 		budget.release(256);
-		blocked.join();
 		assertEquals(0, budget.reservedStatements());
 	}
 

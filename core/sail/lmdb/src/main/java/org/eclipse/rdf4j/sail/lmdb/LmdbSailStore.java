@@ -3515,6 +3515,10 @@ class LmdbSailStore implements SailStore {
 		}
 	}
 
+	/**
+	 * Bounds the rows that queued operations may hold. It only counts: a caller that finds it exhausted waits in
+	 * {@link #reserveStatements(AlignedWriteBudget, int)}, because only the native writer can give rows back.
+	 */
 	static final class AlignedWriteBudget {
 		private final int statementLimit;
 		private int reservedStatements;
@@ -3524,16 +3528,6 @@ class LmdbSailStore implements SailStore {
 				throw new IllegalArgumentException("Aligned write statement limit is too small: " + statementLimit);
 			}
 			this.statementLimit = statementLimit;
-		}
-
-		synchronized void reserve(int statements) throws InterruptedException {
-			if (statements <= 0 || statements > statementLimit) {
-				throw new IllegalArgumentException("Invalid aligned write reservation: " + statements);
-			}
-			while (reservedStatements > statementLimit - statements) {
-				wait();
-			}
-			reservedStatements += statements;
 		}
 
 		synchronized boolean tryReserve(int statements) {
@@ -3550,7 +3544,6 @@ class LmdbSailStore implements SailStore {
 				throw new IllegalStateException("Invalid aligned write release: " + statements);
 			}
 			reservedStatements -= statements;
-			notifyAll();
 		}
 
 		int statementLimit() {
@@ -3559,6 +3552,34 @@ class LmdbSailStore implements SailStore {
 
 		synchronized int reservedStatements() {
 			return reservedStatements;
+		}
+	}
+
+	/**
+	 * Takes rows from a budget. When the queued operations hold too many, this waits for the native writer like every
+	 * other wait of the committing thread: it grants a map growth the writer asks for, and it ends when the writer
+	 * fails, whose queue is then cancelled. The writer signals after each operation, which has given its rows back by
+	 * then.
+	 */
+	private void reserveStatements(AlignedWriteBudget budget, int statements) throws IOException {
+		if (statements <= 0 || statements > budget.statementLimit()) {
+			throw new IllegalArgumentException("Invalid aligned write reservation: " + statements);
+		}
+		if (budget.tryReserve(statements)) {
+			return;
+		}
+		if (!multiThreadingActive) {
+			// Operations run on this thread then, so nobody could end the wait.
+			throw new IllegalStateException("Aligned write reservations are held by unfinished sinks: "
+					+ budget.reservedStatements());
+		}
+		try {
+			awaitAsyncProgress(() -> budget.tryReserve(statements));
+		} catch (IOException failure) {
+			if (failure.getCause() instanceof InterruptedException interrupted) {
+				throw new InterruptedSailException(interrupted);
+			}
+			throw failure;
 		}
 	}
 
@@ -3588,21 +3609,17 @@ class LmdbSailStore implements SailStore {
 		return Math.min(VALUE_RESOLUTION_CHUNK_CAPACITY, operationCapacity);
 	}
 
-	private BulkAddQuadsOperation newBulkAddQuadsOperation(boolean explicit) {
+	private BulkAddQuadsOperation newBulkAddQuadsOperation(boolean explicit) throws IOException {
 		int capacity = Math.min(nextBulkOperationCapacity,
 				Math.min(MAX_BULK_OPERATION_CAPACITY, alignedWriteBudget.statementLimit()));
 		return newBulkAddQuadsOperation(explicit, capacity);
 	}
 
-	private BulkAddQuadsOperation newBulkAddQuadsOperation(boolean explicit, int requestedCapacity) {
+	private BulkAddQuadsOperation newBulkAddQuadsOperation(boolean explicit, int requestedCapacity)
+			throws IOException {
 		int capacity = Math.min(requestedCapacity,
 				Math.min(MAX_BULK_OPERATION_CAPACITY, alignedWriteBudget.statementLimit()));
-		try {
-			alignedWriteBudget.reserve(capacity);
-		} catch (InterruptedException e) {
-			Thread.currentThread().interrupt();
-			throw new InterruptedSailException(e);
-		}
+		reserveStatements(alignedWriteBudget, capacity);
 		try {
 			BulkAddQuadsOperation operation = new BulkAddQuadsOperation(explicit, capacity, new Statement[capacity],
 					false);
@@ -4324,13 +4341,8 @@ class LmdbSailStore implements SailStore {
 		return new PreparedQuadArrays(statementCount);
 	}
 
-	private PreparedImportOperation newPreparedImportOperation(int statementCount) {
-		try {
-			preparedImportBudget.reserve(statementCount);
-		} catch (InterruptedException e) {
-			Thread.currentThread().interrupt();
-			throw new InterruptedSailException(e);
-		}
+	private PreparedImportOperation newPreparedImportOperation(int statementCount) throws IOException {
+		reserveStatements(preparedImportBudget, statementCount);
 		try {
 			return new PreparedImportOperation(statementCount);
 		} catch (RuntimeException | Error e) {
@@ -4429,14 +4441,9 @@ class LmdbSailStore implements SailStore {
 	}
 
 	private GlobalPreparedImportOperation newGlobalPreparedImportOperation(int[] quads, long[] valueIds,
-			Value[] values, int statementCount) {
+			Value[] values, int statementCount) throws IOException {
 		int reservation = preparedImportBudget.statementLimit();
-		try {
-			preparedImportBudget.reserve(reservation);
-		} catch (InterruptedException e) {
-			Thread.currentThread().interrupt();
-			throw new InterruptedSailException(e);
-		}
+		reserveStatements(preparedImportBudget, reservation);
 		try {
 			return new GlobalPreparedImportOperation(quads, valueIds, values, statementCount, reservation);
 		} catch (RuntimeException | Error e) {
@@ -17748,8 +17755,7 @@ class LmdbSailStore implements SailStore {
 				}
 			};
 			enqueueAsync(reservation);
-			// Wait before preparing the batch: its operations take their share of the import budget first, and a writer
-			// that fails in the reservation would never give back the share of an operation queued behind it.
+			// Wait before preparing the batch: when the reservation fails, no work for its operations is lost.
 			awaitStatefulOperation(reservation);
 		}
 
