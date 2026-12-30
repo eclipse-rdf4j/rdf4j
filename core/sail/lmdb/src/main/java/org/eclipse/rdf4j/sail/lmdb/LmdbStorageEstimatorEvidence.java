@@ -53,6 +53,7 @@ import org.eclipse.rdf4j.sail.lmdb.frontier.LmdbStatisticsService;
 /** Collects storage and Frontier evidence without embedding selection policy. */
 final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource {
 	private static final int MAX_EXACT_FILTER_DISTINCT_TERMS = 4_096;
+	private static final String FINITE_FILTER_PROBE = LmdbFilterEstimateTransform.FINITE_FILTER_PROBE;
 
 	private final LmdbLearnedFilterSelectivity learned;
 	private final ValueStore valueStore;
@@ -561,7 +562,7 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 		if (anchor == null || !pattern.getAssuredBindingNames().containsAll(anchor.getBindingNames())) {
 			return Optional.empty();
 		}
-		String source = "lmdb-finite-filter-probe";
+		String source = FINITE_FILTER_PROBE;
 		if (filters != null) {
 			String bindingName = anchor.getBindingNames().iterator().next();
 			LmdbFilterSelectivityStats.DistinctFilterValues distinctValues = filters.exactMatchingDistinctValues(
@@ -578,14 +579,14 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 				if (actualTermAnchor != null) {
 					anchor = actualTermAnchor;
 				} else {
-					source = "lmdb-finite-filter-probe-matching-limit";
+					source = FINITE_FILTER_PROBE + "-matching-limit";
 				}
 				break;
 			case SUPPORT_LIMIT:
-				source = "lmdb-finite-filter-probe-support-limit";
+				source = FINITE_FILTER_PROBE + "-support-limit";
 				break;
 			case UNAVAILABLE:
-				source = "lmdb-finite-filter-probe-support-unavailable";
+				source = FINITE_FILTER_PROBE + "-support-unavailable";
 				break;
 			}
 		}
@@ -595,7 +596,7 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 				|| !surface.exact() && surface.cardinalityProbes() == 0
 				|| !valid(surface.surfaceRows())
 				|| surface.surfaceRows() == 0.0d) {
-			if ("lmdb-finite-filter-probe-support-limit".equals(source)) {
+			if ((FINITE_FILTER_PROBE + "-support-limit").equals(source)) {
 				return Optional.of(new FilterEvidence(0.5d, 0.0d, 1.0d, 0.0d, false, source));
 			}
 			return Optional.empty();

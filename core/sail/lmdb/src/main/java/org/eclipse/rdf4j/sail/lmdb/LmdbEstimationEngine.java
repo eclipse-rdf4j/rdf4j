@@ -276,8 +276,21 @@ final class LmdbEstimationEngine {
 					.withPrefixEstimate(left)
 					.withInvocationCount(Math.max(1.0d, left.rows()));
 			BagEstimate right = estimate(lateral.getRightArg(), rightContext);
-			return EstimateMath.innerJoinWithConditionedRight(left, right,
-					sharedNames(lateral.getLeftArg(), lateral.getRightArg()), rightContext.boundNames());
+			Set<String> shared = sharedNames(lateral.getLeftArg(), lateral.getRightArg());
+			BagEstimate composed = EstimateMath.innerJoinWithConditionedRight(left, right, shared,
+					rightContext.boundNames());
+			// No rows are a proof from the values of both sides. Below one left row the right side was still estimated
+			// for a whole invocation, and a shared name that is not an input of the right side is compared only after
+			// the right side is read.
+			if (composed.rows() == 0.0d || left.rows() < 1.0d
+					|| !lateral.getRightInputBindingNames().containsAll(shared)
+					|| !new LmdbInvocationCoverage(LmdbEstimationEngine.this, this::estimate)
+							.countsEveryInvocation(lateral.getRightArg(), rightContext)) {
+				return composed;
+			}
+			double workRows = saturatingSum(saturatingSum(left.workRows(), right.workRows()), right.rows());
+			return composed.withRowsPreservingEvidence(right.rows(), workRows, composed.confidence(),
+					composed.source(), composed.metrics(), true);
 		}
 
 		private BagEstimate innerJoin(TupleExpr leftExpression, TupleExpr rightExpression, EstimateContext context) {
@@ -534,7 +547,7 @@ final class LmdbEstimationEngine {
 			if (!conditionOnPrefix || domain == RowScope.FOR_CONTEXT || domain == RowScope.COMPONENT) {
 				return new ResolvedEstimate(estimate, domain);
 			}
-			Set<String> shared = contextBindingNames(expression, context);
+			Set<String> shared = LmdbInvocationCoverage.contextBindingNames(expression, context);
 			if (!shared.isEmpty()
 					&& (expression instanceof ArbitraryLengthPath || expression instanceof ZeroLengthPath)) {
 				return new ResolvedEstimate(estimate, domain);
@@ -556,27 +569,6 @@ final class LmdbEstimationEngine {
 							estimate.source(),
 							Map.copyOf(metrics), false),
 					domain == RowScope.PER_INVOCATION ? RowScope.FOR_CONTEXT : domain);
-		}
-
-		private Set<String> contextBindingNames(TupleExpr expression, EstimateContext context) {
-			Set<String> shared = new LinkedHashSet<>();
-			Set<String> expressionBindings;
-			if (expression instanceof StatementPattern pattern) {
-				expressionBindings = new LinkedHashSet<>();
-				for (Var variable : pattern.getVarList()) {
-					if (variable != null && !variable.hasValue() && variable.getName() != null) {
-						expressionBindings.add(variable.getName());
-					}
-				}
-			} else {
-				expressionBindings = expression.getBindingNames();
-			}
-			for (String bindingName : expressionBindings) {
-				if (context.boundNames().contains(bindingName)) {
-					shared.add(bindingName);
-				}
-			}
-			return shared.isEmpty() ? Set.of() : Set.copyOf(shared);
 		}
 
 		private BagEstimate conditionOnPrefix(BagEstimate global, EstimateContext context, Set<String> shared) {

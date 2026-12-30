@@ -71,6 +71,17 @@ final class LmdbFiniteRelationEstimates {
 				"finite-values-contextual", Map.copyOf(metrics), false);
 	}
 
+	/**
+	 * Whether each invocation that finds its shared values in the table finds the same number of rows. Only then are
+	 * the most rows of one invocation, which {@link #finiteRelation} counts for all of them, more than an upper bound.
+	 * A cell without a value matches every invocation and is found on top of the rows with a value.
+	 */
+	static boolean hasEvenRowsPerInvocation(BindingSetAssignment assignment, Set<String> shared) {
+		FiniteRelationEstimate relation = relation(assignment);
+		return !hasUnboundValue(relation, shared)
+				&& relation.frequencyBy(shared).values().stream().distinct().count() <= 1L;
+	}
+
 	private static double contextualFiniteOutputRows(BagEstimate local, FiniteRelationEstimate relation,
 			Set<String> shared, EstimateContext context, double invocations) {
 		if (shared.isEmpty()) {
@@ -87,12 +98,7 @@ final class LmdbFiniteRelationEstimates {
 	}
 
 	private static double maxCompatibleRowsPerInvocation(FiniteRelationEstimate relation, Set<String> shared) {
-		List<Integer> sharedIndexes = shared.stream().map(relation.variables()::indexOf).toList();
-		boolean hasUnboundSharedValue = relation.frequencies()
-				.keySet()
-				.stream()
-				.anyMatch(tuple -> sharedIndexes.stream().anyMatch(index -> tuple.get(index) == null));
-		if (hasUnboundSharedValue) {
+		if (hasUnboundValue(relation, shared)) {
 			return relation.rows();
 		}
 		return relation.frequencyBy(shared)
@@ -101,6 +107,14 @@ final class LmdbFiniteRelationEstimates {
 				.mapToDouble(Double::doubleValue)
 				.max()
 				.orElse(0.0d);
+	}
+
+	private static boolean hasUnboundValue(FiniteRelationEstimate relation, Set<String> names) {
+		List<Integer> indexes = names.stream().map(relation.variables()::indexOf).toList();
+		return relation.frequencies()
+				.keySet()
+				.stream()
+				.anyMatch(tuple -> indexes.stream().anyMatch(index -> tuple.get(index) == null));
 	}
 
 	static double saturatingProduct(double left, double right) {

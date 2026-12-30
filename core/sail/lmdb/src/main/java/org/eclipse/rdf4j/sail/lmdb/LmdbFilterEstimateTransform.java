@@ -23,6 +23,11 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FiniteRelationE
 /** Applies FILTER evidence while keeping exact output relations distinct from query-owned finite domains. */
 final class LmdbFilterEstimateTransform {
 
+	/** Start of the source of a pass ratio that is the counted matching rows by the rows of the input. */
+	static final String FINITE_FILTER_PROBE = "lmdb-finite-filter-probe";
+
+	private static final String FINITE_FILTER_SURFACE = "lmdb-finite-filter-surface";
+
 	private static final FilterEvidence PASSES_EVERY_ROW = new FilterEvidence(1.0d, 1.0d, 1.0d, 1.0d, true,
 			"constant-true-filter");
 	private static final FilterEvidence PASSES_NO_ROW = new FilterEvidence(0.0d, 0.0d, 0.0d, 1.0d, true,
@@ -57,7 +62,7 @@ final class LmdbFilterEstimateTransform {
 		if (exactRelation != null) {
 			metrics.put("optimizer.finiteFilterRows", exactRelation.rows());
 			return result.withRowsPreservingEvidence(exactRelation.rows(), result.workRows(), 1.0d,
-					"lmdb-finite-filter-surface", Map.copyOf(metrics), false)
+					FINITE_FILTER_SURFACE, Map.copyOf(metrics), false)
 					.withFiniteRelation(exactRelation);
 		}
 		FiniteRelationEstimate finiteDomain = evidenceSource.finiteFilterDomain(input, tested, context)
@@ -67,6 +72,15 @@ final class LmdbFilterEstimateTransform {
 		}
 		metrics.put("optimizer.finiteFilterDomainRows", finiteDomain.rows());
 		return result.withMetrics(Map.copyOf(metrics)).withFiniteRelation(finiteDomain);
+	}
+
+	/**
+	 * Whether the rows of {@code filtered}, an estimate of a FILTER, are the counted rows of its input in the whole
+	 * store. They are the same for any number of invocations and for any bound names. A pass ratio from the counted
+	 * rows gives them too: it is their share of the rows of all invocations, which the input is estimated with.
+	 */
+	static boolean countsTheWholeStore(BagEstimate filtered) {
+		return FINITE_FILTER_SURFACE.equals(filtered.source()) || filtered.source().startsWith(FINITE_FILTER_PROBE);
 	}
 
 	private static BagEstimate withFilterMetrics(BagEstimate estimate, FilterEvidence evidence) {
