@@ -538,16 +538,20 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		return incomingFilter(kernel, requests, row);
 	}
 
-	// Only the mandatory prefix supplies candidate IDs. The terminal OPTIONAL probes the
-	// matched subject and writes a fresh column, retaining null extensions and multiplicity.
+	// Only the mandatory prefix supplies candidate IDs. Each trailing LeftProbe uses the same
+	// bound subject and writes a fresh column, retaining null extensions and multiplicity.
 	private static LmdbNativeKernelIr.FilterValue optionalTailFilter(LmdbNativeKernelIr.Kernel kernel,
 			LmdbNativeKernelBindings.AdjacencyRequest[] requests, RowState row) {
-		if (kernel.pipeline.size() != 4 || !(kernel.terminal instanceof LmdbNativeKernelIr.Emit emit)
+		if (kernel.pipeline.size() < 4 || !(kernel.terminal instanceof LmdbNativeKernelIr.Emit emit)
 				|| emit.distinct || emit.mods.limit >= 0 || emit.mods.offset != 0 || emit.mods.orderKeys != null
-				|| !(kernel.pipeline.get(2) instanceof LmdbNativeKernelIr.Probe probe)
-				|| !(kernel.pipeline.getLast() instanceof LmdbNativeKernelIr.LeftProbe optional)
-				|| optional.key.kind != LmdbNativeKernelIr.Operand.COL || optional.key.index != probe.valueCol) {
+				|| !(kernel.pipeline.get(2) instanceof LmdbNativeKernelIr.Probe probe)) {
 			return null;
+		}
+		for (int i = 3; i < kernel.pipeline.size(); i++) {
+			if (!(kernel.pipeline.get(i) instanceof LmdbNativeKernelIr.LeftProbe optional)
+					|| optional.key.kind != LmdbNativeKernelIr.Operand.COL || optional.key.index != probe.valueCol) {
+				return null;
+			}
 		}
 		return incomingFilter(kernel, requests, row);
 	}
