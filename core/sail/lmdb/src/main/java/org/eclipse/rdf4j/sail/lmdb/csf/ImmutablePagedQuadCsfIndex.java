@@ -6837,6 +6837,16 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		/** Exact physical quad rank, including all continuation pages of preceding keys. */
 		@InternalUseOnly
 		public long quadsBeforeKey(long ordinal) {
+			return prefixQuads(ordinal, true);
+		}
+
+		/** Monotone partitioning estimate from the resident directory. Never use for result counts. */
+		@InternalUseOnly
+		public long estimatedWorkBeforeKey(long ordinal) {
+			return prefixQuads(ordinal, false);
+		}
+
+		private long prefixQuads(long ordinal, boolean exact) {
 			owner.ensureOpen();
 			if (ordinal == keyCount()) {
 				return owner.partitionQuads(partition);
@@ -6854,6 +6864,12 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			// The flag certifies equal quad counts across rows, including multi-context fibers.
 			if ((shard.summaryInt(localPage, 0) & CompactCsfPageFormat.FLAG_UNIFORM_DEGREE) != 0) {
 				return rank + (long) row * shard.summaryInt(localPage, CsfShard.MIN_ROW_DEGREE);
+			}
+			if (!exact) {
+				// Interpolate only within this physical page. Start ranks include every preceding
+				// continuation, so the estimate stays monotone across page and shard boundaries.
+				long quads = shard.summaryInt(localPage, CompactCsfPageFormat.QUAD_COUNT_AT);
+				return rank + row * quads / shard.summaryInt(localPage, CompactCsfPageFormat.ROW_COUNT_AT);
 			}
 			return rank + CompactCsfPageReader.trustedQuadsBeforeRow(shard.validatedPageAddress(localPage), row);
 		}

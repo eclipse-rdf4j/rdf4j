@@ -417,7 +417,7 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 
 	@Override
 	public long estimatedWorkBeforeKey(long ordinal) {
-		return keys.quadsBeforeKey(ordinal);
+		return keys.estimatedWorkBeforeKey(ordinal);
 	}
 
 	@Override

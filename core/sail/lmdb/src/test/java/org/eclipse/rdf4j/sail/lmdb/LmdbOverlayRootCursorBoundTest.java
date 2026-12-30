@@ -1208,6 +1208,33 @@ class LmdbOverlayRootCursorBoundTest {
 		return ValueIds.createId(ValueIds.T_URI, ordinal);
 	}
 
+	@Test
+	void cleanPartitionWorkUsesPageMassWithoutDecodingDegrees() throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 27);
+		var roots = new long[] { uri(1000), uri(1001), uri(1002), uri(1003) };
+		try (var base = LmdbPagedCsfBaseBuilder.build(new Scanner(roots, true), LmdbAdjacencyCoverage.full(), account,
+				1L << 20, 1L << 17)) {
+			var state = new LmdbAdjacencyPublishedState(1L, base, null, null, 1L, Long.MAX_VALUE,
+					AdjacencyServingState.ROW_EXACT, 1L, LmdbAdjacencyPlaneStatistics.empty());
+			var ordinal = base.bindPredicate(PREDICATE);
+			int outgoing = LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT;
+			try (var view = LmdbAdjacencyReadView.exact(1L, state, null);
+					var adjacency = new LmdbDirectNativeAdjacency(view, PREDICATE, ordinal, outgoing,
+							new LmdbAdjacencyArenaCatalog[] { base.arenaCatalog() }, base.contextCatalog(),
+							Runnable::run)) {
+				assertThat(adjacency.keyCount()).isEqualTo(2);
+				assertThat(adjacency.pageCount()).isOne();
+				assertThat(adjacency.estimatedWorkBeforeKey(0)).isZero();
+				assertThat(adjacency.estimatedWorkBeforeKey(2)).isEqualTo(12);
+				// Partition placement can interpolate. Exact weights must still read the real fiber boundaries.
+				assertThat(adjacency.estimatedWorkBeforeKey(1)).isEqualTo(6);
+				assertThat(base.keyDomain(ordinal, outgoing).quadsBeforeKey(1)).isEqualTo(8);
+				assertThat(adjacency.size(adjacency.find(NEIGHBOR))).isEqualTo(8);
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	private static final class Scanner implements AdjacencySourceScanner {
 		private final long[] roots;
 		private final boolean mixed;

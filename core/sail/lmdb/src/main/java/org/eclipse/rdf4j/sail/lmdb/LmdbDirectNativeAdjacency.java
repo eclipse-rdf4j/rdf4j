@@ -1413,7 +1413,7 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 			throw new IllegalArgumentException("invalid work ordinal: " + ordinal + " of " + count);
 		}
 		if (domainChangeKeys.length == 0) {
-			return baseKeys == null ? 0L : baseKeys.quadsBeforeKey(ordinal);
+			return baseKeys == null ? 0L : baseKeys.estimatedWorkBeforeKey(ordinal);
 		}
 		if (domainWorkDeltaPrefix == null) {
 			long bytes = LmdbPredicateLabelSynopsis.arrayBytes(domainChangeKeys.length + 1L, Long.BYTES);

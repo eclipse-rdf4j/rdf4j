@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.csf;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.mockito.Mockito.mockStatic;
 
 import java.util.List;
 
@@ -79,6 +80,8 @@ class CsfDegreeRankAccessTest {
 			assertThat(page.rootRangeQuadCount(0, 1)).isOne();
 			assertThat(page.advance()).isFalse();
 			assertThat(keys.quadsBeforeKey(ROWS) - keys.quadsBeforeKey(ROWS - 1)).isEqualTo(3);
+			assertThat(keys.estimatedWorkBeforeKey(ROWS)).isEqualTo(ROWS + 2);
+			assertThat(keys.estimatedWorkBeforeKey(ROWS - 1)).isEqualTo(ROWS - 1);
 			assertThat(page.payloadOpens()).isZero();
 		}
 	}
@@ -112,6 +115,12 @@ class CsfDegreeRankAccessTest {
 					.isInstanceOf(IllegalArgumentException.class);
 			var page = keys.pageCursor();
 			assertThat(page.advance()).isTrue();
+			try (var reader = mockStatic(CompactCsfPageReader.class)) {
+				for (int i = 0; i <= ROWS; i++) {
+					assertThat(keys.estimatedWorkBeforeKey(i)).isEqualTo(prefix[ROWS] * i / ROWS);
+				}
+				reader.verifyNoInteractions();
+			}
 			long before = CompactCsfPageReader.DECODES.sum();
 			for (int i = 0; i <= ROWS; i++) {
 				assertThat(keys.quadsBeforeKey(i)).isEqualTo(prefix[i]);
