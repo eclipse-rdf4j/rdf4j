@@ -15,7 +15,7 @@ The two native engines have different contracts:
 
 `GeneralPathPlan` also carries an unbound GRAPH variable as part of path state: the current compiler binds it while evaluating one named-graph BFS at a time and includes context in the result triples. The class Javadoc says graph-variable scope declines, but that statement is stale relative to `compileGeneralPath` and `GraphVariablePathEvaluation`; follow the executable current compiler branches. The optimized `PathPlan` route is narrower and does decline when its alternative patterns cannot provide the expected fixed graph/predicate shape.
 
-Both plans preserve walk/reachability semantics through endpoint deduplication: a cycle can produce the identity pair for `+` when the node is reachable from itself by a non-empty walk; `*` also adds the zero-length identity. `minLength=m` in the general path seeds with exact-length-`m` results and continues ordinary reachability, so it denotes walks of length at least `m`. Its eager result array is a memory risk proportional to the endpoint-pair set; a small result limit does not avoid that initial full traversal/materialization. By contrast, the specialized path cursor can emit BFS reachability incrementally for a bound traversal, though all-pairs still performs repeated searches.
+Both plans preserve walk/reachability semantics through endpoint deduplication: a cycle can produce the identity pair for `+` when the node is reachable from itself by a non-empty walk; `*` also adds the zero-length identity, under the rules in [Standalone zero-length path](#standalone-zero-length-path). `minLength=m` in the general path seeds with exact-length-`m` results and continues ordinary reachability, so it denotes walks of length at least `m`. Its eager result array is a memory risk proportional to the endpoint-pair set; a small result limit does not avoid that initial full traversal/materialization. By contrast, the specialized path cursor can emit BFS reachability incrementally for a bound traversal, though all-pairs still performs repeated searches.
 
 ### Path seeds, result memo, and parallel expansion
 
@@ -31,12 +31,13 @@ The native path switches and defaults are tabulated in [query configuration](que
 
 `ZeroLengthPathPlan` mirrors RDF4J's `ZeroLengthPathIteration` with explicit store-scope rules:
 
-- If either endpoint is bound, it identity-binds the other endpoint without consulting the store. A term need not appear in any statement to satisfy this case.
+- If an endpoint is a term written in the path itself, or a substituted variable (`QueryEvaluationContext.getSubstitutionBindingNames()`), the path relates that term to itself without consulting the store. The term need not appear in any statement.
+- If an endpoint is a variable that another pattern, `VALUES`, `BIND` or a filter binds, the path relates its value to itself only when that value is the subject or object of a statement in the active graph scope. This costs up to two index probes per value.
 - If both endpoints are bound, it emits one row iff they are the same RDF term. It first compares IDs, then resolves and compares values when aliases can exist.
 - If both are free, it enumerates distinct subject/object terms occurring in statements in the active default/named graph scope. It never enumerates the whole value dictionary.
 - It declines an unbound context variable because generic node-level deduplication and a per-graph interpretation do not provide a provably identical binding result.
 
-This distinction is useful when a constant endpoint is absent: identity semantics are still store-free; enumeration semantics are not. Current direct contracts are in [`LmdbNativeZeroLengthPathTest`](../../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeZeroLengthPathTest.java) and [`LmdbNativePathPlannerTest`](../../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativePathPlannerTest.java).
+`*` paths in `PathPlan` and `GeneralPathPlan` apply the same rules to their zero-length part. Current direct contracts are in [`LmdbNativeZeroLengthPathTest`](../../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeZeroLengthPathTest.java) and [`LmdbNativePathPlannerTest`](../../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativePathPlannerTest.java).
 
 The parser's zero-or-one wrapper can be compiled only in the recognized form `Distinct(Projection(Union(ZeroLengthPath, step)))`; other DISTINCT-wrapped path shapes decline that special route. The fallback remains available through the normal plan/island boundary.
 
