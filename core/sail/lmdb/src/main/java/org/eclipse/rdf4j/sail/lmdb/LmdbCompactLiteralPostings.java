@@ -820,12 +820,42 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		if (size == roots || size > LmdbLexicalChanges.BATCH_SIZE && size > roots / 2) {
 			return null;
 		}
-		// Do not walk an arbitrarily common peer to refine a selective driver.
-		if (peerSize == roots || peerSize > 8L * size) {
+		long searches = 2L * probes * (Integer.SIZE - Integer.numberOfLeadingZeros(used));
+		if (peerSize == roots) {
+			peerSize = 0;
+		} else if (peerSize > 8L * size) {
+			// A full merge would cost too much. Both lists use the same sorted owner ranks,
+			// so even a very common mandatory window can exclude either end of the driver.
+			if (size != 0) {
+				int end = start + size;
+				int first = rankAt(peer);
+				int last = rankAt(peer + peerSize - 1);
+				searches += 4;
+				if (rankAt(start) < first) {
+					searches += Integer.SIZE - Integer.numberOfLeadingZeros(size);
+					start = rankLowerBound(start, end, first);
+				}
+				if (start < end && rankAt(end - 1) > last) {
+					searches += Integer.SIZE - Integer.numberOfLeadingZeros(end - start);
+					end = rankLowerBound(start, end, last + 1);
+				}
+				size = end - start;
+			}
 			peerSize = 0;
 		}
-		return new Probe(start, size, peer, peerSize,
-				2L * probes * (Integer.SIZE - Integer.numberOfLeadingZeros(used)));
+		return new Probe(start, size, peer, peerSize, searches);
+	}
+
+	private int rankLowerBound(int from, int to, int rank) {
+		while (from < to) {
+			int mid = (from + to) >>> 1;
+			if (rankAt(mid) < rank) {
+				from = mid + 1;
+			} else {
+				to = mid;
+			}
+		}
+		return from;
 	}
 
 	LexicalPostingProfile profile(String needle, boolean lower) {

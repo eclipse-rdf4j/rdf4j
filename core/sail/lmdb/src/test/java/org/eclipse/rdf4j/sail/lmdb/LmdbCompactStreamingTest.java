@@ -375,6 +375,48 @@ class LmdbCompactStreamingTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	@ParameterizedTest
+	@ValueSource(ints = { 0, 77, 4096, 4097 })
+	void clipsCompactRanksToOversizedPeer(int matches) {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var owner = LmdbCompactLiteralPostings.create(account, 65536)) {
+			char[] left = "abc".toCharArray();
+			char[] right = "bcd".toCharArray();
+			char[] both = "abcd".toCharArray();
+			char[] other = "zzz".toCharArray();
+			int first = 5000 - matches;
+			for (int rank = 0; rank < 65536; rank++) {
+				char[] label = rank < first ? left
+						: rank < 5000 ? both
+								: rank < 56000 ? right : rank < 57000 ? left : other;
+				assertThat(owner.add(id(rank), label, label.length)).isTrue();
+			}
+			assertThat(owner.seal()).isTrue();
+			assertThat(owner.profile("abcd", false).maximumIds()).isEqualTo(matches);
+			long[] array = owner.candidates("abcd", false);
+			if (matches <= 4096) {
+				assertThat(array).hasSize(matches);
+				for (int i = 0; i < matches; i++) {
+					assertThat(array[i]).isEqualTo(id(first + i));
+				}
+			} else {
+				assertThat(array).isNull();
+				var stream = owner.candidateBatches("abcd", false, null);
+				var ranks = LmdbPostingTelemetry.ranks((LexicalPostingBatches) stream);
+				long[] ids = new long[4096];
+				int seen = 0;
+				for (int n; (n = stream.applyAsInt(ids)) != 0;) {
+					for (int i = 0; i < n; i++) {
+						assertThat(ranks.rank(i)).isEqualTo(first + seen);
+						assertThat(ids[i]).isEqualTo(id(first + seen++));
+					}
+				}
+				assertThat(seen).isEqualTo(matches);
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	private static long id(int rank) {
 		return ValueIds.createId(ValueIds.T_LITERAL, rank + 1);
 	}
