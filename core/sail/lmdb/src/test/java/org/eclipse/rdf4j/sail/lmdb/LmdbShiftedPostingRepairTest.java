@@ -19,11 +19,14 @@ import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
+import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CharacterMeasure;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -59,6 +62,13 @@ class LmdbShiftedPostingRepairTest {
 	@Test
 	void postingUpgradeReweightsOneLiveIdAcrossTwoCleanReopens(@TempDir File directory) throws Exception {
 		checkUpgrade(directory, Edit.REWEIGHT);
+		var image = directory.toPath().resolve("adjacency.snapshot");
+		var earlier = identity(image);
+		long length = secondFold(directory, true, 0);
+		var refreshed = identity(image);
+		assertThat(refreshed).isNotEqualTo(earlier);
+		secondFold(directory, false, length);
+		assertThat(identity(image)).isEqualTo(refreshed);
 	}
 
 	@Test
@@ -78,6 +88,10 @@ class LmdbShiftedPostingRepairTest {
 			// Keep the sole positive in the final physical shard even if a transaction reorders IDs.
 			c.commit();
 			c.add(RDF.LIST, RDF.VALUE, vf.createLiteral(HIT, "en"));
+			if (edit == Edit.REWEIGHT) {
+				// The second fold must be checkpoint-eligible. Allocate its new-to-predicate ID before deletions.
+				c.add(RDF.LIST, RDF.TYPE, vf.createLiteral(REPLACEMENT, "en"));
+			}
 		} finally {
 			seed.shutDown();
 		}
@@ -101,6 +115,102 @@ class LmdbShiftedPostingRepairTest {
 	}
 
 	private static final String REPLACEMENT = "Жx 東京 replacement";
+
+	private static long secondFold(File directory, boolean edit, long length) throws Exception {
+		var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var c = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+			var backing = store.getBackingStore();
+			direct = backing.directAdjacencyStore();
+			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+			var base = direct.publishedStateForTest().base();
+			base.awaitLexicalForTest();
+			assertThat(base.lexicalDiagnostics()).contains("lexical=restored")
+					.doesNotContain("+replay", "postingRepairKeys=");
+			long predicate = backing.valueStore().getId(RDF.VALUE);
+			long ordinal = base.bindPredicate(predicate);
+			long cut = base.baseRevision();
+			var vf = c.getValueFactory();
+			var replacement = vf.createLiteral(REPLACEMENT, "en");
+			if (edit) {
+				var image = directory.toPath().resolve("adjacency.snapshot");
+				var first = identity(image);
+				direct.eagerFoldingForTest(false);
+				try (var old = direct.acquire(cut)) {
+					var previous = old.base().eager(ordinal, IN);
+					assertThat(previous.changes.exceptionCount()).isZero();
+					var retained = backing.valueStore().getValue(old.base().keyDomain(ordinal, IN).keyAt(0));
+					// Preserve the total weight while replacing all three matches and reweighting a nonmatch.
+					c.begin();
+					c.remove(null, RDF.VALUE, vf.createLiteral(HIT, "en"));
+					c.add(RDF.BAG, RDF.VALUE, replacement);
+					c.add(RDF.REST, RDF.VALUE, replacement);
+					c.add(RDF.FIRST, RDF.VALUE, retained);
+					c.commit();
+					assertThat(backing.valueStore().allowsAdjacencyCheckpoint()).isTrue();
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					direct.consolidateNowForTest();
+					assertThat(previous.changes.exceptionCount()).isZero();
+					cut++;
+				}
+				assertThat(ApplierStepping.awaitCondition(() -> direct.checkpointIdleForTest()
+						&& !first.equals(identity(image)), 30, TimeUnit.SECONDS)).isTrue();
+				length = statementLength(c);
+			}
+			try (var pin = direct.acquire(cut); var view = direct.adjacency(pin, predicate, false, true)) {
+				assertThat(pin.base().baseRevision()).isEqualTo(cut);
+				var plane = pin.base().eager(ordinal, IN);
+				assertThat(plane.changes.exceptionCount()).isEqualTo(3);
+				assertThat(view.lexicalLengthSum(-1)).isEqualTo(length);
+				// The original character totals predate both folds. Only the new page sum is certified.
+				assertThat(view.lexicalCharacterSum('x', CharacterMeasure.CONTAINS)).isEqualTo(-1);
+				var stream = view.lexicalCandidateBatches("東京", false, null);
+				assertThat(stream).isNotNull();
+				long[] ids = new long[LmdbLexicalChanges.BATCH_SIZE];
+				assertThat(stream.applyAsInt(ids)).isEqualTo(3);
+				assertThat(Arrays.copyOf(ids, 3)).containsOnlyOnce(backing.valueStore().getId(replacement));
+				assertThat(stream.applyAsInt(ids)).isNotPositive();
+			}
+			String pattern = " WHERE { ?s <" + RDF.VALUE + "> ?o FILTER(CONTAINS(STR(?o), '東京')) }";
+			var subjects = new ArrayList<Value>();
+			try (var rows = c.prepareTupleQuery("SELECT ?s ?o" + pattern).evaluate()) {
+				while (rows.hasNext()) {
+					var row = rows.next();
+					assertThat(row.getValue("o")).isEqualTo(replacement);
+					subjects.add(row.getValue("s"));
+				}
+			}
+			assertThat(subjects).containsExactlyInAnyOrder(RDF.BAG, RDF.REST);
+			try (var rows = c.prepareTupleQuery("SELECT (COUNT(*) AS ?n) (SUM(STRLEN(?o)) AS ?length)" + pattern)
+					.evaluate()) {
+				var row = rows.next();
+				assertThat(row.getValue("n").stringValue()).isEqualTo("2");
+				assertThat(row.getValue("length").stringValue()).isEqualTo(Integer.toString(2 * REPLACEMENT.length()));
+				assertThat(rows.hasNext()).isFalse();
+			}
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+		return length;
+	}
+
+	private static long statementLength(RepositoryConnection connection) {
+		long length = 0;
+		int count = 0;
+		try (var statements = connection.getStatements(null, RDF.VALUE, null, false)) {
+			while (statements.hasNext()) {
+				String label = statements.next().getObject().stringValue();
+				length += label.codePointCount(0, label.length());
+				count++;
+			}
+		}
+		assertThat(count).isEqualTo(KEYS + 2);
+		return length;
+	}
 
 	private static void foldAndSeal(File directory, Edit edit) throws Exception {
 		var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true));
