@@ -556,6 +556,16 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (base == null || corrections == 0) {
 			return base;
 		}
+		if (overlayRows == 0 && source.correctionIndex != null) {
+			var tail = source.correctionIndex.profile(needle, lower);
+			if (tail != null && tail.maximumIds() <= BATCH_SIZE) {
+				return new LexicalPostingProfile(base.maximumIds() + tail.maximumIds(),
+						base.minimumReads() + tail.minimumReads(), base.smallListEntries() + tail.smallListEntries(),
+						base.sortUnits() + tail.sortUnits(), base.searchSteps() + tail.searchSteps()
+								+ base.maximumIds() * (Integer.SIZE - Integer.numberOfLeadingZeros(previous)),
+						false);
+			}
+		}
 		// Applicable rows guarantee at least one correction, but may all overlap previous keys.
 		// Corrections stream before the base and suppress duplicates by binary search.
 		int depth = Long.SIZE - Long.numberOfLeadingZeros(corrections);
@@ -1001,10 +1011,17 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 		int sealed = merged == null ? previous : 0;
 		boolean stream = merged == null && capacity - previous > BATCH_SIZE;
-		long[] changed = merged != null ? merged
-				: rows == null || stream ? NO_EDITS : collectSorted(source, incoming, capacity, checkpoint, previous);
+		// Keep the complete sealed set for deduplication. An edit may reuse a
+		// sealed ID with a new meaning, so only filter a clean plane.
+		long[] selected = rows == null && source.correctionIndex != null
+				? source.correctionIndex.candidates(needle, lower)
+				: null;
+		long[] changed = selected != null ? selected
+				: merged != null ? merged
+						: rows == null || stream ? NO_EDITS
+								: collectSorted(source, incoming, capacity, checkpoint, previous);
 		return new ToIntFunction<>() {
-			private int sealedOffset;
+			private int sealedOffset = selected == null ? 0 : sealed;
 			private int liveOffset;
 			private int offset;
 			private long[] single = first;

@@ -2314,6 +2314,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 		LmdbGroupMasks groupMasks;
 		LmdbCharacterSummary characters;
 		LmdbLexicalChanges changes;
+		// Private to this immutable plane. Later folds may retain the correction
+		// IDs without inheriting any assumption about the literals behind them.
+		LmdbCompactLiteralPostings correctionIndex;
+
 		// A fold may share candidate IDs after a weight transfer. Only this plane owns the proof.
 		boolean mixedWeightsProven;
 
@@ -2667,10 +2671,18 @@ final class LmdbPageSummaries implements AutoCloseable {
 			return scratch[0] == 0 ? 0 : scratch[side];
 		}
 
+		void discardCorrectionIndex() {
+			correctionIndex.close();
+			correctionIndex = null;
+		}
+
 		void close() {
 			if (refs.decrementAndGet() == 0) {
 				if (groupMasks != null) {
 					groupMasks.close();
+				}
+				if (correctionIndex != null) {
+					discardCorrectionIndex();
 				}
 				if (changes != null) {
 					changes.close();
@@ -2851,7 +2863,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	private static long planeBytes(long count, int groups) {
 		// No auxiliary directory on globally aligned planes.
-		return groups == 0 ? 160 + 8 * Math.ceilDiv(count, GROUP) : 160 + 8L * groups + 24 + 4L * (groups + 1);
+		return groups == 0 ? 168 + 8 * Math.ceilDiv(count, GROUP) : 168 + 8L * groups + 24 + 4L * (groups + 1);
 	}
 
 	private Plane allocate(int slot, KeyDomain domain) {
@@ -3050,6 +3062,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 			long reads = worker == null ? 0 : worker.dictionaryReads();
 			var merger = new Merger(target, domain, worker, scratch);
+			boolean prepared = false;
 			if (source != null) {
 				var before = previous.keyDomain(ordinal, direction);
 				// Only a pinned head dictionary and one non-coalesced revision can certify that a
@@ -3067,6 +3080,23 @@ final class LmdbPageSummaries implements AutoCloseable {
 						target.languages = source.languages.copyForFold(account);
 					}
 				}
+				// A fold worker exists only for a pinned head dictionary. Capture large
+				// insertions as the ordinary page reducer decodes them, never by rereading
+				// the dictionary. A missing page or an unsupported ID prevents sealing.
+				if (worker != null && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+						&& source.changes == null
+						&& domain.keyCount() - before.keyCount() > LmdbLexicalChanges.BATCH_SIZE) {
+					prepared = true;
+					target.changes = LmdbLexicalChanges.fold(source, prefix, predicate, account, domain);
+					if (target.changes != null && LmdbCompactLiteralPostings.canOffer(account,
+							target.changes.exceptionCount())) {
+						target.correctionIndex = LmdbCompactLiteralPostings.create(account,
+								target.changes.exceptionCount());
+						if (target.correctionIndex != null) {
+							worker.captureCorrections(target);
+						}
+					}
+				}
 				var changed = changes.containsKey(slot) ? changes.get(slot).pages : new BitSet();
 				domain.forEachSharedPageRange(before, (from, to, count) -> {
 					int start = to;
@@ -3079,6 +3109,15 @@ final class LmdbPageSummaries implements AutoCloseable {
 				});
 			}
 			merger.fill(source == null ? 0 : source.pages, target.pages);
+			if (target.correctionIndex != null) {
+				worker.captureCorrections(null);
+				if (!worker.unavailable() && !worker.stopped() && target.correctionIndex.seal()) {
+					target.bytes += target.correctionIndex.bytes();
+					bytes += target.correctionIndex.bytes();
+				} else {
+					target.discardCorrectionIndex();
+				}
+			}
 			if (merger.before != null) {
 				if (!worker.unavailable()) {
 					target.min = source.min;
@@ -3107,14 +3146,16 @@ final class LmdbPageSummaries implements AutoCloseable {
 					merger.discardAdjustment();
 				}
 			}
-			if (source != null && target.characters == null && target.changes == null
+			if (source != null && target.characters == null && (prepared || target.changes == null)
 					&& direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
 				// After the final gap, a surviving adjustment proves the same logical keys even
 				// across splits and merges. Corrections retain IDs only, so weights may change.
-				target.changes = source.changes != null && merger.before != null
-						&& !worker.unavailable() && !worker.stopped()
-								? source.changes.retain()
-								: LmdbLexicalChanges.fold(source, prefix, predicate, account, domain);
+				if (!prepared) {
+					target.changes = source.changes != null && merger.before != null
+							&& !worker.unavailable() && !worker.stopped()
+									? source.changes.retain()
+									: LmdbLexicalChanges.fold(source, prefix, predicate, account, domain);
+				}
 				if (target.changes != null) {
 					target.characterSource = source.postingOrigin();
 					target.bytes += target.changes.bytes();
@@ -3244,6 +3285,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				retainPredicateFacts(slot, source, target);
 			}
 			var merger = new Merger(target, domain, worker, scratch);
+			boolean prepared = false;
 			for (int page = 0; page < target.pages;) {
 				int from = page;
 				boolean known = source != null && source.knows(page);

@@ -126,6 +126,12 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 
 	private LmdbLanguageHistogram languages;
 	private LmdbCharacterSummary characters;
+	private LmdbPageSummaries.Plane corrections;
+
+	void captureCorrections(LmdbPageSummaries.Plane plane) {
+		corrections = plane;
+	}
+
 	private LmdbGroupFeatures groupScratch;
 	private LmdbGroupFeatures groupFeatures;
 	private boolean datatypeFunded;
@@ -603,6 +609,11 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			// Only complete datatype evidence may survive. Abandon the walk if the cache refused it.
 			recordGroupDatatype();
 			return (groupFeatures.unknown & (1 << LmdbGroupFeatures.DATATYPE)) == 0;
+		}
+		if (corrections != null && weight > 0 && corrections.changes.contains(id)
+				&& (units > MAX_UNITS || !corrections.correctionIndex.add(id, current, units))) {
+			corrections.discardCorrectionIndex();
+			corrections = null;
 		}
 		if (groupFeatures != null) {
 			recordGroupFeatures();

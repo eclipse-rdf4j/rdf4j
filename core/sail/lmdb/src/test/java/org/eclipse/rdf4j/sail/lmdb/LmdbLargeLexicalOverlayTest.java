@@ -44,8 +44,8 @@ class LmdbLargeLexicalOverlayTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final IRI LABEL = VF.createIRI("urn:label");
 	private static final IRI ITEM = VF.createIRI("urn:item");
-	private static final Literal BASE = VF.createLiteral("東京", "ja");
-	private static final Literal EXTRA = VF.createLiteral("東京駅", "ja");
+	private static final Literal BASE = VF.createLiteral("東京 helmet", "ja");
+	private static final Literal EXTRA = VF.createLiteral("東京駅 helmet", "ja");
 	private static final Literal LAST = VF.createLiteral("東京湾", "ja");
 	private static final int LIMIT = LmdbLexicalChanges.BATCH_SIZE;
 
@@ -76,6 +76,10 @@ class LmdbLargeLexicalOverlayTest {
 			direct.awaitCompactionForTest();
 			long predicate = backing.valueStore().getId(LABEL);
 			long start = direct.publishedStateForTest().baseRevision();
+			long baseBound;
+			try (var pin = direct.acquire(start)) {
+				baseBound = direct.lexicalPostings(pin, predicate, true, "helmet", false).maximumIds();
+			}
 			direct.pauseApplierForTest(true);
 			try {
 				// One subject keeps both generations below the independent 8,192-row directory ceiling.
@@ -112,6 +116,7 @@ class LmdbLargeLexicalOverlayTest {
 				direct.consolidateNowForTest();
 				assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + 1);
 				check(writer, direct, predicate, Stage.SEALED, BASE, EXTRA);
+				checkIndexedCorrections(writer, direct, predicate, baseBound);
 				try (var pin = direct.acquire(start + 1); var old = direct.adjacency(pin, predicate, false, true)) {
 					long extra = backing.valueStore().getId(EXTRA);
 					boolean[] stop = { false };
@@ -132,6 +137,16 @@ class LmdbLargeLexicalOverlayTest {
 						writer.commit();
 						step(direct, start + 2);
 						check(writer, direct, predicate, Stage.SEALED_AND_LIVE, BASE, LAST);
+						var pinned = old.lexicalCandidateBatches("helmet", false, null);
+						assertThat(pinned.applyAsInt(batch)).isOne();
+						assertThat(batch[0]).isEqualTo(extra);
+						assertThat(pinned.applyAsInt(batch)).isOne();
+						assertThat(batch[0]).isEqualTo(backing.valueStore().getId(BASE));
+						assertThat(pinned.applyAsInt(batch)).isZero();
+						try (var head = direct.acquire(start + 2)) {
+							assertThat(direct.lexicalPostings(head, predicate, true, "helmet", false).maximumIds())
+									.isGreaterThan(LIMIT);
+						}
 						assertThat(old.size(old.find(extra))).isOne();
 						stop[0] = false;
 						assertThat(cursor.applyAsInt(batch)).isOne();
@@ -148,6 +163,27 @@ class LmdbLargeLexicalOverlayTest {
 			repository.shutDown();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void checkIndexedCorrections(RepositoryConnection writer, LmdbDirectAdjacencyStore direct,
+			long predicate, long baseBound) {
+		var query = (SailTupleQuery) writer.prepareTupleQuery(
+				"SELECT ?o WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), 'helmet')) }");
+		query.setIncludeInferred(false);
+		query.setLmdbResultCacheRequested(false);
+		try (var result = query.evaluate()) {
+			assertThat(result.stream().map(row -> row.getValue("o"))).containsExactlyInAnyOrder(BASE, EXTRA);
+		}
+		var explanation = query.explain(Explanation.Level.Telemetry);
+		assertThat(explanation.toString()).contains("LEXICAL_CANDIDATES");
+		var metrics = explanation.toGenericPlanNode();
+		assertThat(metrics.getLongMetricActual("lexicalCandidateIdsActual")).as("base and folded hit").isEqualTo(2);
+		assertThat(metrics.getLongMetricActual("lexicalProbeValuesVerifiedActual")).isEqualTo(2);
+		try (var pin = direct.acquire(direct.publishedStateForTest().appliedRevision())) {
+			var price = direct.lexicalPostings(pin, predicate, true, "helmet", false);
+			assertThat(price).isNotNull();
+			assertThat(price.maximumIds()).as("original upper bound plus one correction").isEqualTo(baseBound + 1);
+		}
 	}
 
 	private static void step(LmdbDirectAdjacencyStore direct, long revision) {
