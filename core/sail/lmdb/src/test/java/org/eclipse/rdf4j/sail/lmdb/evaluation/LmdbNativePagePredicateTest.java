@@ -237,6 +237,25 @@ class LmdbNativePagePredicateTest {
 	}
 
 	@Test
+	void suffixLengthRejectsShortPagesWithoutCountingSurrogateHalves() {
+		var predicate = compile(new FunctionCall(FN.ENDS_WITH.stringValue(), Var.of("v"),
+				new ValueConstant(Values.literal("ab🌲cd🌲"))));
+		long[] bounds = new long[12];
+		bounds[6] = Long.MIN_VALUE;
+		bounds[7] = -1L;
+		var aggregate = LmdbNativePagePredicate.suffix(NativeLexicalOps.ends("ab🌲cd🌲"));
+		for (var proof : new LmdbNativePagePredicate[] { predicate, aggregate }) {
+			bounds[4] = 5;
+			assertThat(proof.test().evaluate(bounds, null)).isNegative();
+			bounds[4] = 6;
+			assertThat(proof.test().evaluate(bounds, null)).isZero();
+			assertThat(proof.test().evaluate(null, null)).isZero();
+		}
+		assertThat(LmdbNativePagePredicate.suffix(NativeLexicalOps.ends(""))).isNull();
+		assertThat(LmdbNativePagePredicate.suffix(NativeLexicalOps.contains("abcd"))).isNull();
+	}
+
+	@Test
 	void incompleteAndSaturatedTagCountsRequireExactFallback() {
 		var predicate = compile(
 				new Compare(new Lang(Var.of("v")), new ValueConstant(Values.literal("aa")), CompareOp.EQ));

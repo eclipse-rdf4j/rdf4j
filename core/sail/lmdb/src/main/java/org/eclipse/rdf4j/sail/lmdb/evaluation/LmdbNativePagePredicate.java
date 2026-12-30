@@ -194,12 +194,18 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 		}
 	}
 
-	static LmdbNativePagePredicate suffix(int unit) {
+	static LmdbNativePagePredicate suffix(NativeLexicalOps operation) {
+		int unit = operation.suffixUnit();
 		if (unit < 0) {
 			return null;
 		}
+		return suffix(unit, operation.width());
+	}
+
+	private static LmdbNativePagePredicate suffix(int unit, int points) {
 		long last = 1L << unit;
-		return new LmdbNativePagePredicate(true, (b, page) -> b != null && excludes(b, 7, last) ? -1 : 0);
+		return new LmdbNativePagePredicate(true,
+				(b, page) -> b != null && ((int) b[4] < points || excludes(b, 7, last)) ? -1 : 0);
 	}
 
 	static LmdbNativePagePredicate prefix(String needle) {
@@ -542,7 +548,7 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 			if (needle == null || needle.isEmpty()) {
 				return null;
 			}
-			var ending = suffix(needle.charAt(needle.length() - 1));
+			var ending = suffix(needle.charAt(needle.length() - 1), needle.codePointCount(0, needle.length()));
 			return new LmdbNativePagePredicate(true, new Endpoint(GroupField.SUFFIX, needle, ending.test));
 		}
 		var predicate = prefix(needle);
