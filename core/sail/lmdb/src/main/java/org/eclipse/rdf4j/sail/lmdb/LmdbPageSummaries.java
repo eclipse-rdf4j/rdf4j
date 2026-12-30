@@ -186,9 +186,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 				plane.languages.writeSnapshot(out);
 			}
 			var postings = LmdbLexicalChanges.postings(plane);
-			// A mixed owner derived from a missing primary has no additive character proof.
-			// Recreate its correction set from the next primary's own page cuts.
-			if (postings == null || plane.changes != null && plane.changes.derived()) {
+			// A fresh mixed owner can recover resource exceptions from its page cuts.
+			// After folding, the same owner can also carry changed literals. Persist
+			// the corrected owner and keys together. The changes wrapper prevents
+			// use of historical totals as an additive character proof.
+			if (postings == null || plane.changes != null && plane.changes.derived()
+					&& (base == null || base.baseRevision() == 0 || !postings.hasTrigrams())) {
 				out.writeInt(-1);
 			} else {
 				int source = plane.postingOrigin();
@@ -281,8 +284,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 		return false;
 	}
 
-	void writeRecovered(LmdbSnapshotOutput out, byte[] compactStamp) throws IOException {
+	boolean writeRecovered(LmdbSnapshotOutput out, byte[] compactStamp, LmdbInMemoryAdjacencyIndex base)
+			throws IOException {
 		boolean any = false;
+		boolean omitted = false;
 		for (int slot = 0; slot < planes.length; slot++) {
 			LmdbSnapshotCodec.checkCancelled();
 			var p = planes[slot];
@@ -290,6 +295,17 @@ final class LmdbPageSummaries implements AutoCloseable {
 				continue;
 			}
 			var owner = LmdbLexicalChanges.postings(p);
+			if (base.baseRevision() != 0 && p.changes != null) {
+				// Folded mixed owners and their corrections already live in the primary.
+				if (p.changes.derived()) {
+					continue;
+				}
+				// Do not let a tombstone invalidate the other compact sections on restore.
+				if (owner.hasCompactPostings() && !canRestoreCompact(base, slot, p, owner)) {
+					omitted = true;
+					continue;
+				}
+			}
 			if (owner.hasCompactPostings()) {
 				LmdbSnapshotCodec.check(compactStamp != null && !owner.hasTrigrams());
 				out.writeInt(slot);
@@ -331,6 +347,15 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 		LmdbSnapshotCodec.check(any);
 		out.writeInt(-1);
+		return omitted;
+	}
+
+	private static boolean canRestoreCompact(LmdbInMemoryAdjacencyIndex base, int slot, Plane plane,
+			LmdbCharacterSummary owner) {
+		var domain = base.keyDomain(slot / 4, slot % 4);
+		return plane.known == plane.pages
+				&& owner.compactPostings().coversDomain(domain.keyCount(), plane.changes.exceptionCount())
+				&& plane.changes.coversExceptions(domain, base.csfBase().quadCount(slot / 4, slot % 4), true);
 	}
 
 	private boolean needsPostingRepair(int slot) {

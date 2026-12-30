@@ -689,15 +689,27 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		}
 	}
 
-	// The fingerprint width belongs to the entire physical domain, including excluded IDs.
+	// The sealed width includes the owner's original exceptions, but not later additions.
+	private static boolean validWidth(int ordinalMask, int roots, long keys) {
+		return ordinalMask >= mask(roots) && ordinalMask <= mask(keys) && (ordinalMask & (ordinalMask + 1)) == 0;
+	}
+
+	boolean coversDomain(long keys, int exceptions) {
+		return supportsDomain(keys) && roots == keys - exceptions && validWidth(ordinalMask, roots, keys);
+	}
+
 	static LmdbCompactLiteralPostings readSnapshot(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account,
 			KeyDomain domain, LmdbLexicalChanges changes) throws IOException {
 		long keys = domain.keyCount();
 		int ordinalMask = in.readInt();
 		int roots = in.readInt();
 		int events = in.readInt();
-		LmdbSnapshotCodec.check(supportsDomain(keys) && ordinalMask == mask(keys) && roots >= 2
+		// A repair uses today's domain width. A retained owner can predate folded
+		// additions, which are outside its rank space. In either case
+		// the ordered IDs below must exactly cover the uncorrected live domain.
+		LmdbSnapshotCodec.check(supportsDomain(keys) && roots >= 2
 				&& roots == keys - (changes == null ? 0 : changes.exceptionCount())
+				&& validWidth(ordinalMask, roots, keys)
 				&& events > 0 && events <= Integer.MAX_VALUE - 8L
 				&& events <= (long) roots * ((1L << 31) / (ordinalMask + 1)));
 		long size = allocationBytes(roots, events);

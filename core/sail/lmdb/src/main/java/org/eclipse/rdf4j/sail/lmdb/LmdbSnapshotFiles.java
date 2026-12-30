@@ -339,6 +339,7 @@ final class LmdbSnapshotFiles {
 		boolean repairCompact;
 		boolean refusedCompact;
 		boolean refusedRanks;
+		boolean omittedFoldedOwner;
 		LmdbRoutingResidency lexical;
 		long descriptorBytes;
 		long payloadBytes;
@@ -359,7 +360,11 @@ final class LmdbSnapshotFiles {
 	}
 
 	byte[] saveRecovered(LmdbInMemoryAdjacencyIndex base, byte[] parent) throws IOException {
-		return writeImage(base, parent, new Work(), Role.POSTING_META, Role.POSTINGS);
+		return saveRecovered(base, parent, new Work());
+	}
+
+	byte[] saveRecovered(LmdbInMemoryAdjacencyIndex base, byte[] parent, Work work) throws IOException {
+		return writeImage(base, parent, work, Role.POSTING_META, Role.POSTINGS);
 	}
 
 	private byte[] writeImage(LmdbInMemoryAdjacencyIndex base, byte[] configuration, Work work,
@@ -393,7 +398,9 @@ final class LmdbSnapshotFiles {
 					if (metadata == Role.DESCRIPTOR) {
 						LmdbSnapshotCodec.write(base, output, work.handover, split);
 					} else {
-						base.summaries().writeRecovered(output, typed ? PostingSemantics.COMPACT_STAMP : null);
+						work.omittedFoldedOwner = base.summaries()
+								.writeRecovered(output,
+										typed ? PostingSemantics.COMPACT_STAMP : null, base);
 					}
 				}
 				digest = frames.finish();

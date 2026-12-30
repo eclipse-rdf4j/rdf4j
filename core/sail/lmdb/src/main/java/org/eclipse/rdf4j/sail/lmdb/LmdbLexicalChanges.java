@@ -380,9 +380,10 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		for (int i = 0; i < exceptionCount(); i++) {
 			long key = keyAt(i);
 			int kind = ValueIds.termKind(key);
+			// A folded compact owner can have dictionary-backed additions. They stay
+			// residuals. The compact reader independently checks every non-exception ID.
 			if (kind != ValueIds.TERM_KIND_IRI && kind != ValueIds.TERM_KIND_BNODE
-					&& !(kind == ValueIds.TERM_KIND_LITERAL
-							&& (!compact || LmdbCompactLiteralPostings.inlineException(key)))) {
+					&& kind != ValueIds.TERM_KIND_LITERAL) {
 				return false;
 			}
 			long rank = domain.lowerBoundOrdinal(key);

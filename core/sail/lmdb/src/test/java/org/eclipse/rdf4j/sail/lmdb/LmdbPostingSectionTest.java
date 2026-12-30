@@ -72,7 +72,7 @@ import ch.qos.logback.core.read.ListAppender;
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.nodePredicateProjection.enabled", value = "true")
 class LmdbPostingSectionTest {
-	private static final int SNAPSHOT_FORMAT = 10;
+	private static final int SNAPSHOT_FORMAT = 11;
 	private static final int N = 262144;
 	@TempDir
 	static Path seedRoot;

@@ -511,7 +511,7 @@ final class LmdbAdjacencyCheckpoint {
 		var restored = new LmdbSnapshotFiles.Work();
 		// Recreate derived mixed correction sets against the newly mapped page geometry
 		// before reading the authenticated companion, just as on a strict restart.
-		restored.requireExistingPostings = base.summaries() != null && base.summaries().needsFreshCompanion();
+		restored.requireExistingPostings = needsCompanion(base);
 		boolean mappedRanks = base.summaries() != null && base.summaries().hasRankTable();
 		try (var mapped = files.load(written, configuration, cut, base.coverage(), target.regionBytes(),
 				projection, restored, budget)) {
@@ -628,6 +628,12 @@ final class LmdbAdjacencyCheckpoint {
 		}
 	}
 
+	private static boolean needsCompanion(LmdbInMemoryAdjacencyIndex base) {
+		var summaries = base.summaries();
+		return summaries != null && (base.baseRevision() == 0 ? summaries.needsFreshCompanion()
+				: summaries.hasCompactPostings());
+	}
+
 	private void save(LmdbInMemoryAdjacencyIndex base, LmdbSnapshotJournal pending, byte[] parent,
 			boolean preserveCompact) {
 		long start = System.nanoTime();
@@ -655,10 +661,13 @@ final class LmdbAdjacencyCheckpoint {
 				return;
 			}
 			written = files.saveCurrent(base, configuration, work);
-			if (base.baseRevision() == 0 && base.summaries() != null
-					&& (base.summaries().needsFreshCompanion() || base.summaries().hasRankTable())) {
+			boolean complete = true;
+			if (base.summaries() != null
+					&& (needsCompanion(base) || base.summaries().hasRankTable())) {
 				try {
-					compact = files.saveRecovered(base, written);
+					var companion = new LmdbSnapshotFiles.Work();
+					compact = files.saveRecovered(base, written, companion);
+					complete = !companion.omittedFoldedOwner;
 				} catch (IOException | UncheckedIOException | LmdbAdjacencyMemoryRefusedException
 						| UnsupportedOperationException unavailable) {
 					LmdbSnapshotCodec.checkCancelled();
@@ -671,7 +680,10 @@ final class LmdbAdjacencyCheckpoint {
 					account.repositoryId(), base.baseRevision(), elapsed(start), work.descriptorBytes,
 					work.payloadBytes, base.statementCount());
 			if (receipts == null) {
-				offerMapping(base, pending, written, compact, work.payloadBytes);
+				// Preserve the serving generation's wider coverage until the next open.
+				if (complete) {
+					offerMapping(base, pending, written, compact, work.payloadBytes);
+				}
 			} else {
 				advance(pin, pending, target, work);
 			}
@@ -801,8 +813,10 @@ final class LmdbAdjacencyCheckpoint {
 				return null;
 			}
 			boolean sameParent = recovered != null && recovered.parent == descriptorDigest;
-			boolean clean = sameParent && finalRevision == 0 && journal.size() == 0
-					&& (startupSeal == StartupSeal.ATTEMPTED || recovered.fresh);
+			// A newly written primary can already include commits through a nonzero fold
+			// cutoff. The journal above must still reach the closing revision exactly.
+			boolean clean = sameParent && journal.size() == 0
+					&& (recovered.fresh || finalRevision == 0 && startupSeal == StartupSeal.ATTEMPTED);
 			// A failed combined write must never degrade to a clean reference with the edits omitted.
 			var suffixDigest = clean ? files.finishReference(descriptorDigest, recovered.digest)
 					: files.saveJournal(journal.contents(),
