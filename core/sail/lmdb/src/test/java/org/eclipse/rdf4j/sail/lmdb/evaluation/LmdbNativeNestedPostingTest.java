@@ -198,13 +198,23 @@ class LmdbNativeNestedPostingTest {
 			verifyLate(actual, union, alternatives, "nestedLoop", reporter);
 			assertThat(budget.usedBytes()).isZero();
 
-			// Enough space for the scalar cursor and memo alone, but not its folded probe.
+			// The scalar cursor and memo fit, but the folded probe does not.
 			var tight = LmdbQueryMemoryManager.createForTesting(70000, 70000);
 			LmdbNativeHashJoin.queryMemoryOverride = tight;
-			String bounded = base + contains + language + " } LIMIT 100";
+			String bounded = base + contains + " } LIMIT 100";
 			var fallback = verifyLate(actual, bounded, reference(generic, bounded), "nestedLoop", reporter);
 			assertThat(tight.usedBytes()).isZero();
 			assertThat(metric(fallback.toGenericPlanNode(), "lexicalMembershipProbesActual")).isNull();
+
+			// The independent language exclusion still fits. Every group in the sample can contain
+			// English, so the screen retires after 64 misses without deciding any row.
+			String combined = base + contains + language + " } LIMIT 100";
+			var partial = verifyLate(actual, combined, reference(generic, combined), "nestedLoop", reporter)
+					.toGenericPlanNode();
+			assertThat(tight.usedBytes()).isZero();
+			assertThat(metric(partial, "lexicalMembershipProbesActual")).isEqualTo(64L);
+			assertThat(metric(partial, "lexicalMembershipMissesActual")).isEqualTo(64L);
+			assertThat(metric(partial, "lexicalMembershipRowsActual")).isNull();
 		} finally {
 			LmdbNativeHashJoin.queryMemoryOverride = previous;
 			repository.shutDown();

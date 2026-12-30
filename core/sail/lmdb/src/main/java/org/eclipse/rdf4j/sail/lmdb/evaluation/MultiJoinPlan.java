@@ -137,13 +137,18 @@ final class MultiJoinPlan implements SlotPlan {
 	}
 
 	// Find the pattern that originally bound this object, even if the filter was scheduled later.
-	// Do not infer a binding through a nullable or non-pattern prefix.
+	// Fully bound VALUES can supply a subject, but cannot certify the filtered object's origin.
 	private static PatternPlan membershipProducer(SlotPlan[] order, int depth, long mask) {
 		if (Long.bitCount(mask) != 1) {
 			return null;
 		}
 		long prefix = 0;
 		for (int i = 0; i <= depth; i++) {
+			if (order[i] instanceof ValuesPlan values && values.bindsAllSlotsEveryRow
+					&& (values.producedMask() & mask) == 0) {
+				prefix |= values.producedMask();
+				continue;
+			}
 			if (!(order[i] instanceof PatternPlan producer)) {
 				return null;
 			}
