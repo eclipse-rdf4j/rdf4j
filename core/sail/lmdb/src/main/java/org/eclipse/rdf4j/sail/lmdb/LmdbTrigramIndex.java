@@ -1349,9 +1349,14 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				// The mixed window may only constrain a prefix. Seek an ordered
 				// folded peer or scan a bounded disordered peer once.
 				var peer = large[0];
-				return source == null ? null
-						: complement(source, peer, checkpoint, mixedRegions,
-								peer.older == null && peer.ordered());
+				boolean ordered = peer.older == null && peer.ordered();
+				// A short pull should not scan the entire unordered peer. The mixed
+				// window alone is a safe superset, including on subsequent pulls.
+				if (!ordered && checkpoint instanceof LexicalPostingProbe demand && demand.boundedDemand()
+						&& demand.preferredBatchSize() < mixed.profile().maximumIds()) {
+					return source;
+				}
+				return source == null ? null : complement(source, peer, checkpoint, mixedRegions, ordered);
 			}
 		}
 		// Even a single complete folded posting bounds the residual scan. The driver

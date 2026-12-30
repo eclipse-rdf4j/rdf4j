@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Set;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingProbe;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junitpioneer.jupiter.SetSystemProperty;
@@ -27,6 +28,44 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "false")
 class LmdbDispersedMixedTailTest {
+	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "true")
+	void fullDrainAvoidsThousandsOfResidualChecksDespitePeerCost() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var index = LmdbTrigramIndex.create(account, LmdbLexicalAnchors.ALL, 262_144)) {
+			int ordinal = 0;
+			for (int i = 0; i < 4096; i++) {
+				addPrefix(index, ++ordinal, "rom only " + i);
+			}
+			for (int i = 0; i < 4097; i++) {
+				addPrefix(index, ++ordinal, "oms only " + i);
+			}
+			for (int i = 0; i < 2047; i++) {
+				addPrefix(index, ++ordinal, "msø only " + i);
+			}
+			long hit = addPrefix(index, ++ordinal, "romsø");
+			index.sealWorker();
+			index.finishPublication();
+
+			// Differently sized tails let the two folded postings merge in one pass.
+			var folded = index.profile("roms", false);
+			var mixed = index.profile("msø", false);
+			assertThat(folded.maximumIds()).isEqualTo(4097);
+			assertThat(mixed.maximumIds()).isEqualTo(2048);
+			assertThat(mixed.minimumReads()).isLessThan(folded.minimumReads());
+			assertThat(mixed.searchSteps()).isLessThan(folded.searchSteps());
+			var necessary = drain(index, "msø");
+			assertThat(necessary).hasSize(2048).contains(hit);
+			var selected = index.profile("romsø", false);
+			var candidates = drain(index, "romsø");
+			assertThat(candidates).containsExactly(hit);
+			assertThat(selected.maximumIds()).isEqualTo(mixed.maximumIds());
+			assertThat(selected.searchSteps()).isGreaterThan(mixed.searchSteps());
+		} finally {
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
 	@Test
 	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "true")
 	void mixedPrefixRetainsSelectiveFoldedEvidence() {
@@ -73,8 +112,51 @@ class LmdbDispersedMixedTailTest {
 			assertThat(drain(index, "β-catenin")).as("chosen %s", index.profile("β-catenin", false))
 					.hasSize(hits.size())
 					.isEqualTo(hits);
+			if (unordered) {
+				// A one-ID pull cannot amortize scanning the entire unordered peer. The first
+				// mixed candidate already matches, so compare the exact work of the two pulls.
+				var direct = new SingleDemand();
+				var bounded = new SingleDemand();
+				long[] first = new long[4096];
+				long[] batch = new long[4096];
+				assertThat(index.candidateBatches("β-c", false, direct).applyAsInt(first)).isOne();
+				var stream = index.candidateBatches("β-catenin", false, bounded);
+				assertThat(stream.applyAsInt(batch)).isOne();
+				assertThat(batch[0]).isEqualTo(first[0]);
+				assertThat(bounded.polls).as("work before the first ID").isEqualTo(direct.polls);
+				var resumed = new HashSet<Long>();
+				resumed.add(batch[0]);
+				for (int n; (n = stream.applyAsInt(batch)) != 0;) {
+					assertThat(n).isOne();
+					assertThat(resumed.add(batch[0])).isTrue();
+				}
+				assertThat(resumed).containsAll(hits);
+			}
 		} finally {
 			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	private static final class SingleDemand implements LexicalPostingProbe {
+		int polls;
+
+		@Override
+		public boolean boundedDemand() {
+			return true;
+		}
+
+		@Override
+		public int preferredBatchSize() {
+			return 1;
+		}
+
+		@Override
+		public void run() {
+			polls++;
+		}
+
+		@Override
+		public void skippedWindow(boolean saturated, boolean refused) {
 		}
 	}
 
