@@ -239,7 +239,16 @@ final class LmdbPostingRepair {
 
 	boolean add(LmdbInMemoryAdjacencyIndex base, int slot, LmdbCharacterSummary target, LmdbLexicalChanges changes)
 			throws IOException {
-		var owner = new Owner(base.keyDomain(slot / 4, slot % 4), target, changes, sampling, alphabet);
+		var plane = changes == null || changes.derived() ? null : base.summaries().plane(slot);
+		// Signed fold corrections may include tombstones or IDs now assigned to different literals.
+		// Visit only the live domain and keep the historical character totals for checkpoint identity.
+		boolean folded = plane != null && plane.changes != null && plane.known == plane.pages
+				&& plane.literals == plane.pages && !target.needsCompactRepair()
+				&& slot % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var owner = new Owner(base.keyDomain(slot / 4, slot % 4), target, folded ? null : changes, sampling, alphabet);
+		if (folded) {
+			owner.foldedPlane = plane;
+		}
 		owner.slot = slot;
 		if (changes != null && changes.derived() && slot % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
 				&& !target.needsCompactRepair() && logger.isInfoEnabled()
@@ -357,7 +366,7 @@ final class LmdbPostingRepair {
 			}
 			long merged = trace == null ? 0 : System.nanoTime();
 			for (var owner : batch) {
-				if (!owner.target.matchesPostingTotals(owner.weight, owner.length)) {
+				if (!owner.matchesTotals()) {
 					return owner.decline("weight-or-length-mismatch");
 				}
 				owner.target.finishPublication();
@@ -489,7 +498,13 @@ final class LmdbPostingRepair {
 		final long keys;
 		final Sampling offer;
 		MixedProof proof;
+		LmdbPageSummaries.Plane foldedPlane;
 		int slot = -1;
+
+		boolean matchesTotals() {
+			return foldedPlane == null ? target.matchesPostingTotals(weight, length)
+					: weight == domain.quadsBeforeKey(keys) && length == foldedPlane.sum;
+		}
 
 		boolean decline(String reason) {
 			if (slot >= 0) {

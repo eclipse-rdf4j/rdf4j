@@ -43,7 +43,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	private final LmdbCharacterSummary original;
 	// One optional sealed prefix, never a chain. The combined order is signed for binary search.
 	private final LmdbLexicalChanges prefix;
-	private final long[] keys;
+	private long[] keys;
 	private final LmdbAdjacencySharedCharge charge;
 
 	// Half-open ordinal ranges on the private restored base. Never persisted.
@@ -79,6 +79,15 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		this.charge = new LmdbAdjacencySharedCharge(charge);
 		this.original = original.retain();
 		this.keys = keys;
+	}
+
+	// Private restore staging only. A rebuilt all-literal index covers every live ID. Keep the
+	// wrapper to prevent use of historical character counts and retain its conservative charge.
+	void completeLiteralRepair() {
+		if (prefix != null || gaps != null || !original.hasTrigrams()) {
+			throw new IllegalStateException("Expected a fully repaired literal owner");
+		}
+		keys = NO_EDITS;
 	}
 
 	boolean derived() {

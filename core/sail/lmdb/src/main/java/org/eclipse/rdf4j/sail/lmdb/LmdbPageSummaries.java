@@ -664,6 +664,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 					restoreLiteralRange(base, slot, source, repaired);
 					// Every stripe was rebuilt with the current root weights and checked by
 					// repair.finish(). Never confer this proof on a borrowed or folded owner.
+					if (source.literals == source.pages && target.changes != null && repaired.hasTrigrams()) {
+						target.changes.completeLiteralRepair();
+					}
 					target.mixedWeightsProven = repaired.hasTrigrams() && target.canCountMixed(slot);
 					retained = target.changes == null ? repaired.bytes() : target.changes.bytes();
 				}
@@ -912,6 +915,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 						planes[i].bytes += pending[i].bytes();
 						var owner = LmdbLexicalChanges.postings(plane);
 						owner.adoptRecovered(pending[i]);
+						if (plane.literals == plane.pages && plane.changes != null) {
+							plane.changes.completeLiteralRepair();
+						}
 						pending[i] = null;
 						plane.mixedWeightsProven = owner.restoredMixedWeights() && plane.canCountMixed(i);
 						restoreLiteralRange(base, i, plane, owner);
@@ -1165,10 +1171,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 			if (in.readBoolean()) {
 				p.changes = LmdbLexicalChanges.readSnapshot(in, account, index, quads);
 				p.mixedWeightsProven = source == slot && index.restoredMixedWeights() && p.canCountMixed(slot);
-				// Reconstruct only an independent literal index with a verified resource exception list.
+				// A folded all-literal plane can verify current totals independently of its old index.
+				boolean currentLiterals = p.literals == p.pages && p.sum >= 0 && !index.needsCompactRepair()
+						&& slot % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 				if (index.needsPostings() && (original != null || !LmdbTrigramIndex.unicodeEnabled()
-						|| p.known != p.pages || p.literals == 0 || p.literals == p.pages
-						|| !p.changes.coversResources(base.keyDomain(slot / 4, slot % 4), quads))) {
+						|| p.known != p.pages || p.literals == 0
+						|| !currentLiterals && (p.literals == p.pages
+								|| !p.changes.coversResources(base.keyDomain(slot / 4, slot % 4), quads)))) {
 					LmdbSnapshotCodec.check(!in.requireExistingPostings || index.missingPostings());
 					LmdbLexicalCoverage.restoreDecision(slot, original != null ? "corrected-borrower"
 							: !LmdbTrigramIndex.unicodeEnabled() ? "unicode-disabled"
