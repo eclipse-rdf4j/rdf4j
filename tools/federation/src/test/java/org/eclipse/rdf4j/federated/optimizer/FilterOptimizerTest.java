@@ -706,6 +706,17 @@ public class FilterOptimizerTest {
 	}
 
 	@ParameterizedTest
+	@CsvSource(delimiter = '|', value = {
+			"FILTER(?large) | 2",
+			"FILTER(?large && ?value < 9000) | 1",
+			"FILTER(?value < 9000 && ?large) | 1",
+			"FILTER(?value < 9000 && ?large && ?value > 0) | 1"
+	})
+	public void variableCanBeACondition(String filter, int rows) {
+		assertRows("SELECT * { ?s <urn:what> ?value BIND(?value > 4000 AS ?large) " + filter + " }", rows);
+	}
+
+	@ParameterizedTest
 	@ValueSource(strings = { "MINUS", "OPTIONAL" })
 	public void filterIsStillPushedIntoTheLeftOperand(String operator) {
 		String query = "SELECT * { ?s <urn:what> ?value " + operator

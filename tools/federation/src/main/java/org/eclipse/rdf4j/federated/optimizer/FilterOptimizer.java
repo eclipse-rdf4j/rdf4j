@@ -132,6 +132,9 @@ public class FilterOptimizer extends AbstractSimpleQueryModelVisitor<Optimizatio
 
 		}
 
+		// a variable that is still part of the current condition does not accept another parent
+		remainingExpr.replaceAll(expr -> expr instanceof Var ? expr.clone() : expr);
+
 		if (remainingExpr.isEmpty()) {
 			filter.replaceWith(filter.getArg()); // remove the filter
 		} else if (remainingExpr.size() == 1) {
