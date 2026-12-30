@@ -70,7 +70,7 @@ class LmdbHybridIndexedOverlayTest {
 				out.writeLong(id(4));
 			}
 			try (var in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
-				plane.changes = LmdbLexicalChanges.readSnapshot(in, account, original);
+				plane.changes = spy(LmdbLexicalChanges.readSnapshot(in, account, original));
 			}
 			var table = capture.restore(INCOMING, owner, 2 * SEALED - 1, 0);
 			assertThat(table.restoreEdit(id(4), 3, true)).isTrue();
@@ -94,6 +94,7 @@ class LmdbHybridIndexedOverlayTest {
 			}
 			assertThat(expected).isEqualTo(matches);
 			verify(owner, never()).rootRank(anyLong());
+			verify(plane.changes, never()).contains(anyLong());
 			var report = new SingletonSet();
 			report.setRuntimeTelemetryEnabled(true);
 			telemetry.report(report);
@@ -177,6 +178,55 @@ class LmdbHybridIndexedOverlayTest {
 			assertThat(next.candidates("pqr", false)).containsExactly(id(5));
 			assertThat(prior.candidates("ghi", false)).containsExactly(id(5));
 			assertThat(prior.candidates("def", false)).containsExactly(id(3));
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void compactStreamSkipsStaleBatchesAndResumesBeyondIndexedCorrections() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		try (var pages = LmdbPageSummaries.create(1, account);
+				var original = LmdbCharacterSummary.create(account, MemoryKind.LEXICAL_SEARCH)) {
+			long[] header = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			header[1] = 1;
+			assertThat(pages.install(INCOMING, 1, 0, header, 0)).isTrue();
+			var plane = pages.plane(INCOMING);
+			int last = SEALED + 5;
+			var owner = LmdbCompactLiteralPostings.create(account, 2 * last);
+			original.adoptCompact(owner);
+			for (int i = 1; i <= 2 * last; i++) {
+				String value = i <= last ? NEEDLE : "decoy";
+				assertThat(owner.add(id(i), value.toCharArray(), value.length())).isTrue();
+			}
+			assertThat(owner.seal()).isTrue();
+			seal(plane, original, account, 2);
+			var rows = mock(LmdbAdjacencyOverlaySet.class);
+			when(rows.generationCount()).thenReturn(2);
+			var pinned = incoming(2, last - 1);
+			var later = incoming(3);
+			when(rows.generation(0)).thenReturn(pinned);
+			when(rows.generation(1)).thenReturn(later);
+			// The pinned overlay revives one sealed miss and replaces one surviving base hit.
+			for (int generations = 0; generations <= 1; generations++) {
+				var stream = LmdbLexicalChanges.batches(plane, generations == 0 ? null : rows, generations,
+						PREDICATE, NEEDLE, true, null, null);
+				var batch = new long[LmdbLexicalChanges.BATCH_SIZE];
+				int count = stream.applyAsInt(batch);
+				if (generations == 0) {
+					assertThat(count).isEqualTo(3);
+					assertThat(batch).startsWith(id(SEALED), id(SEALED + 1), id(SEALED + 2));
+				} else {
+					assertThat(count).isEqualTo(5);
+					assertThat(batch).startsWith(id(2), id(SEALED), id(SEALED + 1), id(SEALED + 2), id(last - 1));
+				}
+				assertThat(stream.applyAsInt(batch)).isEqualTo(3 - generations);
+				if (generations == 0) {
+					assertThat(batch).startsWith(id(last - 2), id(last - 1), id(last));
+				} else {
+					assertThat(batch).startsWith(id(last - 2), id(last));
+				}
+				assertThat(stream.applyAsInt(batch)).isZero();
+			}
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}

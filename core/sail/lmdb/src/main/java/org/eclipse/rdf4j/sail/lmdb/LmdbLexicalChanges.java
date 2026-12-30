@@ -400,6 +400,28 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		return Arrays.binarySearch(prefix != null && key < keys[0] ? prefix.keys : keys, key) >= 0;
 	}
 
+	// Compact postings and correction arrays both use signed ID order. Advance one step
+	// for adjacent hits, but do not walk a large correction range to find a sparse hit.
+	private static int advance(long[] sorted, int at, long key) {
+		if (at < sorted.length && sorted[at] < key) {
+			at++;
+			if (at < sorted.length && sorted[at] < key) {
+				int found = Arrays.binarySearch(sorted, at + 1, sorted.length, key);
+				return found < 0 ? ~found : found;
+			}
+		}
+		return at;
+	}
+
+	private int advance(int at, long key) {
+		if (prefix == null) {
+			return advance(keys, at, key);
+		}
+		int split = prefix.keys.length;
+		return key < keys[0] ? advance(prefix.keys, at, key)
+				: split + advance(keys, Math.max(0, at - split), key);
+	}
+
 	LmdbLexicalChanges copyForPostingRepair(LmdbAdjacencyMemoryAccount account) {
 		try (var index = original.copyForPostingRepair(account, true)) {
 			if (index == null) {
@@ -1116,6 +1138,35 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			private int liveOffset;
 			private int offset;
 			private long[] single = first;
+			private int sealedAt;
+			private int changedAt;
+
+			private boolean superseded(long id) {
+				if (sealed != 0) {
+					if (ranked == null) {
+						if (source.changes.contains(id)) {
+							return true;
+						}
+					} else {
+						sealedAt = source.changes.advance(sealedAt, id);
+						if (sealedAt < sealed && source.changes.keyAt(sealedAt) == id) {
+							return true;
+						}
+					}
+				}
+				if (stream) {
+					return rows.findLatest(id, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate) != null;
+				}
+				if (changed.length == 0 || selected != null && rows == null) {
+					// Without live rows the selected hits are a subset of the sealed corrections.
+					return false;
+				}
+				if (ranked == null) {
+					return Arrays.binarySearch(changed, id) >= 0;
+				}
+				changedAt = advance(changed, changedAt, id);
+				return changedAt < changed.length && changed[changedAt] == id;
+			}
 
 			@Override
 			int read(long[] ids, long[] ranks, LmdbCompactLiteralPostings owner) {
@@ -1175,11 +1226,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					}
 					int used = 0;
 					for (int i = 0; i < n; i++) {
-						if (sealed != 0 && source.changes.contains(input[i])) {
-							continue;
-						}
-						if (stream ? rows.findLatest(input[i], LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT,
-								predicate) == null : Arrays.binarySearch(changed, input[i]) < 0) {
+						if (!superseded(input[i])) {
 							if (carried) {
 								ranks[used] = ranked.rank(i);
 							}
