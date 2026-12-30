@@ -37,6 +37,7 @@ import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Compare;
+import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Extension;
@@ -54,6 +55,7 @@ import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Reduced;
+import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
@@ -509,6 +511,137 @@ class NestedSubSelectScopeBoundaryTest {
 
 		assertThat(pattern.getSubjectVar().hasValue()).isFalse();
 		assertThat(pattern.getObjectVar().hasValue()).isFalse();
+	}
+
+	@Test
+	void existsSubstitutionJoinsTheRowWithTheVisibleColumnsOfAValuesBlock() {
+		// VALUES (?x ?z) { (1 5) (2 5) (UNDEF 6) } in { SELECT ?t ?x { .. } }: ?z is fresh inside, ?x is the row's
+		Value one = VF.createLiteral(1);
+		Value two = VF.createLiteral(2);
+		Value five = VF.createLiteral(5);
+		Value six = VF.createLiteral(6);
+		BindingSetAssignment original = values(List.of("x", "z"), bindings("x", one, "z", five),
+				bindings("x", two, "z", five), bindings("z", six));
+		BindingSetAssignment block = original.clone();
+		Projection unit = projection(new Join(pattern("t", R, "v"), block), "t", "x");
+
+		BindingAssignerOptimizer.substituteInScope(unit, bindings("x", two, "z", VF.createLiteral(9)));
+
+		assertThat(block.getBindingSets()).as("the rows that are compatible with ?x = 2, each with that value")
+				.containsExactly(bindings("x", two, "z", five), bindings("x", two, "z", six));
+		assertThat(block.getBindingSets()).as("the marker that a VALUES block from the parser has")
+				.isInstanceOf(BindingSetAssignment.RepeatableBindingSetSource.class);
+		assertThat(block.getDeclaredBindingNames()).containsExactlyInAnyOrder("x", "z");
+		assertThat(original.getBindingSets()).as("the block that the next row is substituted into")
+				.containsExactly(bindings("x", one, "z", five), bindings("x", two, "z", five), bindings("z", six));
+	}
+
+	@Test
+	void existsSubstitutionLeavesAValuesBlockOfHiddenColumnsUntouched() {
+		// { SELECT ?t { .. VALUES ?x { 1 } } }: ?x is not projected
+		BindingSetAssignment block = values(List.of("x"), bindings("x", VF.createLiteral(1)));
+		Iterable<BindingSet> rows = block.getBindingSets();
+		Projection unit = projection(new Join(pattern("t", R, "v"), block), "t");
+
+		BindingAssignerOptimizer.substituteInScope(unit, bindings("x", VF.createLiteral(2), "t", iri("t1")));
+
+		assertThat(block.getBindingSets()).isSameAs(rows);
+	}
+
+	@Test
+	void existsSubstitutionLeavesAValuesBlockInAServiceAsItsRequestTextHasIt() {
+		// { SELECT ?x { VALUES ?x { 1 2 } SERVICE <urn:e> { ?t :r ?x VALUES ?x { 1 } } } }
+		Value one = VF.createLiteral(1);
+		Value two = VF.createLiteral(2);
+		BindingSetAssignment beside = values(List.of("x"), bindings("x", one), bindings("x", two));
+		BindingSetAssignment sent = values(List.of("x"), bindings("x", one));
+		Iterable<BindingSet> rows = sent.getBindingSets();
+		StatementPattern pattern = pattern("t", R, "x");
+		Service service = new Service(Var.of("endpoint", iri("e")), new Join(pattern, sent),
+				"?t <" + R + "> ?x VALUES ?x { 1 }", Map.of(), null, false);
+
+		BindingAssignerOptimizer.substituteInScope(projection(new Join(service, beside), "x"), bindings("x", two));
+
+		assertThat(sent.getBindingSets()).isSameAs(rows);
+		assertThat(pattern.getObjectVar().getValue()).as("a variable of the SERVICE").isEqualTo(two);
+		assertThat(beside.getBindingSets()).as("a block after the SERVICE").containsExactly(bindings("x", two));
+	}
+
+	@Test
+	void existsSubstitutionJoinsAValuesBlockThatIsNotInASubSelect() {
+		// ?t :z ?v VALUES ?x { 1 2 } { ?t :r ?v MINUS { ?t :z ?v FILTER EXISTS { VALUES ?x { 1 2 } } } }
+		// the right side of a joined MINUS does not receive ?x as input
+		Value two = VF.createLiteral(2);
+		BindingSetAssignment original = values(List.of("x"), bindings("x", VF.createLiteral(1)), bindings("x", two));
+		BindingSetAssignment joined = original.clone();
+		BindingSetAssignment nested = original.clone();
+		Difference minus = new Difference(pattern("t", R, "v"), new Filter(pattern("t", Z, "v"), new Exists(nested)));
+		Join body = new Join(new Join(pattern("t", Z, "v"), joined), minus);
+
+		BindingAssignerOptimizer.substituteInScope(body, bindings("x", two));
+
+		assertThat(joined.getBindingSets()).containsExactly(bindings("x", two));
+		assertThat(nested.getBindingSets()).as("in an EXISTS in the right side of a MINUS")
+				.containsExactly(bindings("x", two));
+		assertThat(original.getBindingSets()).hasSize(2);
+	}
+
+	@Test
+	void existsSubstitutionSharesTheRowsOfAValuesBlockWithoutASubstitutedName() {
+		// VALUES ?x { 1 2 } { SELECT ?t ?x { ?t :r ?v VALUES ?x { 1 2 } } } FILTER EXISTS { VALUES ?x { 1 2 } }
+		// the row has no ?x, so that no block may be read or copied
+		BindingSetAssignment original = values(List.of("x"), bindings("x", VF.createLiteral(1)),
+				bindings("x", VF.createLiteral(2)));
+		BindingSetAssignment beside = original.clone();
+		BindingSetAssignment projected = original.clone();
+		BindingSetAssignment nested = original.clone();
+		StatementPattern pattern = pattern("t", R, "v");
+		Projection unit = projection(new Join(pattern, projected), "t", "x");
+		Filter body = new Filter(new Join(beside, unit), new Exists(nested));
+
+		BindingAssignerOptimizer.substituteInScope(body, bindings("t", iri("t1")));
+
+		assertThat(pattern.getSubjectVar().getValue()).isEqualTo(iri("t1"));
+		assertThat(beside.getBindingSets()).as("beside a sub-select").isSameAs(original.getBindingSets());
+		assertThat(projected.getBindingSets()).as("in a sub-select").isSameAs(original.getBindingSets());
+		assertThat(nested.getBindingSets()).as("in a nested EXISTS").isSameAs(original.getBindingSets());
+	}
+
+	@Test
+	void existsSubstitutionLeavesAValuesBlockInAnExistsInAServiceUntouched() {
+		// { SELECT ?x { SERVICE <urn:e> { ?t :r ?x FILTER EXISTS { VALUES ?x { 1 } } } } }
+		BindingSetAssignment sent = values(List.of("x"), bindings("x", VF.createLiteral(1)));
+		Iterable<BindingSet> rows = sent.getBindingSets();
+		Service service = new Service(Var.of("endpoint", iri("e")),
+				new Filter(pattern("t", R, "x"), new Exists(sent)),
+				"?t <" + R + "> ?x FILTER EXISTS { VALUES ?x { 1 } }", Map.of(), null, false);
+
+		BindingAssignerOptimizer.substituteInScope(projection(service, "x"), bindings("x", VF.createLiteral(2)));
+
+		assertThat(sent.getBindingSets()).isSameAs(rows);
+	}
+
+	@Test
+	void existsSubstitutionDoesNotReadASingleUseSourceOfBindings() {
+		AtomicInteger reads = new AtomicInteger();
+		List<BindingSet> rows = List.of(bindings("x", VF.createLiteral(1)));
+		BindingSetAssignment block = new BindingSetAssignment();
+		block.setDeclaredBindingNames(Set.of("x"));
+		block.setBindingSets(() -> {
+			reads.incrementAndGet();
+			return rows.iterator();
+		});
+
+		BindingAssignerOptimizer.substituteInScope(projection(block, "x"), bindings("x", VF.createLiteral(2)));
+
+		assertThat(reads).hasValue(0);
+	}
+
+	private static BindingSetAssignment values(List<String> names, BindingSet... rows) {
+		BindingSetAssignment block = new BindingSetAssignment();
+		block.setDeclaredBindingNames(Set.copyOf(names));
+		block.setBindingSets(List.of(rows));
+		return block;
 	}
 
 	private static List<String> evaluateNode(TupleExpr node, List<Statement> data, BindingSet bindings) {

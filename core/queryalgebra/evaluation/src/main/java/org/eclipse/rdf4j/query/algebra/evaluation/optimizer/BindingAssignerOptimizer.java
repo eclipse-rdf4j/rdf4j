@@ -24,6 +24,7 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
@@ -34,11 +35,13 @@ import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
@@ -66,8 +69,9 @@ public class BindingAssignerOptimizer implements QueryOptimizer {
 	 * body: a variable is replaced wherever it is in scope, but a sub-select only exposes the variables it projects.
 	 * Inside a nested {@link Projection} (or {@link MultiProjection}) only variables that are projected source names of
 	 * that projection, and of every enclosing projection, are replaced; every other variable of the sub-select is fresh
-	 * inside it and is left untouched. {@link #optimize}, which serves the query's external bindings, keeps treating
-	 * them as constants in the whole query.
+	 * inside it and is left untouched. A VALUES column is joined with the binding instead, within the same scopes,
+	 * except in a SERVICE, whose endpoint receives the block as it is written. {@link #optimize}, which serves the
+	 * query's external bindings, keeps treating them as constants in the whole query.
 	 *
 	 * @param tupleExpr the expression to substitute into; it is modified in place
 	 * @param bindings  the bindings to substitute
@@ -217,6 +221,9 @@ public class BindingAssignerOptimizer implements QueryOptimizer {
 		/** The names that may be substituted at the current position, or {@code null} for all bound names. */
 		private Set<String> visible;
 
+		/** Whether the current position is in the body of a SERVICE. */
+		private boolean insideService;
+
 		private ScopedVarVisitor(BindingSet bindings) {
 			super(true);
 			this.bindings = bindings;
@@ -228,6 +235,67 @@ public class BindingAssignerOptimizer implements QueryOptimizer {
 					&& bindings.hasBinding(var.getName())) {
 				Value value = bindings.getValue(var.getName());
 				var.replaceWith(Var.of(var.getName(), value, var.isAnonymous(), var.isConstant()));
+			}
+		}
+
+		/**
+		 * A VALUES column is not a term that can be replaced: its rows are joined with the substituted values, as the
+		 * evaluation of the block does when it receives them as input. A row with another value is dropped and an UNDEF
+		 * cell takes the value. Without this the block would keep rows that contradict the replaced variables around
+		 * it, because a sub-select is evaluated without the bindings of the row.
+		 */
+		@Override
+		public void meet(BindingSetAssignment node) {
+			if (insideService || !node.hasRepeatableBindingSets()) {
+				// The endpoint evaluates the text of the SERVICE, which keeps its rows: the local copy has to describe
+				// what the endpoint returns. A source that may be read only once belongs to the evaluation.
+				return;
+			}
+			Map<String, Value> substituted = new LinkedHashMap<>();
+			for (String name : node.getDeclaredBindingNames()) {
+				Value value = visible == null || visible.contains(name) ? bindings.getValue(name) : null;
+				if (value != null) {
+					substituted.put(name, value);
+				}
+			}
+			if (substituted.isEmpty()) {
+				return;
+			}
+			List<BindingSet> joined = new ArrayList<>();
+			for (BindingSet row : node.getBindingSets()) {
+				BindingSet compatible = join(row, substituted);
+				if (compatible != null) {
+					joined.add(compatible);
+				}
+			}
+			node.setBindingSets(BindingSetAssignment.snapshotBindingSets(joined));
+		}
+
+		/** The row extended with the values, or {@code null} if it has another value under one of their names. */
+		private static BindingSet join(BindingSet row, Map<String, Value> values) {
+			QueryBindingSet extended = null;
+			for (Map.Entry<String, Value> entry : values.entrySet()) {
+				Value present = row.getValue(entry.getKey());
+				if (present == null) {
+					if (extended == null) {
+						extended = new QueryBindingSet(row);
+					}
+					extended.setBinding(entry.getKey(), entry.getValue());
+				} else if (!present.equals(entry.getValue())) {
+					return null;
+				}
+			}
+			return extended == null ? row : extended;
+		}
+
+		@Override
+		public void meet(Service node) {
+			boolean outer = insideService;
+			insideService = true;
+			try {
+				super.meet(node);
+			} finally {
+				insideService = outer;
 			}
 		}
 
