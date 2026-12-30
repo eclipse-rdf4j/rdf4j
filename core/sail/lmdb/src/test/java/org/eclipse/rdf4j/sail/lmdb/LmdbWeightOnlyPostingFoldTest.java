@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.GroupField;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -110,6 +111,7 @@ class LmdbWeightOnlyPostingFoldTest {
 						var initial = original.base().eager(ordinal, plane);
 						assertThat(initial.pairGap(0, '東', '京', 1)).isZero();
 						assertThat(initial.pairGap(0, '京', '東', 1)).isOne();
+						assertThat(old.groupProbe(GroupField.LANGUAGE, "fr").gap(0, 1)).isOne();
 						if (added == 80_000) {
 							assertThat(enlarged.base().eager(ordinal, plane).pages).isGreaterThan(initial.pages);
 							assertThat(restored.base().eager(ordinal, plane).pages)
@@ -124,7 +126,12 @@ class LmdbWeightOnlyPostingFoldTest {
 							if (added == 80_000 && pin == enlarged) {
 								assertThat(end - first).isGreaterThan(1);
 							}
+							var view = pin == enlarged ? middle : latest;
+							var absent = view.groupProbe(GroupField.LANGUAGE, "fr");
+							var present = view.groupProbe(GroupField.LANGUAGE, "ja");
 							for (long page = first; page < end; page++) {
+								assertThat(present.gap(page, 1)).isZero();
+								assertThat(absent.gap(page, 1)).as("language proof on page %d", page).isOne();
 								assertThat(current.pairGap(page, '東', '京', 1)).isZero();
 								assertThat(current.pairGap(page, '京', '東', 1))
 										.as("absent pair on page %s after %s", page,

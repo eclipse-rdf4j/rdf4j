@@ -3864,6 +3864,16 @@ final class LmdbPageSummaries implements AutoCloseable {
 			if (left.ready || right.ready) {
 				return Gap.UNPROVEN;
 			}
+			// The two cursors proved identical ordered keys across the entire gap.
+			// With changed cuts a target page may contain keys from any old page.
+			if (original.groupMasks != null && oldPosition < oldEnd
+					&& original.group(oldPosition) == original.group(oldEnd - 1) && writableGroupMasks() != null) {
+				long required = (-1L >>> (Long.SIZE - (oldEnd - oldPosition))) << original.local(oldPosition);
+				for (int page = position; page < end; page++) {
+					target.groupMasks.includeRange(target.group(page), target.local(page), original.groupMasks,
+							original.group(oldPosition), required);
+				}
+			}
 			retainGapMasks(oldEnd, end);
 			if (row == first.roots() && !worker.hasUnprovenLiterals()) {
 				LmdbLexicalBuildCoordinator.writeLiteralPage(worker, words, 0);

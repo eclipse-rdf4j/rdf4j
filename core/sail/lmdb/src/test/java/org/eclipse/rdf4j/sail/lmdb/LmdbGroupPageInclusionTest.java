@@ -62,6 +62,25 @@ class LmdbGroupPageInclusionTest {
 	}
 
 	@Test
+	void splitRequiresEveryContributingPageForEachField() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		try (var source = LmdbGroupMasks.create(account, 1); var target = LmdbGroupMasks.create(account, 1)) {
+			var features = new LmdbGroupFeatures();
+			for (int i = 0; i < 63; i++) {
+				source.add(0, i, features);
+			}
+			target.includeRange(0, 0, source, 0, -1L);
+			assertThat(target.excludes(0, 1, LANGUAGE, 0)).isFalse();
+			features.unknown = 1 << DATATYPE;
+			source.add(0, 63, features);
+			target.includeRange(0, 0, source, 0, -1L);
+			assertThat(target.excludes(0, 1, LANGUAGE, 0)).isTrue();
+			assertThat(target.excludes(0, 1, DATATYPE, 0)).isFalse();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void missingFieldsOnEitherSideCannotBecomeNegativeProofs() {
 		var limited = new LmdbAdjacencyMemoryAccount(1024);
 		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
