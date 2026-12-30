@@ -32,8 +32,10 @@ import java.lang.foreign.ValueLayout;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -44,6 +46,7 @@ import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
@@ -844,6 +847,12 @@ class LmdbPostingSectionTest {
 	}
 
 	private void reopenInChild(Path scratch, String javaHome) throws Exception {
+		String output = runChild(scratch, javaHome, 0);
+		assertTrue(output.contains("RESTORED_POSTINGS_OK"), output);
+		output.lines().filter(line -> line.startsWith("RESTORED_POSTINGS_OK")).forEach(System.out::println);
+	}
+
+	private String runChild(Path scratch, String javaHome, int expectedExit, String... args) throws Exception {
 		var log = scratch.resolve("reopen.log");
 		var command = new ArrayList<>(List.of(Path.of(javaHome, "bin", "java").toString(),
 				"-ea", "-Xmx" + Runtime.getRuntime().maxMemory(), "--enable-native-access=ALL-UNNAMED",
@@ -858,6 +867,7 @@ class LmdbPostingSectionTest {
 		command.addAll(
 				List.of("-cp", System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
 						LmdbPostingSectionTest.class.getName(), dir.getAbsolutePath()));
+		command.addAll(List.of(args));
 		var child = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile()).start();
 		try {
 			assertTrue(child.waitFor(120, TimeUnit.SECONDS), () -> "Child did not reopen " + dir);
@@ -868,14 +878,28 @@ class LmdbPostingSectionTest {
 			}
 		}
 		String output = Files.readString(log);
-		assertEquals(0, child.exitValue(), output);
-		assertTrue(output.contains("RESTORED_POSTINGS_OK"), output);
-		output.lines().filter(line -> line.startsWith("RESTORED_POSTINGS_OK")).forEach(System.out::println);
+		assertEquals(expectedExit, child.exitValue(), output);
+		return output;
 	}
 
 	static void main(String[] args) throws Exception {
 		var fixture = new LmdbPostingSectionTest();
 		fixture.dir = new File(args[0]);
+		if (args.length == 2) {
+			var root = fixture.dir.toPath();
+			var body = root.resolve("adjacency.snapshot.postings");
+			fixture.verifyExtension(2, LmdbSnapshotFileKey.read(body), true, () -> {
+				if (args[1].equals("descriptor")) {
+					// Reconstruct the first-move boundary using the actual forced files and retained inode.
+					Files.move(body, root.resolve("triples/.adjacency.snapshot.postings.part"));
+					Files.createLink(body, root.resolve("triples/.adjacency.snapshot.postings.previous"));
+				} else {
+					assertEquals("both", args[1]);
+				}
+				Runtime.getRuntime().halt(47);
+			});
+			throw new AssertionError("Child returned from interrupted replacement");
+		}
 		fixture.open(false, true);
 		System.out.println("RESTORED_POSTINGS_OK runtime=" + Runtime.version() + " locale=" + Locale.getDefault());
 	}
@@ -1717,6 +1741,100 @@ class LmdbPostingSectionTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = REQUIRE_EXISTING, value = "false")
+	void processLossAfterDescriptorMoveRejectsMixedPostings(@TempDir Path scratch) throws Exception {
+		verifyLostReplacement(scratch, "descriptor");
+	}
+
+	@Test
+	@SetSystemProperty(key = REQUIRE_EXISTING, value = "false")
+	void processLossBeforeCleanSealRejectsUnreferencedPostings(@TempDir Path scratch) throws Exception {
+		verifyLostReplacement(scratch, "both");
+	}
+
+	@Test
+	@SetSystemProperty(key = REQUIRE_EXISTING, value = "false")
+	void cleanParentRejectsMixedPostingsAndRepairsBothOwners() throws Exception {
+		verifyLostReplacement(null, "descriptor");
+	}
+
+	@Test
+	@SetSystemProperty(key = REQUIRE_EXISTING, value = "false")
+	void cleanParentRejectsUnsealedPostingsAndRepairsBothOwners() throws Exception {
+		verifyLostReplacement(null, "both");
+	}
+
+	private void verifyLostReplacement(Path scratch, String phase) throws Exception {
+		var first = singleFundedOwner();
+		var root = dir.toPath();
+		var body = root.resolve("adjacency.snapshot.postings");
+		var meta = root.resolve("adjacency.snapshot.postings.meta");
+		var redo = root.resolve("adjacency.snapshot.redo");
+		var primary = root.resolve("adjacency.snapshot");
+		var descriptor = root.resolve("adjacency.snapshot.meta");
+		var parent = LmdbSnapshotFileKey.read(primary);
+		var parentMeta = LmdbSnapshotFileKey.read(descriptor);
+		var firstMeta = LmdbSnapshotFileKey.read(meta);
+		byte[] reference = Files.readAllBytes(redo);
+		try (var reader = FileChannel.open(body); var arena = Arena.ofConfined()) {
+			var pinned = reader.map(FileChannel.MapMode.READ_ONLY, 0, reader.size(), arena);
+			long last = pinned.byteSize() - 1;
+			byte old = pinned.get(ValueLayout.JAVA_BYTE, last);
+			var savedBody = root.resolve("triples/.adjacency.snapshot.postings.previous");
+			var savedMeta = root.resolve("triples/.adjacency.snapshot.postings.meta.previous");
+			if (scratch != null) {
+				runChild(scratch, System.getProperty("java.home"), 47, phase);
+			} else {
+				// Keep a real, clean native seal by collecting the staged files across a refused reference.
+				var blocked = Files.createDirectory(root.resolve("triples/.adjacency.snapshot.redo.part"));
+				var newBody = root.resolve("triples/.adjacency.snapshot.postings.part");
+				var newMeta = root.resolve("triples/.adjacency.snapshot.postings.meta.part");
+				try {
+					assertEquals(first, verifyExtension(2, first, true, () -> {
+						Files.createLink(newBody, body);
+						Files.createLink(newMeta, meta);
+					}));
+				} finally {
+					Files.delete(blocked);
+				}
+				Files.createLink(savedMeta, meta);
+				Files.createLink(savedBody, body);
+				Files.move(newMeta, meta, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+				if (phase.equals("both")) {
+					var successor = LmdbSnapshotFileKey.read(newBody);
+					try {
+						Files.move(newBody, body, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+					} catch (AccessDeniedException mappedOnWindows) {
+						LmdbSnapshotFileKey.replaceMapped(newBody, successor, body);
+					}
+				}
+			}
+			assertEquals(first, LmdbSnapshotFileKey.read(savedBody));
+			assertEquals(firstMeta, LmdbSnapshotFileKey.read(savedMeta));
+			assertFalse(firstMeta.equals(LmdbSnapshotFileKey.read(meta)));
+			var interrupted = LmdbSnapshotFileKey.read(body);
+			assertEquals(phase.equals("descriptor"), first.equals(interrupted));
+			assertArrayEquals(reference, Files.readAllBytes(redo));
+			System.setProperty(REQUIRE_EXISTING, "true");
+			assertExistingUnavailable(2L * N + 5, false);
+			System.setProperty(REQUIRE_EXISTING, "false");
+			if (scratch == null) {
+				var replacement = verifyExtension(2, interrupted, true, null, false, 2L * (N + 2));
+				assertEquals(replacement, verifyExtension(2, null));
+				assertEquals(parent, LmdbSnapshotFileKey.read(primary));
+				assertEquals(parentMeta, LmdbSnapshotFileKey.read(descriptor));
+			} else {
+				// A lost native writer invalidates the clean seal. Rebuild once, then reopen the new primary.
+				verifyCrashRecovery(true);
+				assertFalse(parent.equals(LmdbSnapshotFileKey.read(primary)));
+				assertFalse(parentMeta.equals(LmdbSnapshotFileKey.read(descriptor)));
+				verifyCrashRecovery(false);
+			}
+			assertEquals(old, pinned.get(ValueLayout.JAVA_BYTE, last));
+		}
+	}
+
+	@Test
 	void interruptedRetentionLinksDoNotBlockTheNextPostingGeneration() throws Exception {
 		var first = singleFundedOwner();
 		var root = dir.toPath();
@@ -1957,8 +2075,52 @@ class LmdbPostingSectionTest {
 		return verifyExtension(expectedOwners, previous, published, beforeClose, false);
 	}
 
+	private void verifyCrashRecovery(boolean rebuild) throws Exception {
+		var store = new LmdbStore(dir, config(true));
+		var repository = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var connection = repository.getConnection()) {
+			assertTrue(store.awaitDirectAdjacencyReady(45, TimeUnit.SECONDS));
+			direct = store.getBackingStore().directAdjacencyStore();
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			assertEquals(rebuild ? 2L * (2L * N + 5) : 0, direct.snapshotMetrics().pass3SourceVisits);
+			checkOwners(2, connection, store);
+			assertTrue(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS));
+		} finally {
+			repository.shutDown();
+		}
+		assertEquals(0, direct.snapshotMetrics().totalChargedBytes);
+	}
+
+	private static void checkOwners(int expectedOwners, RepositoryConnection connection, LmdbStore store)
+			throws Exception {
+		var backing = store.getBackingStore();
+		var base = backing.directAdjacencyStore().publishedStateForTest().base();
+		int owners = 0;
+		for (String name : List.of("urn:label", "urn:second")) {
+			long id = backing.valueStore().getId(connection.getValueFactory().createIRI(name));
+			var plane = base.eager(base.bindPredicate(id), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			if (plane.characters.hasTrigrams()) {
+				assertNotNull(plane.characters.candidateBatches("東京", false, null));
+				owners++;
+			}
+			String query = "SELECT (COUNT(*) AS ?n) WHERE { ?s <" + name
+					+ "> ?o FILTER(CONTAINS(STR(?o),'東京')) }";
+			try (var result = connection.prepareTupleQuery(query).evaluate()) {
+				assertEquals(name.equals("urn:label") ? "2" : "1", result.next().getValue("n").stringValue());
+			}
+		}
+		assertEquals(expectedOwners, owners, base.lexicalDiagnostics());
+	}
+
 	private Object verifyExtension(int expectedOwners, Object previous, boolean published, BeforeClose beforeClose,
 			boolean releaseDuringBuild) throws Exception {
+		return verifyExtension(expectedOwners, previous, published, beforeClose, releaseDuringBuild,
+				(releaseDuringBuild ? 2L : 1L) * (N + 2));
+	}
+
+	private Object verifyExtension(int expectedOwners, Object previous, boolean published, BeforeClose beforeClose,
+			boolean releaseDuringBuild, long reads) throws Exception {
 		var store = new LmdbStore(dir, config(true).setDirectAdjacencyBuildOnStart(false));
 		var repository = new SailRepository(store);
 		var side = dir.toPath().resolve("adjacency.snapshot.postings");
@@ -1998,23 +2160,8 @@ class LmdbPostingSectionTest {
 			var base = direct.publishedStateForTest().base();
 			var status = base.lexicalDiagnostics();
 			boolean repaired = first || expectedOwners == 2 && previous != null;
-			long reads = (releaseDuringBuild ? 2L : 1L) * (N + 2);
 			assertTrue(status.contains(repaired ? "postingRepairReads=" + reads + "," : "lexical=restored"), status);
-			int owners = 0;
-			for (String name : List.of("urn:label", "urn:second")) {
-				long id = backing.valueStore().getId(connection.getValueFactory().createIRI(name));
-				var plane = base.eager(base.bindPredicate(id), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
-				if (plane.characters.hasTrigrams()) {
-					assertNotNull(plane.characters.candidateBatches("東京", false, null));
-					owners++;
-				}
-				String query = "SELECT (COUNT(*) AS ?n) WHERE { ?s <" + name
-						+ "> ?o FILTER(CONTAINS(STR(?o),'東京')) }";
-				try (var result = connection.prepareTupleQuery(query).evaluate()) {
-					assertEquals(name.equals("urn:label") ? "2" : "1", result.next().getValue("n").stringValue());
-				}
-			}
-			assertEquals(expectedOwners, owners, status);
+			checkOwners(expectedOwners, connection, store);
 			assertTrue(ApplierStepping.awaitCondition(() -> {
 				try {
 					return direct.checkpointIdleForTest() && Files.isRegularFile(side)
