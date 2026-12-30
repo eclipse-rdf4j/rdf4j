@@ -219,6 +219,42 @@ class LmdbLargeRegionProfileTest {
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void mappedRareKeyRemainsABoundedPeer(@TempDir Path path) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		Path file = path.resolve("peer");
+		var metadata = new ByteArrayOutputStream();
+		try (var original = LmdbLexicalAnchors.regions(account, true);
+				var payload = Files.newOutputStream(file);
+				var out = new LmdbSnapshotOutput(metadata, payload)) {
+			original.add(id(1), RARE.toCharArray(), 3);
+			original.add(id(2), "文一字".toCharArray(), 3);
+			char[] common = "文二字".toCharArray();
+			for (int i = 3; i <= 512 * 1024; ++i) {
+				original.add(id(i), common, common.length);
+			}
+			original.sealWorker();
+			original.finishPublication();
+			original.writeSnapshot(out);
+		}
+		assertTrue(Files.size(file) > 0);
+		try (var restored = LmdbLexicalAnchors.regions(account, true);
+				var payload = FileChannel.open(file);
+				var in = new LmdbSnapshotInput(new ByteArrayInputStream(metadata.toByteArray()), payload)) {
+			restored.readSnapshot(in);
+			var peer = restored.select(RARE, null, null);
+			var driver = restored.select("文一字", null, null);
+			assertEquals(restored, driver.refineWith(peer, 8191, 4096).groupPeerOwner());
+			assertNotNull(restored.groupedTrial(RARE));
+			assertEquals(restored, driver.refineWith(peer, 8191, 4096).groupPeerOwner());
+			assertEquals(1, peer.correctedProfile().maximumIds());
+			assertEquals(1, peer.comparisonEstimate().expectedIds());
+			assertEquals(1, restored.packedProfile(RARE, null).maximumIds());
+		}
+		assertEquals(0L, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
 	void preservesMappingHeadroomWhenTheLastSegmentNeedsTheDirectoryCharge(@TempDir Path path) throws IOException {
 		Path file = path.resolve("slabs");
 		var metadata = new ByteArrayOutputStream();

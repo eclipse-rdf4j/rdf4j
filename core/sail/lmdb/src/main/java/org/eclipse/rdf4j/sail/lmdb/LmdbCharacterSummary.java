@@ -21,6 +21,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbTrigramIndex.Alphabet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbTrigramIndex.Sampling;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingTrial;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalSegmentEstimate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CharacterMeasure;
 
@@ -568,6 +569,10 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 
 	LexicalSegmentEstimate foldedSegmentEstimate(String needle) {
 		return compact != null || trigrams == null || weight < 0 ? null : trigrams.foldedSegmentEstimate(needle);
+	}
+
+	LexicalPostingTrial groupedTrial(String needle, boolean lower) {
+		return compact != null || trigrams == null || weight < 0 ? null : trigrams.groupedTrial(needle, lower);
 	}
 
 	LexicalPostingProfile profile(String needle, boolean lower) {

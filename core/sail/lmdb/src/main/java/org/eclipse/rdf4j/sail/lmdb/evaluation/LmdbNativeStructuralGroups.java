@@ -19,11 +19,13 @@ import java.io.IOException;
 import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.IntPredicate;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.CaseMode;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Binary;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Expr;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Input;
@@ -42,7 +44,8 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 
 	private static final int SUBJECT_LIMIT = LmdbVerifiedPostingSubjects.LIMIT;
 
-	private record SubjectPosting(long predicate, int slot, LmdbNativeLexicalCandidates.Posting posting) {
+	private record SubjectPosting(long predicate, int slot, int trialLimit, IntPredicate skipTrial,
+			LmdbNativeLexicalCandidates.Posting posting) {
 	}
 
 	private record Bridge(long predicate, boolean outgoing, FilterPlan labels, SubjectPosting subjects) {
@@ -430,14 +433,25 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 		if (metadata == null || metadata.scope() == null) {
 			return this;
 		}
-		var posting = anchors.choose(metadata, predicate,
-				profile -> profile.maximumIds() >= 0 && profile.maximumIds() <= SUBJECT_LIMIT);
+		var recipe = anchors.soleRecipe();
+		var trial = recipe == null ? null
+				: metadata.lexicalTrialPrice(predicate, recipe.needle(), recipe.mode() == CaseMode.LOWER);
+		if (trial != null && (trial.expectedIds() < 0 || trial.expectedIds() > SUBJECT_LIMIT)) {
+			return this;
+		}
+		var posting = trial == null
+				? anchors.choose(metadata, predicate,
+						profile -> profile.maximumIds() >= 0 && profile.maximumIds() <= SUBJECT_LIMIT)
+				: new LmdbNativeLexicalCandidates.Posting(recipe, trial.profile());
 		if (posting == null) {
 			return this;
 		}
 		var profile = posting.profile();
-		long ids = profile.maximumIds();
-		double subjects = ids * row.source.meanFanOut(predicate, false).orElse(1D);
+		// Only price the attempt here. collect checks the complete driver and subject weights
+		// against the fixed workspace before emitting any group or evaluating partial results.
+		long ids = trial == null ? profile.maximumIds() : trial.expectedIds();
+		double fanout = row.source.meanFanOut(predicate, false).orElse(1D);
+		double subjects = ids * fanout;
 		if (!Double.isFinite(subjects) || subjects < 0 || subjects > SUBJECT_LIMIT) {
 			return this;
 		}
@@ -476,8 +490,10 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 				bounded.add(feature, 0, expected.expected(feature), Double.POSITIVE_INFINITY);
 			}
 		}
+		// Apply the same fanout estimate when a dense prefix was missed at promotion.
+		int trialLimit = (int) (SUBJECT_LIMIT / Math.max(1D, fanout));
 		var selected = new Bridge(bridge.predicate, bridge.outgoing, input,
-				new SubjectPosting(predicate, slot, posting));
+				new SubjectPosting(predicate, slot, trialLimit, trial == null ? null : trial.skipTrial(), posting));
 		return new LmdbNativeStructuralGroups(plan, producer, selected, null,
 				(sparse ? subjects : keys) + rows + subjects + ids,
 				new LmdbNativeCostQuote(bounded.build(), LmdbNativeCostVector.zero(), Double.NaN, false, true));
@@ -520,10 +536,21 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 			if (memory == null) {
 				return false;
 			}
+			var skip = selected.skipTrial;
+			if (skip != null) {
+				row.cancellation.check();
+				if (skip.test(selected.trialLimit)) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "groupedPostingTrialEarlyDeclinesActual",
+							1);
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "groupedPostingTrialDeclinesActual", 1);
+					return false;
+				}
+			}
 			long[] subjects = new long[SUBJECT_LIMIT];
 			int size = LmdbVerifiedPostingSubjects.collect(row, selected.predicate, selected.slot, bridge.labels.filter,
 					selected.posting, memory, subjects);
 			if (size < 0) {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "groupedPostingTrialDeclinesActual", 1);
 				return false;
 			}
 			boolean sparse = preferProbes(subjects, size, edges.keyCount(), row);

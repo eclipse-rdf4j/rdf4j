@@ -49,6 +49,15 @@ class LmdbSharedLabelResidualTest {
 
 	@Test
 	void sharesUnaryFilterOutcomesAcrossSubjects(@TempDir File directory) throws Exception {
+		checkDistribution(directory, true);
+	}
+
+	@Test
+	void selectiveCompactPostingsVerifyOnlyTheSharedLabels(@TempDir File directory) throws Exception {
+		checkDistribution(directory, false);
+	}
+
+	private static void checkDistribution(File directory, boolean broad) throws Exception {
 		var store = new LmdbStore(directory, MappedPostingFixture.config(true));
 		var repo = new SailRepository(store);
 		var oracle = new SailRepository(new MemoryStore());
@@ -60,10 +69,13 @@ class LmdbSharedLabelResidualTest {
 			generic.begin();
 			var stores = List.of(reader, generic);
 			// The selected subjects share four terms. Two pass, one fails and the blank node
-			// raises a FILTER error. Extra labels keep the type predicate selective.
+			// raises a FILTER error. Keep the selected bag fixed, varying only the unrelated subjects.
+			// Common needles make type-first enumeration worthwhile. Otherwise compact postings
+			// can resolve the three matching or partially matching labels once for all subjects.
+			String prefix = broad ? "helmet and gloves " : "unrelated-text-";
 			for (int i = 0; i < 16_384; i++) {
 				var s = VF.createIRI("urn:item:" + i);
-				var value = i >= 1024 ? VF.createLiteral("unrelated-text-" + i) : switch (i & 3) {
+				var value = i >= 1024 ? VF.createLiteral(prefix + i) : switch (i & 3) {
 				case 0 -> VF.createLiteral("helmet and gloves");
 				case 1 -> VF.createLiteral("boots and gloves");
 				case 2 -> VF.createLiteral("helmet and jacket");
@@ -86,13 +98,21 @@ class LmdbSharedLabelResidualTest {
 			String expr = either("helmet", "boots") + " && " + either("gloves", "hat");
 			String body = " WHERE { ?s <urn:type> <urn:selected> . ?s <urn:label> ?o FILTER(" + expr + ") }";
 			var plan = check(reader, generic, "SELECT DISTINCT ?s ?o" + body, "auto", 512);
-			assertThat(plan.toString()).contains("strategy: factorizedRows", "enumBranches=1");
+			if (broad) {
+				assertThat(plan.toString()).contains("strategy: factorizedRows", "enumBranches=1");
+			} else {
+				assertSelectivePosting(plan);
+			}
 			// Sample 32 outcomes, then evaluate at most four distinct object IDs.
 			assertThat(work(plan.toGenericPlanNode(), "nativeRowTermDomainEvaluationsActual")).isBetween(1L, 36L);
 			// One matching subject has two type and two label occurrences. Its four solutions
 			// contribute once to DISTINCT and four times to both the bag and COUNT.
 			var bag = check(reader, generic, "SELECT ?s ?o" + body, "auto", 515);
-			assertThat(bag.toString()).contains("strategy: factorizedRows");
+			if (broad) {
+				assertThat(bag.toString()).contains("strategy: factorizedRows");
+			} else {
+				assertSelectivePosting(bag);
+			}
 			assertThat(work(bag.toGenericPlanNode(), "nativeRowTermDomainEvaluationsActual")).isBetween(1L, 36L);
 			check(reader, generic, "SELECT (COUNT(*) AS ?n)" + body, "auto", 1);
 			for (String engine : List.of("Generated", "Interpreted")) {
@@ -146,6 +166,13 @@ class LmdbSharedLabelResidualTest {
 				oracle.shutDown();
 			}
 		}
+	}
+
+	private static void assertSelectivePosting(Explanation plan) {
+		assertThat(plan.toString()).contains("strategy: nestedLoop", "LEXICAL_CANDIDATES");
+		var root = plan.toGenericPlanNode();
+		assertThat(work(root, "lexicalCandidateIdsActual")).isEqualTo(3L);
+		assertThat(work(root, "lexicalProbeValuesVerifiedActual")).isEqualTo(3L);
 	}
 
 	private static Explanation check(RepositoryConnection reader, RepositoryConnection generic, String text,

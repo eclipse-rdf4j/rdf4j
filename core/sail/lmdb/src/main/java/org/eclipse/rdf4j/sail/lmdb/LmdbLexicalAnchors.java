@@ -15,6 +15,7 @@ import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.lang.ref.WeakReference;
 import java.nio.ByteOrder;
 import java.util.ArrayDeque;
 import java.util.Arrays;
@@ -25,6 +26,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.IntPredicate;
 import java.util.function.LongConsumer;
 import java.util.function.ToIntFunction;
 
@@ -34,6 +36,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.SlabCharge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPostingTelemetry.Witnesses;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.ProtectedReservation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingTrial;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalSegmentEstimate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingProbe;
@@ -274,14 +277,21 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	}
 
 	LmdbLexicalAnchors retain() {
+		if (!tryRetain()) {
+			throw new IllegalStateException("Cannot retain lexical anchors with " + owners.get() + " owners");
+		}
+		return this;
+	}
+
+	private boolean tryRetain() {
 		int current;
 		do {
 			current = owners.get();
 			if (current == 0 || current == Integer.MAX_VALUE) {
-				throw new IllegalStateException("Cannot retain lexical anchors with " + current + " owners");
+				return false;
 			}
 		} while (!owners.compareAndSet(current, current + 1));
-		return this;
+		return true;
 	}
 
 	LmdbLexicalAnchors writable() {
@@ -2195,6 +2205,100 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		} catch (RuntimeException | Error failure) {
 			dropRegionBounds();
 			throw failure;
+		}
+	}
+
+	// Mapping verification already checks every slab. Do not decode the same slabs again on restore
+	// or binary-search each segment for a price. The physical group span is a hard upper bound.
+	// Promotion counters may omit the prefix or count aliases, so they only predict expected work.
+	LexicalPostingTrial groupedTrial(String needle) {
+		if (runs != null || groups.isEmpty() || groups.size() > MAX_RESIDUAL_CHECKS || regionBounds != null
+				|| frequencies == null || !unicode()) {
+			return null;
+		}
+		var keys = selectKeys(needle, null);
+		if (keys == null || partialLast(keys)) {
+			return null;
+		}
+		boolean mapped = false;
+		long maximum = (long) groups.size() * (MASK + 1);
+		long estimate = maximum;
+		for (int key : keys) {
+			estimate = Math.min(estimate, Math.max(1, frequency(key)));
+		}
+		int segments = 0;
+		long steps = (2L * keys.length - 1) * groups.size() * ((MASK + 1) / Long.SIZE);
+		for (var head : groups.values()) {
+			for (var part = head; part != null; part = part.next) {
+				if (!part.sealed || ++segments > 4 * MAX_RESIDUAL_CHECKS) {
+					return null;
+				}
+				steps += (long) keys.length * (1 + Integer.SIZE - Integer.numberOfLeadingZeros(part.size));
+				mapped |= part.slab != null && part.slab.data.isMapped();
+			}
+		}
+		if (!mapped) {
+			return null;
+		}
+		IntPredicate skip = groups.size() == 1 && keys.length == 1
+				&& (frequency(keys[0]) == 0 || segments >= 2 * PROMOTION_SEGMENTS)
+						? new EarlyBurst(this, keys[0], segments)
+						: null;
+		var profile = new LexicalPostingProfile(maximum, segments, 0, 0, steps + estimate, false);
+		return new LexicalPostingTrial(profile, estimate, skip);
+	}
+
+	private static final int EARLY_SEGMENTS = 32;
+	// Approximate the untracked prefix with the unpacked growth charge used by admitGrowth.
+	// Only try it for a nonzero counter when the prefix spans at most half the chain.
+	private static final int PROMOTION_SEGMENTS = (int) Math.ceilDiv(TRACKING_BYTES, CAPACITY * Integer.BYTES + 256L);
+
+	// Promotion can miss a dense run. Worker splices, repeated features and segment sizes
+	// can distort the estimate. Decline only the trial, never a binding. With half the
+	// limit already accounted for, count the prefix even if it starts with empty segments.
+	private static final class EarlyBurst extends WeakReference<LmdbLexicalAnchors> implements IntPredicate {
+		private final int key;
+		private final int segments;
+
+		EarlyBurst(LmdbLexicalAnchors owner, int key, int segments) {
+			super(owner);
+			this.key = key;
+			this.segments = segments;
+		}
+
+		@Override
+		public boolean test(int limit) {
+			var owner = get();
+			if (owner == null || !owner.tryRetain()) {
+				return true;
+			}
+			try (owner) {
+				int tracked = owner.frequency(key);
+				if (tracked > 0 && tracked < limit - tracked) {
+					return false;
+				}
+				int width = tracked == 0 ? EARLY_SEGMENTS : PROMOTION_SEGMENTS;
+				var window = owner.groups.firstEntry().getValue();
+				for (int i = width; i < segments; i++) {
+					window = window.next;
+				}
+				Segment stop = null;
+				int found = tracked;
+				if (tracked == 0) {
+					stop = window;
+					while (stop.next != null) {
+						stop = stop.next;
+					}
+					found = stop.occurrences(key);
+					if (found <= limit / EARLY_SEGMENTS) {
+						return false;
+					}
+				}
+				for (var part = window; part != stop && found <= limit; part = part.next) {
+					found += part.occurrences(key);
+				}
+				return found > limit;
+			}
 		}
 	}
 

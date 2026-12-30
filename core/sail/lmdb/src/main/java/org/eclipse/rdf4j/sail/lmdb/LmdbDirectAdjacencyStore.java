@@ -65,6 +65,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AdjacencyAccessObserver;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingTrial;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalSegmentEstimate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.OrderedIntegerDomain;
@@ -4741,6 +4742,22 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			return null;
 		}
 		return domain.characters.foldedSegmentEstimate(needle);
+	}
+
+	LexicalPostingTrial lexicalTrialPrice(LmdbAdjacencyReadView view, long predicate, boolean explicit,
+			String needle, boolean lower) {
+		long ordinal = completeBasePredicateOrdinal(view, predicate, false);
+		if (ordinal < 0) {
+			return null;
+		}
+		int incoming = plane(false, explicit);
+		var domain = view.base().eager(ordinal, incoming);
+		var overlays = view.state().overlays();
+		if (domain == null || domain.characters == null || domain.changes != null
+				|| overlays != null && !overlays.preservesRowKeys(view.snapshotRevision(), incoming, predicate)) {
+			return null;
+		}
+		return domain.characters.groupedTrial(needle, lower);
 	}
 
 	LexicalPostingProfile lexicalPostings(LmdbAdjacencyReadView view, long predicate, boolean explicit, String needle,

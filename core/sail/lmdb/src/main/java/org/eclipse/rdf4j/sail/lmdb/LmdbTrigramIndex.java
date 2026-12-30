@@ -23,6 +23,7 @@ import java.util.function.ToIntFunction;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbLexicalAnchors.VisibleRange;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingTrial;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalSegmentEstimate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingProbe;
@@ -1828,6 +1829,24 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		int seek = LINEAR_SEEK_STEPS + searchDepth(POSTING_LIMIT - LINEAR_SEEK_STEPS);
 		long frames = Math.ceilDiv(ids, POSTING_LIMIT) * peer.batches();
 		return ids * seek + frames * (peer.older == null ? 1 : seek);
+	}
+
+	// Admit only the unambiguous mixed fallback. Leave competing window selection and all peer
+	// comparisons to the ordinary profile so estimates cannot replace their physical ceilings.
+	LexicalPostingTrial groupedTrial(String needle, boolean lower) {
+		if (!compatible || !hasText() || mixedRegions == null || !mixedRegions.unicode()) {
+			return null;
+		}
+		needle = postingNeedle(needle, lower);
+		if (needle == null) {
+			return null;
+		}
+		var lists = smallLists(new SmallWindows(needle));
+		if (lists != null || digitProbe(needle, lists) != null || sealedAnchors(needle, new Posting[4]).count() != 0
+				|| anchors.select(needle, null, null) != null) {
+			return null;
+		}
+		return mixedRegions.groupedTrial(needle);
 	}
 
 	LexicalPostingProfile profile(String needle, boolean lower) {

@@ -4215,6 +4215,10 @@ final class LmdbNativeLexicalCandidates {
 			return choose(metadata, predicate, eligible, false, 0D, false);
 		}
 
+		Recipe soleRecipe() {
+			return size == 1 ? options[0] : null;
+		}
+
 		SubjectTrial subjectTrial(AccessMetadata metadata, long predicate, NativeBooleanFilter filter, int limit,
 				boolean allowEstimate) {
 			// A lone ordered driver pays a fixed tail-order check without narrowing any IDs.

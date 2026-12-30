@@ -21,6 +21,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
+import java.util.function.IntPredicate;
 import java.util.function.IntToLongFunction;
 import java.util.function.IntUnaryOperator;
 import java.util.function.LongBinaryOperator;
@@ -3777,6 +3778,11 @@ public interface NativeLmdbQuerySource {
 		return OptionalLong.empty();
 	}
 
+	/** Advisory only. A grouped projection checks the full posting and subject bag before emitting output. */
+	@InternalUseOnly
+	record LexicalPostingTrial(LexicalPostingProfile profile, long expectedIds, IntPredicate skipTrial) {
+	}
+
 	/** Planning evidence from the same read state that will serve the access. */
 	@InternalUseOnly
 	default AccessMetadata accessMetadata() {
@@ -3859,6 +3865,12 @@ public interface NativeLmdbQuerySource {
 		/** Optional advice for a complete folded segment driver without a posting profile. */
 		@InternalUseOnly
 		default LexicalSegmentEstimate foldedSegmentEstimate(long predicate, String needle) {
+			return null;
+		}
+
+		/** Optional grouped-only offer for an uncorrected mapped posting. */
+		@InternalUseOnly
+		default LexicalPostingTrial lexicalTrialPrice(long predicate, String needle, boolean lower) {
 			return null;
 		}
 
