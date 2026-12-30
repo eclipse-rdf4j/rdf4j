@@ -185,15 +185,27 @@ class LmdbFactorizedSailMembershipTest {
 			assertThat(metric(refused, "lexicalMembershipProbesActual")).isPositive();
 			assertThat(maskOnly.usedBytes()).isZero();
 
-			// Room for the scalar cursor and memo, but not the folded probe.
+			// Room for the language probe, but not the folded probe. English occurs in
+			// every group, so the cheaper probe must leave the residual work intact.
 			var tight = LmdbQueryMemoryManager.createForTesting(70000, 70000);
-			LmdbNativeHashJoin.queryMemoryOverride = tight;
+			// Even the incoming cursor alone costs more than 64 KiB.
+			var insufficient = LmdbQueryMemoryManager.createForTesting(65536, 65536);
 			for (String body : List.of(memberEdge + countryEdge + labels, memberEdge + labels + peer)) {
 				String text = "SELECT * WHERE { " + body + contains + language + " } LIMIT 100";
-				var fallback = verifyLate(actual, text, reference(generic, text), "factorizedRows", reporter);
+				var expected = reference(generic, text);
+				LmdbNativeHashJoin.queryMemoryOverride = tight;
+				var partial = verifyLate(actual, text, expected, "factorizedRows", reporter).toGenericPlanNode();
+				assertThat(metric(partial, "lexicalPostingFiltersActual")).isNull();
+				assertThat(metric(partial, "lexicalMembershipProbesActual")).isPositive();
+				assertThat(tight.usedBytes()).isZero();
+				LmdbNativeHashJoin.queryMemoryOverride = insufficient;
+				var fallback = verifyLate(actual, text, expected, "factorizedRows", reporter);
 				assertThat(fallback.toString()).contains("strategy: factorizedRows")
 						.doesNotContain("lexicalMembershipProbesActual=");
-				assertThat(tight.usedBytes()).isZero();
+				assertThat(metric(partial, "nativeRowTermDomainEvaluationsActual"))
+						.isEqualTo(metric(fallback.toGenericPlanNode(), "nativeRowTermDomainEvaluationsActual"))
+						.isPositive();
+				assertThat(insufficient.usedBytes()).isZero();
 			}
 		} finally {
 			LmdbNativeHashJoin.queryMemoryOverride = previous;

@@ -29,6 +29,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
+import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -1253,6 +1254,17 @@ class LmdbAdjacencySnapshotTest {
 		}
 	}
 
+	private static long groupMaskBytes(LmdbInMemoryAdjacencyIndex index) {
+		var owners = new HashSet<LmdbGroupMasks>();
+		for (int slot = 0; slot < index.predicateCatalog().size() * 4; slot++) {
+			var plane = index.summaries().plane(slot);
+			if (plane != null && plane.groupMasks != null) {
+				owners.add(plane.groupMasks);
+			}
+		}
+		return owners.stream().mapToLong(LmdbGroupMasks::bytes).sum();
+	}
+
 	@Test
 	void lateBudgetRefusalReleasesAllPriorReservations(@TempDir File directory) throws Exception {
 		create(directory);
@@ -1277,13 +1289,31 @@ class LmdbAdjacencySnapshotTest {
 		var probe = new LmdbAdjacencyMemoryAccount(256L << 20);
 		var files = new LmdbSnapshotFiles(copy, probe);
 		var current = new LmdbSnapshotFiles(directory.toPath(), probe).bindFiles(configuration);
+		long optional;
 		try (var loaded = files.load(digest, current, 0, LmdbAdjacencyCoverage.full(), 1L << 20,
 				projection, new LmdbSnapshotFiles.Work())) {
+			optional = groupMaskBytes(loaded);
+			assertThat(optional).isPositive();
 			assertThat(loaded.csfBase().totalQuadCount(0)).isEqualTo(12291);
 		}
 		assertThat(probe.totalChargedBytes()).isZero();
 		assertThat(probe.highWaterBytes()).isGreaterThan(6L << 20);
-		var tight = new LmdbAdjacencyMemoryAccount(probe.highWaterBytes() - 1);
+		// A one-byte shortfall can drop an optional group field while keeping the base usable.
+		long limit = probe.highWaterBytes() - 1;
+		var partial = new LmdbAdjacencyMemoryAccount(limit);
+		var bound = new LmdbSnapshotFiles(directory.toPath(), partial).bindFiles(configuration);
+		try (var loaded = new LmdbSnapshotFiles(copy, partial).load(digest, bound, 0, LmdbAdjacencyCoverage.full(),
+				1L << 20, projection, new LmdbSnapshotFiles.Work())) {
+			assertThat(loaded.csfBase().totalQuadCount(0)).isEqualTo(12291);
+			assertThat(groupMaskBytes(loaded)).isLessThan(optional);
+		}
+		assertThat(partial.highWaterBytes()).isLessThanOrEqualTo(limit);
+		// Optional metadata defers at the publication margin before a hard refusal.
+		assertThat(partial.refusedCount()).isZero();
+		assertThat(partial.totalChargedBytes()).isZero();
+
+		// Even declining every optional field cannot fund this decode.
+		var tight = new LmdbAdjacencyMemoryAccount(limit - optional);
 		var attempt = new LmdbSnapshotFiles(copy, tight);
 		// Rebind to the same native pair. An opaque fingerprint would decline a new limit before decoding.
 		var reduced = new LmdbSnapshotFiles(directory.toPath(), tight).bindFiles(configuration);

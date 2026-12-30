@@ -54,6 +54,32 @@ import org.lwjgl.system.MemoryUtil;
 
 class LmdbNativePagePredicateTest {
 	@Test
+	void nestedGroupProofIntersectsUnionGapsAndKeepsUncoveredAlternatives() {
+		var view = mock(NativeAdjacency.class);
+		var starts = new FunctionCall(FN.STARTS_WITH.stringValue(), Var.of("v"),
+				new ValueConstant(Values.literal("🌲abc")));
+		var ends = new FunctionCall(FN.ENDS_WITH.stringValue(), Var.of("v"),
+				new ValueConstant(Values.literal("xyz🌲")));
+		var language = new Compare(new Lang(Var.of("v")), new ValueConstant(Values.literal("fr")), CompareOp.EQ);
+		var required = compile(new Or(new And(starts, language), ends));
+		when(view.groupProbe(NativeAdjacency.GroupField.PREFIX, "🌲abc"))
+				.thenReturn((page, limit) -> page == 7 ? Math.min(limit, 3) : 0);
+		// Unknown suffix permits every row in the second arm, even if the prefix cannot occur.
+		assertThat(required.test().groupProbe(view)).isNull();
+		when(view.groupProbe(NativeAdjacency.GroupField.SUFFIX, "xyz🌲"))
+				.thenReturn((page, limit) -> Math.min(limit, 5));
+		var partial = required.test().groupProbe(view);
+		assertThat(partial.gap(7, 8)).isEqualTo(3);
+		assertThat(partial.gap(8, 8)).isZero();
+		when(view.groupProbe(NativeAdjacency.GroupField.LANGUAGE, "fr"))
+				.thenReturn((page, limit) -> Math.min(limit, 6));
+		var complete = required.test().groupProbe(view);
+		assertThat(complete.gap(7, 8)).isEqualTo(5);
+		assertThat(complete.gap(7, 2)).isEqualTo(2);
+		assertThat(partial.gap(8, 8)).isZero();
+	}
+
+	@Test
 	void onlyCompleteWeightedScansPublishPositionsAtTheOriginalPage() {
 		var layout = new NativeSlotLayout(Map.of("v", 0), null);
 		layout.freeze(List.of("v"));

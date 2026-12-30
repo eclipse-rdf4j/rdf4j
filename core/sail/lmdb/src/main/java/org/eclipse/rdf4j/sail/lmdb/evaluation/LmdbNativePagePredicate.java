@@ -42,6 +42,8 @@ import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.GroupField;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.GroupProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 /**
@@ -55,6 +57,49 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 
 	interface Test {
 		int evaluate(long[] bounds, AdjacencyPageCursor page);
+
+		default GroupProbe groupProbe(NativeAdjacency view) {
+			return null;
+		}
+	}
+
+	record Endpoint(GroupField field, String needle, Test pageTest) implements Test {
+		@Override
+		public int evaluate(long[] bounds, AdjacencyPageCursor page) {
+			return pageTest.evaluate(bounds, page);
+		}
+
+		@Override
+		public GroupProbe groupProbe(NativeAdjacency view) {
+			return view.groupProbe(field, needle);
+		}
+	}
+
+	record Combined(Test left, Test right, boolean and) implements Test {
+		@Override
+		public int evaluate(long[] bounds, AdjacencyPageCursor page) {
+			int x = left.evaluate(bounds, page);
+			int y = right.evaluate(bounds, page);
+			return and ? Math.min(x, y) : Math.max(x, y);
+		}
+
+		@Override
+		public GroupProbe groupProbe(NativeAdjacency view) {
+			var a = left.groupProbe(view);
+			var b = right.groupProbe(view);
+			// Both spans start at the same page. A missing proof covers zero pages.
+			if (a == null || b == null) {
+				return and ? (a == null ? b : a) : null;
+			}
+			return (page, limit) -> {
+				int x = a.gap(page, limit);
+				if (and ? x == limit : x == 0) {
+					return x;
+				}
+				int y = b.gap(page, limit);
+				return and ? Math.max(x, y) : Math.min(x, y);
+			};
+		}
 	}
 
 	static boolean hasBounds(NativeAdjacency view) {
@@ -83,6 +128,11 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 
 	record DatatypeEquality(String iri, int expectedTag) implements Test {
 		@Override
+		public GroupProbe groupProbe(NativeAdjacency view) {
+			return view.groupProbe(GroupField.DATATYPE, iri);
+		}
+
+		@Override
 		public int evaluate(long[] bounds, AdjacencyPageCursor page) {
 			int tag = page == null ? 0 : page.headerLiteralDatatypeTag(TermKindColumn.ROW);
 			if (tag == 0 || ValueIds.coreDatatypeForTag(tag) == CoreDatatype.NONE) {
@@ -93,6 +143,11 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 	}
 
 	record Language(int code, String tag) implements Test {
+		@Override
+		public GroupProbe groupProbe(NativeAdjacency view) {
+			return view.groupProbe(GroupField.LANGUAGE, tag);
+		}
+
 		private static int codeOf(String tag) {
 			if (tag.length() != 2) {
 				return -1;
@@ -155,7 +210,7 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 		long mask = -1L << (64 - 16 * Math.min(4, needle.length()));
 		long target = LmdbNativeLexicalPageBounds.prefix(needle);
 		int length = needle.codePointCount(0, needle.length());
-		return new LmdbNativePagePredicate(true, (b, page) -> {
+		return new LmdbNativePagePredicate(true, new Endpoint(GroupField.PREFIX, needle, (b, page) -> {
 			if (b == null) {
 				return 0;
 			}
@@ -167,7 +222,7 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 			}
 			// Padded prefixes cannot distinguish a short string from one followed by NULs.
 			return needle.length() <= 4 && low == target && high == target && b[4] >>> 32 >= length ? 1 : 0;
-		});
+		}));
 	}
 
 	// Truth on matching IRIs, nonmatching IRIs and blank nodes, respectively.
@@ -407,11 +462,8 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 			};
 			return new LmdbNativePagePredicate(false, combined);
 		}
-		return new LmdbNativePagePredicate(a.requiresLexicalBounds || b.requiresLexicalBounds, (bounds, page) -> {
-			int x = a.test.evaluate(bounds, page);
-			int y = b.test.evaluate(bounds, page);
-			return and ? Math.min(x, y) : Math.max(x, y);
-		});
+		return new LmdbNativePagePredicate(a.requiresLexicalBounds || b.requiresLexicalBounds,
+				new Combined(a.test, b.test, and));
 	}
 
 	private static boolean input(ValueExpr expr, LmdbNativeSlotResolver slots, int slot) {
@@ -489,7 +541,8 @@ record LmdbNativePagePredicate(boolean requiresLexicalBounds, Test test, String 
 			if (needle == null || needle.isEmpty()) {
 				return null;
 			}
-			return suffix(needle.charAt(needle.length() - 1));
+			var ending = suffix(needle.charAt(needle.length() - 1));
+			return new LmdbNativePagePredicate(true, new Endpoint(GroupField.SUFFIX, needle, ending.test));
 		}
 		var predicate = prefix(needle);
 		// An IRI is a valid string operand only under STR. Keep this proof out of combinations

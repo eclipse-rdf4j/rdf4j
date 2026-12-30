@@ -52,6 +52,11 @@ class LmdbPageGroupMaskTest {
 		check(dir, "Suffix", "STRENDS(STR(?o), 'abcd')");
 	}
 
+	@Test
+	void unionRequiresBothGroupMissesAndKeepsEitherAlternative(@TempDir File dir) throws Exception {
+		check(dir, "Union", "LANG(?o) = 'fr' || DATATYPE(?o) = <http://www.w3.org/2001/XMLSchema#string>");
+	}
+
 	private static void check(File dir, String field, String condition) throws Exception {
 		var seed = new SailRepository(new LmdbStore(dir, MappedPostingFixture.config(false)));
 		var expected = new HashSet<IRI>();
@@ -67,6 +72,9 @@ class LmdbPageGroupMaskTest {
 					String tag = block == DECOY_BATCHES ? "fr" : i % 2 == 0 ? "en" : "it";
 					String text = block == DECOY_BATCHES ? "abcd" + id + "abcd" : "abce" + id + "abcd-abcc";
 					var value = switch (field) {
+					case "Union" -> block == DECOY_BATCHES && i % 2 == 0
+							? vf.createLiteral(text)
+							: vf.createLiteral(text, tag);
 					case "Language" -> vf.createLiteral(text, tag);
 					case "Datatype" -> block == DECOY_BATCHES ? vf.createLiteral(text) : vf.createLiteral(text, tag);
 					default -> vf.createLiteral(text);
@@ -103,6 +111,9 @@ class LmdbPageGroupMaskTest {
 				var query = (SailTupleQuery) connection.prepareTupleQuery(
 						"SELECT ?s ?o WHERE { ?s <urn:label> ?o FILTER(" + condition + ") }");
 				query.setLmdbResultCacheRequested(false);
+				if (field.equals("Union")) {
+					query.setForcedLmdbExecutionStrategy("batch");
+				}
 				try (var rows = query.evaluate()) {
 					assertThat(rows.stream().map(row -> (IRI) row.getValue("s")))
 							.containsExactlyInAnyOrderElementsOf(expected);

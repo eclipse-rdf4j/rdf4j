@@ -36,7 +36,10 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private long groupSkipped;
 
 	private void requireGroup(NativeAdjacency.GroupField field, String value, String metric) {
-		var probe = view.groupProbe(field, value);
+		requireGroup(view.groupProbe(field, value), metric);
+	}
+
+	private void requireGroup(NativeAdjacency.GroupProbe probe, String metric) {
 		if (probe != null) {
 			groupGap = limit -> probe.gap(nextScalarPage, limit);
 			groupMetric = metric;
@@ -508,6 +511,9 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	}
 
 	void requireEndpoint(NativeLexicalOps operation) {
+		if (groupGap != null) {
+			return;
+		}
 		if (operation.startsNeedle() != null) {
 			requireGroup(NativeAdjacency.GroupField.PREFIX, operation.startsNeedle(),
 					"lexicalGroupPrefixSkippedPagesActual");
@@ -714,10 +720,22 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		this.reduceLengths = reduceLengths;
 		this.view = view;
 		this.row = row;
-		if (predicate != null && predicate.test() instanceof LmdbNativePagePredicate.Language language) {
-			requireGroup(NativeAdjacency.GroupField.LANGUAGE, language.tag(), "lexicalGroupLanguageSkippedPagesActual");
-		} else if (predicate != null && predicate.test() instanceof LmdbNativePagePredicate.DatatypeEquality type) {
-			requireGroup(NativeAdjacency.GroupField.DATATYPE, type.iri(), "lexicalGroupDatatypeSkippedPagesActual");
+		if (predicate != null) {
+			var probe = predicate.test().groupProbe(view);
+			if (probe != null) {
+				String metric = switch (predicate.test()) {
+				case LmdbNativePagePredicate.Language ignored -> "lexicalGroupLanguageSkippedPagesActual";
+				case LmdbNativePagePredicate.DatatypeEquality ignored -> "lexicalGroupDatatypeSkippedPagesActual";
+				case LmdbNativePagePredicate.Endpoint edge -> edge.field() == NativeAdjacency.GroupField.PREFIX
+						? "lexicalGroupPrefixSkippedPagesActual"
+						: "lexicalGroupSuffixSkippedPagesActual";
+				case LmdbNativePagePredicate.Combined both -> both.and()
+						? "lexicalGroupIntersectionSkippedPagesActual"
+						: "lexicalGroupUnionSkippedPagesActual";
+				default -> throw new IllegalStateException("Unclassified group proof");
+				};
+				requireGroup(probe, metric);
+			}
 		}
 		this.predicate = predicate;
 	}

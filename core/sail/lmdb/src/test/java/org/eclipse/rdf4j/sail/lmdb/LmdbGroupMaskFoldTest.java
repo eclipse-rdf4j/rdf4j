@@ -86,37 +86,47 @@ class LmdbGroupMaskFoldTest {
 					writer.remove(subject, label, ids.getValue(before.keyAt(i)));
 				}
 				writer.add(subject, label, hit);
-				writer.commit();
-				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
-				long latest = direct.publishedStateForTest().appliedRevision();
-				long added = ids.getId(hit);
-				try (var edited = direct.acquire(latest);
-						var overlay = direct.adjacency(edited, predicate, false, true)) {
-					assertThat(edited.base()).isSameAs(pin.base());
-					assertThat(overlay.size(overlay.find(added))).isOne();
-					assertThat(original.find(added)).isEqualTo(NativeAdjacency.NOT_FOUND);
-					checkRows(writer, true);
-					direct.consolidateNowForTest();
-					assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(latest);
-					try (var folded = direct.acquire(latest);
-							var current = direct.adjacency(folded, predicate, false, true)) {
-						var after = folded.base().keyDomain(ordinal, PLANE_INCOMING_EXPLICIT);
-						assertThat(after.shardStartPage(SHARD)).isEqualTo(SHARD - 1);
-						int[] shared = { 0 };
-						after.forEachSharedPageRange(before, (from, to, count) -> {
-							int overlap = Math.min(from + count, 2 * SHARD) - Math.max(from, SHARD);
-							if (overlap > 0) {
-								assertThat(to).isEqualTo(from - 1);
-								shared[0] += overlap;
-							}
-						});
-						assertThat(shared[0]).isEqualTo(SHARD);
-						checkRows(writer, true);
+				// Even with eager folding disabled, tiered compaction may consume this overlay.
+				direct.pauseApplierForTest(true);
+				try {
+					writer.commit();
+					long latest = backing.getTripleStore().getDataRevision();
+					assertThat(direct.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
+					ApplierStepping.stepUntil(direct, () -> direct.publishedStateForTest().appliedRevision() == latest,
+							"publish the overlay before folding");
+					long added = ids.getId(hit);
+					try (var edited = direct.acquire(latest);
+							var overlay = direct.adjacency(edited, predicate, false, true)) {
+						assertThat(edited.base()).isSameAs(pin.base());
 						assertThat(overlay.size(overlay.find(added))).isOne();
 						assertThat(original.find(added)).isEqualTo(NativeAdjacency.NOT_FOUND);
-						assertMasks(original, SHARD);
-						assertMasks(current, SHARD - 1);
+						checkRows(writer, true);
+						direct.requestFoldForTest();
+						ApplierStepping.stepUntil(direct, () -> direct.publishedStateForTest().baseRevision() == latest,
+								"fold the pinned overlay");
+						assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(latest);
+						try (var folded = direct.acquire(latest);
+								var current = direct.adjacency(folded, predicate, false, true)) {
+							var after = folded.base().keyDomain(ordinal, PLANE_INCOMING_EXPLICIT);
+							assertThat(after.shardStartPage(SHARD)).isEqualTo(SHARD - 1);
+							int[] shared = { 0 };
+							after.forEachSharedPageRange(before, (from, to, count) -> {
+								int overlap = Math.min(from + count, 2 * SHARD) - Math.max(from, SHARD);
+								if (overlap > 0) {
+									assertThat(to).isEqualTo(from - 1);
+									shared[0] += overlap;
+								}
+							});
+							assertThat(shared[0]).isEqualTo(SHARD);
+							checkRows(writer, true);
+							assertThat(overlay.size(overlay.find(added))).isOne();
+							assertThat(original.find(added)).isEqualTo(NativeAdjacency.NOT_FOUND);
+							assertMasks(original, SHARD);
+							assertMasks(current, SHARD - 1);
+						}
 					}
+				} finally {
+					direct.pauseApplierForTest(false);
 				}
 			}
 			direct.awaitCommitCleanupForTest();

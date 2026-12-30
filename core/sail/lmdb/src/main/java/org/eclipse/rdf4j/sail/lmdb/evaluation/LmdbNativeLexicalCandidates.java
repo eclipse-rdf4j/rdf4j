@@ -1746,6 +1746,7 @@ final class LmdbNativeLexicalCandidates {
 	private boolean checkedBatch;
 	private long languageKey;
 	private NativeAdjacency.GroupProbe languageGroup;
+	private NativeAdjacency.GroupProbe endpointGroup;
 	private int[] literalProbe;
 	private NativeFoldedProbe foldedProbe;
 	private int size;
@@ -5902,6 +5903,8 @@ final class LmdbNativeLexicalCandidates {
 	// cursor, once per positive run, before any subject or language rejection. This is not a page scan.
 	private static final class ProbeWork {
 		long roots;
+		String endpointMetric;
+		long endpointRejects;
 		long unlocated;
 		long streamFinds;
 		long verified;
@@ -5936,6 +5939,9 @@ final class LmdbNativeLexicalCandidates {
 			LmdbNativeExplain.addObservedMetric(target, "lexicalProbePageRunsActual", probes.pageRuns);
 			LmdbNativeExplain.addObservedMetric(target, "lexicalProbePageTransitionsActual", probes.transitions);
 			LmdbNativeExplain.addObservedMetric(target, "lexicalProbeValuesVerifiedActual", probes.verified);
+			if (probes.endpointMetric != null) {
+				LmdbNativeExplain.addObservedMetric(target, probes.endpointMetric, probes.endpointRejects);
+			}
 		}
 	}
 
@@ -5948,8 +5954,31 @@ final class LmdbNativeLexicalCandidates {
 		return advance(view, row, slot, filter, subjectCheck, requiredObject, 1);
 	}
 
+	// The posting recipe is a containment test even for STRSTARTS and STRENDS. Recover the
+	// necessary edge from the exact filter once per cursor, never from a chosen posting or OR arm.
+	private void bindEndpoint(NativeAdjacency view, int slot, NativeBooleanFilter filter) {
+		var inspected = LmdbNativeStructuralPlan.inspect(filter);
+		var plan = scalarPlan(inspected instanceof FragmentTruthFilter fragment ? fragment.exactFilter() : inspected,
+				slot);
+		if (plan == null || !(plan.expression() instanceof FunctionCall call) || call.getArgs().size() != 2) {
+			return;
+		}
+		var predicate = LmdbNativePagePredicate.compile(call, plan.frozenSlotResolver(), slot);
+		if (predicate != null && predicate.test() instanceof LmdbNativePagePredicate.Endpoint edge) {
+			endpointGroup = edge.groupProbe(view);
+			if (endpointGroup != null && probes != null) {
+				probes.endpointMetric = edge.field() == NativeAdjacency.GroupField.PREFIX
+						? "lexicalGroupPrefixRejectedRootsActual"
+						: "lexicalGroupSuffixRejectedRootsActual";
+			}
+		}
+	}
+
 	private boolean advance(NativeAdjacency view, RowState row, int slot, NativeBooleanFilter filter,
 			NativeAdjacency subjectCheck, long requiredObject, long copies) {
+		if (index < 0) {
+			bindEndpoint(view, slot, filter);
+		}
 		// A precise posting or an early LIMIT often needs just one lookup. Only amortize a reader
 		// over sustained residual work, and never leave thread-local state installed across a yield.
 		for (int misses = 0; misses < 8; misses++) {
@@ -6039,9 +6068,10 @@ final class LmdbNativeLexicalCandidates {
 			if (probes != null) {
 				probes.visit(view.rootPageToken(handles[index]));
 			}
-			long position = languageKey != 0 || languageGroup != null || foldedProbe != null || literalProbe != null
-					? view.lexicalPositionOfRun(handles[index])
-					: -1L;
+			long position = languageKey != 0 || languageGroup != null || endpointGroup != null
+					|| foldedProbe != null || literalProbe != null
+							? view.lexicalPositionOfRun(handles[index])
+							: -1L;
 			boolean deferSize = subjectCheck == null && position >= 0 && view.keysImplyNonEmptyRuns();
 			if (!deferSize) {
 				weight = view.size(handles[index]);
@@ -6049,7 +6079,11 @@ final class LmdbNativeLexicalCandidates {
 					continue;
 				}
 			}
-			boolean excluded = excludesPosition(view, position);
+			boolean endpointMiss = endpointGroup != null && position >= 0 && endpointGroup.gap(position >>> 32, 1) > 0;
+			if (endpointMiss && probes != null) {
+				probes.endpointRejects++;
+			}
+			boolean excluded = endpointMiss || excludesPosition(view, position);
 			boolean languageMiss = false;
 			if (!excluded && (languageKey != 0 || languageGroup != null)) {
 				if (position < 0) {

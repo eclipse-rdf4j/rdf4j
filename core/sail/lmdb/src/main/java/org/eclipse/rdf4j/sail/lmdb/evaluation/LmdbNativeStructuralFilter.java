@@ -15,6 +15,7 @@ import java.util.Arrays;
 
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.BinaryValueOperator;
+import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.Regex;
@@ -26,6 +27,8 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeExpressionCompiler.StoredString;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Kind;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.GroupField;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
@@ -175,10 +178,62 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		return acceptedKinds < 0;
 	}
 
+	// Only cursor-local exclusion trees can own a probe. Bind it lazily to the same incoming
+	// view that supplied the position. A different view must compile its own group coordinates.
+	private static final class GroupExclusion {
+		private static final long BYTES = 192; // Cursor state, compiled group probe and bounded suffix.
+		private final GroupField field;
+		private final String value;
+		private NativeAdjacency owner;
+		private NativeAdjacency.GroupProbe probe;
+
+		private GroupExclusion(GroupField field, String value) {
+			this.field = field;
+			this.value = value;
+		}
+
+		int gap(NativeAdjacency view, long page, int limit) {
+			if (owner != view) {
+				probe = view.groupProbe(field, value);
+				owner = view;
+			}
+			return probe == null ? 0 : probe.gap(page, limit);
+		}
+
+		static GroupExclusion compile(NativeScalarPlan plan, int slot, ValueExpr expression, NativeLexicalOps op,
+				Reservation memory) {
+			if (op != null) {
+				if (op.startsNeedle() != null) {
+					return reserve(memory, GroupField.PREFIX, op.startsNeedle());
+				}
+				return reserve(memory, GroupField.SUFFIX, op.rawSuffix());
+			}
+			if (!(expression instanceof Compare)) {
+				return null;
+			}
+			var predicate = LmdbNativePagePredicate.compile(expression, plan.frozenSlotResolver(), slot);
+			if (predicate != null && predicate.test() instanceof LmdbNativePagePredicate.Language language) {
+				return reserve(memory, GroupField.LANGUAGE, language.tag());
+			}
+			return predicate != null && predicate.test() instanceof LmdbNativePagePredicate.DatatypeEquality type
+					? reserve(memory, GroupField.DATATYPE, type.iri())
+					: null;
+		}
+
+		private static GroupExclusion reserve(Reservation memory, GroupField field, String value) {
+			return value != null && memory.tryGrowIfAvailable(BYTES) ? new GroupExclusion(field, value) : null;
+		}
+	}
+
 	// For positive FILTER trees, TRUE is the union or intersection of the operands' TRUE sets.
 	// FALSE and ERROR are both rejected. This representation cannot be negated or projected as a value.
 	record MaskTree(long key, MaskTree left, MaskTree right, int leaves, boolean union, String shape,
-			int[] probe, NativeFoldedProbe folded) {
+			int[] probe, NativeFoldedProbe folded, GroupExclusion group) {
+		MaskTree(long key, MaskTree left, MaskTree right, int leaves, boolean union, String shape, int[] probe,
+				NativeFoldedProbe folded) {
+			this(key, left, right, leaves, union, shape, probe, folded, null);
+		}
+
 		MaskTree(long key, MaskTree left, MaskTree right, int leaves, boolean union, String shape, int[] probe) {
 			this(key, left, right, leaves, union, shape, probe, null);
 		}
@@ -210,7 +265,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 				return union ? left.canSkipPrefix() && right.canSkipPrefix()
 						: left.canSkipPrefix() || right.canSkipPrefix();
 			}
-			return probe != null || folded != null;
+			return probe != null || folded != null || group != null;
 		}
 
 		// Only the possible-TRUE set matters in FILTER. Either absent side rules out an AND,
@@ -220,7 +275,9 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 				if (folded != null) {
 					return folded.gap(view, page, limit);
 				}
-				return probe == null ? 0 : view.lexicalMaskGap(page, probe, limit);
+				int skipped = group == null ? 0 : group.gap(view, page, limit);
+				return skipped == limit || probe == null ? skipped
+						: Math.max(skipped, view.lexicalMaskGap(page, probe, limit));
 			}
 			int first = left.gap(view, page, limit);
 			if (union) {
@@ -255,7 +312,13 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 						"(" + left.shape + (expression instanceof Or ? "|" : "&") + right.shape + ")");
 			}
 			var leaf = lexical(plan, slot, expression);
+			var op = leaf == null ? null : leaf.pageOperation();
+			var group = exclusionMemory == null ? null
+					: GroupExclusion.compile(plan, slot, expression, op, exclusionMemory);
 			if (leaf == null) {
+				if (group != null) {
+					return new MaskTree(0, null, null, 1, false, "x", null, null, group);
+				}
 				// Folded probes have mutable scratch and belong only to this cursor's exclusion tree.
 				var recipe = exclusionMemory != null
 						? LmdbNativeLexicalCandidates.foldedMaskRecipe(expression, plan, slot)
@@ -266,10 +329,10 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 				var folded = NativeFoldedProbe.compile(recipe);
 				return folded == null ? null : new MaskTree(0, null, null, 1, false, "x", null, folded);
 			}
-			var op = leaf.pageOperation();
 			long key = op == null ? 0 : op.membershipKey(leaf.str);
 			int[] probe = NativeLexicalProbe.compile(op);
-			return key == 0 && probe == null ? null : new MaskTree(key, null, null, 1, false, "x", probe);
+			return key == 0 && probe == null && group == null ? null
+					: new MaskTree(key, null, null, 1, false, "x", probe, null, group);
 		}
 
 		private static MaskTree leaf(long key) {
@@ -293,6 +356,9 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 					return folded.gap(view, position >>> 32, 1) > 0 ? -1 : 0;
 				}
 				int exact = key == 0 ? 0 : view.trigramDecisionAt(key, position);
+				if (exact == 0 && group != null && group.gap(view, position >>> 32, 1) > 0) {
+					return -1;
+				}
 				// A missing learned bit may still have a page proof. A possible hit proves nothing.
 				return exact == 0 && probe != null && view.lexicalMaskExcludesAt(position, probe) ? -1 : exact;
 			}
