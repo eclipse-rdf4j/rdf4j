@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
@@ -178,6 +179,60 @@ class LmdbHybridIndexedOverlayTest {
 			assertThat(next.candidates("pqr", false)).containsExactly(id(5));
 			assertThat(prior.candidates("ghi", false)).containsExactly(id(5));
 			assertThat(prior.candidates("def", false)).containsExactly(id(3));
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void orderedCorrectionPriceTracksSearchOpportunitiesWithoutReadingCandidates() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		try (var pages = LmdbPageSummaries.create(1, account);
+				var original = LmdbCharacterSummary.create(account, MemoryKind.LEXICAL_SEARCH)) {
+			long[] header = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			header[1] = 1;
+			assertThat(pages.install(INCOMING, 1, 0, header, 0)).isTrue();
+			var plane = pages.plane(INCOMING);
+			var base = LmdbCompactLiteralPostings.create(account, 2 * SEALED);
+			for (int i = 1; i <= 2 * SEALED; i++) {
+				String value = i <= SEALED ? NEEDLE : i == SEALED + 1 ? "xyz" : "ordinary";
+				assertThat(base.add(id(i), value.toCharArray(), value.length())).isTrue();
+			}
+			assertThat(base.seal()).isTrue();
+			var owner = spy(base);
+			original.adoptCompact(owner);
+			var dense = owner.profile(NEEDLE, true);
+			var sparse = owner.profile("xyz", true);
+			assertThat(sparse.maximumIds()).isOne();
+			plane.characters = original.retain();
+			var overlay = LmdbLexicalChanges.profile(plane, 31, NEEDLE, true);
+			assertThat(overlay.maximumIds()).isEqualTo(SEALED + 31);
+			assertThat(overlay.searchSteps() - dense.searchSteps()).isBetween((long) SEALED, SEALED + 31L * 5);
+			assertThat(LmdbLexicalChanges.profile(plane, 31, "xyz", true).searchSteps() - sparse.searchSteps())
+					.isEqualTo(5);
+			var directory = LmdbLexicalChanges.profile(plane, SEALED, NEEDLE, true);
+			assertThat(directory.maximumIds()).isEqualTo(2L * SEALED);
+			assertThat(directory.searchSteps() - dense.searchSteps())
+					.isGreaterThanOrEqualTo((long) SEALED * Integer.SIZE);
+			seal(plane, original, account, 0);
+			var indexed = LmdbLexicalChanges.profile(plane, 0, NEEDLE, true);
+			var tail = plane.correctionIndex.profile(NEEDLE, true);
+			assertThat(indexed.maximumIds()).isEqualTo(SEALED + 1);
+			assertThat(indexed.searchSteps() - dense.searchSteps() - tail.searchSteps())
+					.isBetween((long) SEALED, 8L * SEALED);
+			var rows = mock(LmdbAdjacencyOverlaySet.class);
+			var first = incoming(1, SEALED + 1);
+			when(rows.generationCount()).thenReturn(2);
+			when(rows.latestRowCount()).thenReturn(3);
+			when(rows.generation(0)).thenReturn(first);
+			var pinned = LmdbLexicalChanges.profile(plane, rows, 1, PREDICATE, NEEDLE, true);
+			assertThat(pinned.maximumIds()).isEqualTo(indexed.maximumIds() + 2);
+			// Check the selected live union as well as the sealed set. The newer generation is invisible.
+			assertThat(pinned.searchSteps() - indexed.searchSteps()).isBetween((long) SEALED, SEALED + 256L);
+			verify(rows, never()).generation(1);
+			verify(rows, never()).forEachLatestRow(any());
+			verify(first, never()).rowKeyAt(anyInt());
+			verify(owner, never()).candidates(any(), anyBoolean());
+			verify(owner, never()).candidateBatches(any(), anyBoolean(), any(), anyBoolean());
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}

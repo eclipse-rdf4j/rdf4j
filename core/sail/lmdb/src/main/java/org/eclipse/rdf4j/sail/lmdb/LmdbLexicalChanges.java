@@ -575,6 +575,17 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				+ (long) passes * incoming.versions * Math.max(Integer.SIZE, 2 * depth);
 	}
 
+	private static long membershipSteps(long hits, long corrections, boolean ordered) {
+		int depth = Long.SIZE - Long.numberOfLeadingZeros(corrections);
+		if (!ordered || depth <= 1) {
+			return hits * depth;
+		}
+		// Each seek in advance consumes at least two corrections. Keep point-probe
+		// pricing for sparse hits and charge one comparison for each remaining lane.
+		long seeks = Math.min(hits, corrections / 2);
+		return hits + seeks * (depth - 1);
+	}
+
 	// Price the same superset as batches without visiting overlay rows or reading any posting IDs.
 	// The directory includes unrelated keys and tombstones. Use its size only as an upper bound.
 	static LexicalPostingProfile profile(Plane source, int overlayRows, String needle, boolean lower) {
@@ -594,6 +605,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (base == null || corrections == 0) {
 			return base;
 		}
+		boolean ordered = index.hasCompactPostings();
 		if (source.correctionIndex != null) {
 			long residuals = corrections - source.correctionIndex.rootCount();
 			var tail = source.correctionIndex.profile(needle, lower);
@@ -603,28 +615,33 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				// Even two array-backed lists need a batch read to reconcile corrections
 				// and suppress stale base hits. Zero would advertise a direct array.
 				long reads = Math.max(1L, base.minimumReads() + tail.minimumReads());
+				long checks = membershipSteps(base.maximumIds(), previous, ordered);
+				if (overlayRows != 0) {
+					// Live keys are merged with the selected tail, independently of the sealed set.
+					checks += membershipSteps(base.maximumIds(), bound, ordered);
+				}
 				return new LexicalPostingProfile(base.maximumIds() + bound,
 						reads, base.smallListEntries() + tail.smallListEntries(),
 						base.sortUnits() + tail.sortUnits() + sort, base.searchSteps() + tail.searchSteps() + residuals
-								+ base.maximumIds() * (Integer.SIZE - Integer.numberOfLeadingZeros(previous))
-								+ traversalSteps(incoming, 1),
+								+ checks + traversalSteps(incoming, 1),
 						false);
 			}
 		}
 		// Applicable rows guarantee at least one correction, but may all overlap previous keys.
-		// Corrections stream before the base and suppress duplicates by binary search.
+		// Small unions suppress stale base IDs in one pass. Larger ones can keep
+		// the sealed set separate and check the live keys independently.
 		int depth = Long.SIZE - Long.numberOfLeadingZeros(corrections);
-		// A sealed correction set stays in place. Count both membership checks on each
-		// posting and the two passes that exclude sealed IDs from the live edit batch.
-		long extra = separate && overlayRows != 0 ? (base.maximumIds() + 2L * overlayRows) * depth : 0;
-		if (overlayRows > BATCH_SIZE) {
-			// At most two directory batches, plus admission and base membership checks.
-			extra += 4L * overlayRows + base.maximumIds() * Integer.SIZE;
+		long checks = membershipSteps(base.maximumIds(), corrections, ordered);
+		if (separate && overlayRows != 0) {
+			long split = membershipSteps(base.maximumIds(), previous, ordered) + 2L * overlayRows * depth;
+			split += overlayRows > BATCH_SIZE ? 4L * overlayRows + base.maximumIds() * Integer.SIZE
+					: membershipSteps(base.maximumIds(), overlayRows, ordered);
+			checks = Math.max(checks, split);
 		}
 		return new LexicalPostingProfile(base.maximumIds() + corrections,
 				base.minimumReads() + Math.max(previous, 1), base.smallListEntries(),
 				base.sortUnits() + (long) overlayRows * depth,
-				base.searchSteps() + base.maximumIds() * depth + extra
+				base.searchSteps() + checks
 						+ traversalSteps(incoming, source.changes == null ? 1 : 2),
 				false);
 	}
