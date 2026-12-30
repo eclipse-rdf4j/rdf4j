@@ -192,7 +192,104 @@ class LmdbHybridDisplacementTest {
 		assertEquals(0, account.totalChargedBytes());
 	}
 
-	private static final class Insertion implements ImmutablePagedQuadCsfIndex.RowUpdateSource {
+	@Test
+	void rewriteCapturesEachSourcePositionOnceAcrossShardsAndContinuations() {
+		var changes = new Changes(0, 3, 4, 6, 7, 9, 12);
+		changes.deleted.set(1);
+		changes.deleted.set(3);
+		try (var before = build(new int[] { 2, 4, 6, 8, 10 }, 6, 2, 1, 2);
+				var after = before.rewrite(2, changes, (nativeBytes, javaBytes) -> () -> {
+				}).index()) {
+			assertEquals(List.of(new Edit(0, Kind.INSERT), new Edit(1, Kind.ABSENT), new Edit(1, Kind.UNCERTAIN),
+					new Edit(2, Kind.DELETE), new Edit(3, Kind.INSERT), new Edit(4, Kind.INSERT),
+					new Edit(5, Kind.INSERT)), changes.events);
+			try (var plan = translate(before, after, changes.events.toArray(Edit[]::new))) {
+				assertArrayEquals(locations(after, 0, 1, 3, 6).stream().toArray(),
+						hits(plan, locations(before, 0, 1, 2, 4), locations(after, 0, 3)));
+			}
+			assertEquals(80_001, degree(before, 6));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void newPartitionDoesNotRepeatPositionsWhenMaterializing() {
+		var changes = new Changes(1, 3, 5);
+		changes.partition = 2 * ImmutablePagedQuadCsfIndex.PLANE_COUNT + 1;
+		changes.deleted.set(1);
+		try (var before = build(new int[] { 2, 4 }, -1, 2);
+				var after = before.rewrite(3, changes, (nativeBytes, javaBytes) -> () -> {
+				}).index()) {
+			assertEquals(List.of(new Edit(0, Kind.INSERT), new Edit(0, Kind.ABSENT), new Edit(0, Kind.INSERT)),
+					changes.events);
+			assertEquals(2, after.keyDomain(2, 1).keyCount());
+		}
+	}
+
+	@Test
+	void terminalContinuationUsesHeadCountAndSubsequentRewriteUsesNewDirectory() {
+		var append = new Changes(7);
+		var next = new Changes(4, 6, 7, 8);
+		next.deleted.set(0);
+		try (var before = build(new int[] { 2, 4, 6 }, 6, 2, 1);
+				var first = before.rewrite(2, append, (nativeBytes, javaBytes) -> () -> {
+				}).index();
+				var second = first.rewrite(2, next, (nativeBytes, javaBytes) -> () -> {
+				}).index()) {
+			assertEquals(List.of(new Edit(3, Kind.INSERT)), append.events);
+			assertEquals(List.of(new Edit(1, Kind.DELETE), new Edit(2, Kind.UNCERTAIN),
+					new Edit(3, Kind.UNCERTAIN), new Edit(4, Kind.INSERT)), next.events);
+			assertEquals(80_001, degree(first, 6));
+			assertEquals(1, degree(second, 6));
+			assertEquals(4, second.keyDomain(1, 1).keyCount());
+		}
+	}
+
+	private static final class Changes extends Insertion {
+		private int partition = ImmutablePagedQuadCsfIndex.PLANE_COUNT + 1;
+		private final int[] keys;
+		private final BitSet deleted = new BitSet();
+		private final List<Edit> events = new ArrayList<>();
+
+		@Override
+		public int partitionAt(int index) {
+			return partition;
+		}
+
+		Changes(int... keys) {
+			this.keys = keys;
+		}
+
+		@Override
+		public int size() {
+			return keys.length;
+		}
+
+		@Override
+		public long rowAt(int index) {
+			return ValueIds.createId(ValueIds.T_LITERAL, keys[index] + 1);
+		}
+
+		@Override
+		public boolean tombstoneAt(int index) {
+			return deleted.get(index);
+		}
+
+		@Override
+		public long pairCountAt(int index) {
+			return deleted.get(index) ? 0 : 1;
+		}
+
+		@Override
+		public void sourcePosition(int index, long ordinal, boolean present) {
+			assertEquals(events.size(), index);
+			Kind kind = deleted.get(index) ? (present ? Kind.DELETE : Kind.ABSENT)
+					: (present ? Kind.UNCERTAIN : Kind.INSERT);
+			events.add(new Edit(ordinal, kind));
+		}
+	}
+
+	private static class Insertion implements ImmutablePagedQuadCsfIndex.RowUpdateSource {
 		@Override
 		public int size() {
 			return 1;

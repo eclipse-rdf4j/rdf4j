@@ -153,6 +153,15 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				long[] contextTarget, int contextOffset);
 
 		/**
+		 * Reports the zero-based lower bound in the original partition and whether the key existed. Called once per
+		 * update in input order during planning. Discard all observations if the rewrite fails. Presence alone does not
+		 * prove dictionary identity across revisions.
+		 */
+		@InternalUseOnly
+		default void sourcePosition(int index, long ordinal, boolean present) {
+		}
+
+		/**
 		 * Returns the replacement ordinal of an intact slice of this exact source row, or -1 without proof. Only the
 		 * fold's immutable directory can give this guarantee. Probes are in increasing source order.
 		 */
@@ -1636,7 +1645,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			return;
 		}
 		try (Builder builder = sizingBuilder(1)) {
-			streamMergedRows(new PageWindow(0, 0, group.updateFrom, group.updateTo), updates, builder, buffers, 0);
+			streamMergedRows(new PageWindow(0, 0, group.updateFrom, group.updateTo), updates, builder, buffers, 0, 0);
 			group.fullPlan = builder.finishPlan();
 		}
 	}
@@ -1652,7 +1661,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		CsfShard[] retained = null;
 		int retainedCount = 0;
 		try (Builder builder = materializingBuilder(group.fullPlan, shardOnlyBudget)) {
-			streamMergedRows(new PageWindow(0, 0, group.updateFrom, group.updateTo), updates, builder, buffers, 0);
+			streamMergedRows(new PageWindow(0, 0, group.updateFrom, group.updateTo), updates, builder, buffers, 0, -1);
 			temporary = builder.finishIndex();
 			retained = temporary.shards.clone();
 			for (CsfShard shard : retained) {
@@ -1704,9 +1713,14 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			PageWindow window = windows.get(w);
 			appendSharedPages(output, oldPage, window.fromPage);
 			int update = window.updateFrom;
+			// An insertion after a final continuation can have an empty window at the partition end.
+			long ordinal = window.fromPage == end && group.oldShardTo == directory.start(group.partition + 1)
+					? partitionRows(group.partition)
+					: pageHeadOrdinal(window.fromPage);
 			if (window.toPage - window.fromPage > 1 && window.updateTo == update + 1
 					&& pageFirstRow(window.fromPage) == updates.rowAt(update)
 					&& isExtentContinuation(window.fromPage + 1, updates.rowAt(update))) {
+				updates.sourcePosition(update, ordinal, true);
 				if (!updates.tombstoneAt(update)) {
 					new ExtentRewrite(updates, update).append(window, output);
 				}
@@ -1715,7 +1729,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				try (Builder target = new Builder(1, sink)) {
 					int limit = w + 1 < windows.size() ? windows.get(w + 1).fromPage : end;
 					target.partition(0).targetRows = balanceOverflow(window, updates, limit);
-					streamMergedRows(window, updates, target, buffers, limit);
+					streamMergedRows(window, updates, target, buffers, limit, ordinal);
 					target.finishPartitions();
 				}
 				for (CompactCsfPageEncoder.PageImage image : sink.images) {
@@ -2122,8 +2136,13 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 	}
 
+	private long pageHeadOrdinal(int page) {
+		int shard = shardForPage(page);
+		return firstRowOrdinal(shard) + shardAt(shard).pageFirstRowOrdinal(page - firstPage(shard));
+	}
+
 	private void streamMergedRows(PageWindow group, RowUpdateSource updates, Builder target, RewriteBuffers buffers,
-			int limit) {
+			int limit, long ordinal) {
 		BaseGroupRows baseRows = new BaseGroupRows(group.fromPage, group.toPage);
 		int update = group.updateFrom;
 		// A packed terminal split preserves arithmetic rank addressing. Balance only when an untouched
@@ -2143,6 +2162,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				replaceBase = comparison == 0;
 			}
 			if (takeUpdate) {
+				// New partitions replay the stream for materialization after sizing.
+				if (ordinal >= 0) {
+					updates.sourcePosition(update, ordinal, replaceBase);
+				}
 				if (!updates.tombstoneAt(update)) {
 					long pairs = updates.pairCountAt(update);
 					pairedInserts = pairedInserts && !replaceBase && pairs == 1;
@@ -2161,10 +2184,12 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				}
 				update++;
 				if (replaceBase) {
+					ordinal++;
 					baseRows.advance();
 				}
 			} else {
 				emitBaseRow(target, baseRows, buffers);
+				ordinal++;
 				baseRows.advance();
 			}
 		}
