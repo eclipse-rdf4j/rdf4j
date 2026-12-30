@@ -298,8 +298,11 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 	// half the available room. In the other half allow a full-width ID per possible folded
 	// occurrence, plus two IDs per key for merge and copy overlap. Growth still charges live.
 	Sampling foldedRepairOffer(long keys, Alphabet alphabet, Sampling forecast) {
-		int slots = forecast.anchors() * (64 / Long.BYTES) / LmdbLexicalAnchors.ALL - 2;
-		if (slots < 1 || forecast.folded() == LmdbLexicalAnchors.ALL || keys <= 0 || weight < keys
+		// Pool fractional slots across the owner before rounding. The two slots per key
+		// reserved for merge and copy remain unavailable to folded postings.
+		int units = forecast.anchors() * (64 / Long.BYTES) - 2 * LmdbLexicalAnchors.ALL;
+		if (units <= 0 || forecast.folded() == LmdbLexicalAnchors.ALL || keys <= 0 || weight < keys
+				|| keys > Long.MAX_VALUE / units
 				|| length <= 0 || alphabet != Alphabet.of("")) {
 			return forecast;
 		}
@@ -315,7 +318,7 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 			}
 			possible -= excluded;
 		}
-		return possible > 0 && Math.ceilDiv(possible, keys) <= slots
+		return possible > 0 && possible <= keys * units / LmdbLexicalAnchors.ALL
 				? new Sampling(forecast.anchors(), LmdbLexicalAnchors.ALL, forecast.nativeAnchors())
 				: forecast;
 	}

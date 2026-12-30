@@ -137,6 +137,23 @@ class LmdbFoldedOfferRepairTest {
 	}
 
 	@Test
+	void foldedOfferUsesFractionalSlotsAcrossKeys() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		try (var facts = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA)) {
+			for (String value : List.of("cog!1", "lamp!2", "lamp!3")) {
+				facts.add(value.toCharArray(), value.length(), value.length(), 1);
+			}
+			// Eight possible entries and six reserve slots over three keys. Round only the total.
+			var ascii = Alphabet.of("");
+			var low = new Sampling(38229, 0);
+			assertThat(facts.foldedRepairOffer(3, ascii, low)).isSameAs(low);
+			var funded = new Sampling(38230, 0);
+			assertThat(facts.foldedRepairOffer(3, ascii, funded)).isEqualTo(new Sampling(38230, 65536));
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void preservesLowNativeOfferAndDeclinesUnknownAlphabets() {
 		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
 		try (var facts = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA)) {
