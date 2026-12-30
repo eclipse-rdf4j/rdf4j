@@ -31,6 +31,7 @@ _REFERENCE = 'adjacency.snapshot.redo'
 _COMPANION = ('adjacency.snapshot.postings', 'adjacency.snapshot.postings.meta', _REFERENCE)
 _CLEAN_POSTINGS = bytes.fromhex('89524446344a520a89524446344a430a')
 _DIGEST = re.compile('[a-f0-9]{64}')
+_BELOW_PRIORITY = 'below-priority-admission-threshold'
 _FLOOR = 256 * seeds.GIB
 
 
@@ -155,21 +156,21 @@ def _count(row, field):
     return int(value)
 
 
-def _mixed_proof(row, observed, packed):
-    # Physical owners only. A primary keeps its corrections. Only a newly repaired
-    # companion may derive them from one exceptional page on the preparatory open.
+def _mixed_proof(row, observed, packed, fresh):
+    # A derived owner can first be built by a fresh supplement or a preparatory repair.
     n, weight = _count(row, 'keys'), _count(row, 'quads')
     literals, references = _count(row, 'literalRoots'), _count(row, 'referenceLiterals')
     inline, excluded = _count(row, 'inlineRoots'), _count(row, 'exceptions')
     repairing = row['reason'] == 'unfunded'
-    derived = repairing or row['reason'] == 'companion'
+    companion = row['reason'] == 'companion'
+    derived = fresh or repairing or companion
     seeds.require(row['ownerOrdinal'] == row['ordinal'] and row['eligible'] == 'regular'
                   and row.get('inlineExceptions') == '0' and 0 < references <= literals == inline + references
                   and 0 < excluded == n - literals <= 4096 and weight >= n
                   and observed.get('predicateId') == row['predicateId']
                   and observed.get('exceptions') == str(excluded)
                   and observed.get('derived') == str(derived).lower()
-                  and observed.get('companion') == str(derived and not repairing).lower()
+                  and observed.get('companion') == str(companion).lower()
                   and _DIGEST.fullmatch(observed.get('sha256', '')), 'unproven mixed posting corrections')
     gap, literal_weight = _count(observed, 'gapRoots'), _count(observed, 'literalWeight')
     seeds.require(literals <= literal_weight <= weight - excluded and (
@@ -196,6 +197,7 @@ def _coverage(log, phase):
     # Engine emissions describe the opening state. The pinned observer hashes the settled compact owners.
     owners, totals, settled, opened, workers = {}, [], [], [], []
     observed, packed = {}, {}
+    supplement = None
     saved = False
     with log.open() as lines:
         for line in lines:
@@ -205,6 +207,21 @@ def _coverage(log, phase):
                               and row['ownerPlane'] == '1' and row['revision'] == '0' and row['phase'] == phase
                               and row['known'] == row['pages'] and int(row['pages']) > 0,
                               'invalid owner coverage')
+                # The initial forecast is not part of the persisted owner. Validate it
+                # before comparing the complete remaining schema on both restores.
+                if 'forecast' in row:
+                    seeds.require(phase == 'build' and row.pop('forecast') == _BELOW_PRIORITY
+                                  and row['eligible'] == 'regular' and row['installed'] == 'none'
+                                  and row['reason'] in (_BELOW_PRIORITY, 'no-literals', 'no-literal-pages'),
+                                  'unexpected posting forecast')
+                else:
+                    seeds.require(row['reason'] != _BELOW_PRIORITY, 'missing posting forecast')
+            elif 'Adjacency lexical supplements: ' in line:
+                match = re.search(r'Adjacency lexical supplements: owners=(\d+) keys=(\d+) dictionaryReads=(\d+) '
+                                  r'retainedBytes=\d+ elapsedMillis=\d+\s*$', line)
+                seeds.require(phase == 'build' and workers and not owners and supplement is None and match,
+                              'unexpected posting supplement')
+                supplement = tuple(map(int, match.groups()))
             elif 'Adjacency packed mixed proof: ' in line:
                 seeds.require(phase == 'restore' and opened and not saved and not settled,
                               'misplaced packed posting certificate')
@@ -227,26 +244,38 @@ def _coverage(log, phase):
                   and all(owners.get(int(row['ownerOrdinal']), {}).get('ownerOrdinal') == row['ownerOrdinal']
                           for row in owners.values()), 'incomplete owner census')
     compact = re.findall(r'\bcompact=([a-f0-9]{64}) pages=([1-9]\d*),', settled[0])
-    seeds.require(len(compact) == 1 and any(r['installed'] == 'compact' for r in owners.values()),
-                  'missing compact proof')
+    has_compact = any(r['installed'] == 'compact' for r in owners.values())
+    seeds.require(len(compact) == 1 and has_compact == (compact[0][0] != hashlib.sha256(b'').hexdigest()),
+                  'inconsistent compact proof')
     if phase == 'restore':
         pages = compact[0][1]
         expected = dict(lexical='restored', projectionRepair='skipped', momentRepair='skipped',
                         numericRepair='skipped', replayBytes='0', lexicalPages=f'{pages}/{pages}')
         seeds.require(len(opened) == 1 and all(re.findall(rf'\b{k}=([\w/]+)\b', opened[0]) == [v]
                                                for k, v in expected.items()), 'non-posting restore work')
-    saturation, anchor = _posting_quality(owners, workers if phase == 'build' else None)
+    # The worker summary precedes fresh supplements. The later coverage census
+    # also includes their owners and all logical aliases.
+    fresh = set()
+    if supplement is not None:
+        fresh = {slot for slot, row in owners.items() if int(row['ownerOrdinal']) == slot
+                 and row['installed'] == 'regular' and row['offered'] == 'none'}
+        seeds.require(supplement == (len(fresh), sum(_count(owners[i], 'literalRoots') for i in fresh),
+                                     sum(_count(owners[i], 'referenceLiterals') for i in fresh)),
+                      'inconsistent fresh posting supplement')
+    saturation, anchor = _posting_quality(owners, workers if phase == 'build' else None, fresh)
     mixed = {}
     for slot, row in owners.items():
         if (row['installed'] == 'regular' or row['reason'] == 'unfunded') and (
                 int(row.get('exceptions', 0)) > 0 or 0 <= int(row.get('literalRoots', -1)) < int(row['keys'])):
             seeds.require(slot in observed, 'missing mixed posting observation')
-            mixed[slot] = _mixed_proof(row, observed.pop(slot), packed)
+            mixed[slot] = _mixed_proof(row, observed.pop(slot), packed, slot in fresh)
     seeds.require(not observed and not packed, 'unexpected mixed posting evidence')
+    seeds.require(has_compact or any(gap and owners[i]['reason'] != 'unfunded'
+                                     for i, (_, gap, _) in mixed.items()), 'missing companion owner')
     return owners, compact[0], settled[0], saturation, anchor, mixed
 
 
-def _posting_quality(owners, workers):
+def _posting_quality(owners, workers, fresh):
     saturation = {}
     for row in owners.values():
         owner = int(row['ownerOrdinal'])
@@ -263,8 +292,8 @@ def _posting_quality(owners, workers):
     if workers is not None:
         seeds.require(len(workers) == 1, 'missing build posting quality')
         values = dict(re.findall(r'\b(\w+)=([\d/]+)\b', workers[0]))
-        expected = sum(saturation.values())
-        regular = sum(row['installed'] == 'regular' and int(row['ownerOrdinal']) == slot
+        expected = sum(count for slot, count in saturation.items() if slot not in fresh)
+        regular = sum(row['installed'] == 'regular' and int(row['ownerOrdinal']) == slot and slot not in fresh
                       for slot, row in owners.items())
         seeds.require(values.get('trigramIndexes') == str(regular)
                       and values.get('incompleteBuckets') == values.get('saturatedBuckets') == str(expected)
@@ -302,13 +331,16 @@ def _extension(build, prep, final, saved, *, allow_partial_postings=False):
         seeds.require(old.keys() == row.keys() == new.keys() and all(old[k] == row[k] for k in opening)
                       and row['reason'] != 'repair-pending' and new['reason'] not in ('unfunded', 'repair-pending'),
                       'incompatible or unresolved posting owner')
-        # Fresh checkpoints store compact owners in the companion and regular owners in the primary.
+        # Derived mixed owners, like compact owners, live in the fresh companion.
         if row['installed'] != 'none':
             source = {'compact': 'companion', 'regular': 'installed'}.get(row['installed'])
+            if owner in primary and primary[owner][1]:
+                source = 'companion'
             seeds.require(old['reason'] == 'installed' and row['reason'] == new['reason'] == source,
                           'existing posting origin changed')
         if before[owner]['reason'] == 'unfunded':
-            seeds.require(original[owner]['reason'] == 'not-offered' and original[owner]['offered'] == 'none'
+            seeds.require(original[owner]['reason'] in ('not-offered', 'outside-worker-admission', _BELOW_PRIORITY)
+                          and original[owner]['offered'] == 'none'
                           and row['eligible'] == 'regular' and row['installed'] == 'none'
                           and new['installed'] == 'regular' and new['reason'] == 'companion'
                           and new['indexedRoots'] == '-1', 'unsupported posting extension')

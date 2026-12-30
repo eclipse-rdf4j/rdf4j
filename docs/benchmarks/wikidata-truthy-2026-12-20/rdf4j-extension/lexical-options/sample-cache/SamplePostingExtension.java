@@ -37,7 +37,7 @@ final class SamplePostingExtension {
 			LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
 		}
 		var metrics = direct.snapshotMetrics();
-		if (base.baseRevision() != 0 || base.lacksSummaries() || !base.summaries().hasCompactPostings()
+		if (base.baseRevision() != 0 || base.lacksSummaries()
 				|| base.summaries().knownPages() != base.csfBase().pageCount()
 				|| metrics.buildsStarted != 1 || metrics.buildsCompleted != 1 || metrics.buildsAborted != 0
 				|| metrics.overlayGenerationCount != 0 || metrics.buildCounterBytes != 0
@@ -48,6 +48,7 @@ final class SamplePostingExtension {
 		}
 		// Hash the canonical compact contents, including each physical owner once, without copying the index.
 		var digest = LmdbSnapshotCodec.sha256();
+		boolean companionOwner = false;
 		try (var sink = new DigestOutputStream(OutputStream.nullOutputStream(), digest);
 				var output = new LmdbSnapshotOutput(sink, sink)) {
 			for (int p = 0; p < base.predicateCatalog().size(); p++) {
@@ -58,14 +59,20 @@ final class SamplePostingExtension {
 					if (owner != null && owner.hasCompactPostings()) {
 						output.writeInt(slot);
 						owner.compactPostings().writeSnapshot(output);
+						companionOwner = true;
 					} else if (owner != null && owner.hasTrigrams() && plane.changes != null
 							&& plane.changes.exceptionCount() > 0) {
 						mixed(base, p, slot, plane, owner);
+						companionOwner |= plane.changes.derived();
 					}
 				}
 			}
 		} catch (IOException error) {
 			throw new UncheckedIOException(error);
+		}
+		// A fresh companion may contain only derived mixed owners. Its compact stream is then empty.
+		if (!companionOwner) {
+			throw new IllegalStateException("Missing sample posting companion owner");
 		}
 		System.out.println("Verified posting snapshot compact=" + HexFormat.of().formatHex(digest.digest())
 				+ " pages=" + base.summaries().knownPages() + base.lexicalDiagnostics());

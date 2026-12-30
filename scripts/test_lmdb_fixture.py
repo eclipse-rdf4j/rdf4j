@@ -241,6 +241,92 @@ class MixedPostingProof(unittest.TestCase):
         start = lmdb_fixture._coverage(self.build, 'build')
         return lmdb_fixture._extension(start, self.prep, self.final, self.saved)
 
+    def fresh_mixed(self, *, compact=False):
+        self.prepare(primary=True)
+        for path in self.build, self.prep, self.final:
+            text = path.read_text().replace('gapRoots=0 derived=false', 'gapRoots=1024 derived=true')
+            if path == self.build:
+                text = text.replace('trigramIndexes=1 anchorCoverage=65536', 'trigramIndexes=0 anchorCoverage=0')
+                text = text.replace('Adjacency lexical coverage:', 'Adjacency lexical supplements: owners=1 '
+                                    'keys=756267 dictionaryReads=756266 retainedBytes=180 elapsedMillis=5\n'
+                                    'Adjacency lexical coverage:', 1)
+            else:
+                text = text.replace('reason=installed', 'reason=companion').replace('companion=false', 'companion=true')
+            if not compact:
+                text = ''.join(line for line in text.splitlines(True) if 'eligible=compact' not in line)
+                text = text.replace('domains=2', 'domains=1').replace('740', '739')
+                text = text.replace('f' * 64, hashlib.sha256(b'').hexdigest())
+            path.write_text(text)
+
+    def test_fresh_derived_companion_with_or_without_compact_owners(self):
+        for compact in (False, True):
+            with self.subTest(compact=compact):
+                self.fresh_mixed(compact=compact)
+                proof = self.proof()
+                self.assertEqual([], proof['owners'])
+                self.assertIsNone(proof['initialAnchorCoverage'])
+                self.assertEqual('f' * 64 if compact else hashlib.sha256(b'').hexdigest(), proof['compactSha256'])
+
+    def test_worker_owner_and_alias_are_separate_from_fresh_supplement(self):
+        self.fresh_mixed()
+        for path in self.build, self.prep, self.final:
+            text = path.read_text().replace('domains=1', 'domains=3')
+            text = text.replace('trigramIndexes=0 anchorCoverage=0', 'trigramIndexes=1 anchorCoverage=65536')
+            prefix = next(line.split(' ordinal=')[0] for line in text.splitlines()
+                          if line.startswith('Adjacency lexical coverage:'))
+            for slot in (1, 2):
+                offer = 'unknown' if path != self.build else 'regular' if slot == 1 else 'none'
+                row = (f'{prefix} ordinal={slot} ownerOrdinal=1 predicateId={slot} pages=256 known=256 '
+                       f'keys=262144 quads=262144 literalRoots=262144 referenceLiterals=262144 exceptions=0 '
+                       f'eligible=regular offered={offer} installed=regular indexedRoots=-1 reason=installed')
+                text = text.replace('Adjacency lexical totals:', row + '\nAdjacency lexical totals:')
+            path.write_text(text)
+        proof = self.proof()
+        self.assertEqual('65536/65536', proof['initialAnchorCoverage'])
+        self.assertEqual([], proof['owners'])
+        self.build.write_text(self.build.read_text().replace('trigramIndexes=1', 'trigramIndexes=2'))
+        with self.assertRaisesRegex(ValueError, 'inconsistent posting quality'):
+            self.proof()
+
+    def test_fresh_supplement_requires_exact_census_and_origins(self):
+        for path, before, after in (
+            (self.build, 'owners=1', 'owners=2'),
+            (self.build, 'keys=756267', 'keys=756268'),
+            (self.build, 'dictionaryReads=756266', 'dictionaryReads=756267'),
+            (self.build, 'trigramIndexes=0', 'trigramIndexes=1'),
+            (self.build, 'searchHeapRefusals=0', 'searchHeapRefusals=1'),
+            (self.build, 'missingBlocks=0', 'missingBlocks=1'),
+            (self.build, 'companion=false', 'companion=true'),
+            (self.prep, 'reason=companion', 'reason=installed'),
+            (self.final, 'derived=true', 'derived=false'),
+            (self.final, 'a' * 64, 'b' * 64),
+        ):
+            with self.subTest(path=path.name, field=before):
+                self.fresh_mixed()
+                self.assertIn(before, path.read_text())
+                path.write_text(path.read_text().replace(before, after))
+                with self.assertRaises(ValueError):
+                    self.proof()
+        self.fresh_mixed()
+        for path in self.build, self.prep, self.final:
+            path.write_text(path.read_text().replace(hashlib.sha256(b'').hexdigest(), 'f' * 64))
+        with self.assertRaises(ValueError):
+            self.proof()
+
+    def test_known_build_only_posting_decisions(self):
+        below = 'below-priority-admission-threshold'
+        for reason in ('outside-worker-admission', f'forecast={below} reason={below}'):
+            with self.subTest(reason=reason):
+                self.prepare()
+                self.build.write_text(self.build.read_text().replace('reason=not-offered',
+                                      reason if reason.startswith('forecast=') else 'reason=' + reason))
+                self.assertEqual([37], self.proof()['owners'])
+        for reason in ('reason=scratch-refused', 'forecast=unknown reason=' + below, 'reason=' + below):
+            self.prepare()
+            self.build.write_text(self.build.read_text().replace('reason=not-offered', reason))
+            with self.assertRaises(ValueError):
+                self.proof()
+
     def test_only_literal_keys_are_repaired_and_only_references_are_read(self):
         for packed in (1, 0):
             with self.subTest(packed=packed):
