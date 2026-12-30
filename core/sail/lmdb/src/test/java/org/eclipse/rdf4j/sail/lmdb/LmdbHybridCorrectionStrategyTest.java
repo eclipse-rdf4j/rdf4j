@@ -15,9 +15,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -27,6 +29,7 @@ import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDecisionTestAccess;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -134,12 +137,50 @@ class LmdbHybridCorrectionStrategyTest {
 						check(pair.plain, expected, pair.route, label, needle, baseHit ? 4 : 3,
 								corrections + (baseHit ? 1 : 0));
 					}
+					String name = phase + " rebound " + pair.route;
+					check(pair.plain, expected, pair.route, name + " broad", VF.createLiteral("stable"), 8192,
+							-1, 8291);
+					check(pair.plain, expected, pair.route, name + " absent", VF.createLiteral("absent"), 0,
+							phase == 1 ? 97 : 0, phase == 1 ? 97 : 0);
+					check(pair.plain, expected, pair.route, name + " invalid", VF.createLiteral("helmet", "en"), 0,
+							-1, 8291);
+					check(pair.plain, expected, pair.route, name + " recovered", "helmet", 4, corrections + 1);
 					for (var graph : List.of(A, B, A)) {
 						pair.scoped.setBinding("g", graph);
 						scoped.setBinding("g", graph);
 						check(pair.scoped, scoped, pair.route, phase + " " + pair.route + " " + graph,
-								"helmet", graph.equals(A) ? 3 : 1, 0);
+								VF.createLiteral("helmet"), graph.equals(A) ? 3 : 1,
+								!pair.route.equals("auto") && graph.equals(B) ? corrections + 1 : -1,
+								graph.equals(A) ? 8291 : 1);
 					}
+				}
+			}
+			try (var pinned = repo.getConnection(); var snapshot = oracle.getConnection()) {
+				pinned.begin(IsolationLevels.SNAPSHOT);
+				snapshot.begin(IsolationLevels.SNAPSHOT);
+				try {
+					var old = prepare(pinned, "auto", SCOPED);
+					var truth = snapshot.prepareTupleQuery(SCOPED);
+					truth.setIncludeInferred(false);
+					old.setBinding("g", B);
+					truth.setBinding("g", B);
+					check(old, truth, "auto", "before graph edit", VF.createLiteral("helmet"), 1, -1, 1);
+					for (var db : stores) {
+						db.remove(ITEM, LABEL, HIT, B);
+					}
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					direct.consolidateNowForTest();
+					direct.publishedStateForTest().base().awaitLexicalForTest();
+					check(old, truth, "auto", "retained graph", VF.createLiteral("insert"), 1, -1, 1);
+					for (var pair : queries) {
+						pair.scoped.setBinding("g", B);
+						scoped.setBinding("g", B);
+						check(pair.scoped, scoped, pair.route, "removed graph " + pair.route,
+								VF.createLiteral("helmet"), 0, -1, 0);
+					}
+				} finally {
+					snapshot.rollback();
+					pinned.rollback();
 				}
 			}
 		} finally {
@@ -163,29 +204,43 @@ class LmdbHybridCorrectionStrategyTest {
 	}
 
 	private static void check(SailTupleQuery actual, TupleQuery expected, String route,
-			String label, String needle, int count, int candidates) {
-		actual.setBinding("needle", VF.createLiteral(needle));
-		expected.setBinding("needle", VF.createLiteral(needle));
-		try (var rows = actual.evaluate(); var reference = expected.evaluate()) {
+			String label, String needle, int count, int candidates) throws Exception {
+		check(actual, expected, route, label, VF.createLiteral(needle), count, candidates, candidates);
+	}
+
+	private static void check(SailTupleQuery actual, TupleQuery expected, String route,
+			String label, Literal needle, int count, int candidates, int evaluations) throws Exception {
+		long before = LmdbQueryMemoryManager.process().usedBytes();
+		actual.setBinding("needle", needle);
+		expected.setBinding("needle", needle);
+		var selected = new ArrayList<LmdbNativeDecisionTestAccess.Selected>();
+		try (var capture = LmdbNativeDecisionTestAccess.captureSelections(selected);
+				var rows = actual.evaluate();
+				var reference = expected.evaluate()) {
 			assertThat(QueryResults.asList(rows)).as(label)
 					.hasSize(count)
 					.containsExactlyInAnyOrderElementsOf(QueryResults.asList(reference));
 		}
 		var trace = actual.explain(Explanation.Level.Telemetry);
 		var root = trace.toGenericPlanNode();
-		if (!route.equals("auto")) {
-			String tier = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
+		assertThat(LmdbQueryMemoryManager.process().usedBytes()).as(label).isEqualTo(before);
+		boolean scoped = actual.getBindings().hasBinding("g");
+		String automatic = scoped ? "factorizedRows" : candidates >= 0 ? "nestedLoop(lexical)" : "irKernel";
+		String consumer = route.equals("auto") ? automatic : route;
+		assertThat(selected).as(label).anyMatch(s -> s.point().equals("ROW") && s.id().equals(consumer));
+		assertThat(work(root, "lexicalMembershipProbesActual")).as(label).isZero();
+		if (consumer.startsWith("irKernel")) {
+			String tier = consumer.endsWith("Interpreted") ? "Interpreted" : "Generated";
 			assertThat(work(root, "nativeIr" + tier + "FillEntriesActual")).as(label).isPositive();
-			if (candidates == 0) {
-				assertThat(work(root, "nativeIrValueFilterEvaluationsActual")).as(label).isPositive();
-			}
+			assertThat(work(root, "nativeIrValueFilterEvaluationsActual")).as(label).isEqualTo(evaluations);
+		} else {
+			assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).as(label).isEqualTo(evaluations);
 		}
-		if (candidates > 0) {
-			assertThat(work(root, "lexicalCandidateScansActual")).as(label).isOne();
-			assertThat(work(root, "lexicalCandidateIdsActual")).as(label).isEqualTo(candidates);
-			String metric = route.equals("auto") ? "lexicalProbeValuesVerifiedActual"
-					: "nativeIrValueFilterEvaluationsActual";
-			assertThat(work(root, metric)).as(label).isEqualTo(candidates);
+		// A negative expectation means no posting scan. An empty posting still records one scan.
+		assertThat(work(root, "lexicalCandidateScansActual")).as(label).isEqualTo(candidates >= 0 ? 1 : 0);
+		assertThat(work(root, "lexicalCandidateIdsActual")).as(label).isEqualTo(Math.max(0, candidates));
+		if (consumer.equals("nestedLoop(lexical)")) {
+			assertThat(work(root, "lexicalProbeValuesVerifiedActual")).as(label).isEqualTo(candidates);
 		}
 	}
 }

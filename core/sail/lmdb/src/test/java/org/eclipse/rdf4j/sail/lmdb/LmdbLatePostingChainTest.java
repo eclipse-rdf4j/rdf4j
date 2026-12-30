@@ -98,10 +98,26 @@ class LmdbLatePostingChainTest {
 			check(writer, reference, tags + flags + "OPTIONAL { " + labels + " }", 13, "irKernel");
 			check(writer, reference, tags + shared + labels, 4, "irKernel");
 			check(writer, reference, tags + flags + shared + labels, 8, "packedFtree(serial)");
-			// An outer binding must survive when the optional edge exists but the inner filter rejects it.
-			String nullable = "SELECT ?s ?o ?owner WHERE { " + tags + flags
-					+ "OPTIONAL { ?owner <urn:label> ?o FILTER(CONTAINS(STR(?o),'ford')) } }";
+			// A decoy edge must null-extend even if the subject is already bound by the outer row.
+			checkNullable(writer, reference, tags + flags, false);
+			checkNullable(writer, reference, tags + flags, true);
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void checkNullable(RepositoryConnection writer, RepositoryConnection reference, String outer,
+			boolean correlated) throws Exception {
+		String edge = correlated ? "?s <urn:label> ?o . ?s <urn:flag> ?owner" : "?owner <urn:label> ?o";
+		String nullable = "SELECT ?s ?o ?owner WHERE { " + outer
+				+ "OPTIONAL { " + edge + " FILTER(CONTAINS(STR(?o),'ford')) } }";
+		for (String route : List.of("auto", "irKernel", "irKernelInterpreted")) {
 			var actual = (SailTupleQuery) writer.prepareTupleQuery(nullable);
+			if (!route.equals("auto")) {
+				actual.setForcedLmdbExecutionStrategy(route);
+			}
 			actual.setLmdbResultCacheRequested(false);
 			var expected = reference.prepareTupleQuery(nullable);
 			for (var object : List.of(VF.createLiteral("decoy-0", "en"), VF.createLiteral("ford-0", "en"))) {
@@ -109,16 +125,36 @@ class LmdbLatePostingChainTest {
 					query.setIncludeInferred(false);
 					query.setBinding("o", object);
 				}
-				try (var rows = actual.evaluate(); var oracleRows = expected.evaluate()) {
-					assertThat(QueryResults.asList(rows)).hasSize(5)
+				boolean hit = object.getLabel().startsWith("ford");
+				long before = LmdbQueryMemoryManager.process().usedBytes();
+				var selected = new ArrayList<LmdbNativeDecisionTestAccess.Selected>();
+				try (var capture = LmdbNativeDecisionTestAccess.captureSelections(selected);
+						var rows = actual.evaluate();
+						var oracleRows = expected.evaluate()) {
+					var result = QueryResults.asList(rows);
+
+					assertThat(result.stream().filter(r -> r.hasBinding("owner")).count())
+							.isEqualTo(hit ? correlated ? 8 : 5 : 0);
+					assertThat(result).hasSize(correlated && hit ? 9 : 5)
 							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(oracleRows));
 				}
+				String label = route + " " + object + " correlated=" + correlated;
+				var root = actual.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				String automatic = hit ? "nestedLoop" : "factorizedRows";
+				String consumer = route.equals("auto") ? automatic : route;
+				assertThat(selected).as(label).anyMatch(s -> s.point().equals("ROW") && s.id().equals(consumer));
+				if (!route.equals("auto")) {
+					String tier = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
+					assertThat(work(root, "nativeIr" + tier + "FillEntriesActual")).as(label).isPositive();
+				}
+				// The bound object makes CONTAINS constant on either side of the OPTIONAL.
+				assertThat(work(root, "lexicalCandidateScansActual")).as(label).isZero();
+				assertThat(work(root, "lexicalMembershipProbesActual")).as(label).isZero();
+				assertThat(work(root, "nativeIrValueFilterEvaluationsActual")).as(label).isZero();
+				assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).as(label).isZero();
+				assertThat(LmdbQueryMemoryManager.process().usedBytes()).as(label).isEqualTo(before);
 			}
-		} finally {
-			repo.shutDown();
-			oracle.shutDown();
 		}
-		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	private static void check(RepositoryConnection writer, RepositoryConnection reference, String body,
