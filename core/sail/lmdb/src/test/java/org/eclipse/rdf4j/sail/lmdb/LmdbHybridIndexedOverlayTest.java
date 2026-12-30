@@ -70,9 +70,20 @@ class LmdbHybridIndexedOverlayTest {
 			when(rows.generation(1)).thenReturn(second);
 			when(rows.generation(2)).thenReturn(later);
 			check(plane, rows, 2, id(1), id(SEALED), id(SEALED + 1), id(SEALED + 2));
+			var directory = LmdbLexicalChanges.profile(plane, 5, NEEDLE, true);
+			var pinned = LmdbLexicalChanges.profile(plane, rows, 2, PREDICATE, NEEDLE, true);
+			// Two directory lookups per generation and one traversal of five versions.
+			assertThat(pinned.searchSteps() - directory.searchSteps()).isEqualTo((2 * 2 + 5) * Integer.SIZE);
 			verify(rows, never()).generation(2);
 			verify(rows, never()).findLatest(anyLong(), anyInt(), anyLong());
 			verify(rows, never()).forEachLatestRow(any());
+			// The bounded indexed union already has room for every visible version.
+			// Neither pricing nor opening should walk the keys again to size it.
+			verify(first).rowKeyAt(0);
+			verify(first).rowKeyAt(1);
+			verify(second).rowKeyAt(0);
+			verify(second).rowKeyAt(1);
+			verify(second).rowKeyAt(2);
 			assertThat(account.totalChargedBytes()).isEqualTo(held);
 			check(plane, null, 0, id(SEALED), id(SEALED + 1));
 		}

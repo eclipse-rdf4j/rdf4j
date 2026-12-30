@@ -538,23 +538,28 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (incoming.versions == 0) {
 			return profile(source, rows.latestRowCount(), needle, lower);
 		}
-		var profile = profile(source, incoming.versions, needle, lower);
-		if (profile == null) {
-			return null;
+		return profile(source, incoming.versions, needle, lower, incoming);
+	}
+
+	private static long traversalSteps(Incoming incoming, int passes) {
+		if (incoming == null) {
+			return 0;
 		}
-		// One metadata pass for admission and one per traversal. Previous keys need a count
-		// before filling. Price every scanned version as a latest-row lookup (AVL or radix).
-		int passes = source.changes == null ? 1 : 2;
-		int depth = Integer.SIZE - Integer.numberOfLeadingZeros(rows.latestRowCount());
-		long steps = (1L + passes) * generations * Integer.SIZE
+		// One metadata pass for admission and one per traversal. Bound each
+		// scanned version by the cost of a latest-row lookup (AVL or radix).
+		int depth = Integer.SIZE - Integer.numberOfLeadingZeros(incoming.rows.latestRowCount());
+		return (1L + passes) * incoming.generations * Integer.SIZE
 				+ (long) passes * incoming.versions * Math.max(Integer.SIZE, 2 * depth);
-		return new LexicalPostingProfile(profile.maximumIds(), profile.minimumReads(), profile.smallListEntries(),
-				profile.sortUnits(), profile.searchSteps() + steps, false);
 	}
 
 	// Price the same superset as batches without visiting overlay rows or reading any posting IDs.
 	// The directory includes unrelated keys and tombstones. Use its size only as an upper bound.
 	static LexicalPostingProfile profile(Plane source, int overlayRows, String needle, boolean lower) {
+		return profile(source, overlayRows, needle, lower, null);
+	}
+
+	private static LexicalPostingProfile profile(Plane source, int overlayRows, String needle, boolean lower,
+			Incoming incoming) {
 		var index = postings(source);
 		int previous = source.changes == null ? 0 : source.changes.exceptionCount();
 		boolean separate = previous > BATCH_SIZE - overlayRows;
@@ -575,7 +580,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				return new LexicalPostingProfile(base.maximumIds() + bound,
 						base.minimumReads() + tail.minimumReads(), base.smallListEntries() + tail.smallListEntries(),
 						base.sortUnits() + tail.sortUnits() + sort, base.searchSteps() + tail.searchSteps() + residuals
-								+ base.maximumIds() * (Integer.SIZE - Integer.numberOfLeadingZeros(previous)),
+								+ base.maximumIds() * (Integer.SIZE - Integer.numberOfLeadingZeros(previous))
+								+ traversalSteps(incoming, 1),
 						false);
 			}
 		}
@@ -592,7 +598,9 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		return new LexicalPostingProfile(base.maximumIds() + corrections,
 				base.minimumReads() + Math.max(previous, 1), base.smallListEntries(),
 				base.sortUnits() + (long) overlayRows * depth,
-				base.searchSteps() + base.maximumIds() * depth + extra, false);
+				base.searchSteps() + base.maximumIds() * depth + extra
+						+ traversalSteps(incoming, source.changes == null ? 1 : 2),
+				false);
 	}
 
 	private static int capacity(Plane source, Incoming incoming, Runnable checkpoint) {
@@ -1042,15 +1050,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			return null;
 		}
 		var incoming = rows == null ? null : incoming(rows, predicate, generations);
-		int capacity = rows == null ? 0 : incoming == null ? -1 : capacity(source, incoming, checkpoint);
-		int previous = source.changes == null ? 0 : source.changes.exceptionCount();
-		if (capacity < 0) {
-			return null;
-		}
-		// A historical generation prefix can repeat keys and cannot consult the
-		// latest directory. Only sort its bounded visible tail on overflow.
-		boolean historical = incoming != null && incoming.historical();
-		if (historical && capacity - previous > BATCH_SIZE) {
+		if (rows != null && incoming == null) {
 			return null;
 		}
 		long[] first = index.candidates(needle, lower);
@@ -1058,17 +1058,27 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (first == null && batches == null) {
 			return null;
 		}
+		// A bounded indexed union already includes every live key. Only count
+		// and stage a separate tail if that selection was unavailable.
+		long[] selected = indexedCorrections(source, incoming, needle, lower, checkpoint);
+		int previous = source.changes == null ? 0 : source.changes.exceptionCount();
+		int capacity = incoming == null || selected != null ? previous : capacity(source, incoming, checkpoint);
+		// A historical generation prefix can repeat keys and cannot consult the
+		// latest directory. Only sort its bounded visible tail on overflow.
+		boolean historical = incoming != null && incoming.historical();
+		if (capacity < 0 || historical && capacity - previous > BATCH_SIZE) {
+			return null;
+		}
 		// Each sealed exception is still checked against the pinned visible revision. Reusing
 		// its ID is safe even for a replacement or tombstone. Only stage new distinct IDs.
 		long[] merged = null;
-		if (rows != null && previous <= BATCH_SIZE && (!historical || capacity <= BATCH_SIZE)) {
+		if (selected == null && rows != null && previous <= BATCH_SIZE && (!historical || capacity <= BATCH_SIZE)) {
 			// The latest revision may still fit after compacting tombstones.
 			merged = collect(source, incoming, capacity, checkpoint);
 		}
 		int sealed = merged == null ? previous : 0;
 		boolean stream = merged == null && capacity - previous > BATCH_SIZE;
 		// Keep the complete sealed set for suppressing stale base hits.
-		long[] selected = indexedCorrections(source, incoming, needle, lower, checkpoint);
 		long[] changed = selected != null ? selected
 				: merged != null ? merged
 						: rows == null || stream ? NO_EDITS
