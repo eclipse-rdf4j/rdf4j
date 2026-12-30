@@ -72,7 +72,16 @@ class LmdbGroupedPostingJoinTest {
 		check(directory, contexts, false);
 	}
 
+	@Test
+	void groupedLimitPricesSelectivePostingsBeforeReadingBroadSubjects(@TempDir File directory) throws Exception {
+		check(directory, 2, false, true);
+	}
+
 	private static void check(File directory, int contexts, boolean spread) throws Exception {
+		check(directory, contexts, spread, false);
+	}
+
+	private static void check(File directory, int contexts, boolean spread, boolean limited) throws Exception {
 		var seed = new SailRepository(new LmdbStore(directory, config(false)));
 		try (var connection = seed.getConnection()) {
 			var vf = connection.getValueFactory();
@@ -119,7 +128,7 @@ class LmdbGroupedPostingJoinTest {
 					SELECT ?t (COUNT(*) AS ?n) WHERE {
 						?s <urn:tag> ?t . ?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'ford'))
 					} GROUP BY ?t
-					""");
+					""" + (limited ? " LIMIT 1" : ""));
 			query.setIncludeInferred(false);
 			query.setLmdbResultCacheRequested(false);
 			var rows = new ArrayList<String>();
@@ -130,8 +139,14 @@ class LmdbGroupedPostingJoinTest {
 				}
 			}
 			int red = contexts == 0 ? 40 : 2 * (40 + contexts);
-			assertThat(rows).containsExactlyInAnyOrder("urn:red=" + red, "urn:blue=39",
-					"urn:common=" + (79 + contexts));
+			if (limited) {
+				assertThat(rows).hasSize(1)
+						.first()
+						.isIn("urn:red=" + red, "urn:blue=39", "urn:common=" + (79 + contexts));
+			} else {
+				assertThat(rows).containsExactlyInAnyOrder("urn:red=" + red, "urn:blue=39",
+						"urn:common=" + (79 + contexts));
+			}
 			var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 			if (contexts > 4096) {
 				assertThat(work(plan, "groupedPostingSubjectsActual")).isZero();

@@ -1560,6 +1560,7 @@ final class JoinCursor implements FactorizedRowCursor {
 	int patternBatchCapacityRows;
 	int patternBatchRows;
 	int patternBatchPosition;
+	long nextPostingObject;
 	int patternScalarRows;
 	boolean patternBatchRefused;
 	int patternMark = -1;
@@ -1752,6 +1753,9 @@ final class JoinCursor implements FactorizedRowCursor {
 			if (patternBatchMemory != null) {
 				long[] patternBatch = patternBatchMemory.values();
 				if (patternBatchPosition >= patternBatchRows) {
+					if (nextPostingObject > 0) {
+						seekPostingObject();
+					}
 					patternBatchRows = patternCursor.fill(patternBatch, patternBatchCapacityRows);
 					patternBatchPosition = 0;
 					if (patternBatchRows == 0) {
@@ -1774,6 +1778,22 @@ final class JoinCursor implements FactorizedRowCursor {
 			if (bindPattern(quad, 0)) {
 				return true;
 			}
+		}
+	}
+
+	// After rolling back the last quad we can distinguish a bound subject from one
+	// introduced by that quad. Only direct bound rows guarantee unsigned (object,
+	// context) order. A refused seek leaves normal filling in charge.
+	private void seekPostingObject() {
+		long target = nextPostingObject;
+		nextPostingObject = 0;
+		long subject = patternRight.s.lookup(row.slots);
+		var current = patternCursor.current;
+		if (subject > 0 && patternRight.o.lookup(row.slots) == UNKNOWN && current != null
+				&& LmdbNativeValueRunExtrema.unrestricted(patternRight)
+				&& current.bufferedRows() == 0 && "direct".equals(current.getIndexName())
+				&& patternCursor.seekForward(subject, patternRight.p.constant, target, 0)) {
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingSeeksActual", 1);
 		}
 	}
 
@@ -1811,6 +1831,7 @@ final class JoinCursor implements FactorizedRowCursor {
 
 	private void closePatternRight() {
 		patternRightActive = false;
+		nextPostingObject = 0;
 		patternBatchRows = 0;
 		patternBatchPosition = 0;
 		Throwable failure = JoinCleanup.close(this::releasePatternBinding, null);

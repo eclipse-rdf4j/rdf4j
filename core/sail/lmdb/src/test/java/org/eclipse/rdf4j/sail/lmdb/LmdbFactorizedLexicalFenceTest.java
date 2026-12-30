@@ -25,9 +25,10 @@ import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated
@@ -35,8 +36,9 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.unicodePostings", value = "true")
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "false")
 class LmdbFactorizedLexicalFenceTest {
-	@Test
-	void twoTagsDoNotRescanTheEntireLabelFiber(@TempDir File directory) throws Exception {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void twoTagsDoNotRescanTheEntireLabelFiber(boolean matchesFirst, @TempDir File directory) throws Exception {
 		var writer = new SailRepository(new LmdbStore(directory, MappedPostingFixture.config(false)
 				.setInlineLiterals(false)));
 		try (var c = writer.getConnection()) {
@@ -44,8 +46,9 @@ class LmdbFactorizedLexicalFenceTest {
 			var label = vf.createIRI("urn:label");
 			var subject = vf.createIRI("urn:subject");
 			c.begin();
-			for (int i = 0; i < 65536; i++) {
-				if (i == 4923 || i == 5000 || i == 56000 || i == 57000) {
+			for (int index = 0; index < 65536; index++) {
+				int i = matchesFirst && index < 5000 ? (index + 4923) % 5000 : index;
+				if (index == (matchesFirst ? 77 : 4923) || index == 5000 || index == 56000 || index == 57000) {
 					c.commit();
 					c.begin();
 				}
@@ -179,8 +182,23 @@ class LmdbFactorizedLexicalFenceTest {
 				assertThat(rows.hasNext()).isFalse();
 			}
 			var limited = grouped.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(MappedPostingFixture.work(limited, "nativeRowTermDomainEvaluationsActual")).isEqualTo(77L);
+			assertThat(MappedPostingFixture.work(limited, "lexicalCandidateIdsActual")).isEqualTo(77L);
+			assertThat(MappedPostingFixture.work(limited, "lexicalPostingBatchSkipsActual")).isZero();
+
+			// Also exercise the streaming alternative independently of automatic selection.
+			grouped.setForcedLmdbExecutionStrategy("orderedDistinctGroups");
+			limited = grouped.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 			assertThat(MappedPostingFixture.work(limited, "nativeRowTermDomainEvaluationsActual")).isBetween(77L, 220L);
-			assertThat(MappedPostingFixture.work(limited, "lexicalPostingBatchSkipsActual")).isGreaterThan(65000L);
+			long skips = MappedPostingFixture.work(limited, "lexicalPostingBatchSkipsActual");
+			long seeks = MappedPostingFixture.work(limited, "lexicalPostingSeeksActual");
+			if (matchesFirst) {
+				assertThat(seeks).isZero();
+				assertThat(skips).isGreaterThan(65000L);
+			} else {
+				assertThat(seeks).isPositive();
+				assertThat(skips).isBetween(60000L, 62000L);
+			}
 			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(initialBytes);
 		} finally {
 			reader.shutDown();

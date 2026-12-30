@@ -107,8 +107,24 @@ class LmdbCompactIntersectionTest {
 			var joinedPlan = joined.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 			assertThat(work(joinedPlan, "lexicalPostingFiltersActual")).isOne();
 			assertThat(work(joinedPlan, "lexicalMembershipProbesActual")).isBetween(1L, 512L);
-			assertThat(work(joinedPlan, "lexicalPostingBatchSkipsActual")).isGreaterThan(29000L);
+			assertThat(work(joinedPlan, "lexicalPostingSeeksActual")).isPositive();
+			assertThat(work(joinedPlan, "lexicalPostingBatchSkipsActual")).isBetween(1L, 1024L);
 			assertThat(work(joinedPlan, "nativeRowTermDomainEvaluationsActual")).isBetween(1L, 65L);
+			// A complete empty posting has no positive successor to seek to. Buffered
+			// rejection must remain effective through the entire fiber and the second tag.
+			var tail = (SailTupleQuery) c.prepareTupleQuery("""
+					SELECT ?tag ?o WHERE {
+					  ?s <urn:tag> ?tag . ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), 'mnop'))
+					} LIMIT 2
+					""");
+			tail.setIncludeInferred(false);
+			tail.setLmdbResultCacheRequested(false);
+			try (var result = tail.evaluate()) {
+				assertThat(result.hasNext()).isFalse();
+			}
+			var tailPlan = tail.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(work(tailPlan, "lexicalPostingSeeksActual")).isZero();
+			assertThat(work(tailPlan, "lexicalPostingBatchSkipsActual")).isGreaterThan(29000L);
 			for (boolean limited : new boolean[] { false, true }) {
 				var query = (SailTupleQuery) c.prepareTupleQuery(QUERY + (limited ? " LIMIT 1" : ""));
 				query.setIncludeInferred(false);

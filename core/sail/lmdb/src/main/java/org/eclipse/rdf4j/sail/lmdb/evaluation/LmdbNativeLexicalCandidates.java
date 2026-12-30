@@ -410,6 +410,15 @@ final class LmdbNativeLexicalCandidates {
 				samples += next - start;
 				LmdbNativeExplain.addRuntimeMetric(join.row.telemetryTarget, "lexicalPostingBatchSkipsActual",
 						next - start);
+				// The whole remaining batch was rejected. Only seek across a gap between
+				// positive IDs. Unknown IDs and the tail after the final posting stay visible.
+				if (next == end && postingSize > 0) {
+					long last = batch[((end - 1) << 2) + TripleIndex.OBJ_IDX];
+					int successor = ~Arrays.binarySearch(memo, 0, postingSize, last);
+					if (successor >= 0 && successor < postingSize && last > 0 && memo[successor] > last) {
+						join.nextPostingObject = memo[successor];
+					}
+				}
 			}
 		}
 
