@@ -17689,15 +17689,22 @@ class LmdbSailStore implements SailStore {
 			valueStore.reservePreparedValueCapacity(freshValueSession(), prepared);
 			long indexBytes = (TripleIndex.MAX_KEY_LENGTH + PREPARED_INDEX_ENTRY_OVERHEAD)
 					* (tripleStore.secondaryIndexCount() + 1L) * prepared.size();
-			AsyncDrainOperation started = completedAsyncDrain;
-			if (multiThreadingActive && (started == null || started.generation() != storeTxnGeneration)) {
-				// The asynchronous writer may still be starting. Without its native transaction the reservation would
-				// ask for a growth of its own, which a repeated commit already holds, or remap under the starting
-				// writer. The writer takes this operation only after its start, so this wait covers the start. A later
-				// prepared batch of the same transaction is not covered.
-				drainAsyncOperations();
+			if (!multiThreadingActive) {
+				tripleStore.reserveWriteCapacity(indexBytes);
+				return;
 			}
-			tripleStore.reserveWriteCapacity(indexBytes);
+			// The asynchronous writer may be starting, filling or aborting its native transaction now. Only that thread
+			// can tell how full the transaction is, and only it may abort and repeat it in a larger map.
+			StatefulOperation reservation = new StatefulOperation() {
+				@Override
+				void executeCaptured() throws IOException {
+					tripleStore.reserveWriteCapacity(indexBytes);
+				}
+			};
+			enqueueAsync(reservation);
+			// Wait before preparing the batch: its operations take their share of the import budget first, and a writer
+			// that fails in the reservation would never give back the share of an operation queued behind it.
+			awaitStatefulOperation(reservation);
 		}
 
 		private void approvePreparedBuffered(Resource subj, IRI pred, Value obj, Resource context) {

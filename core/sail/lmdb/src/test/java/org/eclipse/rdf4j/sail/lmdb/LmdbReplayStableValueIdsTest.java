@@ -573,11 +573,11 @@ class LmdbReplayStableValueIdsTest {
 	}
 
 	/** A read view of another transaction, which gives way when a map growth asks for it. */
-	private static final class OpenView implements AutoCloseable {
+	static final class OpenView implements AutoCloseable {
 		private final AtomicReference<LmdbSailStore.ReadView> view = new AtomicReference<>();
 		private final LmdbSailStore.ReadAttemptLease attempt;
 
-		private OpenView(LmdbSailStore backing) {
+		OpenView(LmdbSailStore backing) {
 			LmdbSailStore.MapGrowthObserver observer = (kind, token, deadline, attempts, views) -> {
 				release();
 				return false;
@@ -586,7 +586,7 @@ class LmdbReplayStableValueIdsTest {
 			view.set(backing.createTransactionReadView(observer, attempt));
 		}
 
-		private void release() {
+		void release() {
 			LmdbSailStore.ReadView open = view.getAndSet(null);
 			if (open != null) {
 				open.close();
@@ -621,6 +621,7 @@ class LmdbReplayStableValueIdsTest {
 		private final AtomicBoolean fullMapDemanded = new AtomicBoolean();
 		private final AtomicInteger uncoordinatedGrowths = new AtomicInteger();
 		private volatile LmdbSailStore backing;
+		private volatile Thread writer;
 		private volatile boolean armed;
 		private volatile String growthDuringHold;
 
@@ -658,10 +659,11 @@ class LmdbReplayStableValueIdsTest {
 				growth = backing.growthDiagnosticForTest();
 			} while (!growth.contains("Episode") && System.nanoTime() < limit);
 			growthDuringHold = growth;
+			writer = Thread.currentThread();
 			writerHeld.countDown();
 			while (!await(spaceReserved, 1, TimeUnit.MILLISECONDS)
 					&& !LmdbSnapshotValueLifetimeTest.hasStackFrame(committer.getStackTrace(),
-							LmdbSailStore.class.getName(), "drainAsyncOperations")) {
+							LmdbSailStore.class.getName(), "awaitAsyncProgress")) {
 				if (System.nanoTime() > limit) {
 					throw new AssertionError("The committing thread neither reserved its space nor waited for the held "
 							+ "triple writer within " + LIMIT_SECONDS + " s");
@@ -669,9 +671,10 @@ class LmdbReplayStableValueIdsTest {
 			}
 		}
 
-		/** The committing thread looks for the writer only once that is held, or has been. */
+		/** The committing thread reserves space only once the writer is held, or has been; the writer does so later. */
 		private long spaceRequested(TripleStore triples, long requiredBytes) {
-			if (!armed || Thread.currentThread() != committer) {
+			Thread current = Thread.currentThread();
+			if (!armed || current != committer && current != writer) {
 				return requiredBytes;
 			}
 			assertTrue(await(writerHeld, LIMIT_SECONDS, TimeUnit.SECONDS), "the triple writer did not start");
