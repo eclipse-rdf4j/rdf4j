@@ -1548,6 +1548,7 @@ final class LmdbNativeFactorizedRows {
 		final NativeBooleanFilter[] filters;
 		final boolean rejectNullContext;
 		private boolean checkedMembership;
+		private boolean checkedWideProbe;
 		private long driverRows = -1;
 		private int probesBeforeFilter;
 		private int joinedRows;
@@ -1677,6 +1678,23 @@ final class LmdbNativeFactorizedRows {
 			}
 		}
 
+		// A single subject may already supply a full batch of objects. Price only those observed
+		// rows, without waiting for another subject or advancing the cursor to sample demand.
+		private void checkWideProbe(RowState row, int rows) throws IOException {
+			if (rows != BATCH_ROWS || checkedWideProbe) {
+				return;
+			}
+			checkedWideProbe = true;
+			if (membership != null || coldMembership != null || postingFilter != null || !freshObjectFilter()) {
+				return;
+			}
+			postingFilter = LmdbNativeLexicalCandidates.PostingFilter.openFactorized(pattern, filters[0], row, rows);
+			if (postingFilter != null) {
+				probesBeforeFilter = 0;
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
+			}
+		}
+
 		TailResult result(RowState row, LmdbNativeFactorizedRows owner) throws IOException {
 			if (pattern != null && !Term.boundConstantsAgree(pattern, row)) {
 				// The prefix bound a slot this pattern probes through a bound-entry constant; the probe cannot
@@ -1777,6 +1795,7 @@ final class LmdbNativeFactorizedRows {
 					if (rows == 0) {
 						break;
 					}
+					checkWideProbe(row, rows);
 					for (int i = 0; i < rows; i++) {
 						int base = i * 4;
 						if (rejectNullContext && buffer[base + TripleIndex.CONTEXT_IDX] == NULL_CONTEXT_ID) {
@@ -2005,6 +2024,9 @@ final class LmdbNativeFactorizedRows {
 					int rows = cursor.fill(buffer, batchRows);
 					if (rows == 0) {
 						break;
+					}
+					if (!existsOnly) {
+						checkWideProbe(row, rows);
 					}
 					for (int i = 0; i < rows; i++) {
 						int base = i * 4;

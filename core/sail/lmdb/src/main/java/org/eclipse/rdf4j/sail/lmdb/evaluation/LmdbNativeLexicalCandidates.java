@@ -324,10 +324,9 @@ final class LmdbNativeLexicalCandidates {
 				if (view != null && (!requireGroups || view.shardStartPage(0) == 0
 						&& view.pageCount() >= NativeAdjacency.LEXICAL_GROUP_PAGES)) {
 					var membership = new MembershipFilter(mask, memory, probe, view, capacity, slot, exclusionsOnly);
-					// Only a scalar gate with sustained demand can spend its unused memo on a posting.
+					// A bounded scalar join has already observed more than SAMPLE rows, even for LIMIT 1.
 					// A complete learned decision and the separate batch screen retain their own policy.
-					var demand = row.remainingDemand();
-					if (exclusionsOnly && capacity == 0 && demand.bounded() && demand.rows() > SAMPLE
+					if (exclusionsOnly && capacity == 0 && row.remainingDemand().bounded()
 							&& !row.hashedExpressionDomains && Start.reorderable(row)) {
 						membership.tinyPosting(row, predicate, filter);
 					}
@@ -357,9 +356,12 @@ final class LmdbNativeLexicalCandidates {
 			if (metadata == null || metadata.scope() == null) {
 				return -1;
 			}
+			// A sorted list needs no empty buckets. Allow two small input lists to intersect
+			// into one memo, bounding the work separately from the number of surviving IDs.
+			int limit = 2 * SAMPLE;
 			var posting = choices.choose(metadata, predicate,
 					profile -> Union.valid(profile) && profile.minimumReads() <= SAMPLE
-							&& profile.smallListEntries() <= SAMPLE && profile.maximumIds() <= SAMPLE);
+							&& profile.smallListEntries() <= 2 * limit && profile.maximumIds() <= limit);
 			if (posting == null) {
 				return -1;
 			}
@@ -834,6 +836,36 @@ final class LmdbNativeLexicalCandidates {
 		static PostingFilter openNested(PatternPlan pattern, NativeBooleanFilter filter, RowState row,
 				Anchors choices, double probes) throws IOException {
 			return open(pattern, filter, row, null, choices, probes);
+		}
+
+		// A full factorized tail batch can pay for a bounded intersection even when neither gram alone
+		// makes a useful screen. Collect the complete ID set before rejecting any outgoing object.
+		static PostingFilter openFactorized(PatternPlan pattern, NativeBooleanFilter filter, RowState row,
+				int rows) throws IOException {
+			if (row.remainingDemand().bounded() || !LmdbNativeValueRunExtrema.unrestricted(pattern)
+					|| !filter.capabilities().replaySafe() || !LmdbAdjacencyAggregatePlan.enabled()) {
+				return null;
+			}
+			long bytes = Union.BYTES + 256L;
+			var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes);
+			if (memory == null) {
+				return null;
+			}
+			boolean retained = false;
+			try {
+				long[] ids = mandatoryRows(pattern.p.constant, filter, pattern.o.slot, row, rows);
+				if (ids == null) {
+					return null;
+				}
+				memory.release(bytes - 256L - (long) ids.length * Long.BYTES);
+				var result = new PostingFilter(memory, null, ids, ids.length);
+				retained = true;
+				return result;
+			} finally {
+				if (!retained) {
+					memory.close();
+				}
+			}
 		}
 
 		record Estimate(long ids, double tested, double survivors) {

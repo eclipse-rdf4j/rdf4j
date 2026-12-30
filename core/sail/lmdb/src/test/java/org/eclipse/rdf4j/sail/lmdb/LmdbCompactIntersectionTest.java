@@ -51,6 +51,8 @@ class LmdbCompactIntersectionTest {
 				};
 				c.add(subject, label, vf.createLiteral(prefix + "-" + i, "en"));
 			}
+			c.add(subject, vf.createIRI("urn:tag"), vf.createIRI("urn:first"));
+			c.add(subject, vf.createIRI("urn:tag"), vf.createIRI("urn:second"));
 			c.commit();
 		} finally {
 			repo.shutDown();
@@ -89,6 +91,22 @@ class LmdbCompactIntersectionTest {
 			var boundedPlan = bounded.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 			assertThat(work(boundedPlan, "lexicalCandidateIdsActual")).isEqualTo(63);
 			assertThat(work(boundedPlan, "lexicalResolvedHandlesActual")).isOne();
+			var joined = (SailTupleQuery) c.prepareTupleQuery("""
+					SELECT ?tag ?o WHERE {
+					  ?s <urn:tag> ?tag . ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), 'xyza'))
+					} LIMIT 1
+					""");
+			joined.setIncludeInferred(false);
+			joined.setLmdbResultCacheRequested(false);
+			try (var rows = joined.evaluate()) {
+				var result = rows.next();
+				assertThat(result.getValue("tag").stringValue()).isIn("urn:first", "urn:second");
+				assertThat(result.getValue("o").stringValue()).isEqualTo("xyza-30000");
+				assertThat(rows.hasNext()).isFalse();
+			}
+			var joinedPlan = joined.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(work(joinedPlan, "lexicalPostingFiltersActual")).isOne();
+			assertThat(work(joinedPlan, "nativeRowTermDomainEvaluationsActual")).isBetween(1L, 65L);
 			for (boolean limited : new boolean[] { false, true }) {
 				var query = (SailTupleQuery) c.prepareTupleQuery(QUERY + (limited ? " LIMIT 1" : ""));
 				query.setIncludeInferred(false);
