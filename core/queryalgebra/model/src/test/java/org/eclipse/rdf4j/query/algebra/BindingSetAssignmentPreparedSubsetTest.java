@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.query.algebra;
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.util.*;
+
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;

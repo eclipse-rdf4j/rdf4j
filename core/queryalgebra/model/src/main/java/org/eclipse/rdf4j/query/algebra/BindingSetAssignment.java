@@ -63,8 +63,8 @@ public class BindingSetAssignment extends AbstractQueryModelNode implements Tupl
 
 		/**
 		 * Select already-owned immutable rows by identity, preserving row order and multiplicity. Keep copying
-		 * arbitrary inputs: restrictBindingSets is also callable by other optimizers. Only references recovered
-		 * from this private source may be shared; the supplied list itself must never be retained.
+		 * arbitrary inputs: restrictBindingSets is also callable by other optimizers. Only references recovered from
+		 * this private source may be shared; the supplied list itself must never be retained.
 		 */
 		private PreparedRows(PreparedRows source, List<BindingSet> selected) {
 			List<BindingSet> captured = new ArrayList<>();
