@@ -3181,6 +3181,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 						&& prefix.generation(0).firstRevision() == prefix.generation(0).revision()
 						&& !prefix.preservesRowKeys(next.baseRevision(), direction, predicate);
 				boolean incoming = worker != null && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+				if (incoming && source.changes != null && source.known < source.pages
+						&& source.pages == target.pages
+						&& prefix.preservesRowKeys(next.baseRevision(), direction, predicate)) {
+					merger.incomplete = source;
+				}
 				// Equal root counts can hide a replacement. Skip correction capture only when
 				// the generation proves that the original keys survived.
 				boolean small = incoming && !initial && source.changes == null
@@ -3232,7 +3237,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 				}
 				prepared = false;
 			}
-			if (target.correctionIndex != null) {
+			// Only the capture path owns a mutable index. Repartitioned facts are already sealed.
+			if (prepared && target.correctionIndex != null) {
 				worker.captureCorrections(null);
 				if (!worker.unavailable() && !worker.stopped()
 						&& (firstBatch ? target.correctionIndex.sealFirstBatch(target.changes, prefix, predicate)
@@ -3287,8 +3293,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 							&& prefix.preservesRowKeys(next.baseRevision(), direction, predicate)) {
 						retainFoldedRanks(target, source.foldedRanks);
 					}
-					// Only the append path proves that the indexed IDs were untouched.
-					if (source.correctionIndex != null && target.changes.appendsTo(source.changes)
+					// A weight-only change preserves all indexed identities. An append
+					// preserves just the prior prefix and leaves the new tail uncovered.
+					if (target.correctionIndex == null && source.correctionIndex != null
+							&& (target.changes.appendsTo(source.changes) || target.changes == source.changes
+									&& prefix.preservesRowKeys(next.baseRevision(), direction, predicate))
 							&& prefix.generationCount() == 1
 							&& prefix.generation(0).firstRevision() == prefix.generation(0).revision()) {
 						target.correctionIndex = source.correctionIndex.retain();
@@ -3312,10 +3321,49 @@ final class LmdbPageSummaries implements AutoCloseable {
 					}
 				}
 				target.repairExtrema(worker, endpoints, merger.retainedPages == target.pages ? source : null);
+				if (direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && source != null
+						&& source.changes != null && source.correctionIndex == null && !prepared
+						&& target.changes == source.changes && target.correctionIndex == null) {
+					recoverCorrections(target, domain, worker);
+				}
 				incomingFoldReads += worker.dictionaryReads() - reads;
 			}
 			bytes -= sharedMaskBytes(slot, target);
 			missingPages += pages - target.known;
+		}
+	}
+
+	// A lagging prefix has no pinned head dictionary. Its correction directory
+	// can survive a later weight-only fold without any of those literals being decoded.
+	private void recoverCorrections(Plane target, KeyDomain domain, LmdbLexicalAccumulator worker) {
+		int count = target.changes.exceptionCount();
+		if (worker.unavailable() || worker.stopped()
+				|| (count <= LmdbLexicalChanges.BATCH_SIZE && !LmdbCompactLiteralPostings.offerFirstBatch(count, 0))
+				|| !LmdbCompactLiteralPostings.canOffer(account, count)) {
+			return;
+		}
+		var index = LmdbCompactLiteralPostings.create(account, count);
+		if (index == null) {
+			return;
+		}
+		try {
+			for (int rank = 0; rank < count; rank++) {
+				long id = target.changes.keyAt(rank);
+				if (worker.stopped() || !domain.contains(id) || worker.collectCompact(id, index) < 0) {
+					return;
+				}
+			}
+			if (!worker.unavailable() && !worker.stopped() && index.seal()) {
+				target.correctionIndex = index;
+				target.bytes += index.bytes();
+				bytes += index.bytes();
+			}
+		} catch (IOException failure) {
+			throw new UncheckedIOException(failure);
+		} finally {
+			if (target.correctionIndex != index) {
+				index.close();
+			}
 		}
 	}
 
@@ -3374,6 +3422,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 		if (!better) {
 			return null;
 		}
+		// Completion replaces the table for the same base revision, not the fold that built it.
+		table.incomingFoldReads = old == null ? 0 : old.incomingFoldReads;
 		table.replaced = old;
 		return table;
 	}
@@ -3404,6 +3454,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 				retainFoldedRanks(target, source.foldedRanks);
 			}
 			retained += target.changes.bytes();
+			if (source.correctionIndex != null) {
+				target.correctionIndex = source.correctionIndex.retain();
+				retained += target.correctionIndex.bytes();
+			}
 		}
 		target.characterSource = source.postingOrigin();
 		// Only the unchanged weighted population can carry a proof across new page boundaries.
@@ -3576,6 +3630,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 		private int retainedPages;
 		private KeyDomain before;
 		private Plane original;
+		private Plane incomplete;
 
 		Merger(Plane target, KeyDomain domain, LmdbLexicalAccumulator worker, long[] words) {
 			this.target = target;
@@ -3886,6 +3941,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 
 		void fill(int oldEnd, int end) {
+			// A weight change cannot supply the facts missing from a lagging fold.
+			// Leave an already unknown page to completion instead of reading it synchronously.
+			if (incomplete != null && before == null && position == oldPosition && oldEnd == end
+					&& end == position + 1 && !incomplete.knows(position)) {
+				position = end;
+				return;
+			}
 			if (end == position && before != null && oldEnd != oldPosition) {
 				discardAdjustment();
 			}

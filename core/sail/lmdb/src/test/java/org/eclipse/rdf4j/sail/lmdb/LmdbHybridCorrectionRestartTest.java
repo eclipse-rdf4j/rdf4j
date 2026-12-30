@@ -58,6 +58,17 @@ class LmdbHybridCorrectionRestartTest {
 	}
 
 	@Test
+	void laggingInsertFoldRecoversIndexAtWeightedHead(@TempDir File directory) throws Exception {
+		checkReopens(directory, false, ADDITIONS, true);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.maxReplayBytes", value = "6402")
+	void smallLaggingInsertFoldRecoversIndexAtWeightedHead(@TempDir File directory) throws Exception {
+		checkReopens(directory, false, 97, true);
+	}
+
+	@Test
 	void joinedRequestsUseCorrectionsAcrossTwoCleanReopens(@TempDir File directory) throws Exception {
 		checkReopens(directory, true, ADDITIONS);
 	}
@@ -70,6 +81,10 @@ class LmdbHybridCorrectionRestartTest {
 	}
 
 	private static void checkReopens(File directory, boolean joined, int additions) throws Exception {
+		checkReopens(directory, joined, additions, false);
+	}
+
+	private static void checkReopens(File directory, boolean joined, int additions, boolean partial) throws Exception {
 		seed(directory, joined);
 		var image = directory.toPath().resolve("adjacency.snapshot");
 		// An explicit commit cap must fit within one percent of the adjacency allowance.
@@ -104,10 +119,22 @@ class LmdbHybridCorrectionRestartTest {
 					writer.add(RDF.LIST, RDF.VALUE, LAST);
 					writer.commit();
 					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					if (partial) {
+						writer.add(RDF.SEQ, RDF.VALUE, VF.createLiteral("pending-1", "fr"));
+						assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+						direct.consolidatePrefixNowForTest(1);
+						var lagging = direct.publishedStateForTest().base();
+						assertThat(lagging.baseRevision()).isEqualTo(base.baseRevision() + 1);
+						assertThat(lagging.summaries().incomingFoldReads).isZero();
+					}
 					direct.consolidateNowForTest();
 					var folded = direct.publishedStateForTest().base();
 					folded.awaitLexicalForTest();
-					assertThat(folded.baseRevision()).isEqualTo(base.baseRevision() + 1);
+					assertThat(folded.baseRevision()).isEqualTo(base.baseRevision() + (partial ? 2 : 1));
+					if (partial) {
+						assertThat(folded.summaries().incomingFoldReads).as("head recovery reads after completion")
+								.isGreaterThanOrEqualTo(additions);
+					}
 					assertThat(LmdbLexicalChanges.postings(folded.eager(ordinal, PLANE_INCOMING_EXPLICIT)))
 							.isSameAs(owner);
 					assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS))
@@ -148,6 +175,21 @@ class LmdbHybridCorrectionRestartTest {
 				}
 				assertThat(plane.correctionIndex).as(phase).isNotNull();
 				assertThat(owner.hasCompactPostings()).as(phase).isTrue();
+				if (partial && open == 2) {
+					direct.eagerFoldingForTest(false);
+					var indexed = plane.correctionIndex;
+					for (int i = 2; i <= 3; i++) {
+						writer.add(RDF.SEQ, RDF.VALUE, VF.createLiteral("pending-" + i, "fr"));
+						assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+						direct.consolidateNowForTest();
+						var weighted = direct.publishedStateForTest().base();
+						weighted.awaitLexicalForTest();
+						assertThat(weighted.eager(ordinal, PLANE_INCOMING_EXPLICIT).correctionIndex)
+								.isSameAs(indexed);
+						assertThat(weighted.summaries().incomingFoldReads).isLessThan(ADDITIONS);
+						checkRows(writer, "reweight " + i, List.of(SURVIVOR, LAST));
+					}
+				}
 				if (joined && open == 2) {
 					checkReplacement(repo, writer, direct, additions);
 				}

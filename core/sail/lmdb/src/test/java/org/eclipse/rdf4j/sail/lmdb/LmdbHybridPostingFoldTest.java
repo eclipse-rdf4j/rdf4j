@@ -140,6 +140,8 @@ class LmdbHybridPostingFoldTest {
 							assertThat(head.overlays()).isNull();
 							head.base().awaitLexicalForTest();
 							assertThat(head.base().summaries().incomingFoldReads).isZero();
+							var completed = head.base().eager(ordinal, PLANE_INCOMING_EXPLICIT);
+							assertThat(completed.known).isEqualTo(completed.pages);
 							var folded = head.base().keyDomain(ordinal, PLANE_INCOMING_EXPLICIT);
 							checkSplit(folded, left, right, later);
 							checkShared(domain, folded);
