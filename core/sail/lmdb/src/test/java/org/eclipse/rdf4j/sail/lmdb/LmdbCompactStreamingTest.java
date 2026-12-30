@@ -322,6 +322,59 @@ class LmdbCompactStreamingTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(ints = { 128, 4096, 4097, 65537, 131073 })
+	void intersectsIndependentWindowsBeforeResolvingRanks(int roots) {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var owner = LmdbCompactLiteralPostings.create(account, roots)) {
+			char[][] texts = { "abcd".toCharArray(), "abc".toCharArray(), "bcd".toCharArray(), "zzz".toCharArray() };
+			int expected = 0;
+			for (int rank = 0; rank < roots; rank++) {
+				int kind = rank % 7;
+				char[] text = texts[Math.min(kind, 3)];
+				assertThat(owner.add(id(rank), text, text.length)).isTrue();
+				if (kind == 0) {
+					expected++;
+				}
+			}
+			assertThat(owner.seal()).isTrue();
+			int seen = 0;
+			long[] array = owner.candidates("abcd", false);
+			if (roots <= 4097) {
+				assertThat(array).hasSize(expected);
+				for (long candidate : array) {
+					assertThat(candidate).isEqualTo(id(seen++ * 7));
+				}
+			} else {
+				assertThat(array).isNull();
+				var checkpoint = new Runnable() {
+					int calls;
+
+					@Override
+					public void run() {
+						if (++calls == 2) {
+							throw new CancellationException();
+						}
+					}
+				};
+				var stream = owner.candidateBatches("ABCD", false, checkpoint);
+				assertThat(stream).isInstanceOf(LexicalPostingBatches.class);
+				var ranks = LmdbPostingTelemetry.ranks((LexicalPostingBatches) stream);
+				long[] ids = new long[4096];
+				assertThatThrownBy(() -> stream.applyAsInt(ids)).isInstanceOf(CancellationException.class);
+				for (int n; (n = stream.applyAsInt(ids)) != 0;) {
+					for (int i = 0; i < n; i++) {
+						assertThat(ids[i]).isEqualTo(id(7 * seen));
+						assertThat(ranks.rank(i)).isEqualTo(7 * seen++);
+					}
+				}
+				assertThat(stream.applyAsInt(ids)).isZero();
+			}
+			assertThat(seen).isEqualTo(expected);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	private static long id(int rank) {
 		return ValueIds.createId(ValueIds.T_LITERAL, rank + 1);
 	}

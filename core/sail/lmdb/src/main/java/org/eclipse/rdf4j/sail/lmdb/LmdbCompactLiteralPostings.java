@@ -771,7 +771,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		return lo;
 	}
 
-	private record Probe(int start, int size, long searches) {
+	private record Probe(int start, int size, int peer, int peerSize, long searches) {
 		private boolean streaming() {
 			return size > LmdbLexicalChanges.BATCH_SIZE;
 		}
@@ -787,6 +787,8 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		var cursor = new LmdbUnicodeWindows();
 		int start = 0;
 		int size = roots;
+		int peer = 0;
+		int peerSize = roots;
 		int probes = 0;
 		// Any complete necessary window is sufficient. Bound planning even for very long constants.
 		for (int i = 0; i < needle.length() && probes < Integer.SIZE && size != 0;) {
@@ -802,15 +804,28 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				int at = lowerBound(first);
 				int count = lowerBound((long) first + ordinalMask + 1) - at;
 				if (count < size) {
+					peer = start;
+					peerSize = size;
 					start = at;
 					size = count;
+				} else if (at != start && count < peerSize) {
+					// Repeated windows and fingerprint collisions share the same list.
+					peer = at;
+					peerSize = count;
 				}
 			}
 		}
 		// Preserve the small-array path. Larger drivers must rule out at least half the indexed roots
 		// before paying for individual incoming lookups and residual verification.
-		return size == roots || size > LmdbLexicalChanges.BATCH_SIZE && size > roots / 2 ? null
-				: new Probe(start, size, 2L * probes * (Integer.SIZE - Integer.numberOfLeadingZeros(used)));
+		if (size == roots || size > LmdbLexicalChanges.BATCH_SIZE && size > roots / 2) {
+			return null;
+		}
+		// Do not walk an arbitrarily common peer to refine a selective driver.
+		if (peerSize == roots || peerSize > 8L * size) {
+			peerSize = 0;
+		}
+		return new Probe(start, size, peer, peerSize,
+				2L * probes * (Integer.SIZE - Integer.numberOfLeadingZeros(used)));
 	}
 
 	LexicalPostingProfile profile(String needle, boolean lower) {
@@ -819,7 +834,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			return null;
 		}
 		return probe.streaming() ? new LexicalPostingProfile(probe.size, probe.size, 0, 0, probe.searches, false)
-				: new LexicalPostingProfile(probe.size, 0, probe.size, 0, probe.searches);
+				: new LexicalPostingProfile(probe.size, 0, (long) probe.size + probe.peerSize, 0, probe.searches);
 	}
 
 	// Sorted and deduplicated at seal time. Borrow the pinned owner's ordinal range, never a copy of the list.
@@ -835,11 +850,14 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	final class RankedBatches implements LexicalPostingBatches {
 		private final Probe probe;
 		private final Runnable checkpoint;
+		private final int[] matchedRanks;
+		private int peerPosition;
 		private int batchStart;
 		private int position;
 
 		private RankedBatches(Probe probe, Runnable checkpoint) {
 			this.probe = probe;
+			matchedRanks = probe.streaming() && probe.peerSize != 0 ? new int[256] : null;
 			this.checkpoint = checkpoint;
 		}
 
@@ -852,7 +870,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		}
 
 		int rank(int lane) {
-			return rankAt(batchStart + lane);
+			return matchedRanks == null ? rankAt(batchStart + lane) : matchedRanks[lane];
 		}
 
 		@Override
@@ -866,17 +884,55 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			if (count > 0 && checkpoint instanceof LexicalPostingProbe demand) {
 				count = Math.min(count, Math.max(1, demand.preferredBatchSize()));
 			}
+			if (probe.peerSize != 0) {
+				return intersect(output, matchedRanks == null ? count : Math.min(count, matchedRanks.length));
+			}
 			for (int i = 0; i < count; i += 256) {
-				if (checkpoint != null) {
-					checkpoint.run();
-				} else if (Thread.currentThread().isInterrupted()) {
-					throw new CancellationException("Interrupted while reading compact postings");
-				}
+				poll();
 				copyIds(probe.start + position + i, output, i, Math.min(256, count - i));
 			}
 			// A failed checkpoint must leave the entire unreturned prefix available.
 			batchStart = probe.start + position;
 			position += count;
+			return count;
+		}
+
+		private void poll() {
+			if (checkpoint != null) {
+				checkpoint.run();
+			} else if (Thread.currentThread().isInterrupted()) {
+				throw new CancellationException("Interrupted while reading compact postings");
+			}
+		}
+
+		// Both lists are sorted, unique ranks in this owner. Only translate surviving ranks to IDs.
+		// Commit the two offsets together so cancellation cannot consume an unreturned prefix.
+		private int intersect(long[] output, int limit) {
+			int left = position;
+			int right = peerPosition;
+			int count = 0;
+			int work = 0;
+			while (left < probe.size && right < probe.peerSize && count < limit) {
+				if ((work++ & 255) == 0) {
+					poll();
+				}
+				int a = rankAt(probe.start + left);
+				int b = rankAt(probe.peer + right);
+				if (a <= b) {
+					left++;
+				}
+				if (b <= a) {
+					right++;
+				}
+				if (a == b) {
+					if (matchedRanks != null) {
+						matchedRanks[count] = a;
+					}
+					output[count++] = ids[a];
+				}
+			}
+			position = left;
+			peerPosition = right;
 			return count;
 		}
 	}
@@ -887,6 +943,10 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			return null;
 		}
 		long[] result = new long[probe.size];
+		if (probe.peerSize != 0) {
+			int count = new RankedBatches(probe, null).applyAsInt(result);
+			return count == result.length ? result : Arrays.copyOf(result, count);
+		}
 		copyIds(probe.start, result, 0, result.length);
 		return result;
 	}
