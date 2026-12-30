@@ -1470,7 +1470,7 @@ public final class QueryAlgebraBindingAnalysis {
 			if (column.presentThrough == rows) {
 				String name = entry.getKey();
 				guaranteed.add(name);
-				if (!column.varying) {
+				if (!column.varying && !assignment.isRestricted()) {
 					fixed.put(name, column.firstValue);
 					kinds.put(name, Set.of(valueKind(column.firstValue)));
 				}

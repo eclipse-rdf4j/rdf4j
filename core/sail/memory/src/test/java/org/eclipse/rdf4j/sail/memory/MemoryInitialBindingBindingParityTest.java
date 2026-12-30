@@ -170,7 +170,8 @@ class MemoryInitialBindingBindingParityTest {
 		Value three = VF.createLiteral("3", XSD.INTEGER);
 		Value four = VF.createLiteral("4", XSD.INTEGER);
 		String select = "SELECT ?x ?y WHERE { ";
-		// Literal bags recorded through Query.setBinding on the immutable baseline, independently of raw-row input.
+		// Literal bags recorded through Query.setBinding on the immutable baseline, independently of raw-row input. The
+		// two cases with another value in VALUES differ from that baseline, which kept those rows.
 		return Stream.of(
 				Arguments.of("empty projection", "SELECT ?x WHERE { }", one, Map.of(Map.of(), 1)),
 				Arguments.of("group key", "SELECT ?x (COUNT(?o) AS ?count) WHERE { ?s <urn:p> ?o } GROUP BY ?x",
@@ -184,8 +185,8 @@ class MemoryInitialBindingBindingParityTest {
 				Arguments.of("BIND API read with projected target",
 						"SELECT ?x ?y ?z WHERE { VALUES ?y { 3 } BIND(?x + 1 AS ?z) }", one,
 						Map.of(Map.of("x", one, "y", three, "z", two), 1)),
-				Arguments.of("VALUES owns conflicting values", select + "VALUES ?x { 1 2 } VALUES ?y { 3 } }", one,
-						Map.of(Map.of("x", one, "y", three), 1, Map.of("x", two, "y", three), 1)),
+				Arguments.of("VALUES row with another value", select + "VALUES ?x { 1 2 } VALUES ?y { 3 } }", one,
+						Map.of(Map.of("x", one, "y", three), 1)),
 				Arguments.of("statement API IRI", "SELECT ?x ?o WHERE { ?x <urn:p> ?o }", VF.createIRI("urn:s"),
 						Map.of(Map.of("x", VF.createIRI("urn:s"), "o", VF.createIRI("urn:object")), 1)),
 				Arguments.of("local BIND owns output", "SELECT ?x WHERE { BIND(2 AS ?x) }", one,
@@ -194,8 +195,9 @@ class MemoryInitialBindingBindingParityTest {
 						select + "{ BIND(2 AS ?x) } UNION { VALUES ?y { 3 } } FILTER(?x = 1) }", one, Map.of()),
 				Arguments.of("scoped UNION without filter", select + "{ BIND(2 AS ?x) } UNION { VALUES ?y { 3 } } }",
 						one, Map.of(Map.of("x", two), 1, Map.of("y", three), 1)),
-				Arguments.of("OPTIONAL VALUES owns output", select + "VALUES ?y { 3 } OPTIONAL { VALUES ?x { 2 } } }",
-						one, Map.of(Map.of("x", two, "y", three), 1)),
+				Arguments.of("OPTIONAL VALUES row with another value",
+						select + "VALUES ?y { 3 } OPTIONAL { VALUES ?x { 2 } } }", one,
+						Map.of(Map.of("y", three), 1)),
 				Arguments.of("UNION with UNDEF",
 						select + "{ VALUES (?x ?y) { (UNDEF 3) } } UNION { VALUES ?y { 4 } } }", one,
 						Map.of(Map.of("y", three), 1, Map.of("y", four), 1)),

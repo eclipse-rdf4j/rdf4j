@@ -109,12 +109,9 @@ class LmdbNativeScopedUnionValuesTest {
 				assertQuery(nativeConnection, genericConnection, adjacency, "matching incoming focus",
 						Map.of("focus", FOCUS), expectedRows(true));
 				assertQuery(nativeConnection, genericConnection, adjacency,
-						"matching statement with incompatible VALUES prunes only the focus arm",
-						Map.of("focus", OTHER_ONE), expectedRowsForNonmatchingInput());
+						"matching statement cannot satisfy incompatible VALUES", Map.of("focus", OTHER_ONE), List.of());
 				assertQuery(nativeConnection, genericConnection, adjacency,
-						"nonmatching input prunes the focus arm; VALUES owns output focus",
-						Map.of("focus", OTHER_FOCUS),
-						expectedRowsForNonmatchingInput());
+						"no VALUES row matches the incoming focus", Map.of("focus", OTHER_FOCUS), List.of());
 			}
 		} finally {
 			nativeRepository.shutDown();
@@ -325,15 +322,6 @@ class LmdbNativeScopedUnionValuesTest {
 			appendExpectedRows(rows, VALUE_THREE, false);
 			appendExpectedRows(rows, VALUE_FOUR, false);
 		}
-		return rows;
-	}
-
-	private static List<BindingSet> expectedRowsForNonmatchingInput() {
-		List<BindingSet> rows = new ArrayList<>();
-		appendExpectedRows(rows, VALUE_ONE, true);
-		appendExpectedRows(rows, VALUE_TWO, true);
-		appendExpectedRows(rows, VALUE_THREE, true);
-		appendExpectedRows(rows, VALUE_FOUR, true);
 		return rows;
 	}
 
