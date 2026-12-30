@@ -505,9 +505,9 @@ final class LmdbLexicalChanges implements AutoCloseable {
 						checkpoint.run();
 					}
 					if (generation.rowPlaneAt(row) == plane && generation.rowPredicateAt(row) == predicate) {
-						// A later edit may hide a visible row in the head directory. Keep every
-						// touched ID in this bounded prefix, deduplicate and check visibility at the pinned revision.
-						if (historical()) {
+						// A sole generation already contains unique latest rows. For historical
+						// prefixes keep every touched ID and check visibility at the pinned revision.
+						if (historical() || generations == 1) {
 							consumer.accept(generation, i, row);
 							continue;
 						}
@@ -764,6 +764,13 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			return source.changes.retain();
 		}
 		var incoming = sameKeys ? null : incoming(rows, predicate);
+		// A single-predicate fold can scan its generation once without multiplying
+		// work by predicate count. Keep the smaller live-query directory limit.
+		if (!sameKeys && incoming == null && domain != null && source.changes == null
+				&& rows.generationCount() == 1 && rows.generation(0).solePredicate(predicate)
+				&& LmdbCompactLiteralPostings.eligible(rows.generation(0).rowCount())) {
+			incoming = new Incoming(rows, predicate, Math.toIntExact(rows.generation(0).rowCount()), 1);
+		}
 		if (!sameKeys && incoming == null) {
 			return null;
 		}

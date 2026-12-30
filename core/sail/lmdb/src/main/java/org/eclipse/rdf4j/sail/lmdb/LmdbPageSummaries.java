@@ -3184,7 +3184,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 							&& !target.changes.appendsTo(source.changes) && LmdbCompactLiteralPostings.canOffer(account,
 									target.changes.exceptionCount())) {
 						target.correctionIndex = LmdbCompactLiteralPostings.create(account,
-								target.changes.exceptionCount());
+								target.changes.exceptionCount(), source.correctionIndex);
 						if (target.correctionIndex != null) {
 							worker.captureCorrections(target);
 						}

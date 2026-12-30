@@ -118,6 +118,32 @@ class LmdbAdjacencyDeltaGenerationSearchTest {
 	}
 
 	@Test
+	void largeMixedGenerationKeepsThreeSparseOffsets() {
+		int count = 65_541;
+		var rows = new ArrayList<Row>(count);
+		for (int i = 0; i < count; i++) {
+			long predicate = switch (i) {
+			case 0, 65_536, 65_540 -> 1;
+			case 1, 2_047, 65_539 -> 2;
+			case 2, 1_022, 65_538 -> 3;
+			default -> 4;
+			};
+			rows.add(new Row(i, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate, 0));
+		}
+		try (var fixture = new GenerationFixture(rows)) {
+			int[] middle = { 65_536, 2_047, 1_022 };
+			for (int predicate = 1; predicate <= middle.length; predicate++) {
+				var range = fixture.generation.incomingRows(predicate);
+				assertThat(range.visits()).isEqualTo(3);
+				assertThat(range.rowAt(0)).isEqualTo(predicate - 1);
+				assertThat(range.rowAt(1)).isEqualTo(middle[predicate - 1]);
+				assertThat(range.rowAt(2)).isEqualTo(count - predicate);
+			}
+			assertThat(fixture.generation.incomingRows(4).span()).isTrue();
+		}
+	}
+
+	@Test
 	void incomingOffsetsDoNotTruncateAtPackedLimit() {
 		for (int count : new int[] { Short.MAX_VALUE, Short.MAX_VALUE + 1 }) {
 			var rows = new ArrayList<Row>(count);

@@ -403,6 +403,8 @@ final class LmdbAdjacencyDeltaGeneration {
 		return rows > 256 && predicates > 1 && predicates <= rows / 2;
 	}
 
+	private static final int OFFSET_MASK = (1 << 21) - 1;
+
 	// One-based offsets leave zero for an empty slot. In small generations the
 	// two high halves can store the second and third offsets. The first sign
 	// bit stays free to mark a dense span, even at the largest packed offset.
@@ -412,8 +414,17 @@ final class LmdbAdjacencyDeltaGeneration {
 		if (first == 0) {
 			predicateBounds[offset] = position;
 		} else if (first > 0 && first != last) {
-			if (rowKeys.length > Short.MAX_VALUE) {
+			if (rowKeys.length > OFFSET_MASK) {
 				predicateBounds[offset] = -first;
+			} else if (rowKeys.length > Short.MAX_VALUE) {
+				// Split the middle 21-bit position across the spare 10 and 11 bits.
+				// The sign of the first word still marks a span on the fourth row.
+				if (((first | last) & ~OFFSET_MASK) == 0) {
+					predicateBounds[offset] = first | ((last >>> 11) << 21);
+					position |= last << 21;
+				} else {
+					predicateBounds[offset] = -(first & OFFSET_MASK);
+				}
 			} else if (first <= Short.MAX_VALUE) {
 				predicateBounds[offset] = first | (last << 16);
 			} else if (last <= Short.MAX_VALUE) {
@@ -445,6 +456,10 @@ final class LmdbAdjacencyDeltaGeneration {
 		}
 	}
 
+	boolean solePredicate(long predicate) {
+		return touchedPredicates.length == 1 && touchedPredicates[0] == predicate;
+	}
+
 	IncomingRows incomingRows(long predicate) {
 		int count = touchedPredicates.length;
 		if (predicateBounds.length == 2 * count) {
@@ -460,8 +475,12 @@ final class LmdbAdjacencyDeltaGeneration {
 			return null;
 		}
 		int last = predicateBounds[offset + 1];
-		if (first < 0 || rowKeys.length > Short.MAX_VALUE) {
+		if (first < 0 || rowKeys.length > OFFSET_MASK) {
 			return new IncomingRows(Math.abs(first) - 1, -1, -1, last - 1, first < 0);
+		}
+		if (rowKeys.length > Short.MAX_VALUE) {
+			int middle = ((first >>> 21) << 11) | (last >>> 21);
+			return new IncomingRows((first & OFFSET_MASK) - 1, middle - 1, -1, (last & OFFSET_MASK) - 1, false);
 		}
 		return new IncomingRows((first & 0xffff) - 1, (first >>> 16) - 1, (last >>> 16) - 1,
 				(last & 0xffff) - 1, false);

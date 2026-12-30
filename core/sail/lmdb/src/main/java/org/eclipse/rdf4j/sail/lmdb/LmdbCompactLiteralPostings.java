@@ -92,10 +92,18 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	}
 
 	static LmdbCompactLiteralPostings create(LmdbAdjacencyMemoryAccount account, long keys) {
+		return create(account, keys, null);
+	}
+
+	static LmdbCompactLiteralPostings create(LmdbAdjacencyMemoryAccount account, long keys,
+			LmdbCompactLiteralPostings prior) {
 		if (!supportsDomain(keys)) {
 			return null;
 		}
-		return allocate(account, (int) keys, (int) keys * 4, mask(keys));
+		// A deletion may shrink the rank space, but cannot recover feature bits
+		// omitted from the prior postings. Use one precision for old and fresh rows.
+		int width = prior == null ? mask(keys) : Math.max(mask(keys), prior.ordinalMask);
+		return allocate(account, (int) keys, (int) keys * 4, width);
 	}
 
 	private static int mask(long keys) {
@@ -860,7 +868,8 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		// the ordered IDs below must cover every uncorrected live key.
 		boolean valid = correction
 				? supportsDomain(roots) && roots > LmdbLexicalChanges.BATCH_SIZE
-						&& roots <= changes.exceptionCount() && ordinalMask == mask(roots)
+						&& roots <= changes.exceptionCount()
+						&& validWidth(ordinalMask, roots, LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS - 1)
 				: plausible(roots, ordinalMask, domain.keyCount(), changes);
 		LmdbSnapshotCodec.check(valid && events > 0 && events <= Integer.MAX_VALUE - 8L
 				&& events <= (long) roots * ((1L << 31) / (ordinalMask + 1)));

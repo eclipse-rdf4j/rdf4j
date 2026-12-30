@@ -54,21 +54,30 @@ class LmdbHybridCorrectionRestartTest {
 
 	@Test
 	void largeCorrectionIndexSurvivesTwoCleanReopens(@TempDir File directory) throws Exception {
-		checkReopens(directory, false);
+		checkReopens(directory, false, ADDITIONS);
 	}
 
 	@Test
 	void joinedRequestsUseCorrectionsAcrossTwoCleanReopens(@TempDir File directory) throws Exception {
-		checkReopens(directory, true);
+		checkReopens(directory, true, ADDITIONS);
 	}
 
-	private static void checkReopens(File directory, boolean joined) throws Exception {
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.maxReplayBytes", value = "4194304")
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.COMMIT_MAX_BYTES_PROPERTY, value = "33554432")
+	void shrinkingAcrossRankWidthPreservesIndexedSurvivors(@TempDir File directory) throws Exception {
+		checkReopens(directory, true, 65_537);
+	}
+
+	private static void checkReopens(File directory, boolean joined, int additions) throws Exception {
 		seed(directory, joined);
 		var image = directory.toPath().resolve("adjacency.snapshot");
+		// An explicit commit cap must fit within one percent of the adjacency allowance.
+		long budget = additions > ADDITIONS ? 4L << 30 : 256L << 20;
 		int opens = joined ? 4 : 3;
 		for (int open = 0; open < opens; open++) {
 			var store = new LmdbStore(directory,
-					MappedPostingFixture.config(true).setDirectAdjacencyMaxBytes(256L << 20));
+					MappedPostingFixture.config(true).setDirectAdjacencyMaxBytes(budget));
 			var repo = new SailRepository(store);
 			LmdbDirectAdjacencyStore direct;
 			try (var writer = repo.getConnection()) {
@@ -87,9 +96,9 @@ class LmdbHybridCorrectionRestartTest {
 					assertThat(owner.hasCompactPostings()).isTrue();
 					checkRows(writer, "base", List.of(SURVIVOR));
 					direct.eagerFoldingForTest(false);
-					// One batch plus one hit reaches half the journal limit and forces a new image.
+					// Each fixture reaches half its journal limit and forces a new image.
 					writer.begin();
-					for (int i = 1; i < ADDITIONS; i++) {
+					for (int i = 1; i < additions; i++) {
 						writer.add(RDF.LIST, RDF.VALUE, VF.createLiteral("pending-" + i, "fr"));
 					}
 					writer.add(RDF.LIST, RDF.VALUE, LAST);
@@ -109,13 +118,14 @@ class LmdbHybridCorrectionRestartTest {
 							.doesNotContain("+replay", "postingRepair");
 				}
 				var current = direct.publishedStateForTest().base();
+				int exceptions = open == 3 && additions > ADDITIONS ? additions - 1 : additions;
 				assertThat(current.keyDomain(ordinal, PLANE_INCOMING_EXPLICIT).keyCount())
-						.isEqualTo(STABLE + ADDITIONS);
+						.isEqualTo(STABLE + exceptions);
 				var plane = current.eager(ordinal, PLANE_INCOMING_EXPLICIT);
 				String phase = open == 0 ? "folded" : "reopen " + open;
 				assertThat(direct.memoryAccount().searchHeapRefusals()).as(phase).isZero();
 				assertThat(direct.memoryAccount().searchBudgetRefusals()).as(phase).isZero();
-				assertThat(plane.changes.exceptionCount()).as(phase).isEqualTo(ADDITIONS);
+				assertThat(plane.changes.exceptionCount()).as(phase).isEqualTo(exceptions);
 				var latest = open == 3 ? REPLACEMENT : LAST;
 				assertThat(plane.changes.contains(values.getId(latest))).as(phase).isTrue();
 				if (open == 3) {
@@ -139,7 +149,7 @@ class LmdbHybridCorrectionRestartTest {
 				assertThat(plane.correctionIndex).as(phase).isNotNull();
 				assertThat(owner.hasCompactPostings()).as(phase).isTrue();
 				if (joined && open == 2) {
-					checkReplacement(repo, writer, direct);
+					checkReplacement(repo, writer, direct, additions);
 				}
 			} finally {
 				repo.shutDown();
@@ -245,7 +255,7 @@ class LmdbHybridCorrectionRestartTest {
 	}
 
 	private static void checkReplacement(SailRepository repo, RepositoryConnection writer,
-			LmdbDirectAdjacencyStore direct) throws Exception {
+			LmdbDirectAdjacencyStore direct, int additions) throws Exception {
 		direct.eagerFoldingForTest(false);
 		long revision = direct.publishedStateForTest().baseRevision();
 		try (var reader = repo.getConnection()) {
@@ -254,15 +264,18 @@ class LmdbHybridCorrectionRestartTest {
 			writer.begin();
 			writer.remove(RDF.LIST, RDF.VALUE, LAST);
 			writer.add(RDF.LIST, RDF.VALUE, REPLACEMENT);
+			if (additions > ADDITIONS) {
+				writer.remove(RDF.LIST, RDF.VALUE, VF.createLiteral("pending-1", "fr"));
+			}
 			// Force a new checkpoint, rather than replaying the replacement on the next open.
-			for (int i = 1; i <= ADDITIONS - 2; i++) {
+			for (int i = 1; i <= additions - 2; i++) {
 				writer.add(RDF.SEQ, RDF.TYPE, VF.createLiteral("pending-" + i, "fr"));
 			}
 			writer.commit();
 			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 			assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(revision);
-			// At most two touched IDs per term. The old hit already belongs to the helmet list.
-			checkJoinedRequests(writer, "overlay", REPLACEMENT, 8);
+			// The old hit already belongs to the helmet list.
+			checkJoinedRequests(writer, "overlay", REPLACEMENT, additions > ADDITIONS ? 11 : 8);
 			checkJoinedRequests(reader, "pinned before fold", LAST, 3);
 			direct.consolidateNowForTest();
 			assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(revision + 1);
