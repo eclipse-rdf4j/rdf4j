@@ -32,7 +32,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPageSummaries.Plane;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.unicodePostings", value = "true")
@@ -43,8 +43,8 @@ class LmdbHybridIndexedOverlayTest {
 	private static final String NEEDLE = "helmet";
 
 	@ParameterizedTest
-	@ValueSource(strings = { "hel", NEEDLE })
-	void foldedSurvivorsKeepTheirOriginalRanksAfterCompaction(String needle) throws IOException {
+	@CsvSource({ "hel,9", "helmet,9", "hel,4096", "helmet,4096", "hel,4097", "helmet,4097" })
+	void foldedSurvivorsKeepTheirOriginalRanksAfterCompaction(String needle, int matches) throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
 		try (var pages = LmdbPageSummaries.create(1, account);
 				var original = LmdbCharacterSummary.create(account, MemoryKind.LEXICAL_SEARCH);
@@ -55,7 +55,7 @@ class LmdbHybridIndexedOverlayTest {
 			var plane = pages.plane(INCOMING);
 			var base = LmdbCompactLiteralPostings.create(account, 2 * SEALED);
 			for (int i = 1; i <= 2 * SEALED; i++) {
-				String value = i <= SEALED ? NEEDLE : "decoy";
+				String value = i <= matches ? NEEDLE : "decoy";
 				assertThat(base.add(id(i), value.toCharArray(), value.length())).isTrue();
 			}
 			assertThat(base.seal()).isTrue();
@@ -89,7 +89,7 @@ class LmdbHybridIndexedOverlayTest {
 					expected++;
 				}
 			}
-			assertThat(expected).isEqualTo(SEALED);
+			assertThat(expected).isEqualTo(matches);
 			verify(owner, never()).rootRank(anyLong());
 		}
 		assertThat(account.totalChargedBytes()).isZero();

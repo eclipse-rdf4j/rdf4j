@@ -1089,11 +1089,15 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 
 	// Sorted and deduplicated at seal time. Borrow the pinned owner's ordinal range, never a copy of the list.
 	ToIntFunction<long[]> candidateBatches(String needle, boolean lower, Runnable checkpoint) {
+		return candidateBatches(needle, lower, checkpoint, false);
+	}
+
+	ToIntFunction<long[]> candidateBatches(String needle, boolean lower, Runnable checkpoint, boolean includeSmall) {
 		var probe = probe(needle, lower);
-		if (probe == null || !probe.streaming()) {
+		if (probe == null || !includeSmall && !probe.streaming()) {
 			return null;
 		}
-		return LmdbPostingTelemetry.observe("Compact", new RankedBatches(probe, checkpoint));
+		return LmdbPostingTelemetry.observe("Compact", new RankedBatches(probe, checkpoint, true));
 	}
 
 	// Only the direct view can prove that these logical ranks describe its current CSF layout.
@@ -1105,9 +1109,9 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		private int batchStart;
 		private int position;
 
-		private RankedBatches(Probe probe, Runnable checkpoint) {
+		private RankedBatches(Probe probe, Runnable checkpoint, boolean keepRanks) {
 			this.probe = probe;
-			matchedRanks = probe.streaming() && probe.peerSize != 0 ? new int[256] : null;
+			matchedRanks = keepRanks && probe.peerSize != 0 ? new int[Math.min(256, probe.size)] : null;
 			this.checkpoint = checkpoint;
 		}
 
@@ -1198,7 +1202,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		}
 		long[] result = new long[probe.size];
 		if (probe.peerSize != 0) {
-			int count = new RankedBatches(probe, null).applyAsInt(result);
+			int count = new RankedBatches(probe, null, false).applyAsInt(result);
 			return count == result.length ? result : Arrays.copyOf(result, count);
 		}
 		copyIds(probe.start, result, 0, result.length);

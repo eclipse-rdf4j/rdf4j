@@ -593,8 +593,13 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 	}
 
 	ToIntFunction<long[]> candidateBatches(String needle, boolean lower, Runnable checkpoint, VisibleRange visible) {
+		return candidateBatches(needle, lower, checkpoint, visible, false);
+	}
+
+	ToIntFunction<long[]> candidateBatches(String needle, boolean lower, Runnable checkpoint, VisibleRange visible,
+			boolean includeSmall) {
 		if (compact != null && weight >= 0) {
-			return compact.candidateBatches(needle, lower, checkpoint);
+			return compact.candidateBatches(needle, lower, checkpoint, includeSmall);
 		}
 		return trigrams == null || weight < 0 ? null : trigrams.candidateBatches(needle, lower, checkpoint, visible);
 	}

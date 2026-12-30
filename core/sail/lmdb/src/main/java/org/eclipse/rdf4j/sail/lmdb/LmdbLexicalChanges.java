@@ -1077,8 +1077,11 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (rows != null && incoming == null) {
 			return null;
 		}
-		long[] first = index.candidates(needle, lower);
-		var batches = first == null ? index.candidateBatches(needle, lower, checkpoint, visible) : null;
+		// A corrected stream must filter even a short list. Keep its ranks instead of
+		// materializing an ID array only to search the same owner for each survivor.
+		boolean compact = index.hasCompactPostings();
+		long[] first = compact ? null : index.candidates(needle, lower);
+		var batches = first == null ? index.candidateBatches(needle, lower, checkpoint, visible, compact) : null;
 		if (first == null && batches == null) {
 			return null;
 		}
