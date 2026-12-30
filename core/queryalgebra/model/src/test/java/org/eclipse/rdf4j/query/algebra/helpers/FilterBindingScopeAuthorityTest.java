@@ -26,6 +26,7 @@ import org.eclipse.rdf4j.query.algebra.Bound;
 import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Filter.ConditionBindingScope;
+import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
@@ -122,6 +123,51 @@ class FilterBindingScopeAuthorityTest {
 		assertThat(FilterBindingScope.resolve(ordinary))
 				.isEqualTo(ConditionBindingScope.retain(Set.of("local", "api")));
 		assertThat(FilterBindingScope.allowsAllConditionBindings(ordinary)).isTrue();
+	}
+
+	/** GRAPH ?g binds ?g in its rows. A VALUES column is not a variable of the condition, so nothing else names it. */
+	@Test
+	void theConditionReadsTheNameOfAGraphAlsoWhenOnlyAValuesBlockNamesIt() {
+		Filter filter = new Filter(new Graph(Var.of("g"), values("s")), new Exists(values("g")));
+
+		assertThat(FilterBindingScope.resolve(filter)).isEqualTo(ConditionBindingScope.retain(Set.of("s", "g")));
+		assertThat(FilterBindingScope.allowsAllConditionBindings(filter)).isTrue();
+	}
+
+	@Test
+	void aScopeChangingGateReadsTheNameOfAGraph() {
+		Filter filter = new Filter(new Graph(Var.of("g"), values("s")), new Bound(Var.of("g")));
+		filter.setVariableScopeChange(true);
+
+		assertThat(FilterBindingScope.resolve(filter)).isEqualTo(ConditionBindingScope.retain(Set.of("s", "g")));
+		assertThat(FilterBindingScope.allowsAllConditionBindings(filter)).isTrue();
+		QueryAlgebraBindingAnalysis analysis = QueryAlgebraBindingAnalysis.withBindingValues(filter,
+				new ListBindingSet(List.of()));
+		assertThat(analysis.bindingState(Var.of("g"), analysis.contextAt(filter.getCondition())))
+				.isEqualTo(QueryAlgebraBindingAnalysis.BindingState.BOUND);
+	}
+
+	@Test
+	void theNamesOfNestedGraphsAreOutputsAndAConstantNameIsNot() {
+		Var constant = Var.of("_const_g", SimpleValueFactory.getInstance().createIRI("urn:g"), true, true);
+		Filter filter = new Filter(
+				new Graph(Var.of("g"), new Graph(constant, new Graph(Var.of("h"), values("s")))),
+				new Bound(Var.of("h")));
+		filter.setVariableScopeChange(true);
+
+		assertThat(FilterBindingScope.resolve(filter))
+				.isEqualTo(ConditionBindingScope.retain(Set.of("s", "g", "h")));
+	}
+
+	/** Filter#getBindingNames also has the names of a direct EXISTS. They are not in the rows of the GRAPH. */
+	@Test
+	void theNamesOfAnExistsInsideAGraphStayHiddenFromTheConditionAboveIt() {
+		Filter inner = new Filter(values("s"), new Exists(values("local")));
+		Filter filter = new Filter(new Graph(Var.of("g"), inner), new Bound(Var.of("local")));
+		filter.setVariableScopeChange(true);
+
+		assertThat(FilterBindingScope.resolve(filter)).isEqualTo(ConditionBindingScope.retain(Set.of("s", "g")));
+		assertThat(FilterBindingScope.allowsAllConditionBindings(filter)).isFalse();
 	}
 
 	@Test

@@ -588,6 +588,14 @@ public class TupleExprs {
 		if (expression instanceof Difference difference) {
 			return childNames.apply(difference.getLeftArg());
 		}
+		if (expression instanceof Graph graph) {
+			// As in Graph#getBindingNames, which cannot be used: it also has the names of an EXISTS in the body.
+			Set<String> names = new HashSet<>(childNames.apply(graph.getArg()));
+			if (!graph.getGraphName().isConstant()) {
+				names.add(graph.getGraphName().getName());
+			}
+			return Set.copyOf(names);
+		}
 		if (expression instanceof UnaryTupleOperator unary) {
 			return childNames.apply(unary.getArg());
 		}
