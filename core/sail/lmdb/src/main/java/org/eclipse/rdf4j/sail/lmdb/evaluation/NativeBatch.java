@@ -513,6 +513,7 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 
 	static FilterBatchCursor direct(BatchCursor arg, FilterPlan plan, RowState row, long reads) {
 		var cursor = new FilterBatchCursor(arg, plan.filter, row, reads);
+		LmdbWildcardPredicateBatch.screenObjectKinds(arg, plan);
 		if (plan.arg instanceof PatternPlan pattern && pattern.s.isConstant()) {
 			cursor.direct = plan;
 		}

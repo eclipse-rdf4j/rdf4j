@@ -29,11 +29,15 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardPhysicalDemand.Demand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardPhysicalDemand.DuplicatePolicy;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardPhysicalDemand.Scope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.ContextSpan;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.IdCapability;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -3223,6 +3227,35 @@ final class LmdbWildcardPredicateBatch {
 		}
 	}
 
+	// The residual still runs on surviving rows. Leave every slot except the object unknown,
+	// so a proof can reject a kind only when no assignment to the other slots could pass.
+	static void screenObjectKinds(BatchCursor input, FilterPlan plan) {
+		if (!(input instanceof PredicateMajorPayloadCursor scan) || scan.fixed != null || !scan.shape.bySubject
+				|| scan.shape.wildcard != plan.arg || !scan.row.remainingDemand().bounded()) {
+			return;
+		}
+		var pattern = scan.shape.wildcard;
+		// Single-root filters already have a direction-sensitive opener and prefix feedback.
+		if (!pattern.s.hasSlot() || !pattern.o.hasSlot() || pattern.hasRepeatedSlot()
+				|| pattern.s.isConstant() || pattern.o.isConstant() || plan.filterMask < 0
+				|| plan.filterMask != ((1L << pattern.s.slot) | (1L << pattern.o.slot))) {
+			return;
+		}
+		var capabilities = plan.filter.capabilities();
+		if (capabilities.effects() != EffectClass.PURE || !capabilities.replaySafe()) {
+			return;
+		}
+		var proof = plan.filter.pageProof(new int[] { pattern.o.slot });
+		if (proof != null) {
+			for (int kind = ValueIds.TERM_KIND_IRI; kind <= ValueIds.TERM_KIND_BNODE; kind++) {
+				int bit = 1 << kind;
+				if ((proof.evaluate(ignored -> bit) & KernelTermKindProof.TRUE_BIT) == 0) {
+					scan.excludedObjectKinds |= bit;
+				}
+			}
+		}
+	}
+
 	/** Predicate-major all-unbound statement expansion without manufacturing a synthetic node input batch. */
 	private static final class PredicateMajorPayloadCursor implements BatchCursor {
 		private final ContextSpan contextSpan = new ContextSpan();
@@ -3253,6 +3286,7 @@ final class LmdbWildcardPredicateBatch {
 		private long runOffset;
 		private boolean rootActive;
 		private int rootPoll;
+		private int excludedObjectKinds;
 		private boolean closed;
 
 		private PredicateMajorPayloadCursor(Shape shape, RowState row, NativeLmdbQuerySource.NativeProbe probe,
@@ -3480,11 +3514,45 @@ final class LmdbWildcardPredicateBatch {
 			return accepted;
 		}
 
+		private boolean excludesPlane() {
+			var plane = adjacency.lexicalPlane();
+			if (plane == null) {
+				return false;
+			}
+			var weights = plane.planeKindWeights(TermKindColumn.NEIGHBOR);
+			if (weights != null) {
+				return excludesKinds(weights.iris(), weights.literals(), weights.blanks());
+			}
+			// Single-shard predicates have no separate plane summary. Borrow the idle
+			// payload buffer before opening keys. Never build a directory for an overlay.
+			if (neighbors.length <= ValueIds.TERM_KIND_BNODE || plane.shardStartPage(0) != 0) {
+				return false;
+			}
+			try (var pages = plane.openPageCursor()) {
+				return pages != null && pages.tryAdvanceTermKindShard(TermKindColumn.NEIGHBOR, false, neighbors) > 0
+						&& pages.quadCount() == plane.quadCount()
+						&& excludesKinds(neighbors[ValueIds.TERM_KIND_IRI], neighbors[ValueIds.TERM_KIND_LITERAL],
+								neighbors[ValueIds.TERM_KIND_BNODE]);
+			}
+		}
+
+		private boolean excludesKinds(long iris, long literals, long blanks) {
+			return (iris == 0 || (excludedObjectKinds & (1 << ValueIds.TERM_KIND_IRI)) != 0)
+					&& (literals == 0 || (excludedObjectKinds & (1 << ValueIds.TERM_KIND_LITERAL)) != 0)
+					&& (blanks == 0 || (excludedObjectKinds & (1 << ValueIds.TERM_KIND_BNODE)) != 0);
+		}
+
 		private boolean openNextPredicate() {
 			for (;;) {
 				int current = nextPredicateOrdinal();
 				if (current < 0) {
 					return false;
+				}
+				if (excludedObjectKinds != 0) {
+					LmdbNativeProbeDeadline.poll(current);
+					if (row.cancellation.isCancellationRequested()) {
+						return false;
+					}
 				}
 				if (parallelScan.knownEmpty(current)) {
 					PREDICATES_EXHAUSTED.incrementAndGet();
@@ -3492,7 +3560,7 @@ final class LmdbWildcardPredicateBatch {
 				}
 				adjacency.bind(current);
 				PREDICATES_TESTED.incrementAndGet();
-				if (adjacency.keyCount() == 0L) {
+				if (adjacency.keyCount() == 0L || excludedObjectKinds != 0 && excludesPlane()) {
 					PREDICATES_EXHAUSTED.incrementAndGet();
 					continue;
 				}
