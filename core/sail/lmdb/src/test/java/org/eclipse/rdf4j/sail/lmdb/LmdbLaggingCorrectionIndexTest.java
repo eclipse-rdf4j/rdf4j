@@ -303,14 +303,27 @@ class LmdbLaggingCorrectionIndexTest {
 
 	@Test
 	void refoldedEarlySearchKeepsCoveredHitsAndTouchedIds(@TempDir File directory) throws Exception {
-		churn(directory, Churn.EDIT, true);
+		churn(directory, Churn.EDIT, Refold.EARLY);
+	}
+
+	@Test
+	void refoldedStreamSkipsDeletedFirstFrames(@TempDir File directory) throws Exception {
+		churn(directory, Churn.EDIT, Refold.DROP_FIRST);
+	}
+
+	private enum Refold {
+		NONE,
+		EARLY,
+		DROP_FIRST
 	}
 
 	private static void churn(File directory, Churn mode) throws Exception {
-		churn(directory, mode, false);
+		churn(directory, mode, Refold.NONE);
 	}
 
-	private static void churn(File directory, Churn mode, boolean checkEarlyRefold) throws Exception {
+	private static void churn(File directory, Churn mode, Refold refold) throws Exception {
+		boolean checkEarlyRefold = refold != Refold.NONE;
+		boolean dropFirst = refold == Refold.DROP_FIRST;
 		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setAsyncValueCleanup(false)
 				.setDirectAdjacencyEnabled(true)
@@ -604,7 +617,27 @@ class LmdbLaggingCorrectionIndexTest {
 				try (var pinned = repo.getConnection()) {
 					pinned.begin(IsolationLevels.SNAPSHOT);
 					results(pinned, STABLE, FIRST, LAST);
+					var removed = new HashSet<Literal>();
+					if (dropFirst) {
+						// Physical dictionary order need not follow the label suffixes.
+						try (var pin = direct.acquire(folded.baseRevision());
+								var view = direct.adjacency(pin, predicate, false, true)) {
+							var stream = view.lexicalCandidateBatches("new label 1", false, null);
+							long[] ids = new long[LmdbLexicalChanges.BATCH_SIZE];
+							assertThat(stream.applyAsInt(ids)).isGreaterThanOrEqualTo(2);
+							removed.add((Literal) valuesBeforeEdit.getValue(ids[0]));
+							removed.add((Literal) valuesBeforeEdit.getValue(ids[1]));
+							assertThat(removed).hasSize(2);
+						}
+					}
 					writer.begin();
+					if (dropFirst) {
+						var subject = VF.createIRI("urn:edit");
+						for (var value : removed) {
+							assertThat(writer.hasStatement(subject, LABEL, value, false, ITEM)).isTrue();
+							writer.remove(subject, LABEL, value, ITEM);
+						}
+					}
 					writer.remove(VF.createIRI("urn:owner:0"), LABEL, FIRST, ITEM);
 					writer.add(ITEM, LABEL, VF.createLiteral("next helmet", "fr"));
 					writer.commit();
@@ -630,7 +663,7 @@ class LmdbLaggingCorrectionIndexTest {
 					var scope = refolded.eager(refolded.bindPredicate(predicate),
 							LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
 					assertThat(scope.pairedCorrections).isNull();
-					assertThat(scope.partialPair.count()).isEqualTo(2);
+					assertThat(scope.partialPair.count()).isEqualTo(dropFirst ? 4 : 2);
 					assertThat(scope.partialPair.unknown(backing.valueStore().getId(LAST))).isFalse();
 					var next = VF.createLiteral("next helmet", "fr");
 					assertThat(scope.partialPair.unknown(backing.valueStore().getId(next))).isTrue();
@@ -638,7 +671,7 @@ class LmdbLaggingCorrectionIndexTest {
 						wideBound(direct, backing.valueStore(), predicate, scope.partialPair.indexes(), deletedId,
 								backing.valueStore().getId(next));
 					}
-					if (checkEarlyRefold) {
+					if (checkEarlyRefold && !dropFirst) {
 						results(pinned, STABLE, FIRST, LAST);
 						var query = results(writer, STABLE, LAST, next);
 						var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
@@ -659,6 +692,10 @@ class LmdbLaggingCorrectionIndexTest {
 							assertThat(emitted).isBetween(3L, (long) ids);
 							assertThat(verified).isBetween(3L, emitted);
 						}
+					}
+					if (checkEarlyRefold) {
+						checkRefoldedStream(writer, direct, predicate, scope.partialPair.indexes(), valuesBeforeEdit,
+								removed);
 					}
 					graphHits(writer, LAST);
 					graphHits(pinned, FIRST, LAST);
@@ -1358,6 +1395,112 @@ class LmdbLaggingCorrectionIndexTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	private static void checkRefoldedStream(RepositoryConnection writer, LmdbDirectAdjacencyStore direct,
+			long predicate, LmdbLexicalChanges.CorrectionPair pair, ValueStore values, HashSet<Literal> removed)
+			throws IOException {
+		String needle = "new label 1";
+		var expected = new HashSet<Literal>();
+		for (int i = 2; i < POSITIONS * 2; i++) {
+			if (i % 4 < 2 && replacement(i).getLabel().contains(needle)) {
+				expected.add(replacement(i));
+			}
+		}
+		assertThat(expected).hasSize(3746);
+		boolean dropFirst = !removed.isEmpty();
+		assertThat(expected).containsAll(removed);
+		expected.removeAll(removed);
+		int demand = dropFirst ? 1 : 7;
+		String where = " WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), 'new label 1')) }";
+		var query = (SailTupleQuery) writer.prepareTupleQuery("SELECT ?o" + where);
+		query.setIncludeInferred(false);
+		query.setLmdbResultCacheRequested(false);
+		try (var rows = query.evaluate()) {
+			assertThat(rows.stream().map(row -> (Literal) row.getValue("o")))
+					.containsExactlyInAnyOrderElementsOf(expected);
+		}
+		// The broad filter also needs every matching prior label, including its second subject.
+		try (var rows = writer.prepareTupleQuery(
+				"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), 'label')) }")
+				.evaluate()) {
+			assertThat(rows.next().getValue("n").stringValue()).isEqualTo(dropFirst ? "169092" : "169094");
+			assertThat(rows.hasNext()).isFalse();
+		}
+		var metrics = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+		long emitted = work(metrics, "lexicalCandidateIdsActual");
+		long verified = work(metrics, "lexicalProbeValuesVerifiedActual");
+		long bound = pair.first().profile(needle, false).maximumIds()
+				+ pair.second().profile(needle, false).maximumIds();
+		assertThat(bound).isGreaterThan(4096L).isLessThan(6144L);
+		// NEXT still requires verification. Removed IDs must never reach the residual.
+		long[] reference = new long[expected.size() + 1];
+		int at = 0;
+		for (var value : expected) {
+			reference[at++] = values.getId(value);
+		}
+		reference[at] = values.getId(NEXT);
+		Arrays.sort(reference);
+		try (var pin = direct.acquire(direct.publishedStateForTest().appliedRevision());
+				var view = direct.adjacency(pin, predicate, false, true)) {
+			var price = direct.lexicalPostings(pin, predicate, true, needle, false);
+			assertThat(price).isNotNull();
+			assertThat(price.maximumIds()).as("emitted=%s verified=%s", emitted, verified)
+					.isEqualTo(bound + (dropFirst ? 4 : 2));
+			assertThat(price.minimumReads()).isEqualTo(bound);
+			var polls = new AtomicInteger();
+			var checkpoint = new LexicalPostingProbe() {
+				@Override
+				public void skippedWindow(boolean saturated, boolean refused) {
+					throw new AssertionError("The retained pair covers both streams");
+				}
+
+				@Override
+				public int preferredBatchSize() {
+					return demand;
+				}
+
+				@Override
+				public void run() {
+					if (polls.get() > 0 && polls.decrementAndGet() == 0) {
+						throw new CancellationException();
+					}
+				}
+			};
+			var stream = view.lexicalCandidateBatches(needle, false, checkpoint);
+			assertThat(stream).isNotNull();
+			long[] batch = new long[LmdbLexicalChanges.BATCH_SIZE];
+			int seen = 0;
+			boolean cancelled = false;
+			while (true) {
+				// Cross a frame, then interrupt during a later pull. Retry the same cursor.
+				if (seen >= 128 && !cancelled && polls.get() == 0) {
+					polls.set(3);
+				}
+				int n;
+				try {
+					n = stream.applyAsInt(batch);
+				} catch (CancellationException interrupted) {
+					assertThat(cancelled).isFalse();
+					assertThat(seen).isGreaterThanOrEqualTo(128);
+					assertThat(polls.get()).isZero();
+					cancelled = true;
+					continue;
+				}
+				if (n == 0) {
+					break;
+				}
+				assertThat(n).isBetween(1, demand);
+				for (int i = 0; i < n; i++) {
+					assertThat(batch[i]).as("refolded candidate %s", seen).isEqualTo(reference[seen]);
+					seen++;
+				}
+			}
+			assertThat(cancelled).isTrue();
+			assertThat(seen).isEqualTo(reference.length);
+			assertThat(emitted).isEqualTo(seen);
+			assertThat(verified).isEqualTo(seen);
+		}
+	}
+
 	private static void checkWidePair(RepositoryConnection db, LmdbDirectAdjacencyStore direct, long predicate,
 			LmdbLexicalChanges.CorrectionPair pair, String phase) {
 		String needle = "new label 1";
@@ -1577,6 +1720,114 @@ class LmdbLaggingCorrectionIndexTest {
 				}
 				assertThat(child.totalChargedBytes()).isZero();
 				assertThat(target.liveTail.postings().second().rootCount()).isEqualTo(live);
+			}
+		}
+	}
+
+	private record Disrupted(long partialReads, long fullReads, int fallback) {
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "false")
+	void interveningCommitStrandsSpeculativeDictionaryReads(@TempDir File directory) throws Exception {
+		var off = disrupted(new File(directory, "off"), false);
+		System.setProperty("rdf4j.lmdb.adjacency.previewCorrections", "true");
+		var on = disrupted(new File(directory, "on"), true);
+		assertThat(on.fallback()).isEqualTo(off.fallback());
+		assertThat(on.fullReads()).isLessThanOrEqualTo(off.fullReads());
+		assertThat(on.partialReads() + on.fullReads() - off.partialReads() - off.fullReads())
+				.as("extra reads stranded by the seventh commit")
+				.isLessThanOrEqualTo(POSITIONS * 3 / 4);
+	}
+
+	private static Disrupted disrupted(File directory, boolean preview) throws Exception {
+		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setAsyncValueCleanup(false)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(512L << 20);
+		var store = new LmdbStore(directory, config);
+		var repo = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account = null;
+		try (var writer = repo.getConnection(); var reader = repo.getConnection()) {
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			direct.eagerFoldingForTest(false);
+			account = direct.memoryAccount();
+			writer.begin();
+			writer.add(OTHER, LABEL, STABLE);
+			for (int i = 0; i < 165000; i++) {
+				writer.add(i < POSITIONS * 2 ? VF.createIRI("urn:source:" + i) : OTHER, LABEL, prior(i));
+				if (i < POSITIONS * 2 && (i / 2) % 2 == 0) {
+					writer.add(OTHER, OTHER, replacement(i));
+				}
+			}
+			writer.commit();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			long start = direct.publishedStateForTest().baseRevision();
+			long predicate = backing.valueStore().getId(LABEL);
+			mixedWave(writer, direct, 0, Churn.APPEND);
+			mixedWave(writer, direct, 1, Churn.APPEND);
+			direct.consolidatePrefixNowForTest(3);
+			var partial = direct.publishedStateForTest();
+			assertThat(partial.baseRevision()).isEqualTo(start + 3);
+			assertThat(partial.overlays().generationCount()).isEqualTo(3);
+			var base = partial.base();
+			var plane = base.eager(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			int live = POSITIONS * 3 / 4;
+			long reads = base.summaries().incomingFoldReads;
+			assertThat(reads).isEqualTo(preview ? 2 * live : live);
+			assertThat(plane.correctionIndex.rootCount()).isEqualTo(live);
+			assertThat(plane.liveTail != null).isEqualTo(preview);
+			long extra = preview ? plane.liveTail.extraBytes() : 0;
+			if (preview) {
+				assertThat(extra).isPositive();
+				assertThat(plane.liveTail.matches(partial.overlays())).isTrue();
+			}
+			// No head query benefits from preview before the next commit. Pin the old revision independently.
+			try (var pin = direct.acquire(start + 6)) {
+				reader.begin(IsolationLevels.SNAPSHOT);
+				assertThat(reader.hasStatement(OTHER, LABEL, STABLE, false)).isTrue();
+				var added = VF.createLiteral("future helmet", "nb");
+				writer.begin();
+				writer.remove(VF.createIRI("urn:owner:1"), LABEL, LAST, ITEM);
+				writer.add(ITEM, LABEL, added, OTHER);
+				writer.commit();
+				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				var state = direct.publishedStateForTest();
+				assertThat(state.base()).isSameAs(base);
+				assertThat(state.overlays().generationCount()).isEqualTo(4);
+				if (preview) {
+					assertThat(plane.liveTail.matches(state.overlays())).isFalse();
+				}
+				int fallback = candidates(direct, predicate);
+				assertThat(fallback).isGreaterThan(live);
+				results(writer, STABLE, FIRST, added);
+				results(reader, STABLE, FIRST, LAST);
+				direct.consolidateNowForTest();
+				var full = direct.publishedStateForTest();
+				assertThat(full.baseRevision()).isEqualTo(start + 7);
+				assertThat(full.overlays()).isNull();
+				var current = full.base();
+				var merged = current.eager(current.bindPredicate(predicate),
+						LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				assertThat(merged.pairedCorrections).isNull();
+				assertThat(merged.liveTail).isNull();
+				assertThat(pin.servesSnapshot()).isTrue();
+				try (var view = direct.adjacency(pin, predicate, false, true)) {
+					assertThat(candidates(view)).isEqualTo(preview ? 3 : live + 2);
+				}
+				results(writer, STABLE, FIRST, added);
+				results(reader, STABLE, FIRST, LAST);
+				reader.rollback();
+				return new Disrupted(reads, current.summaries().incomingFoldReads, fallback);
+			}
+		} finally {
+			repo.shutDown();
+			if (account != null) {
+				assertThat(account.totalChargedBytes()).isZero();
 			}
 		}
 	}

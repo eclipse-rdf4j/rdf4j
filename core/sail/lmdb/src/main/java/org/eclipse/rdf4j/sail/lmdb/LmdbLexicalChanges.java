@@ -756,10 +756,10 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (clean && overlayRows == 0 && partialAvailable(source, deletionsOnly)) {
 			var partial = source.partialPair;
 			var tail = partial.indexes().profile(needle, lower);
-			if (tail != null && tail.maximumIds() <= BATCH_SIZE) {
+			if (tail != null && tail.maximumIds() <= partialLimit(source)) {
 				long visits = tail.maximumIds() + partial.count();
 				long checks = membershipSteps(base.maximumIds(), previous, ordered)
-						+ membershipSteps(visits, previous, false);
+						+ membershipSteps(visits, previous, true);
 				return new LexicalPostingProfile(base.maximumIds() + Math.min(visits, previous),
 						Math.max(1L, base.minimumReads() + tail.minimumReads()),
 						base.smallListEntries() + tail.smallListEntries() + partial.count(),
@@ -1692,7 +1692,11 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 
 		private CorrectionHits select(String needle, boolean lower, Runnable checkpoint) {
-			var inputs = first.pairedCorrections(second, needle, lower, checkpoint);
+			return select(needle, lower, checkpoint, Long.MAX_VALUE);
+		}
+
+		private CorrectionHits select(String needle, boolean lower, Runnable checkpoint, long limit) {
+			var inputs = first.pairedCorrections(second, needle, lower, checkpoint, limit);
 			if (inputs == null) {
 				return null;
 			}
@@ -1893,18 +1897,27 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				&& source.correctionIndex == null && source.changes != null && !source.changes.derived();
 	}
 
-	// Consume the bounded old pair and sorted edit keys directly. The current directory
+	// Keep the bounded path. For streams apply the compact probe's half-domain
+	// screen to the combined work, including edits that need exact verification.
+	private static long partialLimit(Plane source) {
+		return Math.max(BATCH_SIZE, source.changes.exceptionCount() / 2L - source.partialPair.count());
+	}
+
+	// Consume the retained pair and sorted edit keys directly. The current directory
 	// owns suppression of stale base hits and decides which keys still need corrections.
 	// A touched key must survive even if the old pair excluded its previous identity.
 	private static CorrectionHits partialCorrections(Plane source, String needle, boolean lower, Runnable checkpoint) {
 		var partial = source.partialPair;
-		var hits = partial.indexes().select(needle, lower, checkpoint);
-		if (hits == null || hits.stream() != null) {
+		var hits = partial.indexes().select(needle, lower, checkpoint, partialLimit(source));
+		if (hits == null) {
 			return null;
 		}
-		long[] known = hits.ids();
+		var stream = hits.stream();
+		long[] known = stream == null ? hits.ids() : new long[128];
 		long[] touched = partial.touched();
 		return new CorrectionHits(NO_EDITS, new ToIntFunction<long[]>() {
+			private int end = stream == null ? known.length : -1;
+			private int directory;
 			private int prior;
 			private int edit;
 
@@ -1914,11 +1927,29 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				if (checkpoint instanceof LexicalPostingProbe demand) {
 					limit = Math.min(limit, Math.max(1, demand.preferredBatchSize()));
 				}
+				if (limit == 0) {
+					return 0;
+				}
+				while (true) {
+					if (stream != null && end != 0 && prior >= end) {
+						end = stream.applyAsInt(known);
+						prior = 0;
+					}
+					int count = merge(ids, limit);
+					if (count != 0 || stream == null || end == 0) {
+						return count;
+					}
+					// All hits in this frame were removed. Only an empty refill proves exhaustion.
+				}
+			}
+
+			private int merge(long[] ids, int limit) {
+				int position = directory;
 				int a = prior;
 				int b = edit;
 				int count = 0;
 				int work = 0;
-				while (count < limit && (a < known.length || b < partial.count())) {
+				while (count < limit && (a < end || b < partial.count())) {
 					if ((work++ & 255) == 0) {
 						if (checkpoint != null) {
 							checkpoint.run();
@@ -1927,18 +1958,25 @@ final class LmdbLexicalChanges implements AutoCloseable {
 						}
 					}
 					long id;
-					if (b == partial.count() || a < known.length && known[a] < touched[b]) {
+					if (b == partial.count() || a < end && known[a] < touched[b]) {
 						id = known[a++];
 					} else {
 						id = touched[b++];
-						if (a < known.length && known[a] == id) {
+						if (a < end && known[a] == id) {
 							a++;
 						}
 					}
-					if (source.changes.contains(id)) {
+					position = source.changes.advance(position, id);
+					if (position < source.changes.exceptionCount() && source.changes.keyAt(position) == id) {
 						ids[count++] = id;
 					}
+					// The next frame may precede the next edit. Return any output before
+					// another cancellable refill so retry cannot lose an unreturned prefix.
+					if (a == end && end > 0 && stream != null) {
+						break;
+					}
 				}
+				directory = position;
 				prior = a;
 				edit = b;
 				return count;

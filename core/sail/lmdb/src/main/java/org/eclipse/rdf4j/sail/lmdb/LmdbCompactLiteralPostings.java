@@ -2075,7 +2075,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	// Resolve both bounds before materializing either arm. The probes use owner-local
 	// rank offsets and never escape this open or cross a snapshot boundary.
 	CorrectionInputs pairedCorrections(LmdbCompactLiteralPostings other, String needle, boolean lower,
-			Runnable checkpoint) {
+			Runnable checkpoint, long limit) {
 		var left = probe(needle, lower);
 		if (left == null) {
 			return null;
@@ -2084,7 +2084,11 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		if (right == null) {
 			return null;
 		}
-		int available = (long) left.candidates + right.candidates > LmdbLexicalChanges.BATCH_SIZE
+		long candidates = (long) left.candidates + right.candidates;
+		if (candidates > limit) {
+			return null;
+		}
+		int available = candidates > LmdbLexicalChanges.BATCH_SIZE
 				? 0
 				: LmdbLexicalChanges.BATCH_SIZE;
 		return new CorrectionInputs(corrections(left, available, checkpoint),
