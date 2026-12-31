@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.List;
 
 import org.eclipse.rdf4j.query.BindingSet;
@@ -98,22 +99,36 @@ class LmdbWildcardCountryCrossoverTest {
 			String scoped = BASE.formatted(values, BANK + EN);
 			var extended = reference(generic, scoped);
 			assertThat(extended).hasSize(136);
-			evaluate(actual, scoped, "auto", extended, false, reporter);
+			evaluate(actual, scoped, "auto", extended, 0, reporter);
 			for (var filters : List.of(BANK + EN, EN + BANK)) {
 				String text = BASE.formatted("", filters);
 				var expected = reference(generic, text);
 				assertThat(expected).hasSize(88);
-				var first = evaluate(actual, text + " LIMIT 1", "auto", expected, true, reporter);
+				var first = evaluate(actual, text + " LIMIT 1", "auto", expected, 1, reporter);
 				assertThat(first).isBetween(1L, 64L);
+				long drain = 0;
 				for (var suffix : List.of("", " LIMIT 100")) {
 					var query = text + suffix;
-					long factors = evaluate(actual, query, "factorizedRows", expected, false, reporter);
-					long compiled = evaluate(actual, query, "irKernel", expected, false, reporter);
-					long interpreted = evaluate(actual, query, "irKernelInterpreted", expected, false, reporter);
+					long factors = evaluate(actual, query, "factorizedRows", expected, 0, reporter);
+					long compiled = evaluate(actual, query, "irKernel", expected, 0, reporter);
+					long interpreted = evaluate(actual, query, "irKernelInterpreted", expected, 0, reporter);
 					assertThat(interpreted).isEqualTo(compiled);
 					assertThat(factors).isGreaterThan(compiled);
-					long auto = evaluate(actual, query, "auto", expected, false, reporter);
+					long auto = evaluate(actual, query, "auto", expected, 0, reporter);
 					assertThat(auto).as(query).isLessThanOrEqualTo(compiled);
+					if (suffix.isEmpty()) {
+						drain = auto;
+					}
+				}
+				for (int limit : List.of(10, 25, 50)) {
+					String partial = text + " LIMIT " + limit;
+					long compiled = evaluate(actual, partial, "irKernel", expected, limit, reporter);
+					long interpreted = evaluate(actual, partial, "irKernelInterpreted", expected, limit, reporter);
+					assertThat(interpreted).isEqualTo(compiled);
+					long auto = evaluate(actual, partial, "auto", expected, limit, reporter);
+					// A short prefix can finish in the wildcard batch. A larger one should
+					// still avoid evaluating the entire joined population.
+					assertThat(auto).as(partial).isLessThan(drain);
 				}
 			}
 		} finally {
@@ -129,7 +144,7 @@ class LmdbWildcardCountryCrossoverTest {
 	}
 
 	private static Long evaluate(RepositoryConnection actual, String text, String route, List<BindingSet> expected,
-			boolean first, TestReporter reporter) {
+			int limit, TestReporter reporter) {
 		var query = (SailTupleQuery) actual.prepareTupleQuery(text);
 		query.setLmdbResultCacheRequested(false);
 		if (!route.equals("auto")) {
@@ -137,8 +152,13 @@ class LmdbWildcardCountryCrossoverTest {
 		}
 		long before = LmdbQueryMemoryManager.process().usedBytes();
 		try (var rows = query.evaluate()) {
-			if (first) {
-				assertThat(QueryResults.asList(rows)).hasSize(1).isSubsetOf(expected);
+			if (limit > 0) {
+				// Unordered slices may differ. Check that no duplicate exceeds its multiplicity.
+				var remaining = new ArrayList<>(expected);
+				while (rows.hasNext()) {
+					assertThat(remaining.remove(rows.next())).isTrue();
+				}
+				assertThat(remaining).hasSize(expected.size() - limit);
 			} else {
 				assertThat(QueryResults.asList(rows)).containsExactlyInAnyOrderElementsOf(expected);
 			}
@@ -146,7 +166,7 @@ class LmdbWildcardCountryCrossoverTest {
 		var work = query.explain(Explanation.Level.Telemetry);
 		if (!route.equals("auto")) {
 			assertThat(work.toString()).contains("strategy: " + route);
-		} else if (first) {
+		} else if (limit == 1) {
 			assertThat(work.toString()).contains("strategy: wildcardPredicateBatch");
 		}
 		var plan = work.toGenericPlanNode();
