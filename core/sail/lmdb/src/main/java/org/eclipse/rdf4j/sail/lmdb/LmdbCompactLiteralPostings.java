@@ -554,8 +554,10 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		return 128L + 2 * roots * Long.BYTES + (long) largest * Integer.BYTES;
 	}
 
+	private static final int JDK_SORT_LIMIT = 1 << 16;
+
 	static long sortScratchBytes(long events) {
-		return 32L + events * Integer.BYTES;
+		return 32L + events * Integer.BYTES + (events > JDK_SORT_LIMIT ? 32L + 256L * Integer.BYTES : 0);
 	}
 
 	int rootRank(long id) {
@@ -1073,29 +1075,84 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 									: roots != domainKeys - resources ? "compact-root-coverage-failed"
 											: "compact-no-events");
 		}
+		if (Thread.currentThread().isInterrupted()) {
+			return decline("compact-seal-interrupted");
+		}
 		if (slab != null && !moveToHeap(used)) {
 			return decline("compact-seal-buffer-refused");
 		}
 		buildAccount = null;
-		// Reserve the transient primitive merge buffer before calling the JDK sort.
+		// Reserve the JDK merge buffer or the explicit radix scratch before sorting.
 		long retained = charge.bytes();
 		if (!charge.tryGrowSearchHeap(sortScratchBytes(used))) {
 			return decline("compact-sort-scratch-refused");
 		}
 		try {
-			Arrays.sort(entries, 0, used);
+			if (used <= JDK_SORT_LIMIT) {
+				Arrays.sort(entries, 0, used);
+			} else if (!sortWideEvents()) {
+				return interruptedSeal();
+			}
 		} finally {
 			charge.adjustTo(retained);
 		}
 		int out = 1;
 		for (int i = 1; i < used; i++) {
+			if ((i & 4095) == 0 && Thread.currentThread().isInterrupted()) {
+				return interruptedSeal();
+			}
 			if (entries[i] != entries[out - 1]) {
 				entries[out++] = entries[i];
 			}
 		}
 		used = out;
 		packRanks(null);
+		if (Thread.currentThread().isInterrupted()) {
+			return interruptedSeal();
+		}
 		sealed = true;
+		return true;
+	}
+
+	private boolean interruptedSeal() {
+		// The partial scatter or compaction may have overwritten input. Never retry or merge those events.
+		roots = 0;
+		used = 0;
+		dictionaryBacked = false;
+		return decline("compact-seal-interrupted");
+	}
+
+	// Only the occupied prefix participates. Four stable byte passes return the nonnegative
+	// fingerprint/rank pairs to entries without a final full-length copy.
+	private boolean sortWideEvents() {
+		int[] from = entries;
+		int[] to = new int[used];
+		int[] offsets = new int[256];
+		for (int shift = 0; shift < Integer.SIZE; shift += Byte.SIZE) {
+			Arrays.fill(offsets, 0);
+			for (int i = 0; i < used; i++) {
+				if ((i & 4095) == 0 && Thread.currentThread().isInterrupted()) {
+					return false;
+				}
+				offsets[(from[i] >>> shift) & 255]++;
+			}
+			int next = 0;
+			for (int i = 0; i < offsets.length; i++) {
+				int count = offsets[i];
+				offsets[i] = next;
+				next += count;
+			}
+			for (int i = 0; i < used; i++) {
+				if ((i & 4095) == 0 && Thread.currentThread().isInterrupted()) {
+					return false;
+				}
+				int event = from[i];
+				to[offsets[(event >>> shift) & 255]++] = event;
+			}
+			int[] swap = from;
+			from = to;
+			to = swap;
+		}
 		return true;
 	}
 
