@@ -1053,6 +1053,36 @@ public class LmdbNativePropertyPathTest {
 		}
 	}
 
+	@Test
+	@SetSystemProperty(key = PATH_MEMO_ENABLED, value = "true")
+	void cancelledPathMemoGrowthPreservesEarlierResults() {
+		var owner = new NativeCancellationToken();
+		var source = partialSource(new long[][] { { 10, 20 } }, 0);
+		var layout = new NativeSlotLayout(Map.of("start", 0, "target", 1), null);
+		layout.freeze(List.of("start", "target"));
+		var row = new RowState(source, layout, new QueryBindingSet(), null, null, owner);
+		var path = pathPlan(source);
+		var memo = PathResultMemo.tryCreate(path, row);
+		try {
+			for (int i = 1; i <= 1536; i++) {
+				assertThat(memo.store(path, PathCursor.MODE_FORWARD, i, new long[] { i + 1 }, 1)).isTrue();
+			}
+			owner.requestCancellation();
+			assertThatThrownBy(() -> memo.store(path, PathCursor.MODE_FORWARD, 1537, new long[] { 1538 }, 1))
+					.isInstanceOfSatisfying(KernelQueryCancelledException.class,
+							cancelled -> assertThat(cancelled.origin()).isSameAs(owner));
+			assertThat(memo.size).isEqualTo(1536);
+			assertThat(memo.lookup(path, PathCursor.MODE_FORWARD, 1537)).isNull();
+			for (int i = 1; i <= 1536; i++) {
+				assertThat(memo.lookup(path, PathCursor.MODE_FORWARD, i)).containsExactly(i + 1L);
+			}
+		} finally {
+			memo.close();
+			row.memoryScope.close();
+		}
+		assertThat(memo.storedValues).isZero();
+	}
+
 	private static PathGraphSource partialSource(long[][] edges, int coveredRows) {
 		return partialSource(edges, coveredRows, () -> {
 		});

@@ -878,7 +878,7 @@ final class PathResultMemo {
 		try {
 			ensureInsertCapacity();
 			long[] copy = direction == PathCursor.MODE_EXISTENCE ? values : Arrays.copyOf(values, length);
-			insert(direction, start, copy);
+			insert(starts, directions, reachable, direction, start, copy);
 			size++;
 			storedValues += length;
 			stores++;
@@ -923,20 +923,24 @@ final class PathResultMemo {
 		if ((size + 1L) * 4L <= reachable.length * 3L) {
 			return;
 		}
-		long[] oldStarts = starts;
-		byte[] oldDirections = directions;
-		long[][] oldReachable = reachable;
-		starts = new long[Math.multiplyExact(oldStarts.length, 2)];
-		directions = new byte[starts.length];
-		reachable = new long[starts.length][];
-		for (int index = 0; index < oldReachable.length; index++) {
-			if (oldReachable[index] != null) {
-				insert(oldDirections[index], oldStarts[index], oldReachable[index]);
+		// Keep the original table intact if cancellation interrupts the rehash.
+		row.cancellation.check();
+		long[] newStarts = new long[Math.multiplyExact(starts.length, 2)];
+		byte[] newDirections = new byte[newStarts.length];
+		long[][] newReachable = new long[newStarts.length][];
+		for (int index = 0; index < reachable.length; index++) {
+			row.cancellation.poll(index);
+			if (reachable[index] != null) {
+				insert(newStarts, newDirections, newReachable, directions[index], starts[index], reachable[index]);
 			}
 		}
+		starts = newStarts;
+		directions = newDirections;
+		reachable = newReachable;
 	}
 
-	private void insert(int direction, long start, long[] values) {
+	private static void insert(long[] starts, byte[] directions, long[][] reachable, int direction, long start,
+			long[] values) {
 		int mask = reachable.length - 1;
 		int index = mix(start, direction) & mask;
 		while (reachable[index] != null) {
