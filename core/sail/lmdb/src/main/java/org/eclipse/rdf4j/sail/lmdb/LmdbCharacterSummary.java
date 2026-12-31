@@ -178,7 +178,10 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 			if (in.readBoolean()) {
 				LmdbSnapshotCodec.check(in.postings != null);
 				if (in.declinePostings()) {
-					in.postings.skip();
+					long before = in.restore.skippedPayloadBytes;
+					long content = in.postings.skip();
+					in.restore.stalePrimaryPostingDescriptorBytes += content;
+					in.restore.stalePrimaryPostingPayloadBytes += in.restore.skippedPayloadBytes - before;
 					result.postingRepair = DECLINED;
 				} else if (in.allowPostingRefusal) {
 					in.postings.readOptional(section -> {

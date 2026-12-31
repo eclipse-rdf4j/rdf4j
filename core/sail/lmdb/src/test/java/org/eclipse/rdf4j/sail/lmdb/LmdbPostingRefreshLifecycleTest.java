@@ -334,7 +334,12 @@ class LmdbPostingRefreshLifecycleTest {
 			try (var base = files.load(parent, lineage, 0, LmdbAdjacencyCoverage.full(), 1L << 20, projection, work)) {
 				long skipped = work.restore.skippedPayloadBytes;
 				assertThat(skipped).isPositive();
+				long embedded = work.restore.stalePrimaryPostingDescriptorBytes;
+				assertThat(embedded).isBetween(1L, work.restore.primaryDescriptorVerifiedBytes);
+				assertThat(work.restore.stalePrimaryPostingPayloadBytes).isEqualTo(skipped);
 				assertThat(files.restoreRecovered(parent, reference, base, work, suffix)).isTrue();
+				assertThat(work.restore.stalePrimaryPostingDescriptorBytes).isEqualTo(embedded);
+				assertThat(work.restore.stalePrimaryPostingPayloadBytes).isEqualTo(skipped);
 				assertThat(work.restore.lexicalMappedBytes).isPositive();
 				var output = new LmdbSnapshotFiles.Work();
 				byte[] digest = files.saveRecovered(base, parent, output);
@@ -345,8 +350,9 @@ class LmdbPostingRefreshLifecycleTest {
 				assertThat(live.bytes).isEqualTo(output.payloadBytes + output.descriptorBytes);
 				var retained = Pair.retained(root);
 				assertThat(retained).isEqualTo(previous);
-				System.out.printf("round=%d outcome=%s embeddedSkipped=%d live=%s retained=%s%n",
-						round, outcome, skipped, live, retained);
+				System.out.printf(
+						"round=%d outcome=%s embeddedSkipped=%d embeddedDescriptorContent=%d live=%s retained=%s%n",
+						round, outcome, skipped, embedded, live, retained);
 				byte[] next = finish(files, parent, digest, outcome);
 				assertThat(next).isEqualTo(suffix);
 				assertThat(Pair.read(root, POSTINGS)).isEqualTo(previous);

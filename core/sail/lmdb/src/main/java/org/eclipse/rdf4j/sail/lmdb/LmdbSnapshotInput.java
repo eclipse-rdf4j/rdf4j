@@ -50,6 +50,10 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		long companionDescriptorVerifiedBytes;
 		long descriptorVerifyNanos;
 		long skippedPayloadBytes;
+		// Verified content of incompatible regular sections only. Descriptor framing is
+		// excluded. Payload includes aligned padding and is a subset of skippedPayloadBytes.
+		long stalePrimaryPostingDescriptorBytes;
+		long stalePrimaryPostingPayloadBytes;
 		long skippedPayloadVerifyNanos;
 		long descriptorDecodeNanos;
 
@@ -80,7 +84,9 @@ public final class LmdbSnapshotInput extends DataInputStream {
 					+ ", descriptorVerifyNanos=" + descriptorVerifyNanos + ", descriptorDecodeNanos="
 					+ descriptorDecodeNanos
 					+ ", skippedPayloadBytes=" + skippedPayloadBytes + ", skippedPayloadVerifyNanos="
-					+ skippedPayloadVerifyNanos;
+					+ skippedPayloadVerifyNanos
+					+ ", stalePrimaryPostingDescriptorBytes=" + stalePrimaryPostingDescriptorBytes
+					+ ", stalePrimaryPostingPayloadBytes=" + stalePrimaryPostingPayloadBytes;
 		}
 	}
 

@@ -283,6 +283,14 @@ class LmdbSnapshotSectionTest {
 					assertEquals(current == 7, restored.hasTrigrams());
 					assertEquals(current == 7 ? 3 : -1, restored.trigram(key));
 					assertEquals(current == 7 ? 1 : -1, restored.candidates(key, new long[1]));
+					// The section ends with two length and SHA-256 pairs. Only the first
+					// length describes the descriptor content, excluding chunk framing.
+					long bytes = ByteBuffer.wrap(descriptor.toByteArray())
+							.getLong(descriptor.size() - 2 * (Long.BYTES + 32));
+					assertTrue(bytes > 0);
+					String expected = "stalePrimaryPostingDescriptorBytes=" + (current == 7 ? 0 : bytes)
+							+ ", stalePrimaryPostingPayloadBytes=0";
+					assertTrue(source.restore.toString().contains(expected), source.restore::toString);
 					if (current != 7) {
 						assertTrue(restored.bytes() < retained);
 						assertNull(restored.candidateBatches("abc", false, null));
