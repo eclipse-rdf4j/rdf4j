@@ -48,6 +48,7 @@ import org.eclipse.rdf4j.query.algebra.GroupElem;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Sum;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -578,6 +579,65 @@ class LmdbNativeGroupedLengthFoldTest {
 			connection.remove(vf.createIRI("urn:key:0"), predicate, vf.createLiteral("🌲é-label-0", "fr"));
 			assertThat(evaluate(connection, QUERY, true)).isEqualTo(evaluate(connection, QUERY, false));
 		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "60000")
+	void completeStoredKeyListOfThePlannerKeepsTheFold() throws IOException {
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI(PREDICATE);
+			connection.begin();
+			for (int i = 0; i < 4096; i++) {
+				var key = vf.createIRI("urn:key:" + (i % 23));
+				connection.add(key, predicate, vf.createLiteral("🌲é-label-" + i, "fr"));
+			}
+			connection.add(vf.createIRI("urn:key:0"), predicate, vf.createLiteral(17));
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			// With a planning budget in work units the planner always gets to join the 23 stored keys to the scan.
+			assertThat(connection.prepareTupleQuery(QUERY).explain(Explanation.Level.Optimized).toString())
+					.contains("BindingSetAssignment ([[key=urn:key:0]");
+			assertThat(phases(connection, QUERY)).contains(FOLD, WEIGHTED, WEIGHTED + "-pages");
+		}
+	}
+
+	@Test
+	void onlyAListOfEveryKeyOnceKeepsTheFold() throws IOException {
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI(PREDICATE);
+			connection.begin();
+			for (String key : List.of("a", "b", "c")) {
+				connection.add(vf.createIRI("urn:key:" + key), predicate, vf.createLiteral("é😀"));
+				connection.add(vf.createIRI("urn:key:" + key), predicate, vf.createLiteral(key));
+			}
+			connection.add(vf.createIRI("urn:key:other"), vf.createIRI("urn:other"), vf.createLiteral("other"));
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String a = "<urn:key:a> ";
+			String b = "<urn:key:b> ";
+			String c = "<urn:key:c> ";
+			for (String complete : List.of("?key { " + c + a + b + "}", "?value { 'a' 'b' 'c' 'é😀' }")) {
+				assertThat(phases(connection, listed(complete))).as(complete).contains(FOLD);
+			}
+			for (String other : List.of("?key { " + a + b + "}", "?key { " + a + b + b + "}",
+					"?key { " + a + b + c + c + "}", "?key { " + a + b + "<urn:key:other> }",
+					"?key { " + a + b + c + "<urn:key:unknown> }", "?key { " + a + b + "UNDEF }",
+					"?value { 'a' 'b' 'c' }", "?unrelated { 1 2 }")) {
+				assertThat(phases(connection, listed(other))).as(other).doesNotContain(FOLD);
+			}
+			String counts = "SELECT (SUM(?size) AS ?total) { { SELECT (COUNT(*) AS ?size) { VALUES ?value { %s } ?key <"
+					+ PREDICATE + "> ?value } GROUP BY ?key } }";
+			assertThat(phases(connection, counts.formatted("'a' 'b' 'c' 'é😀'"))).contains("adjacency-group-count-fold");
+			assertThat(phases(connection, counts.formatted("'a' 'b' 'c' 'é😀'@fr")))
+					.doesNotContain("adjacency-group-count-fold");
+		}
+	}
+
+	private static String listed(String values) {
+		return QUERY.replace("?key <", "VALUES " + values + " ?key <");
 	}
 
 	@Test
