@@ -19,8 +19,11 @@ import java.util.List;
 import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -205,8 +208,17 @@ public class LmdbNativeWideQueryTest {
 			long demotionsBefore = LmdbNativeAggregateCompiler.WIDE_QUERY_DEMOTIONS.get();
 			assertThat(rows(projected)).containsExactly("x=" + EX + "x0");
 			assertThat(rows(joined)).containsExactly("s=" + EX + "hub");
-			assertThat(LmdbNativeAggregateCompiler.WIDE_QUERY_DEMOTIONS.get() - demotionsBefore).isEqualTo(2);
+			// A filter below a projection keeps the projection boundary. Its sealed plan is refused here, so the
+			// ordinary evaluator runs both queries and there is no root left to demote.
+			assertThat(explain(projected)).contains("nativeSealedProjectionRefusal=");
+			assertThat(explain(joined)).contains("nativeSealedProjectionRefusal=");
+			assertThat(LmdbNativeAggregateCompiler.WIDE_QUERY_DEMOTIONS.get() - demotionsBefore).isZero();
 		});
+		// The names a demotion decides by include the variable that the optimizer gave the value of the filter.
+		ValueFactory values = SimpleValueFactory.getInstance();
+		StatementPattern fixed = new StatementPattern(Var.of("x", values.createIRI(EX, "x0")),
+				Var.of("q0", values.createIRI(EX, "q0"), true, true), Var.of("y"));
+		assertThat(NativeObservedNames.ofOperand(fixed).names()).containsExactlyInAnyOrder("x", "y");
 	}
 
 	@Test

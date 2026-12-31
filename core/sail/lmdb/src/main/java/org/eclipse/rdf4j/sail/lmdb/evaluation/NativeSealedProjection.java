@@ -2020,6 +2020,9 @@ final class NativeSealedProjection {
 						}
 						pending.push(new PhysicalVisit(optional.right, false));
 						pending.push(new PhysicalVisit(optional.left, false));
+					} else if (node instanceof JoinedOperandPlan joined) {
+						// An OPTIONAL or MINUS that joins with the values it may not see. It adds no slot of its own.
+						pending.push(new PhysicalVisit(joined.arg, false));
 					} else if (node instanceof UnionPlan union) {
 						pending.push(new PhysicalVisit(union.right, false));
 						pending.push(new PhysicalVisit(union.left, false));
@@ -2112,6 +2115,8 @@ final class NativeSealedProjection {
 					possible = proof.possible.get(optional.left) | proof.possible.get(optional.right);
 					if (optional.right instanceof FilterPlan)
 						conditioned++;
+				} else if (node instanceof JoinedOperandPlan joined) {
+					possible = proof.possible.get(joined.arg);
 				} else if (node instanceof MinusPlan minus) {
 					possible = proof.possible.get(minus.left);
 				} else if (node instanceof MaterializedMinusPlan minus) {
@@ -2296,6 +2301,10 @@ final class NativeSealedProjection {
 					pending.push(new PlanFrame(optional.right, rightInput));
 				}
 				pending.push(new PlanFrame(optional.left, input));
+			} else if (node instanceof JoinedOperandPlan joined) {
+				// The operand starts without the hidden values, and each of its rows is then compared with them. The
+				// row that comes out has exactly the values of both.
+				pending.push(new PlanFrame(joined.arg, input & ~NativeSlotOrder.mask(joined.hiddenSlots)));
 			} else if (node instanceof UnionPlan union) {
 				pending.push(new PlanFrame(union.right, input));
 				pending.push(new PlanFrame(union.left, input));

@@ -422,25 +422,32 @@ final class LexicalFrameLeftJoinCursor implements RowCursor {
 
 	/**
 	 * Joins a right row with the hidden entry values; false when it holds another value for one of them. A null-valued
-	 * mapping has no RDF value to conflict with, so on either side it gives way to a term on the other.
+	 * mapping has no RDF value to conflict with, so on either side it gives way to a term on the other, unless the
+	 * entry mapping holds the name of the default graph, which has the same id.
 	 */
 	private boolean completeObservedValues() {
 		for (int i = 0; i < observedCount; i++) {
 			long value = row.slots[problemSlots[i]];
 			// The arm may hold an evaluation-scoped id for the same term.
-			if (value != UNKNOWN && value != NULL_CONTEXT_ID && problemValues[i] != NULL_CONTEXT_ID
+			if (value != UNKNOWN && !presentNull(problemSlots[i], value)
+					&& !presentNull(problemSlots[i], problemValues[i])
 					&& !row.bindOrCheckTerm(problemSlots[i], problemValues[i])) {
 				return false;
 			}
 		}
 		for (int i = 0; i < observedCount; i++) {
 			long value = row.slots[problemSlots[i]];
-			if (value == UNKNOWN || value == NULL_CONTEXT_ID) {
+			if (value == UNKNOWN || presentNull(problemSlots[i], value)) {
 				completedValues[i] = row.replaceSlot(problemSlots[i], problemValues[i]);
 				completedMask |= 1L << i;
 			}
 		}
 		return true;
+	}
+
+	/** Whether {@code id} stands for a binding without an RDF value, and not for a term of the entry mapping. */
+	private boolean presentNull(int slot, long id) {
+		return id == NULL_CONTEXT_ID && row.base.getValue(row.layout.slotName(slot)) == null;
 	}
 
 	private void hideCompletedValues() {

@@ -165,6 +165,8 @@ abstract class LmdbNativeAggregatePlannerBase {
 	 * use generic islands only when islands are enabled; semantic native boundaries do not require that fallback.
 	 */
 	boolean islandScopeChanges;
+	/** Names whose fixed values the patterns being compiled compare with a value that the row already has. */
+	private Set<String> comparedFixedNames = Set.of();
 	/** The tuple root whose lexical frame this planner already owns; its descendants still need scope barriers. */
 	TupleExpr lexicalCompileRoot;
 	/** M-A3 scope barrier: non-well-designed LeftJoins forced to islands (generic bottom-up OPTIONAL scoping). */
@@ -1306,8 +1308,11 @@ abstract class LmdbNativeAggregatePlannerBase {
 				return containsUnsafeScopeChange(leftJoin.getLeftArg(), available, later, effectiveHidden, true,
 						read);
 			}
+			// The condition is tested on a merged row, which has the names of both operands.
 			if (leftJoin.hasCondition()
-					&& expressionObservesHidden(leftJoin.getCondition(), leftJoin.getAssuredBindingNames(),
+					&& expressionObservesHidden(leftJoin.getCondition(),
+							unionNames(leftJoin.getLeftArg().getAssuredBindingNames(),
+									leftJoin.getRightArg().getAssuredBindingNames()),
 							effectiveHidden)) {
 				return true;
 			}
@@ -2229,6 +2234,20 @@ abstract class LmdbNativeAggregatePlannerBase {
 		return Term.slot(slot(var.getName()));
 	}
 
+	/**
+	 * Compiles an operand whose rows are compared with other rows for {@code names}. A pattern of the operand that an
+	 * optimizer gave a value for such a name must test a value that is already there, like any other pattern does.
+	 */
+	SlotPlan withComparedFixedNames(Set<String> names, Supplier<SlotPlan> compilation) {
+		Set<String> previous = comparedFixedNames;
+		comparedFixedNames = withRequired(previous, names);
+		try {
+			return compilation.get();
+		} finally {
+			comparedFixedNames = previous;
+		}
+	}
+
 	private Term fixedPatternTerm(Var var, long id) {
 		if (var.isConstant()) {
 			return Term.constant(id);
@@ -2236,7 +2255,9 @@ abstract class LmdbNativeAggregatePlannerBase {
 		// An API substitution proves equality even if a sibling now produces this slot first.
 		// A model fixed-value producer preserves an earlier mapping while probing its own fixed field.
 		int outputSlot = slot(var.getName());
-		return var.hasApiInputOrigin() ? Term.constantSlot(outputSlot, id) : Term.fixedValueSlot(outputSlot, id);
+		return var.hasApiInputOrigin() || comparedFixedNames.contains(var.getName())
+				? Term.constantSlot(outputSlot, id)
+				: Term.fixedValueSlot(outputSlot, id);
 	}
 
 	/**

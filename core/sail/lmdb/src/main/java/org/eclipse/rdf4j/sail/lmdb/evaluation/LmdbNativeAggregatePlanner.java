@@ -2373,6 +2373,14 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		return names;
 	}
 
+	/** The names that can have a value in the entry row of this scope or of an EXISTS or LATERAL around the operand. */
+	private Set<String> suppliedByEntry(TupleExpr operand) {
+		Set<String> names = substitutedNames(operand);
+		names.addAll(enclosingRowNames(operand));
+		names.addAll(inheritedFrameInputNames);
+		return names;
+	}
+
 	/** The names that the row around {@code scope} supplies to the patterns inside it. */
 	private Set<String> suppliedRowNames(TupleExpr scope, Projection boundary) {
 		Set<String> names = substitutedNames(scope);
@@ -2991,8 +2999,16 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 						valueGuardsSupported = previousValueGuardsSupported;
 					}
 				} else {
-					right = forceInteriorIslands ? islandPreferred(leftJoin.getRightArg(), duplicateInsensitive)
-							: compileTupleOrIsland(leftJoin.getRightArg(), duplicateInsensitive);
+					Set<String> compared = Set.of();
+					if (!lexicalFrame) {
+						// No row has a value for these names before the right operand binds them.
+						compared = new HashSet<>(leftJoin.getRightArg().getBindingNames());
+						compared.removeAll(leftJoin.getLeftArg().getBindingNames());
+						compared.removeAll(suppliedByEntry(leftJoin));
+					}
+					right = withComparedFixedNames(compared,
+							() -> forceInteriorIslands ? islandPreferred(leftJoin.getRightArg(), duplicateInsensitive)
+									: compileTupleOrIsland(leftJoin.getRightArg(), duplicateInsensitive));
 				}
 			} finally {
 				requiredAggregateNames = previousRequired;
@@ -3122,7 +3138,11 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				requiredAggregateNames = withRequired(previousRequired, shared);
 				left = compileTupleOrIsland(difference.getLeftArg(), duplicateInsensitive);
 				requiredAggregateNames = withRequired(previousRequired, shared);
-				right = compileTupleOrIsland(difference.getRightArg(), false);
+				// Only the left row can supply these names, and MINUS compares them. The other shared names keep the
+				// value of the entry row, which the left row has as well.
+				Set<String> compared = new HashSet<>(comparisonNames);
+				compared.removeAll(suppliedByEntry(difference));
+				right = withComparedFixedNames(compared, () -> compileTupleOrIsland(difference.getRightArg(), false));
 			} finally {
 				requiredAggregateNames = previousRequired;
 			}
@@ -3171,8 +3191,10 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 					&& sameTermHoldsByConstant(filter.getCondition(), constantPattern)
 					&& !sharedWithOuterScope(filter, constantPattern)) {
 				// The planner substitutes a proven constant into the pattern and may keep the original sameTerm
-				// test; the pattern alone is then the exact relation.
-				return compileTupleOrIsland(constantPattern, duplicateInsensitive);
+				// test; the pattern alone is then the exact relation. It must do the test for a row that arrives with
+				// a value, as the row of a filter does in the body of its EXISTS.
+				return withComparedFixedNames(VarNameCollector.process(filter.getCondition()),
+						() -> compileTupleOrIsland(constantPattern, duplicateInsensitive));
 			}
 			if (!FilterBindingScope.allowsAllConditionBindings(filter)) {
 				Set<String> previousRequired = requiredAggregateNames;
