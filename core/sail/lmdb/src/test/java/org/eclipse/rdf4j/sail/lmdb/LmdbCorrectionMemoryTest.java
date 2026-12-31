@@ -17,22 +17,30 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
+import java.io.File;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.nio.ByteBuffer;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInfo;
+import org.junit.jupiter.api.io.TempDir;
 
 import com.sun.management.ThreadMXBean;
 
 class LmdbCorrectionMemoryTest {
 	@Test
-	void restoredCorrectionsCoverTheirOwnRetainedAllocations() throws IOException {
+	void restoredCorrectionsCoverTheirOwnRetainedAllocations(TestInfo test, @TempDir File directory) throws Exception {
 		var platform = ManagementFactory.getThreadMXBean();
 		assumeTrue(platform instanceof ThreadMXBean);
 		var bean = (ThreadMXBean) platform;
 		assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+		// A reused Surefire JVM may still dispatch through Mockito for the account or
+		// correction classes. Those transient allocations do not belong to the restored owner.
+		if (LmdbLexicalTestFork.executedInChild(test, directory)) {
+			return;
+		}
 		var account = new LmdbAdjacencyMemoryAccount(2L << 20);
 		try (var original = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA)) {
 			for (int n = 1; n <= 2; n++) {
