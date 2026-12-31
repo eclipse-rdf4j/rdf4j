@@ -2,7 +2,7 @@
 
 ## Navigation
 
-Start with the root and module `pom.xml` files for the Maven project structure. For Java symbol navigation, use `java-nav` first, e.g. `java-nav --root core/sail/lmdb symbols LmdbPageSummaries`. Substitute the relevant module or use `--root .` from the checkout root for cross-module queries. Use narrow `rg` searches for literal text or gaps in the index. Pair implementation and test reads with `compact-read "$m/Foo.java" @method --also "$t/FooTest.java" @testName` when those roots are bound. Verify consequential results against source and tests.
+Check the root and module `pom.xml` for project structure. For Java navigation start with the module root, e.g. `java-nav --root core/sail/lmdb declarations saveJournal`. Use `--root .` for cross-module queries. Pair source and test reads with `compact-read "$impl" @method --also "$test" @testName`. Verify consequential findings against source and tests.
 
 ## Choose a workflow
 
