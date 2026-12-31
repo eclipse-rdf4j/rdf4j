@@ -1512,8 +1512,8 @@ final class LmdbNativePredicateProof {
 		var calendar = domains[civil.firstArg()];
 		var peer = domains[civil.secondArg()];
 		// Packed epoch milliseconds fit signed 49 bits, even at the largest offset. Decimal peers
-		// require at most four extra digits. A float could round the integer before comparison.
-		if (civil.field() == CalendarField.EPOCH_MILLIS && KernelScalar.floating(peer.type)) {
+		// require at most four extra digits. Double promotion is exact here, but float can round.
+		if (civil.field() == CalendarField.EPOCH_MILLIS && peer.type == ValueIds.T_FLOAT) {
 			return null;
 		}
 		boolean validPeer = civil.numericPeer() ? peer.numeric() : peer.supportsCivilField(civil.peerField());
