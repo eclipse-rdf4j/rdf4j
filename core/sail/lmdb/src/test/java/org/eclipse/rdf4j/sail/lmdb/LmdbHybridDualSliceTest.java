@@ -176,6 +176,15 @@ class LmdbHybridDualSliceTest {
 			assertFalse(excludes.test(compactId(roots)));
 			assertEquals(0, owner.profile("ford", true).maximumIds());
 			assertArrayEquals(new long[0], owner.candidates("ford", true));
+			// A missing mandatory feature also excludes every indexed ID, never an unknown ID.
+			for (String term : List.of("xyz", "barnxyz")) {
+				assertEquals(0, owner.profile(term, true).maximumIds());
+				var absent = owner.exclusions(term, true);
+				assertNotNull(absent);
+				assertTrue(absent.test(compactId(0)));
+				assertTrue(absent.test(compactId(roots - 1)));
+				assertFalse(absent.test(compactId(roots)));
+			}
 			// The first arn slice was excluded by bar, but still occupies a directory slot.
 			var possible = owner.exclusions("barn", true);
 			assertNotNull(possible);

@@ -182,12 +182,24 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			return null;
 		}
 		var driver = probe(needle, lower, true);
-		if (driver == null || driver.size == 0) {
+		if (driver == null) {
 			return null;
+		}
+		var telemetry = LmdbRuntimeProperties.active().postingTelemetry;
+		// An absent feature may have an insertion point beyond the last directory entry.
+		if (driver.groups == 0) {
+			return id -> {
+				if (Arrays.binarySearch(ids, 0, roots, id) < 0) {
+					return false;
+				}
+				if (telemetry != null) {
+					telemetry.emptyGroup();
+				}
+				return true;
+			};
 		}
 		long bits = directory.presence[driver.feature];
 		int first = directory.first[driver.feature];
-		var telemetry = LmdbRuntimeProperties.active().postingTelemetry;
 		return id -> {
 			int rank = Arrays.binarySearch(ids, 0, roots, id);
 			if (rank < 0) {
