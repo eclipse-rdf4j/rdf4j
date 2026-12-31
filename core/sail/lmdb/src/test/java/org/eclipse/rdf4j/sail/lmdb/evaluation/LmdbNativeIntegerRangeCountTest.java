@@ -24,10 +24,14 @@ import java.io.File;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.List;
+import java.util.OptionalDouble;
+import java.util.OptionalLong;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.algebra.Compare;
+import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
@@ -39,6 +43,11 @@ import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessEvidence;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessMetadata;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessStatistics;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.OrderedIntegerDomain;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -72,6 +81,11 @@ class LmdbNativeIntegerRangeCountTest {
 				con.commit();
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String whole = "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:price> ?o FILTER (?o >= " + start + ") }";
+			String below = whole.replace(">=", "<");
+			assertRangeResult(actual, expected, whole);
+			assertRangeResult(actual, expected, below);
+			assertRangeResult(actual, expected, whole.replace("{ ?s", "{ GRAPH <urn:g> { ?s") + " }");
 			String query = "SELECT (SUM(?o) AS ?sum) (AVG(?o) AS ?avg) (COUNT(*) AS ?n) WHERE {"
 					+ " ?s <urn:price> ?o FILTER (?o >= " + (start + 27) + " && ?o < " + (start + 8031) + ") }";
 			assertRangeSum(actual, expected, query, true);
@@ -85,18 +99,24 @@ class LmdbNativeIntegerRangeCountTest {
 				con.remove(s, p, vf.createLiteral(BigInteger.valueOf(start + 27)), graph);
 				con.remove(s, p, vf.createLiteral(BigInteger.valueOf(start + 4097)));
 				con.add(graph, p, vf.createLiteral(BigInteger.valueOf(start + 4098)));
+				// The formerly empty interval now contains a new, twice-weighted object.
+				con.add(s, p, vf.createLiteral(BigInteger.valueOf(start - 1)));
+				con.add(s, p, vf.createLiteral(BigInteger.valueOf(start - 1)), graph);
 				con.commit();
 			}
 			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
 			assertThat(AdjacencyEngagementTestAccess.overlayGenerationCount(store)).isPositive();
 			assertRangeSum(actual, expected, query, true);
+			assertRangeResult(actual, expected, below);
 			AdjacencyEngagementTestAccess.foldHead(store);
 			assertRangeSum(actual, expected, query, true);
+			assertRangeResult(actual, expected, below);
 			for (var con : new SailRepositoryConnection[] { actual, expected }) {
 				con.add(s, p, vf.createLiteral("broken", XSD.INTEGER));
 			}
 			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
 			assertRangeSum(actual, expected, query, false);
+			assertRangeResult(actual, expected, whole);
 		} finally {
 			repo.shutDown();
 			generic.shutDown();
@@ -105,11 +125,7 @@ class LmdbNativeIntegerRangeCountTest {
 
 	private static void assertRangeSum(SailRepositoryConnection actual, SailRepositoryConnection expected,
 			String query, boolean reduced) {
-		try (var got = actual.prepareTupleQuery(query).evaluate();
-				var oracle = expected.prepareTupleQuery(query).evaluate()) {
-			assertThat(got.next()).isEqualTo(oracle.next());
-			assertThat(got.hasNext()).isFalse();
-		}
+		assertRangeResult(actual, expected, query);
 		String plan = actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
 		if (reduced) {
 			assertThat(plan).as(query)
@@ -117,6 +133,15 @@ class LmdbNativeIntegerRangeCountTest {
 					.doesNotContainPattern("nativeIrValueFilterEvaluationsActual=[1-9]");
 		} else {
 			assertThat(plan).as(query).doesNotContain("integerRangeSumsActual=");
+		}
+	}
+
+	private static void assertRangeResult(SailRepositoryConnection actual, SailRepositoryConnection expected,
+			String query) {
+		try (var got = actual.prepareTupleQuery(query).evaluate();
+				var oracle = expected.prepareTupleQuery(query).evaluate()) {
+			assertThat(got.next()).isEqualTo(oracle.next());
+			assertThat(got.hasNext()).isFalse();
 		}
 	}
 
@@ -359,6 +384,69 @@ class LmdbNativeIntegerRangeCountTest {
 		assertThat(compiler.compileRangeFilterIntoStatementPattern(pattern, condition)).isNotNull();
 		verify(source).orderedIntegerDomain(anyLong(), anyLong(), anyLong(), anyLong(), anyInt());
 		assertThat(compiler.compileRangeFilterIntoStatementPattern(pattern, condition)).isNotNull();
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.native.rangePushdown", value = "true")
+	@SetSystemProperty(key = LmdbNativeAggregatePatternCompiler.EXACT_EMPTY_PRUNING_PROPERTY, value = "true")
+	void wholeAndEmptyObjectRangesAvoidRangedStatistics() {
+		// Adjacent integers that collapse to the same double carry different quad weights.
+		long lower = 1L << 53;
+		long upper = lower + 1;
+		for (CompareOp op : List.of(CompareOp.GE, CompareOp.GT, CompareOp.LE, CompareOp.LT)) {
+			boolean ascending = op == CompareOp.GE || op == CompareOp.GT;
+			boolean inclusive = op == CompareOp.GE || op == CompareOp.LE;
+			long edge = ascending ? lower : upper;
+			long opposite = ascending ? upper : lower;
+			checkRange(op, inclusive ? edge : edge + (ascending ? -1 : 1), 17, true, 17, 0);
+			checkRange(op, inclusive ? opposite + (ascending ? 1 : -1) : opposite, 17, true, 0, 0);
+			checkRange(op, inclusive ? opposite : edge, 17, true, ascending ? 5 : 12, 1);
+		}
+		// No all-quad count means a covering range must keep the ordinary exact range lookup.
+		checkRange(CompareOp.GE, lower, -1, true, 17, 1);
+		checkRange(CompareOp.GT, upper, -1, true, 0, 0);
+		// An unavailable domain (e.g. a mixed or uncertified overlay) forbids pushdown.
+		checkRange(CompareOp.GT, upper, 17, false, 0, 0);
+	}
+
+	private static void checkRange(CompareOp op, long edge, long population, boolean proven, long expected,
+			int expectedReads) {
+		var source = mock(NativeLmdbQuerySource.class);
+		var vf = SimpleValueFactory.getInstance();
+		var predicate = vf.createIRI("urn:score");
+		when(source.idOf(eq(predicate), anyInt())).thenReturn(9L);
+		when(source.indexName(anyLong(), anyLong(), anyLong(), anyLong())).thenReturn("posc");
+		when(source.exactPredicateCount(9L)).thenReturn(population < 0 ? OptionalLong.empty()
+				: OptionalLong.of(population));
+		if (proven) {
+			when(source.orderedIntegerDomain(anyLong(), anyLong(), anyLong(), anyLong(), anyInt()))
+					.thenReturn(new OrderedIntegerDomain("posc", 1L << 53, (1L << 53) + 1));
+		}
+		var reads = new AtomicInteger();
+		when(source.accessMetadata()).thenReturn(new AccessMetadata() {
+			@Override
+			public AccessStatistics statistics(StorageRequest request) {
+				if (request.range() == null) {
+					return AccessStatistics.UNKNOWN;
+				}
+				reads.incrementAndGet();
+				return new AccessStatistics(OptionalLong.of(expected), OptionalLong.empty(), OptionalDouble.empty(),
+						OptionalDouble.empty(), AccessEvidence.SNAPSHOT_EXACT);
+			}
+		});
+		var compiler = new LmdbNativeAggregatePlanner(mock(QueryEvaluationContext.class),
+				mock(LmdbNativeEvaluationStrategy.class), source);
+		var pattern = new StatementPattern(new Var("s"), new Var("_p", predicate, true, true), new Var("v"));
+		var condition = new Compare(new Var("v"), new ValueConstant(vf.createLiteral(BigInteger.valueOf(edge))), op);
+		var plan = compiler.compileRangeFilterIntoStatementPattern(pattern, condition);
+		if (proven) {
+			assertThat(plan).isNotNull();
+			assertThat(plan.range).isNotNull();
+			assertThat(plan.staticEstimate).as("%s %d", op, edge).isEqualTo((double) expected);
+		} else {
+			assertThat(plan).isNull();
+		}
+		assertThat(reads.get()).as("range statistics for %s %d", op, edge).isEqualTo(expectedReads);
 	}
 
 	@Test

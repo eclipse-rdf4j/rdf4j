@@ -181,7 +181,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		if (range == null) {
 			return null;
 		}
-		long rows = exactObjectRangeRows(base, range);
+		long rows = exactObjectRangeRows(base, range, domain, filter);
 		double estimate = rows >= 0 ? rows
 				: rangedEstimate(base.staticEstimate, domain.minValue(), domain.maxValue(),
 						filter.operator, filter.constant);
@@ -393,9 +393,21 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		return null;
 	}
 
-	private long exactObjectRangeRows(PatternPlan base, LmdbKeyRange range) {
+	private long exactObjectRangeRows(PatternPlan base, LmdbKeyRange range,
+			NativeLmdbQuerySource.OrderedIntegerDomain domain, OrderedRangeFilter filter) {
 		if (range.firstVaryingField() != TripleIndex.OBJ_IDX || !LmdbNativeValueRunExtrema.unrestricted(base)) {
 			return -1L;
+		}
+		// These one-sided predicates are monotone. Compare both bounds as integers before
+		// asking the incoming plane for exact ranks. Use quad multiplicity, not domain width.
+		boolean first = filter.accepts(domain.minValue());
+		if (first == filter.accepts(domain.maxValue())) {
+			if (!first) {
+				return 0L;
+			}
+			if (base.population.predicateRows() >= 0L) {
+				return base.population.predicateRows();
+			}
 		}
 		var metadata = source.accessMetadata();
 		if (metadata == null || metadata == AccessMetadata.UNAVAILABLE) {
@@ -845,6 +857,15 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 	}
 
 	private record OrderedRangeFilter(String variable, Compare.CompareOp operator, long constant) {
+		private boolean accepts(long value) {
+			return switch (operator) {
+			case LT -> value < constant;
+			case LE -> value <= constant;
+			case GT -> value > constant;
+			case GE -> value >= constant;
+			default -> throw new AssertionError(operator);
+			};
+		}
 	}
 
 }
