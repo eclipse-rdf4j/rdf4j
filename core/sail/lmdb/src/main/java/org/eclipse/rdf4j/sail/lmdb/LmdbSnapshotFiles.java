@@ -715,10 +715,11 @@ final class LmdbSnapshotFiles {
 				&& predecessor.redo.equals(LmdbSnapshotFileKey.read(changes)));
 		// Both streams have been forced. Keep the previous inodes without copying or remapping either one.
 		var keep = new Retained(new Staged(meta, ".previous"), new Staged(body, ".previous"), digest);
-		// Repair after an interrupted publication can leave both rollback names detached from the
-		// verified generation. Their contents cannot grant deletion authority. Leave them untouched
-		// and try exactly one other pair, subject to the same identity checks as the first.
-		if (keep.meta.detached(predecessor.meta) && keep.body.detached(predecessor.body)) {
+		// A repair can leave both links detached. Retirement can also remove the descriptor
+		// while the old mapped body cannot be unlinked. Neither case grants deletion authority.
+		// Try exactly one other pair, subject to the same identity checks as the first.
+		if (keep.body.detached(predecessor.body)
+				&& (Files.notExists(keep.meta.temporary, NO_LINKS) || keep.meta.detached(predecessor.meta))) {
 			keep = new Retained(new Staged(meta, ".previous.1"), new Staged(body, ".previous.1"), digest);
 		}
 		try {

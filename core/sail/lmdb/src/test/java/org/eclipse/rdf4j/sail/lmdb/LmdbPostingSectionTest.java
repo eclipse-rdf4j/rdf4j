@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.mockito.Mockito.mockStatic;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -1949,8 +1950,61 @@ class LmdbPostingSectionTest {
 		replaceVerifiedCompanion(singleFundedOwner(), Refresh.INTERRUPT);
 	}
 
+	@Test
+	@SetSystemProperty(key = REQUIRE_EXISTING, value = "false")
+	void detachedBodyAfterReleaseFailureCannotBlockLaterRefreshes() throws Exception {
+		var first = verifyExtension(2, singleFundedOwner());
+		var root = dir.toPath();
+		var body = root.resolve("adjacency.snapshot.postings");
+		var primary = root.resolve("adjacency.snapshot");
+		var descriptor = root.resolve("adjacency.snapshot.meta");
+		var primaryKey = LmdbSnapshotFileKey.read(primary);
+		var descriptorKey = LmdbSnapshotFileKey.read(descriptor);
+		var saved = root.resolve("triples/.adjacency.snapshot.postings.previous");
+		var savedMeta = saved.resolveSibling(".adjacency.snapshot.postings.meta.previous");
+		try (var reader = FileChannel.open(body); var arena = Arena.ofConfined()) {
+			var pinned = reader.map(FileChannel.MapMode.READ_ONLY, 0, reader.size(), arena);
+			long last = pinned.byteSize() - 1;
+			byte value = pinned.get(ValueLayout.JAVA_BYTE, last);
+			replaceVerifiedCompanion(first, Refresh.RETAIN_BODY);
+			assertEquals(first, LmdbSnapshotFileKey.read(saved));
+			assertTrue(Files.notExists(savedMeta));
+			var current = LmdbSnapshotFileKey.read(body);
+			assertFalse(first.equals(current));
+			assertEquals(current, verifyExtension(2, null));
+			for (var outcome : List.of(Refresh.PUBLISH, Refresh.INTERRUPT, Refresh.PUBLISH)) {
+				replaceVerifiedCompanion(current, outcome);
+				var next = LmdbSnapshotFileKey.read(body);
+				assertEquals(outcome == Refresh.INTERRUPT, current.equals(next));
+				assertEquals(first, LmdbSnapshotFileKey.read(saved));
+				assertTrue(Files.notExists(savedMeta));
+				assertTrue(Files.notExists(saved.resolveSibling(".adjacency.snapshot.postings.previous.1")));
+				assertTrue(Files.notExists(saved.resolveSibling(".adjacency.snapshot.postings.meta.previous.1")));
+				assertEquals(next, verifyExtension(2, null));
+				current = next;
+			}
+			// A byte-identical foreign copy in the only alternate slot is never ours to adopt or remove.
+			var blocked = saved.resolveSibling(".adjacency.snapshot.postings.previous.1");
+			var copy = LmdbSnapshotFileKey.read(Files.copy(body, blocked));
+			var redo = root.resolve("adjacency.snapshot.redo");
+			byte[] reference = Files.readAllBytes(redo);
+			replaceVerifiedCompanion(current, Refresh.REFUSE);
+			assertEquals(copy, LmdbSnapshotFileKey.read(blocked));
+			assertTrue(Files.notExists(saved.resolveSibling(".adjacency.snapshot.postings.meta.previous.1")));
+			assertEquals(first, LmdbSnapshotFileKey.read(saved));
+			System.setProperty(REQUIRE_EXISTING, "true");
+			assertEquals(current, verifyExtension(2, null));
+			assertArrayEquals(reference, Files.readAllBytes(redo));
+			assertEquals(current, verifyExtension(2, null));
+			assertEquals(value, pinned.get(ValueLayout.JAVA_BYTE, last));
+			assertEquals(primaryKey, LmdbSnapshotFileKey.read(primary));
+			assertEquals(descriptorKey, LmdbSnapshotFileKey.read(descriptor));
+		}
+	}
+
 	private enum Refresh {
 		PUBLISH,
+		RETAIN_BODY,
 		INTERRUPT,
 		REFUSE
 	}
@@ -1999,7 +2053,20 @@ class LmdbPostingSectionTest {
 				}
 			}
 		} finally {
-			files.releasePredecessor();
+			if (outcome == Refresh.RETAIN_BODY) {
+				// Deny only the old payload's final identity read, after its replacement is sealed.
+				var prior = root.resolve("triples/.adjacency.snapshot.postings.previous");
+				try (var ignored = mockStatic(LmdbSnapshotFileKey.class, invocation -> {
+					if (prior.equals(invocation.getArgument(0))) {
+						throw new AccessDeniedException(prior.toString());
+					}
+					return invocation.callRealMethod();
+				})) {
+					files.releasePredecessor();
+				}
+			} else {
+				files.releasePredecessor();
+			}
 			repo.shutDown();
 		}
 		assertEquals(0, account.totalChargedBytes());
