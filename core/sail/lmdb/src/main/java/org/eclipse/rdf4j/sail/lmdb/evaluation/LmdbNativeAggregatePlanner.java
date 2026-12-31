@@ -124,6 +124,9 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbSubqueryKeyShapes;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.GraphScope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 @Experimental
 final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler {
@@ -585,6 +588,14 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if (arg == null) {
 			return alternatives.isEmpty() ? null : alternatives.getFirst().step();
 		}
+		if ((arg instanceof MultiJoinPlan || arg instanceof JoinPlan)
+				&& havingCondition == null && aggregates.length == 1 && pendingAggregateExpressions.isEmpty()
+				&& QueryEvaluationUtility.isRepeatableWithinPreparation(group)
+				&& (aggregates[0].kind == AggKind.COUNT || aggregates[0].kind == AggKind.MAX
+						|| aggregates[0].kind == AggKind.MIN)) {
+			arg = selectiveValuesStart(arg,
+					aggregates[0].kind == AggKind.COUNT ? -1L : NativeSlotOrder.mask(groupSlots));
+		}
 		if (havingCondition == null && inheritedFrameInputNames.isEmpty() && inheritedLateralFrameInputNames.isEmpty()
 				&& lateralFrameInputNames.isEmpty()) {
 			var groupedFold = LmdbNativeGroupedFold.tryCreate(group,
@@ -887,6 +898,10 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		for (int i = 0; i < orderElems.size(); i++) {
 			orderSlots[i] = slot(orderSourceNames[i]);
 			orderAscending[i] = orderElems.get(i).isAscending();
+		}
+		if (duplicateInsensitive && !orderElems.isEmpty() && pendingAggregateExpressions.isEmpty()
+				&& Arrays.equals(orderSlots, sourceSlots)) {
+			arg = selectiveValuesStart(arg, -1L);
 		}
 		if (distinct && !reduced && projection != null && orderSlots.length == 0
 				&& SlotPlan.encounterOrderReplaySafe(arg) && QueryEvaluationUtility.isRepeatableWithinPreparation(node)
@@ -2162,6 +2177,113 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			return generic;
 		}
 		return new LmdbKeyedAdjacencyCountProvider(predicate, shape.keyIsSubject(), shape.distinct(), generic);
+	}
+
+	/**
+	 * Preserve the VALUES binding and row order. Compare visiting each incoming run with enumerating a smaller
+	 * fixed-object run per VALUES row and probing the original pattern fully bound. Degrees only price work.
+	 */
+	private SlotPlan selectiveValuesStart(SlotPlan plan, long preservedGroups) {
+		// A nonflattenable suffix (e.g., UNION) still receives exactly the same bindings. Do not cross it.
+		if (preservedGroups == -1L && plan instanceof JoinPlan root && root.left instanceof ValuesPlan values
+				&& root.right instanceof JoinPlan body && body.right instanceof JoinPlan rest
+				&& rest.right instanceof UnionPlan && SlotPlan.discardable(rest.right)
+				&& SlotPlan.encounterOrderReplaySafe(rest.right)
+				&& body.left instanceof FilterPlan filter && filter.arg instanceof PatternPlan run
+				&& filter.filterMask >= 0 && filter.filter.capabilities().effects() == EffectClass.PURE
+				&& filter.filter.capabilities().replaySafe()
+				&& !filter.filter.capabilities().requiresCompleteReads()
+				&& (filter.groupedReadMask() & ~run.producedMask()) == 0
+				&& rest.left instanceof PatternPlan anchor && prefersSubjectStart(values, run, anchor)) {
+			return new JoinPlan(root.left, new JoinPlan(anchor, new JoinPlan(filter, rest.right)));
+		}
+		if (!(plan instanceof MultiJoinPlan join) || join.children.length < 3
+				|| !(join.children[0] instanceof ValuesPlan values) || !(join.children[1] instanceof PatternPlan run)) {
+			return plan;
+		}
+		for (int index = 2; index < join.children.length; index++) {
+			if (!(join.children[index] instanceof PatternPlan anchor) || !anchor.plainPredicate()) {
+				return plan;
+			}
+			if (!anchor.s.hasSlot() || anchor.s.slot != run.s.slot || !anchor.o.isConstant()) {
+				continue;
+			}
+			for (MaskedFilter filter : join.filters) {
+				var capabilities = filter.filter.capabilities();
+				if (capabilities.effects() != EffectClass.PURE || !capabilities.replaySafe()
+						|| capabilities.requiresCompleteReads() || filter.mask < 0
+						|| (capabilities.groupedReadMask(filter.mask) & ~filter.mask) != 0) {
+					return plan;
+				}
+			}
+			// An extremum may keep the first representative of a tie. Swapping adjacent fully grouped
+			// patterns preserves the entire input sequence within each group, including context copies.
+			if (preservedGroups != -1L && (index != 2 || (run.producedMask() & ~preservedGroups) != 0)
+					|| !prefersSubjectStart(values, run, anchor)) {
+				return plan;
+			}
+			SlotPlan[] order = join.children.clone();
+			System.arraycopy(order, 1, order, 2, index - 1);
+			order[1] = anchor;
+			return new MultiJoinPlan(order, join.filters);
+		}
+		return plan;
+	}
+
+	private boolean prefersSubjectStart(ValuesPlan values, PatternPlan run, PatternPlan anchor) {
+		if (values.exactFilterRewrite || !values.bindsAllSlotsEveryRow || values.rows.length > 16
+				|| values.rows.length < 2 || !run.plainPredicate() || !run.s.hasSlot() || !run.o.hasSlot()
+				|| values.producedMask() != 1L << run.o.slot || !anchor.plainPredicate()
+				|| !anchor.s.hasSlot() || anchor.s.slot != run.s.slot || !anchor.o.isConstant()) {
+			return false;
+		}
+		long roots = anchor.population.objectDegree();
+		if (roots <= 0) {
+			return false;
+		}
+		double threshold = roots * (1D + LmdbNativeWork.SEEK) * values.rows.length;
+		if (run.population.predicateRows() <= threshold) {
+			return false;
+		}
+		for (int i = 0; i < values.rows.length; i++) {
+			ValuesRow entry = values.rows[i];
+			if (entry.slots.length != 1 || entry.slots[0] != run.o.slot || entry.values[0] <= 0
+					|| ValueIds.termKind(entry.values[0]) != ValueIds.TERM_KIND_IRI) {
+				return false;
+			}
+			for (int j = 0; j < i; j++) {
+				if (values.rows[j].values[0] == entry.values[0]) {
+					return false;
+				}
+			}
+		}
+		var metadata = source.accessMetadata();
+		var scope = metadata == null ? null : metadata.scope();
+		if (scope == null) {
+			return false;
+		}
+		var request = new StorageRequest(UNKNOWN, run.p.constant, UNKNOWN, UNKNOWN, false, GraphScope.QUADS, null,
+				null);
+		// One quote at the query root. Reserve the complete small domain before accessing any mapped
+		// keys. No per-key cache, and no reads once the observed lower bound already beats the probe cost.
+		var budget = PlanningBudget.forEvaluation(0);
+		if (!budget.inspectDegreeRun(values.rows.length)) {
+			return false;
+		}
+		for (ValuesRow entry : values.rows) {
+			if (budget.expired() || metadata.scope() != scope) {
+				return false;
+			}
+			long degree = metadata.degree(request, entry.values[0]).exact().orElse(-1L);
+			if (degree < 0) {
+				return false;
+			}
+			threshold -= degree;
+			if (threshold < 0) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**
