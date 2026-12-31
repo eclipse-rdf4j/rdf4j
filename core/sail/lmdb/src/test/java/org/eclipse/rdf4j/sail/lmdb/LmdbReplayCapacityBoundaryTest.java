@@ -476,8 +476,10 @@ class LmdbReplayCapacityBoundaryTest {
 	}
 
 	private static void awaitImage(LmdbDirectAdjacencyStore direct, Path image) {
+		var base = direct.publishedStateForTest().base();
 		assertThat(ApplierStepping.awaitCondition(
-				() -> direct.checkpointIdleForTest() && Files.isRegularFile(image), 30, TimeUnit.SECONDS)).isTrue();
+				() -> !base.lexicalActiveForTest() && direct.checkpointIdleForTest() && Files.isRegularFile(image), 30,
+				TimeUnit.SECONDS)).isTrue();
 	}
 
 	private static void assertAnswers(RepositoryConnection connection, int events, Trace trace) {
