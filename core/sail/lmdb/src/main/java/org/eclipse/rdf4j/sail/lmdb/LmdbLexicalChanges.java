@@ -568,12 +568,37 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 		var incoming = incoming(rows, predicate, generations);
 		if (incoming == null) {
-			return null;
+			var range = liveRange(rows, generations, predicate);
+			var base = range == null ? null : profile(source, 0, needle, lower);
+			if (base == null) {
+				return null;
+			}
+			long visits = range.visits();
+			long previous = source.changes == null ? 0 : source.changes.exceptionCount();
+			long checks = base.maximumIds() * Integer.SIZE + membershipSteps(visits, previous, false);
+			return new LexicalPostingProfile(base.maximumIds() + visits, Math.max(1L, base.minimumReads()),
+					base.smallListEntries(), base.sortUnits(), base.searchSteps() + visits + checks, false);
 		}
 		if (incoming.versions == 0) {
 			return profile(source, rows.latestRowCount(), needle, lower);
 		}
 		return profile(source, incoming.versions, needle, lower, incoming);
+	}
+
+	// Only a single complete generation guarantees unique current keys without a
+	// latest-version walk. Its physical row offset is a resumable cursor.
+	private static LmdbAdjacencyDeltaGeneration.IncomingRows liveRange(LmdbAdjacencyOverlaySet rows,
+			int generations, long predicate) {
+		if (generations != 1 || rows.generationCount() != 1) {
+			return null;
+		}
+		var generation = rows.generation(0);
+		var range = generation.incomingRows(predicate);
+		if (range != null || !generation.hasRows(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate)) {
+			return range;
+		}
+		return new LmdbAdjacencyDeltaGeneration.IncomingRows(0, -1, -1,
+				Math.toIntExact(generation.rowCount()) - 1, true);
 	}
 
 	private static long traversalSteps(Incoming incoming, int passes) {
@@ -870,12 +895,17 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			return source.changes.retain();
 		}
 		var incoming = sameKeys ? null : incoming(rows, predicate);
-		// A single-predicate fold can scan its generation once without multiplying
-		// work by predicate count. Keep the smaller live-query directory limit.
+		// A single-predicate fold can inspect its generation without multiplying work by
+		// predicate count. Keep the smaller live-query directory limit.
 		if (!sameKeys && incoming == null && domain != null && source.changes == null
-				&& rows.generationCount() == 1 && rows.generation(0).solePredicate(predicate)
-				&& LmdbCompactLiteralPostings.eligible(rows.generation(0).rowCount())) {
-			incoming = new Incoming(rows, predicate, Math.toIntExact(rows.generation(0).rowCount()), 1);
+				&& rows.generationCount() == 1 && rows.generation(0).solePredicate(predicate)) {
+			var generation = rows.generation(0);
+			if (LmdbCompactLiteralPostings.eligible(generation.rowCount())) {
+				incoming = new Incoming(rows, predicate, Math.toIntExact(generation.rowCount()), 1);
+			} else if (generation.rowCount() >= LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS
+					&& generation.rowCount() <= domain.keyCount() / 2 && LmdbTrigramIndex.unicodeEnabled()) {
+				return orderedCorrections(index, generation, domain, account);
+			}
 		}
 		if (!sameKeys && incoming == null) {
 			return null;
@@ -911,6 +941,54 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		} catch (RuntimeException | Error failure) {
 			charge.close();
 			throw failure;
+		}
+	}
+
+	// Two directory walks cost at most one pass over the new domain in row visits.
+	// A single generation has one row per key. Count live incoming rows first to
+	// avoid both a sort and a trimming copy. Stay within the existing peak allowance
+	// for a compact fold even when the live set itself is too large to re-index.
+	private static LmdbLexicalChanges orderedCorrections(LmdbCharacterSummary index,
+			LmdbAdjacencyDeltaGeneration generation, KeyDomain domain, LmdbAdjacencyMemoryAccount account) {
+		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		long allowance = stagingBytes(Math.toIntExact(LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS - 1));
+		int count = 0;
+		for (int row = 0; row < generation.rowCount(); row++) {
+			if ((row & 1023) == 0) {
+				LmdbLexicalIdSort.checkpoint();
+			}
+			if (generation.rowPlaneAt(row) == plane && !generation.tombstoneAt(row)
+					&& retainedBytes(++count) > allowance) {
+				return null;
+			}
+		}
+		var charge = account.tryChargeSearch(retainedBytes(count));
+		if (charge == null) {
+			return null;
+		}
+		boolean retained = false;
+		try {
+			long[] changed = new long[count];
+			int at = 0;
+			for (int row = 0; row < generation.rowCount(); row++) {
+				if ((row & 1023) == 0) {
+					LmdbLexicalIdSort.checkpoint();
+				}
+				if (generation.rowPlaneAt(row) == plane && !generation.tombstoneAt(row)) {
+					long key = generation.rowKeyAt(row);
+					if (at > 0 && changed[at - 1] >= key || !domain.contains(key)) {
+						return null;
+					}
+					changed[at++] = key;
+				}
+			}
+			var result = new LmdbLexicalChanges(index, changed, charge);
+			retained = true;
+			return result;
+		} finally {
+			if (!retained) {
+				charge.close();
+			}
 		}
 	}
 
@@ -1180,7 +1258,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			return null;
 		}
 		var incoming = rows == null ? null : incoming(rows, predicate, generations);
-		if (rows != null && incoming == null) {
+		var range = rows != null && incoming == null ? liveRange(rows, generations, predicate) : null;
+		if (rows != null && incoming == null && range == null) {
 			return null;
 		}
 		// A corrected stream must filter even a short list. Keep its ranks instead of
@@ -1204,7 +1283,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				&& suffix > BATCH_SIZE - rows.latestRowCount();
 		var selection = indexedCorrections(source, separateDirectory ? null : incoming, needle, lower, checkpoint,
 				suffix, deletionsOnly);
-		boolean directory = separateDirectory && selection != null;
+		boolean directory = (separateDirectory || range != null) && selection != null;
 		long[] selected = selection == null ? null : selection.ids();
 		int previous = source.changes == null ? 0 : source.changes.exceptionCount();
 		int capacity = incoming == null || selected != null ? previous : capacity(source, incoming, checkpoint);
@@ -1217,13 +1296,13 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		// Each sealed exception is still checked against the pinned visible revision. Reusing
 		// its ID is safe even for a replacement or tombstone. Only stage new distinct IDs.
 		long[] merged = null;
-		if (selected == null && rows != null && previous <= BATCH_SIZE && (!historical || capacity <= BATCH_SIZE)) {
+		if (selected == null && incoming != null && previous <= BATCH_SIZE && (!historical || capacity <= BATCH_SIZE)) {
 			// The latest revision may still fit after compacting tombstones.
 			merged = collect(source, incoming, capacity, checkpoint);
 		}
 		int sealed = merged == null ? previous : 0;
-		int liveLimit = directory ? rows.latestRowCount() : capacity - previous;
-		boolean stream = directory || merged == null && liveLimit > BATCH_SIZE;
+		int liveLimit = range != null ? range.visits() : directory ? rows.latestRowCount() : capacity - previous;
+		boolean stream = range != null || directory || merged == null && liveLimit > BATCH_SIZE;
 		// Keep the complete sealed set for suppressing stale base hits.
 		long[] changed = selected != null ? selected
 				: merged != null ? merged
@@ -1239,6 +1318,34 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			private int changedAt;
 			private ToIntFunction<long[]> corrections = selection == null ? null : selection.stream();
 			private int correctionAt;
+
+			private boolean includeLive(long key) {
+				return directory ? Arrays.binarySearch(changed, key) < 0 : sealed == 0 || !source.changes.contains(key);
+			}
+
+			private int readRange(long[] ids) {
+				var generation = rows.generation(0);
+				int n = 0;
+				while (liveOffset < liveLimit && n < BATCH_SIZE) {
+					if ((liveOffset & 127) == 0) {
+						if (checkpoint != null) {
+							checkpoint.run();
+						} else if (Thread.currentThread().isInterrupted()) {
+							return -1;
+						}
+					}
+					int row = range.rowAt(liveOffset++);
+					if (generation.rowPlaneAt(row) != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+							|| generation.rowPredicateAt(row) != predicate || generation.tombstoneAt(row)) {
+						continue;
+					}
+					long key = generation.rowKeyAt(row);
+					if (includeLive(key)) {
+						ids[n++] = key;
+					}
+				}
+				return n;
+			}
 
 			private boolean superseded(long id) {
 				if (sealed != 0) {
@@ -1270,7 +1377,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			@Override
 			int read(long[] ids, long[] ranks, LmdbCompactLiteralPostings owner) {
 				carried = false;
-				while (sealedOffset < sealed || stream && liveOffset < capacity - previous || offset < changed.length
+				while (sealedOffset < sealed || stream && liveOffset < liveLimit || offset < changed.length
 						|| corrections != null || single != null || batches != null) {
 					if (checkpoint != null) {
 						checkpoint.run();
@@ -1283,13 +1390,19 @@ final class LmdbLexicalChanges implements AutoCloseable {
 						return n;
 					}
 					if (stream && liveOffset < liveLimit) {
+						if (range != null) {
+							int n = readRange(ids);
+							if (n != 0) {
+								return n;
+							}
+							continue;
+						}
 						// forEach visits one latest row per key. The immutable directory
 						// has at most two batches, so resuming needs at most one rewalk.
 						int[] position = { 0 };
 						incoming.forEach(checkpoint, (generation, generationIndex, row) -> {
 							long key = generation.rowKeyAt(row);
-							if (directory ? Arrays.binarySearch(changed, key) < 0
-									: sealed == 0 || !source.changes.contains(key)) {
+							if (includeLive(key)) {
 								int slot = position[0]++ - liveOffset;
 								if (slot >= 0 && slot < BATCH_SIZE) {
 									ids[slot] = key;

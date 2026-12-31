@@ -95,8 +95,39 @@ class LmdbHybridStreamingCorrectionTest {
 							expected.add(label);
 						}
 					}
-					writer.commit();
-					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					direct.pauseApplierForTest(true);
+					try {
+						writer.commit();
+						ApplierStepping.stepUntil(direct,
+								() -> direct.publishedStateForTest().appliedRevision() > base.baseRevision(),
+								"live edits published");
+						var live = direct.publishedStateForTest();
+						assertThat(live.overlays().generationCount()).isOne();
+						long predicate = backing.valueStore().getId(RDF.VALUE);
+						try (var pin = direct.acquire(live.appliedRevision());
+								var view = direct.adjacency(pin, predicate, false, true)) {
+							var profile = direct.lexicalPostings(pin, predicate, true, needle, false);
+							assertThat(profile).as("single generation stream cost").isNotNull();
+							var stream = view.lexicalCandidateBatches(needle, false, () -> {
+							});
+							assertThat(stream).isNotNull();
+							var seen = new HashSet<Long>();
+							long[] ids = new long[4096];
+							int n;
+							while ((n = stream.applyAsInt(ids)) > 0) {
+								for (int i = 0; i < n; i++) {
+									assertThat(seen.add(ids[i])).isTrue();
+								}
+							}
+							assertThat(n).isZero();
+							assertThat(seen).hasSize(ADDITIONS + baseCollisions + 1);
+							assertThat(profile.maximumIds()).isGreaterThanOrEqualTo(seen.size());
+						}
+						assertThat(check(writer, needle, expected, 0).candidates())
+								.isEqualTo(ADDITIONS + baseCollisions + 1);
+					} finally {
+						direct.pauseApplierForTest(false);
+					}
 					direct.consolidateNowForTest();
 					var folded = direct.publishedStateForTest().base();
 					folded.awaitLexicalForTest();
