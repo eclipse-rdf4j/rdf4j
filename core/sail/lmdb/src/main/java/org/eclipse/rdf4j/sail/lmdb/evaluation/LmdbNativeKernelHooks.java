@@ -598,7 +598,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		if (domains.count() != 1 || bindings.keyDomains[0].literal == null
 				|| filters.length != 1 || filters[0].argSlots.length != 1 || sharedExclusions != null
 				|| !valuesDirectoryTerminal(kernel.terminal)
-				|| !LmdbNativeLexicalCandidates.Start.unrestricted(row) || row.hashedExpressionDomains
+				|| !LmdbNativeLexicalCandidates.Start.reorderable(row) || row.hashedExpressionDomains
 				|| !MembershipFilter.dualAccessEnabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return;
 		}
@@ -637,16 +637,34 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			return;
 		}
 		var hook = filters[filter.filterId];
+		int probes = domains.length(0);
+		var demand = row.remainingDemand();
+		if (demand.bounded()) {
+			// Only credit a matching prefix when pricing setup. Misses may take us far past LIMIT.
+			// Do not truncate the subject domain or stop the original consumer.
+			if (!(kernel.terminal instanceof LmdbNativeKernelIr.Emit emit) || emit.distinct) {
+				return;
+			}
+			probes = (int) Math.min(probes, demand.rows());
+		}
 		if (!MembershipFilter.priceValuesDirectory(row, request.predicate, hook.source.filter, hook.argSlots[0],
-				domains.length(0), false)) {
+				probes, demand.bounded())) {
 			return;
 		}
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIrDirectoryAttemptsActual", 1);
-		var screen = MembershipFilter.openBoundDirectory(request.predicate, hook.argSlots[0], hook.source.filter,
-				scratch);
+		var screen = demand.bounded()
+				? MembershipFilter.openJoinedExclusions(request.predicate, hook.argSlots[0], hook.source.filter,
+						scratch)
+				: MembershipFilter.openBoundDirectory(request.predicate, hook.argSlots[0], hook.source.filter, scratch);
 		if (screen != null) {
-			sharedFilterId = filter.filterId;
 			sharedExclusions = screen;
+			if (demand.bounded()
+					&& !screen.tryPrefixDirectory(scratch, request.predicate, hook.source.filter, probes)) {
+				sharedExclusions = null;
+				screen.close();
+				return;
+			}
+			sharedFilterId = filter.filterId;
 			valuesDirectory = true;
 		}
 	}
