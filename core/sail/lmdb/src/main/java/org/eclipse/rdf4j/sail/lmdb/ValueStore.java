@@ -7245,6 +7245,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			private final MDBVal key;
 			private final MDBVal value;
 
+			// Keep one conflict only for this capture. Keep a skipped term while the original
+			// slot is still being hit. Two consecutive misses still replace the original term.
+			private long conflictId;
+			private Term conflict;
+			private boolean skipped;
+
 			// Large terms do not fit the per-slot allowance. Reuse two alternating descriptions
 			// within this capture only, even when different subjects occur between them. Their
 			// lexical bytes are already charged to this pull and never enter the cross-pull table.
@@ -7270,6 +7276,16 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					reused[slot >>> 6] |= 1L << slot;
 					return terms[slot];
 				}
+				if (id == conflictId && conflict != null) {
+					if (!skipped) {
+						return conflict;
+					}
+					long bit = 1L << slot;
+					if ((reused[slot >>> 6] & bit) != 0) {
+						reused[slot >>> 6] &= ~bit;
+						return conflict;
+					}
+				}
 				if (recentLarge != null) {
 					if (recentLargeId == id) {
 						return recentLarge;
@@ -7289,7 +7305,15 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					long bit = 1L << slot;
 					if ((reused[word] & bit) != 0) {
 						reused[word] &= ~bit;
+						conflictId = id;
+						conflict = term;
+						skipped = true;
 						return term;
+					}
+					if (id == conflictId) {
+						conflictId = ids[slot];
+						conflict = terms[slot];
+						skipped = false;
 					}
 					ids[slot] = id;
 					terms[slot] = term;
