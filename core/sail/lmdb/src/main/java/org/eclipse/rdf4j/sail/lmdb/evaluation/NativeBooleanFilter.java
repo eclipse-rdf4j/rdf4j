@@ -41,6 +41,7 @@ import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 @Experimental
 interface NativeBooleanFilter {
@@ -1181,7 +1182,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 			}
 		}
 		if (memoSlots == null) {
-			return exists(row);
+			return state.graphSlots == null ? exists(row) : state.graphWitness(row);
 		}
 		KeyedMatches memo = state.memo();
 		Boolean cached = memo.memoGet(row.slots, memoSlots);
@@ -1356,7 +1357,54 @@ final class ExistsFilter implements NativeBooleanFilter {
 		return null;
 	}
 
+	// A GRAPH still requires its immutable invocation frame on a miss. Never expose these slots as a
+	// general memoReadMask, which would let lowering bypass the graph's lexical input boundary.
+	private int[] graphWitnessSlots() {
+		if (retainedBindingNames == null || !(subPlan instanceof FilterPlan filter)
+				|| !(filter.arg instanceof NativeGraphPlan graph)) {
+			return null;
+		}
+		var proof = filter.filter.capabilities();
+		long graphReads = graph.witnessReadMask();
+		long reads = filter.groupedReadMask();
+		return graphReads >= 0 && reads >= 0 && proof.effects() == EffectClass.PURE && proof.replaySafe()
+				&& proof.correlationReads() >= 0 && (reads & ~graphReads) == 0 ? slotsOf(graphReads) : null;
+	}
+
 	private final class State implements AutoCloseable {
+		final int[] graphSlots = graphWitnessSlots();
+		long[] lastGraphKey;
+		boolean lastGraphVerdict;
+
+		boolean graphWitness(RowState row) {
+			row.cancellation.check();
+			if (!(row.source instanceof SyntheticValueSource source) || source.executionContext() == null) {
+				return exists(row);
+			}
+			boolean same = lastGraphKey != null;
+			for (int i = 0; i < graphSlots.length; i++) {
+				int slot = graphSlots[i];
+				long id = row.slots[slot];
+				if (row.summaryCell(slot) != null
+						|| id != UNKNOWN && source.synthetic(id)) {
+					return exists(row);
+				}
+				same = same && lastGraphKey[i] == id;
+			}
+			if (same) {
+				return lastGraphVerdict;
+			}
+			boolean result = exists(row);
+			if (lastGraphKey == null) {
+				lastGraphKey = new long[graphSlots.length];
+			}
+			for (int i = 0; i < graphSlots.length; i++) {
+				lastGraphKey[i] = row.slots[graphSlots[i]];
+			}
+			lastGraphVerdict = result;
+			return result;
+		}
+
 		final PatternMembershipProbe membershipProbe;
 		final AdjacencyIntersectionProbe adjacencyProbe;
 		/** Build-once mark tier for multi-operator subplans; single patterns use the probes above. */
@@ -1375,6 +1423,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 				if (projected != null) {
 					projected.closeDecodedInputs();
 				}
+				lastGraphKey = null;
 				RowState next = row.projectConditionInput(retainedBindingNames);
 				if (projected != null && !projected.base.equals(next.base)) {
 					// Correlation callbacks may borrow the evaluation with a different base mapping.

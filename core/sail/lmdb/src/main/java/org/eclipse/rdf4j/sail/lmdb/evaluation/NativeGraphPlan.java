@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.model.vocabulary.SESAME;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.Graph;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
@@ -126,6 +127,13 @@ final class NativeGraphPlan implements SlotPlan {
 			mask |= 1L << slot;
 		}
 		return mask;
+	}
+
+	/** A single statement reads only its exported variables, selector and explicit frame inputs. */
+	long witnessReadMask() {
+		return catalogPartition == null && graph.getArg() instanceof StatementPattern && workerBindable()
+				? produced | frameInputMask()
+				: -1L;
 	}
 
 	String describe() {
