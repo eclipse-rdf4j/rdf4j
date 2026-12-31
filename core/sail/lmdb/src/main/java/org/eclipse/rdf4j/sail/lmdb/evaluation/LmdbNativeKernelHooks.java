@@ -583,10 +583,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		if (terminal.mods.limit >= 0 || terminal.mods.offset != 0 || terminal.mods.orderKeys != null) {
 			return false;
 		}
-		// COUNT(*) consumes the original weighted rows after verification. No directory
-		// entry supplies a count or certifies the truth of a positive candidate.
-		return terminal instanceof LmdbNativeKernelIr.Emit emit ? !emit.distinct
-				: terminal instanceof LmdbNativeKernelIr.Aggregate aggregate && aggregate.groupCols.length == 0
+		// Screen only negative FILTER inputs. DISTINCT still sees every verified row in the
+		// original order, and COUNT(*) consumes its original weight.
+		return terminal instanceof LmdbNativeKernelIr.Emit
+				|| terminal instanceof LmdbNativeKernelIr.Aggregate aggregate && aggregate.groupCols.length == 0
 						&& aggregate.having == null && aggregate.outputs.length == 1
 						&& aggregate.outputs[0].kind == LmdbNativeKernelIr.AGG_COUNT_STAR;
 	}
@@ -603,13 +603,20 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			return;
 		}
 		var pipeline = kernel.pipeline;
+		// Pure projection aliases run only after the FILTER. Never cross an intervening
+		// binding, or reinterpret an alias as an input to the lexical proof.
+		int end = pipeline.size();
+		while (kernel.terminal instanceof LmdbNativeKernelIr.Emit && end > 0
+				&& pipeline.get(end - 1) instanceof LmdbNativeKernelIr.BindAlias) {
+			end--;
+		}
 		int adjacency;
 		int label;
-		if (pipeline.size() == 2 && pipeline.getFirst() instanceof LmdbNativeKernelIr.SipDomainProbe join
+		if (end == 2 && pipeline.getFirst() instanceof LmdbNativeKernelIr.SipDomainProbe join
 				&& !join.ctxActive() && join.valueCol != join.keyCol) {
 			adjacency = join.probeAdjacency;
 			label = join.valueCol;
-		} else if (pipeline.size() == 4 && pipeline.getFirst() instanceof LmdbNativeKernelIr.EnumerateDomain domain
+		} else if (end == 4 && pipeline.getFirst() instanceof LmdbNativeKernelIr.EnumerateDomain domain
 				&& pipeline.get(1) instanceof LmdbNativeKernelIr.ProbeClose close && !close.dynamic
 				&& close.key.kind == LmdbNativeKernelIr.Operand.COL && close.key.index == domain.col
 				&& close.target.kind == LmdbNativeKernelIr.Operand.CONST
@@ -623,7 +630,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 		var request = adjacencyRequests[adjacency];
 		if (!request.bySubject || label < 0 || views[adjacency] == null || views[adjacency].hasDeferredCounts()
-				|| !(pipeline.getLast() instanceof LmdbNativeKernelIr.FilterValue filter)
+				|| !(pipeline.get(end - 1) instanceof LmdbNativeKernelIr.FilterValue filter)
 				|| filter.scalar != KernelScalar.Operation.CONTAINS || !filter.probesUnaryMemo()
 				|| filter.args[0].kind != LmdbNativeKernelIr.Operand.COL
 				|| filter.args[0].index != label) {
