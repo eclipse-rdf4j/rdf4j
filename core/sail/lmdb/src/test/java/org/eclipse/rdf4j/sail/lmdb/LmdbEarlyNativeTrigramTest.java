@@ -605,6 +605,9 @@ class LmdbEarlyNativeTrigramTest {
 		var block = LmdbLexicalPostingBlock.seal(account, ids, null, true);
 		try {
 			for (int i = 0; i < BATCH; i++) {
+				assertThat(block.containsOrdered(ids[i])).isTrue();
+				assertThat(block.containsOrdered(ids[i] - 1)).isFalse();
+				assertThat(block.containsOrdered(ids[i] + 1)).isFalse();
 				for (int end : new int[] { i, i + 1, BATCH }) {
 					assertThat(block.packedUpperBound(ids[i] - 1, end)).isEqualTo(i);
 					assertThat(block.packedUpperBound(ids[i], end)).isEqualTo(Math.min(i + 1, end));

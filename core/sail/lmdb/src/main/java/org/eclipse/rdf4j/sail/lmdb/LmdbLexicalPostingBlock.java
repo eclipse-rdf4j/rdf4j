@@ -476,15 +476,41 @@ final class LmdbLexicalPostingBlock {
 	// Descending probe in an aligned prefix. Every packed group starts with
 	// its exact unsigned minimum. Decode offsets only in the surviving group.
 	int packedUpperBound(long target, int end) {
-		if (!packed) {
-			return -1;
+		return packed ? searchPacked(target, end, false) : -1;
+	}
+
+	// A complete ordered block has no duplicate IDs. A hit needs no further bound check.
+	boolean containsOrdered(long target) {
+		if (packed) {
+			return searchPacked(target, BATCH_SIZE, true) != 0;
 		}
+		int lo = 0;
+		int hi = BATCH_SIZE;
+		while (lo < hi) {
+			int mid = (lo + hi) >>> 1;
+			int cmp = Long.compareUnsigned(id(mid), target);
+			if (cmp == 0) {
+				return true;
+			}
+			if (cmp < 0) {
+				lo = mid + 1;
+			} else {
+				hi = mid;
+			}
+		}
+		return false;
+	}
+
+	private int searchPacked(long target, int end, boolean exact) {
 		int lo = 0;
 		int hi = (end + Long.SIZE - 1) / Long.SIZE;
 		long first = 0;
 		while (lo < hi) {
 			int mid = (lo + hi) >>> 1;
 			long candidate = offsets.getAtIndex(ValueLayout.JAVA_LONG, mid);
+			if (exact && candidate == target) {
+				return mid * Long.SIZE + 1;
+			}
 			if (Long.compareUnsigned(candidate, target) <= 0) {
 				first = candidate;
 				lo = mid + 1;
@@ -501,13 +527,17 @@ final class LmdbLexicalPostingBlock {
 		int entry = offsets.getAtIndex(ValueLayout.JAVA_INT, BASE_BYTES / Integer.BYTES + group);
 		while (lo < hi) {
 			int mid = (lo + hi) >>> 1;
-			if (Long.compareUnsigned(unpack(mid, first, entry), target) <= 0) {
+			long candidate = unpack(mid, first, entry);
+			if (exact && candidate == target) {
+				return mid + 1;
+			}
+			if (Long.compareUnsigned(candidate, target) <= 0) {
 				lo = mid + 1;
 			} else {
 				hi = mid;
 			}
 		}
-		return lo;
+		return exact ? 0 : lo;
 	}
 
 	long id(int index) {

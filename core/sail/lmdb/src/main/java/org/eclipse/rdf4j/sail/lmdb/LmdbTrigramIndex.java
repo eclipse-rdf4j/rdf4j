@@ -1838,11 +1838,14 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			if (excluded) {
 				return true;
 			}
+			if (block != null) {
+				return !block.containsOrdered(id);
+			}
 			low = 0;
-			high = block == null ? driver.size : POSTING_LIMIT;
+			high = driver.size;
 			while (low < high) {
 				int mid = (low + high) >>> 1;
-				int cmp = Long.compareUnsigned(block == null ? driver.id(mid) : block.id(mid), id);
+				int cmp = Long.compareUnsigned(driver.id(mid), id);
 				if (cmp == 0) {
 					return false;
 				}
