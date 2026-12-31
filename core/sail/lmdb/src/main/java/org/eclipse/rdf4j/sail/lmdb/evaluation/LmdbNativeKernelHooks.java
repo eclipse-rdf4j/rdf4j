@@ -950,12 +950,13 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	void bindLabelPeer(LmdbNativeKernelIr.Kernel kernel, NativeLmdbQuerySource.NativeAdjacency[] views,
 			RowState row, int domains) {
 		if (kernel.pipeline.size() < 3 || !(kernel.terminal instanceof LmdbNativeKernelIr.Emit emit)
-				|| emit.distinct || emit.mods.offset != 0 || emit.mods.orderKeys != null
+				|| emit.mods.offset != 0 || emit.mods.orderKeys != null
 				|| row.encounterOrderRequired || row.directLmdbSweep || row.hashedExpressionDomains
 				|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return;
 		}
-		if (domains == 0 && filters.length == 1 && emit.mods.limit < 0 && !row.remainingDemand().bounded()
+		if (!emit.distinct && domains == 0 && filters.length == 1 && emit.mods.limit < 0
+				&& !row.remainingDemand().bounded()
 				&& sharedRows == null && sharedExclusions == null && postingSibling == null) {
 			bindChainFilter(kernel.pipeline);
 			if (postingSample > 0) {
@@ -987,8 +988,12 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		} else {
 			return;
 		}
+		// DISTINCT may lower the incoming edge to a positive existence test before
+		// the filter. Its witness still proves membership of this exact label.
+		boolean witnessFirst = emit.distinct && kernel.pipeline.get(at) instanceof LmdbNativeKernelIr.Exists;
+		int filterIndex = witnessFirst ? at + 1 : at;
 		if (label < 0 || label == subject || kernel.pipeline.size() < at + 2
-				|| !(kernel.pipeline.get(at) instanceof LmdbNativeKernelIr.FilterValue filter)
+				|| !(kernel.pipeline.get(filterIndex) instanceof LmdbNativeKernelIr.FilterValue filter)
 				|| !filter.reusable || filter.args.length != 1 || filter.direct != null || filter.packed != null
 				|| filter.args[0].kind != LmdbNativeKernelIr.Operand.COL
 				|| filter.args[0].index != label || !adjacencyRequests[outgoing].bySubject) {
@@ -996,7 +1001,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 		// The label is mandatory before this optional subject lookup. Screen only the label
 		// filter, leaving all matches and null extensions to the original left probe.
-		if (filter.probesUnaryMemo() && domains == 1 && kernel.pipeline.size() == at + 2
+		if (!emit.distinct && filter.probesUnaryMemo() && domains == 1 && kernel.pipeline.size() == at + 2
 				&& kernel.pipeline.getLast() instanceof LmdbNativeKernelIr.LeftProbe optional
 				&& optional.key.kind == LmdbNativeKernelIr.Operand.COL && optional.key.index == subject
 				&& optional.valueCol != label && optional.valueCol != subject) {
@@ -1004,11 +1009,25 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			bindOptionalFilter(filter, outgoing);
 			return;
 		}
-		if (!(kernel.pipeline.get(at + 1) instanceof LmdbNativeKernelIr.Probe peer) || peer.ctxActive()
+		// A mandatory peer can discard only proven misses before DISTINCT. The original
+		// sink still receives every surviving binding and owns duplicate elimination.
+		var candidate = kernel.pipeline.get(witnessFirst ? at : at + 1);
+		if (emit.distinct && candidate instanceof LmdbNativeKernelIr.Exists witness && !witness.negated
+				&& witness.simplePresence()) {
+			candidate = witness.pipeline.getFirst();
+		}
+		int end = at + 2;
+		// A trailing projection only copies a binding. Automatic execution can
+		// leave duplicate elimination outside the kernel.
+		if (kernel.pipeline.size() == end + 1
+				&& kernel.pipeline.get(end) instanceof LmdbNativeKernelIr.BindAlias) {
+			end++;
+		}
+		if (!(candidate instanceof LmdbNativeKernelIr.Probe peer) || peer.ctxActive()
 				|| peer.key.kind != LmdbNativeKernelIr.Operand.COL || peer.key.index != label
 				|| peer.valueCol == subject || peer.valueCol == label
 				|| adjacencyRequests[peer.adjacency].bySubject
-				|| !mandatoryProbeSuffix(kernel, at + 2)) {
+				|| !mandatoryProbeSuffix(kernel, end)) {
 			return;
 		}
 		var hook = filters[filter.filterId];

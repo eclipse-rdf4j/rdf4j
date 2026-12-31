@@ -36,13 +36,15 @@ class LmdbPartialExclusionTreeTest {
 		return new Compare(new Lang(Var.of("o")), new ValueConstant(Values.literal(tag)), Compare.CompareOp.EQ);
 	}
 
-	private static ValueExpr length(int n) {
+	private static ValueExpr length(Compare.CompareOp op, int n) {
 		return new Compare(new FunctionCall(FN.STRING_LENGTH.stringValue(), new Str(Var.of("o"))),
-				new ValueConstant(Values.literal(n)), Compare.CompareOp.GT);
+				new ValueConstant(Values.literal(n)), op);
 	}
 
 	private static ValueExpr arm(String tag) {
-		return new And(new And(new And(language(tag), length(0)), length(1)), length(2));
+		// Upper bounds have no minimum-length proof. Keep these conjuncts deliberately unsupported.
+		var upper = Compare.CompareOp.LT;
+		return new And(new And(new And(language(tag), length(upper, 6)), length(upper, 5)), length(upper, 4));
 	}
 
 	private static LmdbNativeCompiledBoolean filter(ValueExpr expression) {
@@ -116,9 +118,28 @@ class LmdbPartialExclusionTreeTest {
 	void neverOmitUnknownAlternativeOrChargeAbandonedBranches() {
 		var manager = LmdbQueryMemoryManager.createForTesting(4096, 4096);
 		try (var ledger = manager.openQuery(); var memory = ledger.reserveIfAvailable(1)) {
-			var filter = filter(new Or(language("fr"), length(3)));
+			var filter = filter(new Or(language("fr"), length(Compare.CompareOp.LT, 3)));
 			assertThat(LmdbNativeStructuralFilter.exclusionMask(filter, 1, memory)).isNull();
 			assertThat(memory.bytes()).isEqualTo(1);
+		}
+		assertThat(manager.usedBytes()).isZero();
+	}
+
+	@Test
+	void lowerBoundAndLanguageMustBothExcludeBeforeSkippingUnion() {
+		var manager = LmdbQueryMemoryManager.createForTesting(4096, 4096);
+		try (var ledger = manager.openQuery(); var memory = ledger.reserveIfAvailable(1)) {
+			var filter = filter(new Or(language("fr"), length(Compare.CompareOp.GT, 3)));
+			var mask = LmdbNativeStructuralFilter.exclusionMask(filter, 1, memory);
+			assertThat(mask).isNotNull();
+			assertThat(mask.leaves()).isEqualTo(2);
+			var view = mock(NativeAdjacency.class);
+			when(view.groupProbe(GroupField.LANGUAGE, "fr")).thenReturn((page, limit) -> limit);
+			assertThat(mask.gap(view, 0, 4)).isZero();
+			// Strictly greater than three code points requires at least four.
+			when(view.lexicalMaskGap(0, new int[] { 4 << 16 }, 4)).thenReturn(2);
+			assertThat(mask.gap(view, 0, 4)).isEqualTo(2);
+			assertThat(mask.gap(mock(NativeAdjacency.class), 0, 4)).isZero();
 		}
 		assertThat(manager.usedBytes()).isZero();
 	}

@@ -374,7 +374,10 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 				}
 				var binary = (BinaryValueOperator) expression;
 				long before = exclusions != null && !partial ? exclusionMemory.bytes() : 0;
-				var left = compile(plan, slot, binary.getLeftArg(), Math.max(1, budget - 1), exclusions);
+				// A mandatory union may need every remaining slot to cover all alternatives.
+				// The sibling conjunct still runs in the original residual.
+				int leftBudget = partial && binary.getLeftArg() instanceof Or ? budget : Math.max(1, budget - 1);
+				var left = compile(plan, slot, binary.getLeftArg(), leftBudget, exclusions);
 				if (left == null) {
 					return partial ? compile(plan, slot, binary.getRightArg(), budget, exclusions) : null;
 				}

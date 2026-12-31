@@ -19,6 +19,7 @@ import java.util.List;
 
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
@@ -51,7 +52,16 @@ class LmdbNestedRangeMaskTest {
 		checkGroups(directory, "STRLEN(STR(?label)) > 10 || LANGMATCHES(LANG(?label), 'FR')", 4);
 	}
 
+	@Test
+	void distinctPeersStillUseMandatoryLabelProofs(@TempDir File directory) {
+		checkGroups(directory, CONDITION, 4, true);
+	}
+
 	private void checkGroups(File directory, String filter, int matches) {
+		checkGroups(directory, filter, matches, false);
+	}
+
+	private void checkGroups(File directory, String filter, int matches, boolean distinct) {
 		var store = new LmdbStore(directory, MappedPostingFixture.config(true).setInlineLiterals(false));
 		var repo = new SailRepository(store);
 		var oracle = new SailRepository(new MemoryStore());
@@ -71,6 +81,13 @@ class LmdbNestedRangeMaskTest {
 					}
 				}
 				connection.add(hit, member, company);
+				if (distinct) {
+					connection.add(vf.createIRI("urn:duplicate"), label, vf.createLiteral("abc", "fr"));
+					for (String peer : List.of("urn:first", "urn:second")) {
+						connection.add(vf.createIRI(peer), vf.createIRI("urn:peerLabel"),
+								vf.createLiteral("abc", "fr"));
+					}
+				}
 				for (String tag : List.of("fr", "fr-CA", "de-AT", "it", "frr", "deu")) {
 					connection.add(hit, label, vf.createLiteral("abc", tag));
 				}
@@ -83,30 +100,43 @@ class LmdbNestedRangeMaskTest {
 				connection.commit();
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
-			for (String route : List.of("irKernel", "irKernelInterpreted")) {
-				for (boolean errors : List.of(false, true)) {
-					String edge = errors ? "<urn:mixed>" : "<urn:label>";
-					String condition = errors ? "(" + filter + ") || isBlank(?label)" : filter;
-					String text = "SELECT * { ?item <urn:member> <urn:company> . ?item " + edge
-							+ " ?label . ?peer " + edge + " ?label . FILTER(" + condition + ") } LIMIT 100";
-					var query = (SailTupleQuery) db.prepareTupleQuery(text);
-					query.setIncludeInferred(false);
-					query.setLmdbResultCacheRequested(false);
-					query.setForcedLmdbExecutionStrategy(route);
-					long before = LmdbQueryMemoryManager.process().usedBytes();
-					var trace = query.explain(Explanation.Level.Telemetry);
-					try (var actual = query.evaluate(); var expected = generic.prepareTupleQuery(text).evaluate()) {
-						assertThat(QueryResults.asList(actual)).hasSize(errors ? 2 : matches)
-								.containsExactlyInAnyOrderElementsOf(QueryResults.asList(expected));
+			for (String projection : distinct ? List.of("DISTINCT ?label", "DISTINCT (?label AS ?alias)")
+					: List.of("*")) {
+				for (String route : distinct ? List.of("irKernelDistinct", "irKernelDistinctInterpreted")
+						: List.of("irKernel", "irKernelInterpreted")) {
+					if (distinct) {
+						checkWitness(db, generic, route, projection, "FILTER EXISTS", 1);
+						checkWitness(db, generic, route, projection, "FILTER NOT EXISTS", 3);
+						checkWitness(db, generic, route, projection, "OPTIONAL", 4);
 					}
-					assertThat(trace.toString()).contains("nativeExecutionPath=" + route + ",");
-					assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
-					var plan = trace.toGenericPlanNode();
-					assertThat(work(plan, route.equals("irKernel") ? "nativeIrGeneratedFillEntriesActual"
-							: "nativeIrInterpretedFillEntriesActual")).isPositive();
-					if (!errors) {
-						assertThat(work(plan, "lexicalMembershipRowsActual")).as("%s", trace).isGreaterThan(3800L);
-						assertThat(work(plan, "nativeRowTermDomainEvaluationsActual")).isLessThan(512L);
+					for (boolean errors : List.of(false, true)) {
+						String edge = errors ? "<urn:mixed>" : "<urn:label>";
+						String condition = errors ? "(" + filter + ") || isBlank(?label)" : filter;
+						String text = "SELECT " + projection + " { ?item <urn:member> <urn:company> . ?item " + edge
+								+ " ?label . ?peer " + edge + " ?label . FILTER(" + condition + ") } LIMIT 100";
+						var query = (SailTupleQuery) db.prepareTupleQuery(text);
+						query.setIncludeInferred(false);
+						query.setLmdbResultCacheRequested(false);
+						query.setForcedLmdbExecutionStrategy(route);
+						long before = LmdbQueryMemoryManager.process().usedBytes();
+						var trace = query.explain(Explanation.Level.Telemetry);
+						try (var actual = query.evaluate(); var expected = generic.prepareTupleQuery(text).evaluate()) {
+							assertThat(QueryResults.asList(actual)).hasSize(errors ? 2 : matches)
+									.containsExactlyInAnyOrderElementsOf(QueryResults.asList(expected));
+						}
+						assertThat(trace.toString()).contains("nativeExecutionPath=" + route + ",");
+						assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
+						var plan = trace.toGenericPlanNode();
+						assertThat(work(plan, !route.endsWith("Interpreted") ? "nativeIrGeneratedFillEntriesActual"
+								: "nativeIrInterpretedFillEntriesActual")).isPositive();
+						if (!errors) {
+							// A plan that already restricted the producer to the four answers needs no peer screen.
+							if (!distinct || work(plan, "nativeRowTermDomainEvaluationsActual") > matches) {
+								assertThat(work(plan, "lexicalMembershipRowsActual")).as("%s", trace)
+										.isGreaterThan(3800L);
+							}
+							assertThat(work(plan, "nativeRowTermDomainEvaluationsActual")).isLessThan(512L);
+						}
 					}
 				}
 			}
@@ -114,5 +144,24 @@ class LmdbNestedRangeMaskTest {
 			repo.shutDown();
 			oracle.shutDown();
 		}
+	}
+
+	private static void checkWitness(RepositoryConnection db, RepositoryConnection generic,
+			String route, String projection, String operator, int matches) {
+		String text = "SELECT " + projection + " { ?item <urn:member> <urn:company> . ?item <urn:label> ?label . "
+				+ operator + " { ?peer <urn:peerLabel> ?label } FILTER(" + CONDITION + ") } LIMIT 100";
+		var query = (SailTupleQuery) db.prepareTupleQuery(text);
+		query.setIncludeInferred(false);
+		query.setLmdbResultCacheRequested(false);
+		query.setForcedLmdbExecutionStrategy(route);
+		long before = LmdbQueryMemoryManager.process().usedBytes();
+		try (var actual = query.evaluate(); var expected = generic.prepareTupleQuery(text).evaluate()) {
+			assertThat(QueryResults.asList(actual)).as("%s %s", route, operator)
+					.hasSize(matches)
+					.containsExactlyInAnyOrderElementsOf(QueryResults.asList(expected));
+		}
+		var trace = query.explain(Explanation.Level.Telemetry);
+		assertThat(trace.toString()).as("%s %s", projection, operator).contains("nativeExecutionPath=" + route + ",");
+		assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
 	}
 }
