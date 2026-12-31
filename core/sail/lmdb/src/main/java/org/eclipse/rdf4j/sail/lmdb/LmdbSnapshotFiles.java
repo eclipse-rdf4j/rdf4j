@@ -414,9 +414,13 @@ final class LmdbSnapshotFiles {
 			LmdbSnapshotCodec.checkCancelled();
 			if (metadata == Role.POSTING_META && predecessor != null && predecessor.parent == configuration) {
 				replacePostings(meta, body, digest);
+			} else if (meta.previous != null && body.previous != null) {
+				// Only the first name can need undoing. Keep the old descriptor without copying its contents.
+				try (var undo = new Staged(meta, ".rollback")) {
+					publishPair(meta, body, undo.tryLink(meta.previous) ? undo : null);
+				}
 			} else {
-				meta.beginPublication();
-				body.publish();
+				publishPair(meta, body, null);
 			}
 			return digest;
 		}
@@ -682,6 +686,28 @@ final class LmdbSnapshotFiles {
 		return true;
 	}
 
+	private static void publishPair(Staged meta, Staged body, Staged undo) throws IOException {
+		meta.beginPublication();
+		try {
+			body.publish();
+		} catch (IOException | UnsupportedOperationException failure) {
+			if (undo != null) {
+				// A shutdown interruption must not cancel the reverse move between the two publications.
+				boolean interrupted = Thread.interrupted();
+				try {
+					undo.publish();
+				} catch (IOException | UnsupportedOperationException rollback) {
+					failure.addSuppressed(rollback);
+				} finally {
+					if (interrupted) {
+						Thread.currentThread().interrupt();
+					}
+				}
+			}
+			throw failure;
+		}
+	}
+
 	private void replacePostings(Staged meta, Staged body, byte[] digest) throws IOException {
 		LmdbSnapshotCodec.check(retained == null && pendingRelease == null
 				&& predecessor.redo.equals(LmdbSnapshotFileKey.read(changes)));
@@ -696,23 +722,7 @@ final class LmdbSnapshotFiles {
 		try {
 			keep.meta.link(predecessor.meta);
 			keep.body.link(predecessor.body);
-			meta.beginPublication();
-			try {
-				body.publish();
-			} catch (IOException | UnsupportedOperationException failure) {
-				// A shutdown interruption must not cancel the reverse move between the two publications.
-				boolean interrupted = Thread.interrupted();
-				try {
-					keep.meta.publish();
-				} catch (IOException | UnsupportedOperationException rollback) {
-					failure.addSuppressed(rollback);
-				} finally {
-					if (interrupted) {
-						Thread.currentThread().interrupt();
-					}
-				}
-				throw failure;
-			}
+			publishPair(meta, body, keep.meta);
 			retained = keep;
 		} catch (IOException | RuntimeException | Error failure) {
 			try {
@@ -947,6 +957,21 @@ final class LmdbSnapshotFiles {
 		private boolean detached(Object expected) throws IOException {
 			Object key = existingKey(temporary, false);
 			return key != null && !expected.equals(key);
+		}
+
+		private boolean tryLink(Object expected) throws IOException {
+			LmdbSnapshotCodec.check(expected.equals(existingKey(target, false)));
+			// Do not adopt a leftover or foreign link. If links are unavailable the ordinary
+			// publication still validates both targets and requires a fresh native seal.
+			try {
+				Files.createLink(temporary, target);
+			} catch (IOException | UnsupportedOperationException unavailable) {
+				logger.debug("Cannot retain previous descriptor at {}: {}", temporary, unavailable.toString());
+				return false;
+			}
+			created = expected;
+			LmdbSnapshotCodec.check(expected.equals(existingKey(temporary, false)));
+			return true;
 		}
 
 		private void link(Object expected) throws IOException {

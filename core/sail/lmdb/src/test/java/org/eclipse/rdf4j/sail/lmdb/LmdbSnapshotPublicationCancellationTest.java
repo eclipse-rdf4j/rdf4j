@@ -18,14 +18,18 @@ import static org.mockito.Mockito.mockStatic;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 
@@ -82,8 +86,18 @@ class LmdbSnapshotPublicationCancellationTest {
 		return ByteBuffer.allocate(EVENT).putLong(subject).putLong(12).putLong(3).putLong(0).put((byte) 0).flip();
 	}
 
-	@Test
-	void interruptBeforeDescriptorMoveKeepsBothMappedFiles(@TempDir Path root) throws IOException {
+	private enum Stop {
+		BEFORE_DESCRIPTOR,
+		BEFORE_PAYLOAD,
+		BLOCKED,
+		CURRENT_LINK,
+		STALE_LINK,
+		REINTERRUPT
+	}
+
+	@ParameterizedTest
+	@EnumSource(Stop.class)
+	void interruptDuringPublicationPreservesReaders(Stop stop, @TempDir Path root) throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
 		var files = new LmdbSnapshotFiles(root, account);
 		var config = new byte[32];
@@ -94,6 +108,24 @@ class LmdbSnapshotPublicationCancellationTest {
 		try (var base = build(root, account, 1)) {
 			digest = files.save(base, config);
 		}
+		var undo = staging.resolveSibling(".adjacency.snapshot.meta.rollback");
+		boolean links = supportsLinks(meta, undo.resolveSibling("probe"));
+		if (stop == Stop.STALE_LINK || stop == Stop.CURRENT_LINK) {
+			if (links) {
+				Files.createLink(undo, meta);
+			} else {
+				Files.copy(meta, undo);
+			}
+			if (stop == Stop.STALE_LINK) {
+				var copy = Files.copy(meta, root.resolve("new-descriptor"));
+				Files.move(copy, meta, StandardCopyOption.REPLACE_EXISTING);
+				assertThat(Files.isSameFile(meta, undo)).isFalse();
+			}
+		} else if (stop == Stop.BLOCKED) {
+			Files.writeString(undo, "foreign");
+		}
+		Object blocker = Files.exists(undo) ? LmdbSnapshotFileKey.read(undo) : null;
+		byte[] blockedBytes = blocker == null ? null : Files.readAllBytes(undo);
 		Object descriptor = LmdbSnapshotFileKey.read(meta);
 		Object payload = LmdbSnapshotFileKey.read(data);
 		long first = ValueIds.createId(ValueIds.T_URI, 1);
@@ -102,23 +134,41 @@ class LmdbSnapshotPublicationCancellationTest {
 				LmdbNodePredicateOptions.DISABLED);
 				var changed = build(Files.createDirectory(root.resolve("changed")), account, 4)) {
 			long charge = account.totalChargedBytes();
-			try (var ignored = interruptBeforeMove(meta, staging)) {
-				assertThatIOException().isThrownBy(() -> files.save(changed, config));
+			int suppressed = links && stop == Stop.REINTERRUPT ? 1 : 0;
+			try (var ignored = stop == Stop.BEFORE_DESCRIPTOR
+					? interruptBeforeMove(meta, staging)
+					: interruptAfterDescriptor(staging, stop == Stop.REINTERRUPT ? undo : null, null)) {
+				assertThatIOException().isThrownBy(() -> files.save(changed, config))
+						.satisfies(failure -> assertThat(failure.getSuppressed()).hasSize(suppressed));
 				assertThat(Thread.currentThread().isInterrupted()).isTrue();
 			} finally {
 				Thread.interrupted();
 			}
-			assertThat(LmdbSnapshotFileKey.read(meta)).isEqualTo(descriptor);
 			assertThat(LmdbSnapshotFileKey.read(data)).isEqualTo(payload);
 			assertThat(staging).doesNotExist();
 			assertThat(root.resolve("triples/.adjacency.snapshot.part")).doesNotExist();
 			assertThat(account.totalChargedBytes()).isEqualTo(charge);
-			try (var old = files.load(digest, config, 0, LmdbAdjacencyCoverage.full(), 1L << 20,
-					LmdbNodePredicateOptions.DISABLED)) {
-				assertThat(old.csfBase().findLocalReference(0, 0, first)).isNotZero();
-				assertThat(old.csfBase().findLocalReference(0, 0, next)).isZero();
+			if (stop == Stop.BEFORE_DESCRIPTOR || (links && stop == Stop.BEFORE_PAYLOAD)) {
+				assertThat(LmdbSnapshotFileKey.read(meta)).isEqualTo(descriptor);
+				try (var old = files.load(digest, config, 0, LmdbAdjacencyCoverage.full(), 1L << 20,
+						LmdbNodePredicateOptions.DISABLED)) {
+					assertThat(old.csfBase().findLocalReference(0, 0, first)).isNotZero();
+					assertThat(old.csfBase().findLocalReference(0, 0, next)).isZero();
+				}
+			} else {
+				// Without rollback, never accept a mixed pair under the old digest.
+				assertThat(LmdbSnapshotFileKey.read(meta)).isNotEqualTo(descriptor);
+				assertThatIOException().isThrownBy(() -> {
+					try (var unexpected = files.load(digest, config, 0, LmdbAdjacencyCoverage.full(), 1L << 20,
+							LmdbNodePredicateOptions.DISABLED)) {
+						throw new AssertionError("accepted a mismatched descriptor");
+					}
+				});
 			}
+			assertThat(account.totalChargedBytes()).isEqualTo(charge);
+			assertUndo(undo, blocker, blockedBytes);
 			byte[] replacement = files.save(changed, config);
+			assertUndo(undo, blocker, blockedBytes);
 			try (var current = files.load(replacement, config, 0, LmdbAdjacencyCoverage.full(), 1L << 20,
 					LmdbNodePredicateOptions.DISABLED)) {
 				assertThat(current.csfBase().findLocalReference(0, 0, next)).isNotZero();
@@ -130,13 +180,96 @@ class LmdbSnapshotPublicationCancellationTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	private static void assertUndo(Path undo, Object blocker, byte[] blockedBytes) throws IOException {
+		if (blocker == null) {
+			assertThat(undo).doesNotExist();
+		} else {
+			assertThat(LmdbSnapshotFileKey.read(undo)).isEqualTo(blocker);
+			assertThat(Files.readAllBytes(undo)).isEqualTo(blockedBytes);
+		}
+	}
+
+	private static boolean supportsLinks(Path meta, Path probe) throws IOException {
+		try {
+			Files.createLink(probe, meta);
+		} catch (FileSystemException | UnsupportedOperationException unavailable) {
+			System.out.println("Checking fail-closed publication without hard links: " + unavailable);
+			return false;
+		}
+		try {
+			assertThat(Files.isSameFile(meta, probe)).isTrue();
+		} finally {
+			Files.delete(probe);
+		}
+		return true;
+	}
+
+	@Test
+	void rollbackCannotReplaceAnIdenticalForeignDescriptor(@TempDir Path root) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		var files = new LmdbSnapshotFiles(root, account);
+		var config = new byte[32];
+		var meta = root.resolve("adjacency.snapshot.meta");
+		var staging = root.resolve("triples/.adjacency.snapshot.meta.part");
+		try (var base = build(root, account, 1)) {
+			byte[] original = files.save(base, config);
+			var foreign = Files.copy(meta, root.resolve("foreign"));
+			Object identity = LmdbSnapshotFileKey.read(foreign);
+			int suppressed = supportsLinks(meta, staging.resolveSibling("probe")) ? 1 : 0;
+			try (var ignored = interruptAfterDescriptor(staging, null, foreign)) {
+				assertThatIOException().isThrownBy(() -> files.save(base, config))
+						.satisfies(failure -> assertThat(failure.getSuppressed()).hasSize(suppressed));
+				assertThat(Thread.currentThread().isInterrupted()).isTrue();
+			} finally {
+				Thread.interrupted();
+			}
+			assertThat(LmdbSnapshotFileKey.read(meta)).isEqualTo(identity);
+			assertThat(staging.resolveSibling(".adjacency.snapshot.meta.rollback")).doesNotExist();
+			try (var old = files.load(original, config, 0, LmdbAdjacencyCoverage.full(), 1L << 20,
+					LmdbNodePredicateOptions.DISABLED)) {
+				assertThat(old.csfBase().findLocalReference(0, 0, ValueIds.createId(ValueIds.T_URI, 1))).isNotZero();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static MockedStatic<LmdbSnapshotFileKey> interruptAfterDescriptor(Path staging, Path reinterrupt,
+			Path foreign) {
+		var body = staging.resolveSibling(".adjacency.snapshot.part");
+		var armed = new AtomicBoolean();
+		var reversing = new AtomicBoolean();
+		return mockStatic(LmdbSnapshotFileKey.class, invocation -> {
+			Object result = invocation.callRealMethod();
+			Path path = invocation.getArgument(0);
+			if (staging.equals(path)) {
+				armed.set(true);
+			} else if (body.equals(path) && armed.get() && Files.notExists(staging)
+					&& armed.getAndSet(false)) {
+				reversing.set(true);
+				if (foreign != null) {
+					Files.move(foreign, foreign.resolveSibling("adjacency.snapshot.meta"),
+							StandardCopyOption.REPLACE_EXISTING);
+				}
+				Thread.currentThread().interrupt();
+			} else if (path.equals(reinterrupt) && reversing.getAndSet(false)) {
+				assertThat(Thread.currentThread().isInterrupted()).isFalse();
+				Thread.currentThread().interrupt();
+			}
+			return result;
+		});
+	}
+
 	private static MockedStatic<LmdbSnapshotFileKey> interruptBeforeMove(Path target, Path staging) {
 		// After staging, the target key is checked before and after reading its role marker.
 		// Return the real key both times and cancel immediately after the second read.
+		var stageReads = new AtomicInteger();
 		var reads = new AtomicInteger();
 		return mockStatic(LmdbSnapshotFileKey.class, invocation -> {
 			Object result = invocation.callRealMethod();
-			if (target.equals(invocation.getArgument(0)) && Files.exists(staging) && reads.incrementAndGet() == 2) {
+			if (staging.equals(invocation.getArgument(0))) {
+				stageReads.incrementAndGet();
+			} else if (target.equals(invocation.getArgument(0)) && stageReads.get() >= 3
+					&& reads.incrementAndGet() == 2) {
 				Thread.currentThread().interrupt();
 			}
 			return result;
