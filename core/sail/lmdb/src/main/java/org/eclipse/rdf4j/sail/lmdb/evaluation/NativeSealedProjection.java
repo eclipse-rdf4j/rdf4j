@@ -2390,11 +2390,11 @@ final class NativeSealedProjection {
 			implements NativeResultStep, LmdbNativePhysicalPlan, NativeDistinctConsumerAware {
 		/** Only the native alternative learns of the DISTINCT consumer; the semantic alternative is untouched. */
 		@Override
-		public QueryEvaluationStep forDistinctConsumer() {
+		public QueryEvaluationStep forDistinctConsumer(boolean windowed) {
 			if (nativeStep.canServeDistinctConsumer()) {
 				return new Choice(nativeStep.withConsumerDistinct(), semantic, RuntimeFeedbackTarget.NO_OP);
 			}
-			return nativeStep.canServeGeneratedKeyConsumer() || nativeStep.canServeUnboundKeyConsumer()
+			return nativeStep.canServeGeneratedKeyConsumer() || !windowed && nativeStep.canServeUnboundKeyConsumer()
 					? new Choice(nativeStep.withOwnDistinct(), semantic, RuntimeFeedbackTarget.NO_OP)
 					: this;
 		}

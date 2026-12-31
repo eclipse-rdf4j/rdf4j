@@ -545,7 +545,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 	}
 
 	@Override
-	public QueryEvaluationStep forDistinctConsumer() {
+	public QueryEvaluationStep forDistinctConsumer(boolean windowed) {
 		return canServeDistinctConsumer() ? withConsumerDistinct() : this;
 	}
 
@@ -565,7 +565,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 	/**
 	 * The same for a plan that can leave a projected column unbound, which is why its projection is sealed at all: an
 	 * unbound slot is a value of the key like any other, so equal keys still show the consumer equal rows. The row step
-	 * can then run the plan and the elimination of its duplicates as one.
+	 * can then run the plan and the elimination of its duplicates as one. Unlike the generated keys, this may read the
+	 * rows in another order (see {@link NativeDistinctConsumerAware#forDistinctConsumer}).
 	 */
 	boolean canServeUnboundKeyConsumer() {
 		return sealedProjection != null && !distinct && orderSlots.length == 0 && offset == 0L && limit < 0L

@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
+import java.util.Map;
 import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
@@ -27,6 +28,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 /**
@@ -171,6 +173,32 @@ class NativeSealedDistinctConsumerTest {
 		var ordinaryRows = fixture.rowsWithProvenance(query, false, null);
 		assertEquals(ordinaryBag, fixture.bag(query, true, null), "bag: " + label);
 		assertEquals(ordinaryRows, fixture.rowsWithProvenance(query, true, null), "row origin facts: " + label);
+	}
+
+	/**
+	 * The slice has the right number of rows, each once, with the facts it has in the whole result, which the native
+	 * engine may read in another order.
+	 */
+	@ParameterizedTest(name = "OFFSET {0} LIMIT {1}")
+	@CsvSource({ "3, 10", "40, 100" })
+	void aSliceAboveADistinctOverOptionalTakesRowsOfTheOrdinaryResult(int offset, int limit) {
+		String whole = "SELECT DISTINCT ?s ?w { ?s :t ?c . ?s :p ?x OPTIONAL { ?s :q ?w } }";
+		String slice = whole + " OFFSET " + offset + " LIMIT " + limit;
+		var ordinaryBag = fixture.bag(whole, false, null);
+		var ordinaryRows = fixture.rowsWithProvenance(whole, false, null);
+		int expected = Math.min(limit, ordinaryBag.size() - offset);
+		assertTrue(expected > 0, "COVERAGE_PREREQUISITE: the slice has rows");
+		assertSlice(expected, ordinaryBag, fixture.bag(slice, false, null), "ordinary bag");
+		assertSlice(expected, ordinaryBag, fixture.bag(slice, true, null), "bag");
+		assertSlice(expected, ordinaryRows, fixture.rowsWithProvenance(slice, true, null), "row origin facts");
+	}
+
+	private static <R> void assertSlice(int expected, Map<R, Integer> whole, Map<R, Integer> slice, String what) {
+		assertEquals(expected, slice.size(), what);
+		slice.forEach((row, count) -> {
+			assertEquals(1, count, () -> what + ": " + row);
+			assertEquals(1, whole.get(row), () -> what + ": " + row);
+		});
 	}
 
 	/** REDUCED may repeat rows: only the set of distinct rows is compared. */

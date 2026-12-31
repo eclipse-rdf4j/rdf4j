@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.TreeMap;
@@ -110,6 +111,10 @@ class LmdbNativeValuesFilterFoldShapesTest {
 		org.assertj.core.api.Assertions.assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS))
 				.as("the exact-domain probes need the direct adjacency view: %s",
 						store.getDirectAdjacencyReadinessDescription())
+				.isTrue();
+		// The compile counters are those of the whole process, and the start-up queries of the store move them too.
+		org.assertj.core.api.Assertions.assertThat(store.awaitQueryWarmup(Duration.ofSeconds(60)))
+				.as("the start-up queries are over")
 				.isTrue();
 	}
 

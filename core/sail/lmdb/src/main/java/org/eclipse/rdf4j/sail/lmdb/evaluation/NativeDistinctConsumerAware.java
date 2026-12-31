@@ -19,6 +19,12 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
  */
 interface NativeDistinctConsumerAware extends QueryEvaluationStep {
 
-	/** The step to run under a direct DISTINCT consumer; this step itself when it cannot serve one. */
-	QueryEvaluationStep forDistinctConsumer();
+	/**
+	 * The step to run under a direct DISTINCT consumer; this step itself when it cannot serve one.
+	 *
+	 * @param windowed whether a LIMIT or OFFSET above the DISTINCT, with no ORDER BY between them, selects from the
+	 *                 distinct rows in the order they arrive, so that the step must keep the order it has without the
+	 *                 DISTINCT
+	 */
+	QueryEvaluationStep forDistinctConsumer(boolean windowed);
 }

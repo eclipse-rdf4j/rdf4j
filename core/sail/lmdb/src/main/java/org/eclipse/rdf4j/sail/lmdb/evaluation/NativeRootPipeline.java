@@ -803,7 +803,7 @@ final class NativeRootPipeline {
 			} else if (wrapper instanceof Distinct distinct) {
 				if (step instanceof NativeDistinctConsumerAware aware) {
 					// The DISTINCT stays; the row step only learns that its duplicates are not observable.
-					step = aware.forDistinctConsumer();
+					step = aware.forDistinctConsumer(windowed(wrappers, i, compiledOrderKeys));
 				}
 				step = new NativeDistinctStep(step, distinct.getArg(), strategy.getCollectionFactory());
 				description = "Distinct";
@@ -826,6 +826,20 @@ final class NativeRootPipeline {
 		String innerPlan = step instanceof LmdbNativePhysicalPlan physical ? physical.nativePhysicalPlan()
 				: step.getClass().getSimpleName();
 		return new PipelineStep(step, "RootPipeline(stages=[" + stages + "], plan=" + innerPlan + ")");
+	}
+
+	/** Whether a slice above this wrapper selects its rows by the order in which the wrapper returns them. */
+	private static boolean windowed(List<TupleExpr> wrappers, int wrapper, Map<Order, OrderSpec> compiledOrderKeys) {
+		for (int i = wrapper - 1; i >= 0; i--) {
+			TupleExpr above = wrappers.get(i);
+			if (above instanceof Slice) {
+				return true;
+			}
+			if (above instanceof Order order && compiledOrderKeys.get(order).keys().length != 0) {
+				return false;
+			}
+		}
+		return false;
 	}
 
 	private static QueryEvaluationStep sliceThroughProjection(QueryEvaluationStep input, Slice slice,
