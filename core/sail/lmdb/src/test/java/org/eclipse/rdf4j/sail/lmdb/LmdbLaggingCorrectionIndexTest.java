@@ -56,10 +56,14 @@ class LmdbLaggingCorrectionIndexTest {
 	private enum Churn {
 		DISJOINT,
 		TRANSIENT,
+		DELETED,
 		LATER
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.maxReplayBytes", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.minIntervalSeconds", value = "0")
 	void mixedSixCommitPrefixRemainsSelective(@TempDir File directory) throws Exception {
 		churn(directory, Churn.DISJOINT);
 	}
@@ -67,6 +71,11 @@ class LmdbLaggingCorrectionIndexTest {
 	@Test
 	void doNotIgnoreIntermediateDeletionBeforeReinsertion(@TempDir File directory) throws Exception {
 		churn(directory, Churn.TRANSIENT);
+	}
+
+	@Test
+	void tombstonedPrefixEntryIsAbsentFromTheMergedDirectory(@TempDir File directory) throws Exception {
+		churn(directory, Churn.DELETED);
 	}
 
 	@Test
@@ -100,16 +109,21 @@ class LmdbLaggingCorrectionIndexTest {
 			writer.commit();
 			assertThat(direct.rebuildNowForTest()).isTrue();
 			direct.awaitCompactionForTest();
+			if (mode == Churn.DISJOINT) {
+				assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS))
+						.isTrue();
+			}
 			long start = direct.publishedStateForTest().baseRevision();
 			long predicate = backing.valueStore().getId(LABEL);
 			old.begin(IsolationLevels.SNAPSHOT);
 			results(old, STABLE);
-			mixedWave(writer, direct, 0, false);
+			mixedWave(writer, direct, 0, Churn.DISJOINT);
 			middle.begin(IsolationLevels.SNAPSHOT);
 			results(middle, STABLE, FIRST);
-			mixedWave(writer, direct, 1, mode == Churn.TRANSIENT);
+			mixedWave(writer, direct, 1, mode);
 			assertThat(direct.publishedStateForTest().overlays().generationCount()).isEqualTo(6);
-			results(writer, STABLE, FIRST, LAST);
+			boolean deleted = mode == Churn.DELETED;
+			results(writer, deleted ? new Literal[] { STABLE, LAST } : new Literal[] { STABLE, FIRST, LAST });
 			var committed = new AtomicBoolean();
 			if (mode == Churn.LATER) {
 				backing.valueStore().beforeLexicalWorkerForTest = () -> {
@@ -131,7 +145,7 @@ class LmdbLaggingCorrectionIndexTest {
 			assertThat(committed.get()).isEqualTo(later);
 			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 			int revisions = later ? 7 : 6;
-			var visible = later ? new Literal[] { STABLE, LAST } : new Literal[] { STABLE, FIRST, LAST };
+			var visible = later || deleted ? new Literal[] { STABLE, LAST } : new Literal[] { STABLE, FIRST, LAST };
 			var partial = direct.publishedStateForTest();
 			assertThat(partial.baseRevision()).isEqualTo(start + 3);
 			assertThat(partial.appliedRevision()).isEqualTo(start + revisions);
@@ -156,15 +170,50 @@ class LmdbLaggingCorrectionIndexTest {
 			}
 			direct.consolidateNowForTest();
 			assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + revisions);
+			if (!later) {
+				var current = direct.publishedStateForTest().base();
+				var merged = current.eager(current.bindPredicate(predicate),
+						LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				assertThat(merged.changes).as("full fold retains the posting owner").isNotNull();
+				int retained = deleted ? 2 * live - 1 : 2 * live;
+				assertThat(merged.changes.exceptionCount()).isEqualTo(retained);
+				assertThat(candidates(direct, predicate)).isEqualTo(retained + 1);
+			}
 			results(writer, visible);
 			results(middle, STABLE, FIRST);
 			results(old, STABLE);
 			middle.rollback();
 			old.rollback();
+			if (mode == Churn.DISJOINT) {
+				assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS))
+						.isTrue();
+			}
 		} finally {
 			repo.shutDown();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+		if (mode == Churn.DISJOINT) {
+			var reopened = new LmdbStore(directory, config.setDirectAdjacencyBuildOnStart(true));
+			var restored = new SailRepository(reopened);
+			try (var reader = restored.getConnection()) {
+				assertThat(reopened.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+				var backing = reopened.getBackingStore();
+				var direct = backing.directAdjacencyStore();
+				account = direct.memoryAccount();
+				var base = direct.publishedStateForTest().base();
+				base.awaitLexicalForTest();
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				assertThat(base.lexicalDiagnostics()).contains("lexical=restored").doesNotContain("+replay");
+				long predicate = backing.valueStore().getId(LABEL);
+				var merged = base.eager(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				assertThat(merged.changes.exceptionCount()).isEqualTo(POSITIONS * 3 / 2);
+				assertThat(candidates(direct, predicate)).isEqualTo(POSITIONS * 3 / 2 + 1);
+				results(reader, STABLE, FIRST, LAST);
+			} finally {
+				restored.shutDown();
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
 	}
 
 	private static Literal prior(int i) {
@@ -176,7 +225,7 @@ class LmdbLaggingCorrectionIndexTest {
 	}
 
 	private static void mixedWave(RepositoryConnection writer, LmdbDirectAdjacencyStore direct, int parity,
-			boolean overlap)
+			Churn mode)
 			throws Exception {
 		int first = 0;
 		for (int cut : new int[] { 45, 55, 100 }) {
@@ -192,9 +241,9 @@ class LmdbLaggingCorrectionIndexTest {
 					writer.add(VF.createIRI("urn:owner:" + i), LABEL, kind == 3 ? prior(i) : replacement(i), ITEM);
 				}
 			}
-			if (overlap && cut == 55) {
+			if ((mode == Churn.DELETED || mode == Churn.TRANSIENT) && cut == 55) {
 				writer.remove(VF.createIRI("urn:owner:0"), LABEL, FIRST, ITEM);
-			} else if (overlap && cut == 100) {
+			} else if (mode == Churn.TRANSIENT && cut == 100) {
 				writer.add(VF.createIRI("urn:owner:0"), LABEL, FIRST, OTHER);
 			}
 			writer.commit();

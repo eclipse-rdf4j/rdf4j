@@ -51,7 +51,7 @@ class LmdbLaggingDirectoryBudgetTest {
 				source.characters = LmdbCharacterSummary.create(account, MemoryKind.LEXICAL_SEARCH);
 				source.characters.enableTrigrams(account);
 				source.characters.add(id(count + 1), "helmet".toCharArray(), 6, 6, 1);
-				var prefix = changes(arena, catalog, account, 297_844, 66_188, 297_845);
+				var prefix = changes(arena, catalog, account, 0, 297_844, 66_188, 297_845);
 				try {
 					long held = account.totalChargedBytes();
 					long remaining = account.availableBytes();
@@ -74,7 +74,7 @@ class LmdbLaggingDirectoryBudgetTest {
 					prefix.release();
 				}
 				// The same total with one oversized generation must still decline.
-				var excessive = changes(arena, catalog, account, 524_291, 66_188, 71_398);
+				var excessive = changes(arena, catalog, account, 0, 524_291, 66_188, 71_398);
 				try {
 					long held = account.totalChargedBytes();
 					assertThat(LmdbLexicalChanges.laggingDirectory(source, excessive, account, domain)).isNull();
@@ -89,11 +89,78 @@ class LmdbLaggingDirectoryBudgetTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	@Test
+	void twoLargeWavesShareOneExactFundedReplacement() throws IOException {
+		int count = 661_877;
+		int total = 2 * count;
+		long exact = 224L + Long.BYTES * total;
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		try (var arena = new LmdbAdjacencyArena(4096);
+				var catalog = LmdbAdjacencyArenaCatalog.of(arena);
+				var index = CsfFragmentTestSupport.buildFragments(1, List.of(builder -> {
+					for (int i = 1; i <= total * 2; i++) {
+						builder.beginRow(0, SLOT, id(i));
+						builder.pair(130, 0);
+						builder.endRow();
+					}
+				}), (b, m) -> () -> {
+				})) {
+			var domain = index.keyDomain(0, SLOT);
+			var source = new Plane(1, account.tryCharge(MemoryKind.JAVA_METADATA, 256));
+			var folded = new Plane(1, account.tryCharge(MemoryKind.JAVA_METADATA, 256));
+			try {
+				source.characters = LmdbCharacterSummary.create(account, MemoryKind.LEXICAL_SEARCH);
+				source.characters.enableTrigrams(account);
+				source.characters.add(id(total + 1), "helmet".toCharArray(), 6, 6, 1);
+				var prefix = changes(arena, catalog, account, 0, 297_844, 66_188, 297_845);
+				try {
+					folded.changes = LmdbLexicalChanges.laggingDirectory(source, prefix, account, domain);
+					assertThat(folded.changes).isNotNull();
+				} finally {
+					prefix.release();
+				}
+				var suffix = changes(arena, catalog, account, count, 297_844, 66_188, 297_845);
+				try {
+					long held = account.totalChargedBytes();
+					long remaining = account.availableBytes();
+					assertThat(LmdbCompactLiteralPostings.supportsCorrections(total)).isFalse();
+					try (var pressure = account.tryCharge(MemoryKind.PENDING, remaining - exact + 1)) {
+						assertThat(pressure).isNotNull();
+						assertThat(LmdbLexicalChanges.foldFromRewrite(folded, suffix, PREDICATE, account, domain))
+								.isNull();
+						assertThat(account.availableBytes()).isEqualTo(exact - 1);
+					}
+					try (var pressure = account.tryCharge(MemoryKind.PENDING, remaining - exact);
+							var merged = LmdbLexicalChanges.foldFromRewrite(folded, suffix, PREDICATE, account,
+									domain)) {
+						assertThat(pressure).isNotNull();
+						assertThat(merged).as("both waves in one charged directory").isNotNull();
+						assertThat(merged.exceptionCount()).isEqualTo(total);
+						for (int i = 0; i < total; i++) {
+							if (merged.keyAt(i) != id(i + 1)) {
+								assertThat(merged.keyAt(i)).as("key %s", i).isEqualTo(id(i + 1));
+							}
+						}
+						assertThat(account.availableBytes()).isZero();
+						assertThat(folded.changes.exceptionCount()).isEqualTo(count);
+						assertThat(folded.changes.contains(id(count + 1))).isFalse();
+					}
+					assertThat(account.totalChargedBytes()).isEqualTo(held);
+				} finally {
+					suffix.release();
+				}
+			} finally {
+				folded.close();
+				source.close();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	private static LmdbAdjacencyOverlaySet changes(LmdbAdjacencyArena arena, LmdbAdjacencyArenaCatalog catalog,
-			LmdbAdjacencyMemoryAccount account, int... live) {
+			LmdbAdjacencyMemoryAccount account, int start, int... live) {
 		var generations = new LmdbAdjacencyDeltaGeneration[live.length];
 		var contexts = LmdbAdjacencyContextCatalog.base(arena, new long[0]);
-		int start = 0;
 		for (int part = 0; part < live.length; part++) {
 			// First generation is one row over the single-input limit. The admissible
 			// case includes tombstones that the next generations replace with live rows.

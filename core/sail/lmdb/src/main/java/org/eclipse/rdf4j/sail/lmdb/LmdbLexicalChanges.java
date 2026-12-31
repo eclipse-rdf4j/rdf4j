@@ -975,11 +975,21 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	// directory cap is unchanged. Admission precedes allocation, and recovery checks membership.
 	static LmdbLexicalChanges laggingDirectory(Plane source, LmdbAdjacencyOverlaySet prefix,
 			LmdbAdjacencyMemoryAccount account, KeyDomain domain) {
+		return source.changes == null ? orderedDirectory(source, prefix, account, domain) : null;
+	}
+
+	private static LmdbLexicalChanges orderedDirectory(Plane source, LmdbAdjacencyOverlaySet prefix,
+			LmdbAdjacencyMemoryAccount account, KeyDomain domain) {
 		var index = postings(source);
+		var prior = source.changes;
+		int previous = prior == null ? 0 : prior.exceptionCount();
 		int rows = prefix.latestRowCount();
-		if (source.changes != null || index == null || !index.hasCompactPostings() && !index.hasTrigrams()
-				|| !largeDirectory(prefix, prefix.generationCount()) || rows > domain.keyCount() / 2
-				|| !LmdbCompactLiteralPostings.supportsCorrections((rows + 3L) / 4)) {
+		if (index == null || !index.hasCompactPostings() && !index.hasTrigrams()
+				|| !largeDirectory(prefix, prefix.generationCount()) || prefix.generationCount() > 3
+				|| (long) rows + previous > domain.keyCount() / 2
+				|| !LmdbCompactLiteralPostings.supportsCorrections((rows + 3L) / 4)
+				|| prior != null && (prior.derived() || prior.prefix != null || previous <= BATCH_SIZE
+						|| prior.keys[0] <= 0 || !LmdbCompactLiteralPostings.supportsCorrections(previous))) {
 			return null;
 		}
 		// Apply the same per-input live-row allowance as incremental merges, including
@@ -992,8 +1002,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				return null;
 			}
 		}
-		int count = liveIncoming(prefix, null);
-		if (count <= BATCH_SIZE || rows > 4L * count || !LmdbCompactLiteralPostings.supportsCorrections(count)) {
+		int count = mergeIncoming(prefix, prior, null);
+		if (count <= BATCH_SIZE) {
 			return null;
 		}
 		var charge = account.tryChargeSearch(retainedBytes(count));
@@ -1003,7 +1013,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		boolean retained = false;
 		try {
 			long[] keys = new long[count];
-			if (liveIncoming(prefix, keys) != count) {
+			if (mergeIncoming(prefix, prior, keys) != count) {
 				return null;
 			}
 			var changes = new LmdbLexicalChanges(index, keys, charge);
@@ -1031,9 +1041,15 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		return count;
 	}
 
-	private static int liveIncoming(LmdbAdjacencyOverlaySet prefix, long[] keys) {
+	// A large non-derived prior directory was checked against its base. An untouched
+	// ID stays live in the paired rewrite. Each latest incoming row replaces the old
+	// entry, even when deleted and later reintroduced. Never reuse its lexical decision.
+	private static int mergeIncoming(LmdbAdjacencyOverlaySet prefix, LmdbLexicalChanges prior, long[] keys) {
 		var cursor = prefix.latestCursor();
+		long[] retained = prior == null ? NO_EDITS : prior.keys;
+		int old = 0;
 		int count = 0;
+		int live = 0;
 		for (int i = 0; i < prefix.latestRowCount(); i++) {
 			if ((i & 1023) == 0) {
 				LmdbLexicalIdSort.checkpoint();
@@ -1041,19 +1057,44 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			var node = cursor.next();
 			var generation = node.generation();
 			int row = node.rowIndex();
-			if (generation.rowPlaneAt(row) == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
-					&& !generation.tombstoneAt(row)) {
-				long id = generation.rowKeyAt(row);
-				if (id <= 0 || !ValueIds.isLiteralReference(id)) {
-					return -1;
+			if (generation.rowPlaneAt(row) != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+				continue;
+			}
+			long id = generation.rowKeyAt(row);
+			if (id <= 0 || !ValueIds.isLiteralReference(id)) {
+				return -1;
+			}
+			while (old < retained.length && retained[old] < id) {
+				if ((old & 1023) == 0) {
+					LmdbLexicalIdSort.checkpoint();
 				}
+				if (keys != null) {
+					keys[count] = retained[old];
+				}
+				count++;
+				old++;
+			}
+			if (old < retained.length && retained[old] == id) {
+				old++;
+			}
+			if (!generation.tombstoneAt(row)) {
 				if (keys != null) {
 					keys[count] = id;
 				}
 				count++;
+				live++;
 			}
 		}
-		return count;
+		// The compact ceiling still bounds each wave. A larger exact union is a
+		// directory of exceptions to verify, not an enlarged compact index.
+		if (prefix.latestRowCount() > 4L * live || !LmdbCompactLiteralPostings.supportsCorrections(live)) {
+			return -1;
+		}
+		if (keys != null) {
+			System.arraycopy(retained, old, keys, count, retained.length - old);
+		}
+		LmdbLexicalIdSort.checkpoint();
+		return count + retained.length - old;
 	}
 
 	// Reject the entire offer before decoding if any live correction occurs in any later
@@ -1151,6 +1192,16 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			}
 		}
 		if (!sameKeys && incoming == null) {
+			if (pairedRewrite && domain != null && source.changes != null && rows.generationCount() <= 3
+					&& largeDirectory(rows, rows.generationCount())) {
+				for (int i = 0; i < rows.generationCount(); i++) {
+					var generation = rows.generation(i);
+					if (!generation.solePredicate(predicate) || generation.firstRevision() != generation.revision()) {
+						return null;
+					}
+				}
+				return orderedDirectory(source, rows, account, domain);
+			}
 			return null;
 		}
 		int capacity = sameKeys ? 0 : capacity(source, incoming, LmdbLexicalIdSort::checkpoint);
