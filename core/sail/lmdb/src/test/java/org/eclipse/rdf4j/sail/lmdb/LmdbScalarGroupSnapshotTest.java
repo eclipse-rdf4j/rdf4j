@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -51,6 +52,52 @@ class LmdbScalarGroupSnapshotTest {
 			}
 			assertThat(copy.toByteArray()).containsExactly(descriptor);
 		} finally {
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
+	void chargesLiveTailReferenceOnAllocationAndRestore() throws IOException {
+		for (boolean split : new boolean[] { false, true }) {
+			var base = base();
+			var domain = base.keyDomain(0, 1);
+			if (split) {
+				when(domain.shardStartPage(127L)).thenReturn(63L);
+			}
+			// 128 pages in two aligned groups or three groups with an explicit offset directory.
+			long plane = 184L + (split ? 3 * 8 + 24 + 4 * 4 : 2 * 8);
+			long directory = LmdbPageSummaries.directoryBytes(1);
+			long limit = directory + plane + 224; // one width-zero block
+			long[] words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			words[5] = -1;
+			var bytes = new ByteArrayOutputStream();
+			var account = new LmdbAdjacencyMemoryAccount(limit);
+			try (var table = LmdbPageSummaries.createForBuild(1, account);
+					var out = new LmdbSnapshotOutput(bytes, OutputStream.nullOutputStream())) {
+				assertThat(table.install(1, 128, 0, words, 0, domain)).isTrue();
+				assertThat(table.bytes).isEqualTo(limit);
+				assertThat(account.totalChargedBytes()).isEqualTo(limit);
+				table.writeSnapshot(out);
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+			var tight = new LmdbAdjacencyMemoryAccount(directory + plane - 1);
+			try (var table = LmdbPageSummaries.createForBuild(1, tight)) {
+				assertThat(table.install(1, 128, 0, words, 0, domain)).isFalse();
+				assertThat(table.plane(1)).isNull();
+				assertThat(tight.totalChargedBytes()).isEqualTo(directory);
+			}
+			assertThat(tight.totalChargedBytes()).isZero();
+			try (var input = new LmdbSnapshotInput(new ByteArrayInputStream(bytes.toByteArray()), null)) {
+				assertThatThrownBy(() -> LmdbPageSummaries.readSnapshot(input, base, tight))
+						.isInstanceOf(LmdbSnapshotCodec.AdmissionRefusedException.class);
+			}
+			assertThat(tight.totalChargedBytes()).isZero();
+			try (var input = new LmdbSnapshotInput(new ByteArrayInputStream(bytes.toByteArray()), null);
+					var table = LmdbPageSummaries.readSnapshot(input, base, account)) {
+				assertThat(input.read()).isEqualTo(-1);
+				assertThat(table.bytes).isEqualTo(limit);
+				assertThat(account.totalChargedBytes()).isEqualTo(limit);
+			}
 			assertThat(account.totalChargedBytes()).isZero();
 		}
 	}

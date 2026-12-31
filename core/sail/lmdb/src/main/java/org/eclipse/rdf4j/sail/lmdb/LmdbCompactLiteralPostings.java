@@ -1104,6 +1104,16 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	}
 
 	boolean seal(int resources) {
+		return seal(resources, false);
+	}
+
+	// A second correction run is built while the first and both directories are pinned.
+	// Prefer the faster ordinary sort. Only retry a refused wide buffer before touching the events.
+	boolean sealPaired() {
+		return seal(0, used > JDK_SORT_LIMIT);
+	}
+
+	private boolean seal(int resources, boolean allowInPlace) {
 		if (sealed || !dictionaryBacked || roots < 2 || roots != domainKeys - resources || used == 0) {
 			return decline(sealed ? "compact-already-sealed"
 					: !dictionaryBacked ? "compact-no-dictionary-roots"
@@ -1118,15 +1128,17 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			return decline("compact-seal-buffer-refused");
 		}
 		buildAccount = null;
-		// Reserve the JDK merge buffer or the explicit radix scratch before sorting.
+		// Reserve the JDK merge buffer or the chosen radix scratch before sorting.
 		long retained = charge.bytes();
-		if (!charge.tryGrowSearchHeap(sortScratchBytes(used))) {
+		boolean inPlace = !charge.tryGrowSearchHeap(sortScratchBytes(used));
+		if (inPlace && (!allowInPlace || !charge.tryGrowSearchHeap(32L + SORT_WORDS * Integer.BYTES))) {
 			return decline("compact-sort-scratch-refused");
 		}
 		try {
 			if (used <= JDK_SORT_LIMIT) {
 				Arrays.sort(entries, 0, used);
-			} else if (!sortWideEvents()) {
+			} else if (inPlace ? !partition(0, used, Integer.SIZE - Byte.SIZE, new int[SORT_WORDS])
+					: !sortWideEvents()) {
 				return interruptedSeal();
 			}
 		} finally {
@@ -1156,6 +1168,63 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		used = 0;
 		dictionaryBacked = false;
 		return decline("compact-seal-interrupted");
+	}
+
+	private static final int SORT_WORDS = Integer.BYTES * 2 * 256;
+
+	// Most-significant byte first. Keep disjoint next-slot and end tables per level, four levels at most.
+	// The complete nonnegative event includes the rank, so equal events are indistinguishable at deduplication.
+	private boolean partition(int from, int end, int shift, int[] slots) {
+		if (Thread.currentThread().isInterrupted()) {
+			return false;
+		}
+		if (end - from <= 32) {
+			for (int i = from + 1; i < end; i++) {
+				int event = entries[i];
+				int j = i;
+				while (j > from && entries[j - 1] > event) {
+					entries[j] = entries[j - 1];
+					j--;
+				}
+				entries[j] = event;
+			}
+			return true;
+		}
+		int next = (shift / Byte.SIZE) * 512;
+		int limit = next + 256;
+		Arrays.fill(slots, limit, limit + 256, 0);
+		for (int i = from; i < end; i++) {
+			if ((i & 4095) == 0 && Thread.currentThread().isInterrupted()) {
+				return false;
+			}
+			slots[limit + ((entries[i] >>> shift) & 255)]++;
+		}
+		int start = from;
+		for (int b = 0; b < 256; b++) {
+			slots[next + b] = start;
+			start += slots[limit + b];
+			slots[limit + b] = start;
+		}
+		start = from;
+		int moved = 0;
+		for (int b = 0; b < 256; b++) {
+			int stop = slots[limit + b];
+			while (slots[next + b] < stop) {
+				if ((moved++ & 4095) == 0 && Thread.currentThread().isInterrupted()) {
+					return false;
+				}
+				int at = slots[next + b];
+				int event = entries[at];
+				int dest = slots[next + ((event >>> shift) & 255)]++;
+				entries[at] = entries[dest];
+				entries[dest] = event;
+			}
+			if (shift > 0 && stop - start > 1 && !partition(start, stop, shift - Byte.SIZE, slots)) {
+				return false;
+			}
+			start = stop;
+		}
+		return true;
 	}
 
 	// Only the occupied prefix participates. Four stable byte passes return the nonnegative

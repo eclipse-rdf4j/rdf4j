@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.eclipse.rdf4j.sail.lmdb.LmdbCompactSealCancellationTest.snapshotBytes;
 import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.ByteArrayInputStream;
@@ -67,6 +68,8 @@ class LmdbLaggingCorrectionIndexTest {
 	private static final int POSITIONS = 8192;
 
 	private enum Churn {
+		TAIL,
+		APPEND,
 		DISJOINT,
 		EDIT,
 		REFUSED,
@@ -108,6 +111,21 @@ class LmdbLaggingCorrectionIndexTest {
 		churn(directory, Churn.LATER);
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.maxReplayBytes", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.minIntervalSeconds", value = "0")
+	void partialHeadUsesTheSameSealedCorrectionRunAsFullFold(@TempDir File directory) throws Exception {
+		churn(directory, Churn.TAIL);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "true")
+	void laterRevisionDoesNotUseTheOldLiveTail(@TempDir File directory) throws Exception {
+		churn(directory, Churn.APPEND);
+	}
+
 	private static void churn(File directory, Churn mode) throws Exception {
 		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setAsyncValueCleanup(false)
@@ -117,7 +135,7 @@ class LmdbLaggingCorrectionIndexTest {
 				.setDirectAdjacencyMaxBytes(512L << 20);
 		var store = new LmdbStore(directory, config);
 		var repo = new SailRepository(store);
-		LmdbAdjacencyMemoryAccount account;
+		LmdbAdjacencyMemoryAccount account = null;
 		try (var writer = repo.getConnection(); var old = repo.getConnection(); var middle = repo.getConnection()) {
 			var backing = store.getBackingStore();
 			var direct = backing.directAdjacencyStore();
@@ -134,7 +152,7 @@ class LmdbLaggingCorrectionIndexTest {
 			writer.commit();
 			assertThat(direct.rebuildNowForTest()).isTrue();
 			direct.awaitCompactionForTest();
-			if (mode == Churn.DISJOINT) {
+			if (mode == Churn.DISJOINT || mode == Churn.TAIL) {
 				assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS))
 						.isTrue();
 			}
@@ -161,8 +179,16 @@ class LmdbLaggingCorrectionIndexTest {
 					}
 				};
 			}
-			try {
+			var before = direct.publishedStateForTest();
+			try (var pin = mode == Churn.TAIL ? direct.acquire(start + 6) : null) {
 				direct.consolidatePrefixNowForTest(3);
+				if (pin != null) {
+					assertThat(pin.servesSnapshot()).isTrue();
+					var folded = direct.publishedStateForTest().base();
+					var target = folded.eager(folded.bindPredicate(predicate),
+							LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+					previewPressure(backing.valueStore(), account, target, predicate, before.overlays());
+				}
 			} finally {
 				backing.valueStore().beforeLexicalWorkerForTest = null;
 			}
@@ -183,16 +209,50 @@ class LmdbLaggingCorrectionIndexTest {
 			assertThat(plane.changes).as("directory of live prefix IDs").isNotNull();
 			int live = POSITIONS * 3 / 4;
 			assertThat(plane.changes.exceptionCount()).isEqualTo(live);
-			boolean promote = mode == Churn.DISJOINT || mode == Churn.EDIT;
+			boolean preview = mode == Churn.TAIL || mode == Churn.APPEND;
+			boolean promote = mode == Churn.DISJOINT || mode == Churn.EDIT || preview;
 			if (promote || mode == Churn.REFUSED) {
 				assertThat(plane.correctionIndex).as("index of live prefix IDs").isNotNull();
 				assertThat(plane.correctionIndex.rootCount()).isEqualTo(live);
-				assertThat(base.summaries().incomingFoldReads).isEqualTo(live);
-				assertThat(candidates(direct, predicate)).isEqualTo(live + 2);
+				if (preview) {
+					assertThat(candidates(direct, predicate)).as("selective before final fold").isEqualTo(3);
+					assertThat(base.summaries().incomingFoldReads).isEqualTo(2 * live);
+					var metrics = results(writer, visible).explain(Explanation.Level.Telemetry).toGenericPlanNode();
+					assertThat(work(metrics, "lexicalCandidateIdsActual")).isEqualTo(3);
+					assertThat(work(metrics, "lexicalProbeValuesVerifiedActual")).isEqualTo(3);
+					assertThat(plane.liveTail).isNotNull();
+					assertThat(plane.liveTail.matches(partial.overlays())).isTrue();
+				} else {
+					assertThat(base.summaries().incomingFoldReads).isEqualTo(live);
+					assertThat(candidates(direct, predicate)).isEqualTo(live + 2);
+				}
 			} else {
 				assertThat(plane.correctionIndex).isNull();
 				assertThat(base.summaries().incomingFoldReads).isZero();
 				assertThat(candidates(direct, predicate)).isBetween(2 * live, 2 * live + 1);
+			}
+			if (mode == Churn.APPEND) {
+				try (var pin = repo.getConnection()) {
+					pin.begin(IsolationLevels.SNAPSHOT);
+					results(pin, visible);
+					var added = VF.createLiteral("future helmet", "nb");
+					writer.begin();
+					writer.remove(VF.createIRI("urn:owner:1"), LABEL, LAST, ITEM);
+					writer.add(ITEM, LABEL, added, OTHER);
+					writer.commit();
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					results(writer, STABLE, FIRST, added);
+					assertThat(plane.liveTail.matches(direct.publishedStateForTest().overlays())).isFalse();
+					assertThat(candidates(direct, predicate)).isGreaterThan(live);
+					results(pin, visible);
+					direct.consolidateNowForTest();
+					results(writer, STABLE, FIRST, added);
+					results(pin, visible);
+					pin.rollback();
+				}
+				middle.rollback();
+				old.rollback();
+				return;
 			}
 			try (var original = direct.acquire(start + revisions)) {
 				var reservations = new ArrayList<TxnManager.ReaderReservation>();
@@ -226,9 +286,33 @@ class LmdbLaggingCorrectionIndexTest {
 						assertThat(merged.pairedCorrections).isNotNull();
 						assertThat(merged.pairedCorrections.first()).isSameAs(plane.correctionIndex);
 						assertThat(merged.pairedCorrections.second().rootCount()).isEqualTo(live);
+						if (preview) {
+							assertThat(merged.pairedCorrections).isSameAs(plane.liveTail.postings());
+							// The full fold also regenerates page summaries. Isolate the work of
+							// selecting the same correction pair from those unrelated reads.
+							try (var guard = backing.valueStore().tryLexicalBuildSnapshot();
+									var worker = guard.openWorker(() -> false);
+									var pair = merged.changes.pair(plane, partial.overlays(), worker, account)) {
+								assertThat(pair).isSameAs(merged.pairedCorrections);
+								assertThat(worker.dictionaryReads()).isZero();
+							}
+						}
 						assertThat(original.servesSnapshot()).isTrue();
 						if (mode == Churn.EDIT) {
 							pressure(backing.valueStore(), account, plane, merged, partial.overlays());
+							var limited = account.childBudget(640L << 10);
+							try (var guard = backing.valueStore().tryLexicalBuildSnapshot();
+									var worker = guard.openWorker(() -> false);
+									var pair = merged.changes.pair(plane, partial.overlays(), worker, limited)) {
+								assertThat(worker.dictionaryReads()).isEqualTo(live);
+								assertThat(pair).as("bounded second run after all dictionary reads").isNotNull();
+								assertThat(pair.first()).isSameAs(plane.correctionIndex);
+								assertThat(snapshotBytes(pair.second()))
+										.isEqualTo(snapshotBytes(merged.pairedCorrections.second()));
+								assertThat(pair.bytes()).isEqualTo(merged.pairedCorrections.bytes());
+								assertThat(original.servesSnapshot()).isTrue();
+							}
+							assertThat(limited.totalChargedBytes()).isZero();
 							var budget = new LmdbAdjacencyMemoryAccount(1);
 							var cancellable = new LmdbAdjacencyMemoryAccount(64L << 20);
 							var calls = new AtomicInteger();
@@ -246,7 +330,8 @@ class LmdbLaggingCorrectionIndexTest {
 					}
 					assertThat(candidates(direct, predicate)).isEqualTo(promote ? 3 : retained + 1);
 					if (promote) {
-						for (String route : new String[] { "auto", "nestedLoop", "irKernelInterpreted", "irKernel" }) {
+						for (String route : new String[] { "auto", "nestedLoop", "irKernelInterpreted",
+								"irKernel" }) {
 							var query = results(writer, visible);
 							if (!route.equals("auto")) {
 								query.setForcedLmdbExecutionStrategy(route);
@@ -266,7 +351,8 @@ class LmdbLaggingCorrectionIndexTest {
 							} else {
 								assertThat(work(metrics, "nativeRowTermDomainEvaluationsActual")).as(route)
 										.isEqualTo(3);
-								assertThat(work(metrics, "lexicalProbeValuesVerifiedActual")).as(route).isEqualTo(3);
+								assertThat(work(metrics, "lexicalProbeValuesVerifiedActual")).as(route)
+										.isEqualTo(3);
 							}
 						}
 						try (var rows = writer.prepareTupleQuery(
@@ -298,15 +384,17 @@ class LmdbLaggingCorrectionIndexTest {
 			}
 			middle.rollback();
 			old.rollback();
-			if (mode == Churn.DISJOINT) {
+			if (mode == Churn.DISJOINT || mode == Churn.TAIL) {
 				assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS))
 						.isTrue();
 			}
 		} finally {
 			repo.shutDown();
+			if (account != null) {
+				assertThat(account.totalChargedBytes()).isZero();
+			}
 		}
-		assertThat(account.totalChargedBytes()).isZero();
-		if (mode == Churn.DISJOINT) {
+		if (mode == Churn.DISJOINT || mode == Churn.TAIL) {
 			var reopened = new LmdbStore(directory, config.setDirectAdjacencyBuildOnStart(true));
 			var restored = new SailRepository(reopened);
 			try (var reader = restored.getConnection()) {
@@ -454,14 +542,14 @@ class LmdbLaggingCorrectionIndexTest {
 				case 0 -> initial; // No room for the owner alongside the arrays.
 				case 1 -> secondBytes; // Enough to keep the result but not to construct it.
 				case 2 -> 32 * initial; // Measure peak with ample space.
-				case 3 -> peak - 1; // All reads complete, sort reservation refused.
+				case 3 -> peak - 1; // The ordinary scratch no longer fits.
 				default -> peak;
 				};
 				var child = account.childBudget(cap);
 				try (var worker = snapshot.openWorker(() -> false)) {
 					var result = merged.changes.pair(first, overlays, worker, child);
 					long reads = worker.dictionaryReads();
-					if (attempt == 2 || attempt == 4) {
+					if (attempt >= 2) {
 						assertThat(result).isNotNull();
 						try (var pin = result.retain()) {
 							result.close();
@@ -474,7 +562,13 @@ class LmdbLaggingCorrectionIndexTest {
 									.containsExactly(values.getId(FIRST));
 							assertThat(pin.second().corrections("helmet", false, 4096, null).ids())
 									.containsExactly(values.getId(LAST));
-							peak = child.highWaterBytes();
+							if (attempt == 2) {
+								peak = child.highWaterBytes();
+								assertThat(peak).as("ample budget uses the ordinary radix buffer")
+										.isEqualTo(763112L);
+							} else {
+								assertThat(child.highWaterBytes()).isEqualTo(attempt == 3 ? 639456L : peak);
+							}
 						}
 					} else {
 						try (result) {
@@ -482,10 +576,8 @@ class LmdbLaggingCorrectionIndexTest {
 						}
 						if (attempt == 0) {
 							assertThat(reads).isZero();
-						} else if (attempt == 1) {
-							assertThat(reads).isPositive().isLessThan(live);
 						} else {
-							assertThat(reads).isEqualTo(live);
+							assertThat(reads).isPositive().isLessThan(live);
 						}
 					}
 				}
@@ -706,5 +798,24 @@ class LmdbLaggingCorrectionIndexTest {
 			assertThat(rows.stream().map(row -> row.getValue("o"))).containsExactlyInAnyOrder(expected);
 		}
 		return query;
+	}
+
+	private static void previewPressure(ValueStore values, LmdbAdjacencyMemoryAccount account,
+			LmdbPageSummaries.Plane target, long predicate, LmdbAdjacencyOverlaySet rows) throws Exception {
+		int live = target.changes.exceptionCount();
+		assertThat(target.liveTail).isNotNull();
+		try (var snapshot = values.tryLexicalBuildSnapshot()) {
+			for (boolean cancel : new boolean[] { false, true }) {
+				var child = account.childBudget(cancel ? 64L << 20 : target.liveTail.extraBytes());
+				var calls = new AtomicInteger();
+				try (var worker = snapshot.openWorker(() -> cancel && calls.incrementAndGet() > 400)) {
+					var declined = LmdbLexicalChanges.preview(target, predicate, rows, 3, worker, child);
+					assertThat(declined).isNull();
+					assertThat(worker.dictionaryReads()).as("cancel=%s", cancel).isPositive().isLessThan(live);
+				}
+				assertThat(child.totalChargedBytes()).isZero();
+				assertThat(target.liveTail.postings().second().rootCount()).isEqualTo(live);
+			}
+		}
 	}
 }

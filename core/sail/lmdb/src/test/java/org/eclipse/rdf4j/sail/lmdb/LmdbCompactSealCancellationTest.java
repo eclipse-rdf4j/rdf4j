@@ -13,6 +13,8 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.util.concurrent.FutureTask;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
@@ -27,35 +29,51 @@ class LmdbCompactSealCancellationTest {
 	@ParameterizedTest
 	@ValueSource(ints = { 4, 200, 490 })
 	void interruptDuringWideSortDeclinesPublicationAndRefundsScratch(int interruptAt) throws Exception {
+		checkInterruption(interruptAt, false);
+	}
+
+	@Test
+	void interruptAfterInPlaceDistributionPoisonsThePrivateRun() throws Exception {
+		checkInterruption(200, true);
+	}
+
+	private static void checkInterruption(int interruptAt, boolean paired) throws Exception {
 		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
 		try (var owner = LmdbCompactLiteralPostings.create(account, ROOTS)) {
 			populate(owner);
-			long retained = account.totalChargedBytes();
-			long sorting = retained + LmdbCompactLiteralPostings.sortScratchBytes((long) ROOTS * (LABEL.length - 2));
-			var result = new FutureTask<>(() -> {
-				boolean published = owner.seal();
-				return !published && Thread.currentThread().isInterrupted();
-			});
-			// Interrupt while the sort scratch is charged, independent of wall-clock scheduling.
-			var worker = new Thread(result) {
-				int polls;
-
-				@Override
-				public boolean isInterrupted() {
-					if (account.totalChargedBytes() == sorting && ++polls == interruptAt) {
-						interrupt();
-					}
-					return super.isInterrupted();
+			try (var hold = paired ? account.tryCharge(MemoryKind.BASE, account.availableBytes() - 16384) : null) {
+				if (paired) {
+					assertThat(hold).isNotNull();
 				}
-			};
-			worker.start();
-			worker.join();
-			assertThat(worker.polls).isGreaterThanOrEqualTo(interruptAt);
-			assertThat(result.get()).isTrue();
-			assertThat(owner.failure()).isEqualTo("compact-seal-interrupted");
-			assertThat(owner.seal()).isFalse();
-			assertThat(owner.candidates("helmet", false)).isNull();
-			assertThat(account.totalChargedBytes()).isEqualTo(retained);
+				long retained = account.totalChargedBytes();
+				long sorting = retained
+						+ LmdbCompactLiteralPostings.sortScratchBytes((long) ROOTS * (LABEL.length - 2));
+				var result = new FutureTask<>(() -> {
+					boolean published = paired ? owner.sealPaired() : owner.seal();
+					return !published && Thread.currentThread().isInterrupted();
+				});
+				// Interrupt while the sort scratch is charged, independent of wall-clock scheduling.
+				var worker = new Thread(result) {
+					int polls;
+
+					@Override
+					public boolean isInterrupted() {
+						long charged = account.totalChargedBytes();
+						if ((paired ? charged > retained : charged == sorting) && ++polls == interruptAt) {
+							interrupt();
+						}
+						return super.isInterrupted();
+					}
+				};
+				worker.start();
+				worker.join();
+				assertThat(worker.polls).isGreaterThanOrEqualTo(interruptAt);
+				assertThat(result.get()).isTrue();
+				assertThat(owner.failure()).isEqualTo("compact-seal-interrupted");
+				assertThat(owner.seal()).isFalse();
+				assertThat(owner.candidates("helmet", false)).isNull();
+				assertThat(account.totalChargedBytes()).isEqualTo(retained);
+			}
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}
@@ -98,6 +116,47 @@ class LmdbCompactSealCancellationTest {
 							ValueIds.createId(ValueIds.T_LITERAL, roots));
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 65536, 65537, 131073 })
+	void pairedSortMatchesTheOrdinarySealedBytes(int roots) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var ordinary = LmdbCompactLiteralPostings.createCorrections(account, roots, null);
+				var paired = LmdbCompactLiteralPostings.createCorrections(account, roots, null)) {
+			char[] frequent = "abaaba".toCharArray();
+			char[] rare = "İΣ𐐀".toCharArray();
+			for (int i = 0; i < roots; i++) {
+				long id = ValueIds.createId(ValueIds.T_LITERAL, i + 1);
+				char[] label = i % 997 == 0 || i == roots - 1 ? rare : frequent;
+				assertThat(ordinary.add(id, label, label.length)).isTrue();
+				assertThat(paired.add(id, label, label.length)).isTrue();
+			}
+			assertThat(ordinary.seal()).isTrue();
+			long before = account.totalChargedBytes();
+			try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes() - 1024)) {
+				assertThat(hold).isNotNull();
+				assertThat(paired.sealPaired()).isFalse();
+				assertThat(paired.failure()).isEqualTo("compact-sort-scratch-refused");
+			}
+			assertThat(account.totalChargedBytes()).isEqualTo(before);
+			long scratch = LmdbCompactLiteralPostings.sortScratchBytes(paired.eventCount());
+			try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes() - scratch + 1)) {
+				assertThat(hold).isNotNull();
+				assertThat(paired.sealPaired()).isTrue();
+			}
+			assertThat(paired.bytes()).isEqualTo(ordinary.bytes());
+			assertThat(snapshotBytes(paired)).isEqualTo(snapshotBytes(ordinary));
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	static byte[] snapshotBytes(LmdbCompactLiteralPostings index) throws IOException {
+		var bytes = new ByteArrayOutputStream();
+		try (var out = new LmdbSnapshotOutput(bytes, null)) {
+			index.writeSnapshot(out);
+		}
+		return bytes.toByteArray();
 	}
 
 	private static void populate(LmdbCompactLiteralPostings owner) {

@@ -2686,6 +2686,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 		// An optional complete pair belongs only to this plane. Snapshots preserve the
 		// ordinary directory and never serialize a partial owner as complete.
 		LmdbLexicalChanges.CorrectionPair pairedCorrections;
+		LmdbLexicalChanges.LiveTail liveTail;
 		LmdbFoldedPostingRanks foldedRanks;
 
 		// A fold may share candidate IDs after a weight transfer. Only this plane owns the proof.
@@ -3068,6 +3069,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 				if (foldedRanks != null) {
 					foldedRanks.close();
 				}
+				if (liveTail != null) {
+					liveTail.postings().close();
+				}
 				if (pairedCorrections != null) {
 					pairedCorrections.close();
 				}
@@ -3253,7 +3257,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	private static long planeBytes(long count, int groups) {
 		// No auxiliary directory on globally aligned planes.
-		return groups == 0 ? 176 + 8 * Math.ceilDiv(count, GROUP) : 176 + 8L * groups + 24 + 4L * (groups + 1);
+		return 184L + (groups == 0 ? 8 * Math.ceilDiv(count, GROUP) : 8L * groups + 24 + 4L * (groups + 1));
 	}
 
 	private Plane allocate(int slot, KeyDomain domain) {
@@ -3693,6 +3697,19 @@ final class LmdbPageSummaries implements AutoCloseable {
 				// Only the surviving correction IDs are certified, never historical page contents.
 				long before = dictionary.dictionaryReads();
 				recoverCorrections(target, domain, dictionary);
+				if (target.correctionIndex != null && Boolean.getBoolean("rdf4j.lmdb.adjacency.previewCorrections")) {
+					try {
+						target.liveTail = LmdbLexicalChanges.preview(target, predicate, lagging,
+								prefix.generationCount(), dictionary, account);
+					} catch (IOException failure) {
+						throw new UncheckedIOException(failure);
+					}
+					if (target.liveTail != null) {
+						long extra = target.liveTail.extraBytes();
+						bytes += extra;
+						target.bytes += extra;
+					}
+				}
 				incomingFoldReads += dictionary.dictionaryReads() - before;
 			}
 			if (worker != null && !LmdbAdjacencyPlane.isOutgoing(direction)) {

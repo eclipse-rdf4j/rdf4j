@@ -14,7 +14,10 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
+import java.lang.ref.WeakReference;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.function.LongFunction;
 import java.util.function.ToIntFunction;
@@ -588,6 +591,18 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			var pair = historicalPair(rows, generations, predicate);
 			if (pair == null && range == null && !largeDirectory(rows, generations)) {
 				return null;
+			}
+			if (pair == null && range == null && source.liveTail != null && source.liveTail.predicate == predicate
+					&& source.liveTail.matches(rows)) {
+				var head = postings(source).profile(needle, lower, true);
+				var tail = source.liveTail.postings.profile(needle, lower);
+				if (head != null && tail != null) {
+					long steps = head.searchSteps() + tail.searchSteps() + head.maximumIds() * (2L * Integer.SIZE);
+					return new LexicalPostingProfile(head.maximumIds() + tail.maximumIds(),
+							Math.max(1L, head.minimumReads()),
+							head.smallListEntries() + tail.smallListEntries(), head.sortUnits() + tail.sortUnits(),
+							steps, false);
+				}
 			}
 			var base = profile(source, 0, needle, lower, null, false);
 			if (base == null) {
@@ -1641,6 +1656,99 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 	}
 
+	// The base belongs to the cut, not to the confirmed head. An optional runtime run is
+	// valid only beside the exact immutable tail that was scanned with the pinned dictionary.
+	// Do not retain the delta arenas when the base outlives a replaced tail.
+	record LiveTail(long predicate, long cut, List<WeakReference<LmdbAdjacencyDeltaGeneration>> generations,
+			CorrectionPair postings) {
+		boolean matches(LmdbAdjacencyOverlaySet rows) {
+			if (rows.generationCount() != generations.size()) {
+				return false;
+			}
+			for (int i = 0; i < generations.size(); i++) {
+				var row = rows.generation(i);
+				if (row.revision() != cut + i + 1 || !generations.get(i).refersTo(row)) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		long extraBytes() {
+			return postings.bytes() - postings.first().bytes();
+		}
+	}
+
+	// Called only after mayIndexLagging and untouchedBy have proved a single predicate,
+	// continuous revisions and a suffix disjoint from every surviving prefix correction.
+	static LiveTail preview(Plane target, long predicate, LmdbAdjacencyOverlaySet rows, int from,
+			LmdbLexicalAccumulator worker, LmdbAdjacencyMemoryAccount account) throws IOException {
+		int count = rows.generationCount() - from;
+		if (count < 2 || count > 3 || !rows.supportsLatestCursor() || worker.stopped() || worker.unavailable()
+				|| target.correctionIndex.rootCount() != target.changes.exceptionCount()) {
+			return null;
+		}
+		long cut = rows.generation(from - 1).revision();
+		var charge = account.tryChargeSearch(512);
+		if (charge == null) {
+			return null;
+		}
+		boolean retained = false;
+		LmdbCompactLiteralPostings fresh = null;
+		try {
+			int live = tailRows(rows, cut, predicate, worker, null);
+			if (live <= BATCH_SIZE || !LmdbCompactLiteralPostings.canOfferCorrections(account, live)) {
+				return null;
+			}
+			fresh = LmdbCompactLiteralPostings.createCorrections(account, live, null);
+			if (fresh == null || tailRows(rows, cut, predicate, worker, fresh) != live
+					|| fresh.rootCount() != live || worker.unavailable() || worker.stopped() || !fresh.seal()) {
+				return null;
+			}
+			var identities = new ArrayList<WeakReference<LmdbAdjacencyDeltaGeneration>>(count);
+			for (int i = from; i < rows.generationCount(); i++) {
+				identities.add(new WeakReference<>(rows.generation(i)));
+			}
+			var pair = new CorrectionPair(target.correctionIndex, fresh, new LmdbAdjacencySharedCharge(charge));
+			var result = new LiveTail(predicate, cut, List.copyOf(identities), pair);
+			pair.first().retain();
+			retained = true;
+			return result;
+		} finally {
+			if (!retained) {
+				if (fresh != null) {
+					fresh.close();
+				}
+				charge.close();
+			}
+		}
+	}
+
+	private static int tailRows(LmdbAdjacencyOverlaySet rows, long cut, long predicate,
+			LmdbLexicalAccumulator worker, LmdbCompactLiteralPostings output) throws IOException {
+		var cursor = rows.latestCursor();
+		int live = 0;
+		for (int i = 0; i < rows.latestRowCount(); i++) {
+			if ((i & 127) == 0 && worker.stopped()) {
+				return -1;
+			}
+			var node = cursor.next();
+			var generation = node.generation();
+			int row = node.rowIndex();
+			if (generation.revision() <= cut || generation.rowPlaneAt(row) != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+					|| generation.tombstoneAt(row)) {
+				continue;
+			}
+			long id = generation.rowKeyAt(row);
+			if (generation.rowPredicateAt(row) != predicate || id <= 0 || !ValueIds.isLiteralReference(id)
+					|| output != null && worker.collectCompact(id, output) < 0) {
+				return -1;
+			}
+			live++;
+		}
+		return live;
+	}
+
 	// Admission is restricted to a head rewrite with continuous dictionary identity.
 	// A complete old run must survive untouched. Split only the exact new difference,
 	// never two arbitrary slices of a large unindexed directory.
@@ -1648,6 +1756,12 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			LmdbAdjacencyMemoryAccount account) throws IOException {
 		var prior = source.changes;
 		int added = keys.length - prior.exceptionCount();
+		if (prefix == null && !derived() && source.liveTail != null && source.liveTail.matches(rows)
+				&& source.liveTail.postings.second.rootCount() == added
+				&& source.liveTail.postings.first == source.correctionIndex
+				&& !worker.unavailable() && !worker.stopped()) {
+			return source.liveTail.postings.retain();
+		}
 		if (prefix != null || derived() || rows.generationCount() < 2 || rows.generationCount() > 3
 				|| !largeDirectory(rows, rows.generationCount())
 				|| source.correctionIndex.rootCount() != prior.exceptionCount()
@@ -1678,7 +1792,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				}
 			}
 			if (old != prior.keys.length || fresh.rootCount() != added || worker.unavailable()
-					|| worker.stopped() || !fresh.seal()) {
+					|| worker.stopped() || !fresh.sealPaired()) {
 				return null;
 			}
 			var result = new CorrectionPair(source.correctionIndex, fresh,
@@ -1826,10 +1940,15 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		// generation prefix can repeat keys and must stay in the bounded sorted union.
 		boolean separateDirectory = incoming != null && incoming.versions == 0 && suffix >= 0
 				&& suffix > BATCH_SIZE - rows.latestRowCount();
-		var selection = rows == null && source.pairedCorrections != null
-				? source.pairedCorrections.select(needle, lower, checkpoint)
-				: indexedCorrections(source, separateDirectory ? null : incoming, needle, lower, checkpoint,
-						suffix, deletionsOnly);
+		var live = latest && source.liveTail != null && source.liveTail.predicate == predicate
+				&& source.liveTail.matches(rows)
+						? source.liveTail.postings.select(needle, lower, checkpoint)
+						: null;
+		var selection = live != null ? live
+				: rows == null && source.pairedCorrections != null
+						? source.pairedCorrections.select(needle, lower, checkpoint)
+						: indexedCorrections(source, separateDirectory ? null : incoming, needle, lower, checkpoint,
+								suffix, deletionsOnly);
 		boolean streamedRows = range != null || latest || pair != null;
 		boolean directory = (separateDirectory || streamedRows) && selection != null;
 		long[] selected = selection == null ? null : selection.ids();
@@ -1849,9 +1968,12 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			merged = collect(source, incoming, capacity, checkpoint);
 		}
 		int sealed = merged == null ? previous : 0;
-		int liveLimit = pair != null ? pair.visits()
-				: range != null ? range.visits()
-						: directory || latest ? rows.latestRowCount() : capacity - previous;
+		// Even with selected hits, keep the touched() test against every latest row:
+		// a tombstone or a recycled base ID need not occur among the selected live hits.
+		int liveLimit = live != null ? 0
+				: pair != null ? pair.visits()
+						: range != null ? range.visits()
+								: directory || latest ? rows.latestRowCount() : capacity - previous;
 		boolean stream = streamedRows || directory || merged == null && liveLimit > BATCH_SIZE;
 		// Keep the complete sealed set for suppressing stale base hits.
 		long[] changed = selected != null ? selected
