@@ -300,11 +300,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 		if (!LmdbLiteralPostingLookup.dualAccessEnabled()) {
 			return;
 		}
-		try (var scratch = account.tryChargeSearch(32L + Long.BYTES * (long) planes.length)) {
-			if (scratch == null) {
-				return;
-			}
-			long[] growth = new long[planes.length];
+		// Only a covered compact owner can grow. A run-only build must not spend the
+		// publication reserve on a directory of zeroes or report a search refusal.
+		Charge scratch = null;
+		long[] growth = null;
+		try {
 			int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 			for (int slot = incoming; slot < planes.length && current.getAsBoolean()
 					&& !Thread.currentThread().isInterrupted(); slot += 4) {
@@ -313,9 +313,18 @@ final class LmdbPageSummaries implements AutoCloseable {
 					continue;
 				}
 				if (plane.sharesCharacters()) {
-					plane.bytes += growth[plane.characterSource];
+					if (growth != null) {
+						plane.bytes += growth[plane.characterSource];
+					}
 				} else if (plane.changes == null && plane.characters != null && plane.characters.hasCompactPostings()
 						&& plane.characters.covers(base.csfBase().quadCount(slot / 4, incoming))) {
+					if (growth == null) {
+						scratch = account.tryChargeSearch(32L + Long.BYTES * (long) planes.length);
+						if (scratch == null) {
+							return;
+						}
+						growth = new long[planes.length];
+					}
 					var compact = plane.characters.compactPostings();
 					long before = compact.bytes();
 					compact.indexGroups(base.keyDomain(slot / 4, incoming));
@@ -323,6 +332,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 					plane.bytes += growth[slot];
 					bytes += growth[slot];
 				}
+			}
+		} finally {
+			if (scratch != null) {
+				scratch.close();
 			}
 		}
 	}
