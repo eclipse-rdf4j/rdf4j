@@ -4252,7 +4252,7 @@ final class PackedJoinEnumerator {
 	 * The suffix follows the join graph from that fixed anchor, using isolated cardinalities only as a deterministic
 	 * tie breaker. Only {@link #smallerValuesBeforeAnchor smaller finite relations} may precede the anchor. The
 	 * selected-order emitter reserves the full extension cost before it evaluates a provider, so an undersized budget
-	 * cannot leak a partial anchor path into the memo.
+	 * cannot leak a partial anchor path into the memo. Publishes nothing when no order can start at the anchor.
 	 */
 	int seedAnchored(int rootRelationId) {
 		if (!isFiniteFilterRecipe(rootRelationId)) {
@@ -4265,7 +4265,12 @@ final class PackedJoinEnumerator {
 		int[] factors = new int[factorCount];
 		collectFactors(rootRelationId, factors);
 		int anchorOrdinal = finiteAnchorOrdinal(rootRelationId, factors);
-		return emitSelectedOrder(rootRelationId, smallerValuesBeforeAnchor(greedyOrder(factors, anchorOrdinal)));
+		int[] order = greedyOrder(factors, anchorOrdinal);
+		if (order == null) {
+			// A factor that must not see the values of the anchor runs before it.
+			return 0;
+		}
+		return emitSelectedOrder(rootRelationId, smallerValuesBeforeAnchor(order));
 	}
 
 	/**
@@ -4274,9 +4279,6 @@ final class PackedJoinEnumerator {
 	 * stops after the seeds has no other plan with that order.
 	 */
 	private int[] smallerValuesBeforeAnchor(int[] order) {
-		if (order == null) {
-			return null;
-		}
 		int anchor = order[0];
 		double anchorRows = selectedRowsByGroup[memo.logicalGroupId(anchor)];
 		int leading = 0;

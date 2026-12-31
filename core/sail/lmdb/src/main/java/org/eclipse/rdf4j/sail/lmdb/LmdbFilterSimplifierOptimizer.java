@@ -89,6 +89,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbOperandReads;
 
 final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 
@@ -479,7 +480,7 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 				materializedAnchor = materializedSmallLiteralFilterAnchor(filter, condition, anchor, assuredBindings,
 						mandatoryOptionalAnchorBindings);
 			}
-			if (materializedAnchor != null) {
+			if (materializedAnchor != null && canStandBefore(arg, materializedAnchor)) {
 				if (!equivalentSmallLiteralAssignmentExists(materializedAnchor, assignmentValues)) {
 					anchors.add(materializedAnchor);
 				}
@@ -497,7 +498,8 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 				}
 			} else {
 				BindingSetAssignment aliasAnchor = aliasSourceFilterAnchor(filter, anchor, assuredBindings);
-				if (aliasAnchor != null && !equivalentSmallLiteralAssignmentExists(aliasAnchor, assignmentValues)) {
+				if (aliasAnchor != null && canStandBefore(arg, aliasAnchor)
+						&& !equivalentSmallLiteralAssignmentExists(aliasAnchor, assignmentValues)) {
 					anchors.add(aliasAnchor);
 					// The renamed source anchor already restricts the rows this retained filter sees, so its
 					// residual pass ratio is ~1. Record that as anchored evidence: without it the packed
@@ -732,6 +734,13 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 		sharedBindingNames.addAll(anchor.getBindingNames());
 		sharedBindingNames.retainAll(leftArg.getBindingNames());
 		if (sharedBindingNames.isEmpty() || !seedArg.getAssuredBindingNames().containsAll(sharedBindingNames)) {
+			return null;
+		}
+
+		Set<String> newBindingNames = new HashSet<>(rightArg.getBindingNames());
+		newBindingNames.addAll(anchor.getBindingNames());
+		newBindingNames.removeAll(seedArg.getAssuredBindingNames());
+		if (LmdbOperandReads.mustRunBeforeBinding(fanoutArg, newBindingNames)) {
 			return null;
 		}
 
@@ -1746,6 +1755,11 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 			}
 		});
 		return count[0] >= 2;
+	}
+
+	/** Whether no part of {@code arg} can see a value of the anchor that it would not have where it stands now. */
+	private static boolean canStandBefore(TupleExpr arg, BindingSetAssignment anchor) {
+		return !LmdbOperandReads.mustRunBeforeBinding(arg, anchor.getBindingNames());
 	}
 
 	private static TupleExpr prependAnchors(TupleExpr arg, List<BindingSetAssignment> anchors) {

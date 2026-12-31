@@ -1893,9 +1893,14 @@ abstract class LmdbNativeAggregatePlannerBase {
 	 * counts too: the expression must not have it either.
 	 */
 	static boolean mustRunBefore(TupleExpr first, TupleExpr second) {
+		return mustRunBeforeBinding(first, second.getBindingNames());
+	}
+
+	/** As {@link #mustRunBefore}, for an operand that binds {@code names}. */
+	static boolean mustRunBeforeBinding(TupleExpr first, Set<String> names) {
 		HashSet<String> reads = new HashSet<>();
 		boolean complete = collectUnboundReads(first, reads);
-		reads.retainAll(second.getBindingNames());
+		reads.retainAll(names);
 		return !complete || !reads.isEmpty();
 	}
 

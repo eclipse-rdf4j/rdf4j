@@ -208,11 +208,19 @@ public class LmdbNativeWideQueryTest {
 			long demotionsBefore = LmdbNativeAggregateCompiler.WIDE_QUERY_DEMOTIONS.get();
 			assertThat(rows(projected)).containsExactly("x=" + EX + "x0");
 			assertThat(rows(joined)).containsExactly("s=" + EX + "hub");
-			// A filter below a projection keeps the projection boundary. Its sealed plan is refused here, so the
-			// ordinary evaluator runs both queries and there is no root left to demote.
+			// The groups with a filter of their own keep the projection boundary. Its sealed plan is refused here, so
+			// the ordinary evaluator runs both queries and there is no root left to demote.
 			assertThat(explain(projected)).contains("nativeSealedProjectionRefusal=");
 			assertThat(explain(joined)).contains("nativeSealedProjectionRefusal=");
 			assertThat(LmdbNativeAggregateCompiler.WIDE_QUERY_DEMOTIONS.get() - demotionsBefore).isZero();
+		});
+		// The same filter in one basic graph pattern has no such boundary, so this root is demoted.
+		String unbraced = internalHeavyBgpQuery().replace("SELECT ?s WHERE { ",
+				"SELECT ?s WHERE { ?s <" + EX + "p0> ?x . ?x <" + EX + "q0> ?y . FILTER(?x = <" + EX + "x0>) ");
+		withProperty(ISLANDS_FLAG, "true", () -> {
+			long demotionsBefore = LmdbNativeAggregateCompiler.WIDE_QUERY_DEMOTIONS.get();
+			assertThat(rows(unbraced)).containsExactly("s=" + EX + "hub");
+			assertThat(LmdbNativeAggregateCompiler.WIDE_QUERY_DEMOTIONS.get() - demotionsBefore).isEqualTo(1);
 		});
 		// The names a demotion decides by include the variable that the optimizer gave the value of the filter.
 		ValueFactory values = SimpleValueFactory.getInstance();
