@@ -52,12 +52,16 @@ public final class LmdbLiteralPostingLookup {
 				return null;
 			}
 			var owner = LmdbLexicalChanges.postings(facts);
-			if (!owner.hasCompactPostings()) {
+			boolean dual = Boolean.getBoolean("rdf4j.lmdb.adjacency.dualAccess");
+			if (owner.hasCompactPostings()) {
+				screen = owner.compactPostings().exclusions(needle, lower, dual);
+			} else if (dual && facts.mixedWeightsProven && facts.foldedRanks == null
+					&& facts.known == facts.pages && local.lexicalKeys() == keys && facts.pages == keys.pageCount()) {
+				// The mixed proof covers every literal. The wrapper below bypasses every blank node exception.
+				screen = owner.foldedExclusions(needle, lower, reserve, true);
+			} else {
 				return null;
 			}
-			screen = owner.compactPostings()
-					.exclusions(needle, lower,
-							Boolean.getBoolean("rdf4j.lmdb.adjacency.dualAccess"));
 		} else if (facts.characters == null) {
 			return null;
 		} else if (facts.characters.hasCompactPostings()) {
@@ -66,7 +70,7 @@ public final class LmdbLiteralPostingLookup {
 				&& facts.known == facts.pages && facts.literals == facts.pages
 				&& local.lexicalKeys() == keys && facts.pages == keys.pageCount()
 				&& facts.characters.covers(local.base.csfBase().quadCount(local.summaryOrdinal(), local.plane))) {
-			screen = facts.characters.foldedExclusions(needle, lower, reserve);
+			screen = facts.characters.foldedExclusions(needle, lower, reserve, false);
 		} else {
 			return null;
 		}

@@ -460,8 +460,8 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 		}
 	}
 
-	LongPredicate foldedExclusions(String needle, boolean lower, LongPredicate reserve) {
-		return trigrams == null || mixedRoots != 0 || compact != null || weight <= 0 ? null
+	LongPredicate foldedExclusions(String needle, boolean lower, LongPredicate reserve, boolean mixedWeightsProven) {
+		return trigrams == null || mixedRoots != 0 && !mixedWeightsProven || compact != null || weight <= 0 ? null
 				: trigrams.foldedExclusions(needle, lower, reserve);
 	}
 

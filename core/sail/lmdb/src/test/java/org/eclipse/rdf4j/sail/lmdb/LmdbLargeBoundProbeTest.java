@@ -16,8 +16,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.File;
+import java.nio.file.Files;
 import java.util.List;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
@@ -122,6 +124,70 @@ class LmdbLargeBoundProbeTest {
 
 	@Test
 	void boundProbeSkipsLargeDisjointPrefix(@TempDir File directory) throws Exception {
+		boundProbe(directory, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.minIntervalSeconds", value = "0")
+	void blankNodeExceptionLeavesFoldedProbesAvailable(@TempDir File directory) throws Exception {
+		boundProbe(directory, true);
+		var store = new LmdbStore(directory, MappedPostingFixture.config(true)
+				.setInlineLiterals(false)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setDirectAdjacencyMaxBytes(512L << 20));
+		var repo = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account;
+		try (var writer = repo.getConnection()) {
+			var direct = store.getBackingStore().directAdjacencyStore();
+			account = direct.memoryAccount();
+			assertThat(direct.buildNowForTest()).isTrue();
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			var values = store.getBackingStore().valueStore();
+			var vf = writer.getValueFactory();
+			var label = vf.createIRI(LABEL);
+			long predicate = values.getId(label);
+			long decoy = values.getId(vf.createLiteral("co-om-cm-0", "en"));
+			long hit = values.getId(vf.createLiteral("Com", "en"));
+			try (var pin = direct.acquire(direct.publishedStateForTest().appliedRevision());
+					var view = direct.adjacency(pin, predicate, false, true)) {
+				var screen = LmdbLiteralPostingLookup.exclusions(view, "com", true, bytes -> bytes <= 1024);
+				assertThat(screen).isNotNull();
+				writer.add(vf.createIRI("urn:b"), label, vf.createIRI("urn:com"));
+				assertThat(direct.rebuildNowForTest()).isTrue();
+				direct.publishedStateForTest().base().awaitLexicalForTest();
+				assertThat(screen.test(decoy)).isTrue();
+				assertThat(screen.test(hit)).isFalse();
+				try (var current = direct.acquire(direct.publishedStateForTest().appliedRevision());
+						var updated = direct.adjacency(current, predicate, false, true)) {
+					assertThat(LmdbLiteralPostingLookup.exclusions(updated, "com", true, bytes -> true)).isNull();
+				}
+			}
+			assertThat(joinedLabels(writer)).containsExactlyInAnyOrder("Com", "Com", "urn:com");
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		var reference = new SailRepository(new LmdbStore(directory, MappedPostingFixture.config(false)
+				.setInlineLiterals(false)
+				.setNativeEvaluationEnabled(false)));
+		try (var reader = reference.getConnection()) {
+			assertThat(joinedLabels(reader)).containsExactlyInAnyOrder("Com", "Com", "urn:com");
+		} finally {
+			reference.shutDown();
+		}
+	}
+
+	private static List<String> joinedLabels(RepositoryConnection connection) {
+		var query = connection.prepareTupleQuery(SELECT + "VALUES ?s { <urn:a> <urn:a> <urn:b> } "
+				+ "?s <urn:country> <urn:no> . " + SEARCH);
+		query.setIncludeInferred(false);
+		try (var rows = query.evaluate()) {
+			return rows.stream().map(row -> row.getValue("o").stringValue()).toList();
+		}
+	}
+
+	private static void boundProbe(File directory, boolean mixed) throws Exception {
 		var store = new LmdbStore(directory,
 				MappedPostingFixture.config(true)
 						.setInlineLiterals(false)
@@ -133,6 +199,11 @@ class LmdbLargeBoundProbeTest {
 			var direct = store.getBackingStore().directAdjacencyStore();
 			account = direct.memoryAccount();
 			seed(writer, false);
+			var vf = SimpleValueFactory.getInstance();
+			var exception = vf.createBNode("blank");
+			if (mixed) {
+				writer.add(vf.createIRI("urn:b"), vf.createIRI(LABEL), exception);
+			}
 			assertThat(direct.rebuildNowForTest()).isTrue();
 			direct.awaitCompactionForTest();
 			direct.publishedStateForTest().base().awaitLexicalForTest();
@@ -143,7 +214,14 @@ class LmdbLargeBoundProbeTest {
 			var facts = direct.publishedStateForTest().base();
 			var owner = facts.eager(facts.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
 			report.setRuntimeTelemetryEnabled(true);
-			var head = owner.characters.orderedFrames("com", true, 80_371);
+			if (mixed) {
+				assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(directory.toPath()
+						.resolve("adjacency.snapshot")) && direct.checkpointIdleForTest(), 30, TimeUnit.SECONDS))
+								.isTrue();
+				assertThat(owner.mixedWeightsProven).isTrue();
+				assertThat(owner.changes.onlyBlankNodeExceptions()).isTrue();
+			}
+			var head = LmdbLexicalChanges.postings(owner).orderedFrames("com", true, 80_371);
 			assertThat(head).isNotNull();
 			var first = head;
 			while (first.previous != null) {
@@ -157,6 +235,9 @@ class LmdbLargeBoundProbeTest {
 				assertThat(LmdbLiteralPostingLookup.exclusions(view, "com", true, bytes -> false)).isNull();
 				var screen = LmdbLiteralPostingLookup.exclusions(view, "com", true, bytes -> bytes <= 1024);
 				assertThat(screen).isNotNull();
+				if (mixed) {
+					assertThat(screen.test(values.getId(exception))).isFalse();
+				}
 				for (int i = 0; i < 1024; i++) {
 					long id = values.getId(SimpleValueFactory.getInstance().createLiteral("co-om-cm-" + i, "en"));
 					if (Long.compareUnsigned(id, first.base) < 0) {
@@ -186,7 +267,7 @@ class LmdbLargeBoundProbeTest {
 			assertThat(work(root, "lexicalFoldedFenceMissesActual")).isEqualTo(disjoint);
 			assertThat(work(root, "lexicalFoldedBlockProbesActual")).isEqualTo(1024 - disjoint);
 			assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).as("joined residuals")
-					.isLessThanOrEqualTo(2);
+					.isLessThanOrEqualTo(mixed ? 3 : 2);
 			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(reserved);
 		} finally {
 			repo.shutDown();
