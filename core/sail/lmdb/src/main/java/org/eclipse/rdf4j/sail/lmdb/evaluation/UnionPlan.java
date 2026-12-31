@@ -339,6 +339,7 @@ final class FilterCursor implements FactorizedRowCursor {
 	final NativeScalarFilterAttempt scalarFilterAttempt;
 	JoinedPosting joinedPosting;
 	PatternPlan membershipLabels;
+	private long membershipPredicate;
 	private MembershipFilter membership;
 	private Wildcard wildcard;
 	private JoinCursor postingJoin;
@@ -373,6 +374,7 @@ final class FilterCursor implements FactorizedRowCursor {
 						membershipLabels = null;
 					}
 				} else if (MembershipFilter.ready(row, probePollTick)) {
+					membershipPredicate = membershipLabels.p.constant;
 					membership = MembershipFilter.openJoined(membershipLabels, filter, row, probePollTick);
 					if (membership != null && arg instanceof JoinCursor join && join.patternRight == membershipLabels
 							&& join.replaySlots == null) {
@@ -387,6 +389,7 @@ final class FilterCursor implements FactorizedRowCursor {
 				}
 				int decision = membership.decision(row);
 				if (wildcard == null ? membership.unproductive()
+						&& !membership.tryPrefixDirectory(row, membershipPredicate, filter, probePollTick)
 						: wildcard.scatter.retire(row.slots[wildcard.objectSlot], decision < 0)
 								|| membership.sparseRejections()) {
 					// Leave the ordinary posting filter available for unknown IDs.

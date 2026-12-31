@@ -419,7 +419,8 @@ final class LmdbNativeLexicalCandidates {
 		// complete lists in factorized execution. The serial VALUES hook has no such alternative.
 		static boolean priceValuesDirectory(RowState row, long predicate, NativeBooleanFilter filter, int slot,
 				int probes, boolean delayedPosting) {
-			return pricedDirectory(row, predicate, filter, slot, probes, delayedPosting) != null;
+			return pricedDirectory(row, predicate, filter, slot, probes, delayedPosting,
+					Feature.ADJACENCY_PROBE) != null;
 		}
 
 		// A bounded prefix already paid for the cursor. When page masks fail to reject
@@ -430,7 +431,7 @@ final class LmdbNativeLexicalCandidates {
 					|| Start.junction(filter, true) || view.hasDeferredCounts()) {
 				return false;
 			}
-			var recipe = pricedDirectory(row, predicate, filter, slot, joinedRows, false);
+			var recipe = pricedDirectory(row, predicate, filter, slot, joinedRows, false, Feature.MEMBERSHIP_TEST);
 			if (recipe == null) {
 				return false;
 			}
@@ -440,9 +441,9 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		private static Recipe pricedDirectory(RowState row, long predicate, NativeBooleanFilter filter, int slot,
-				int probes, boolean delayedPosting) {
+				int probes, boolean delayedPosting, Feature probeCost) {
 			var prior = LmdbNativeStaticPrior.DEFAULT;
-			double setup = prior.coefficient(Feature.OPEN) + probes * prior.coefficient(Feature.ADJACENCY_PROBE);
+			double setup = prior.coefficient(Feature.OPEN) + probes * prior.coefficient(probeCost);
 			double residual = probes * prior.coefficient(Feature.INTERPRETED_ROW);
 			if (setup >= residual) {
 				return null;

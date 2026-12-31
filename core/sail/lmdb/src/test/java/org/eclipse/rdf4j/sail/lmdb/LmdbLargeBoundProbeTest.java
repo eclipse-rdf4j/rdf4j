@@ -203,6 +203,8 @@ class LmdbLargeBoundProbeTest {
 			var exception = vf.createBNode("blank");
 			if (mixed) {
 				writer.add(vf.createIRI("urn:b"), vf.createIRI(LABEL), exception);
+				writer.add(vf.createIRI("urn:d"), vf.createIRI("urn:country"), vf.createIRI("urn:no"));
+				writer.add(vf.createIRI("urn:d"), vf.createIRI(LABEL), vf.createLiteral("com-200000", "en"));
 			}
 			assertThat(direct.rebuildNowForTest()).isTrue();
 			direct.awaitCompactionForTest();
@@ -268,11 +270,55 @@ class LmdbLargeBoundProbeTest {
 			assertThat(work(root, "lexicalFoldedBlockProbesActual")).isEqualTo(1024 - disjoint);
 			assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).as("joined residuals")
 					.isLessThanOrEqualTo(mixed ? 3 : 2);
+			if (mixed) {
+				for (String strategy : List.of("auto", "nestedLoop")) {
+					checkJoinedLimit(writer, strategy, "", false);
+					checkJoinedLimit(writer, strategy, " LIMIT 1", false);
+					checkJoinedLimit(writer, strategy, " LIMIT 3", false);
+					checkJoinedLimit(writer, strategy, " LIMIT 3", true);
+				}
+			}
 			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(reserved);
 		} finally {
 			repo.shutDown();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void checkJoinedLimit(RepositoryConnection writer, String strategy, String suffix, boolean late) {
+		long reserved = LmdbQueryMemoryManager.process().usedBytes();
+		String subjects = late ? "<urn:a> <urn:a> <urn:b> <urn:d>" : "<urn:a> <urn:a> <urn:b>";
+		var select = (SailTupleQuery) writer.prepareTupleQuery(SELECT + "VALUES ?s { " + subjects
+				+ " } ?s <urn:country> <urn:no> . " + SEARCH + suffix);
+		select.setIncludeInferred(false);
+		select.setLmdbResultCacheRequested(false);
+		if (!strategy.equals("auto")) {
+			select.setForcedLmdbExecutionStrategy(strategy);
+		}
+		var vf = writer.getValueFactory();
+		var early = List.of(vf.createIRI("urn:a"), vf.createLiteral("Com", "en"));
+		var last = List.of(vf.createIRI("urn:d"), vf.createLiteral("com-200000", "en"));
+		boolean firstOnly = suffix.equals(" LIMIT 1");
+		try (var rows = select.evaluate()) {
+			var pairs = rows.stream().map(binding -> List.of(binding.getValue("s"), binding.getValue("o"))).toList();
+			if (late) {
+				assertThat(pairs).containsExactlyInAnyOrder(early, early, last);
+			} else {
+				assertThat(pairs).containsExactlyElementsOf(firstOnly ? List.of(early) : List.of(early, early));
+			}
+		}
+		var plan = select.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+		long calls = work(plan, "nativeRowTermDomainEvaluationsActual");
+		long probes = work(plan, "lexicalFoldedFenceMissesActual") + work(plan, "lexicalFoldedBlockProbesActual");
+		assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(reserved);
+		if (firstOnly) {
+			assertThat(calls).as(strategy + suffix).isOne();
+			assertThat(probes).isZero();
+		} else {
+			int afterPrefix = late ? 1 : 0;
+			assertThat(calls).as(strategy + suffix).isLessThanOrEqualTo((suffix.isEmpty() ? 3 : 128) + afterPrefix);
+			assertThat(probes).as(strategy + suffix).isGreaterThanOrEqualTo(1027 + afterPrefix - calls);
+		}
 	}
 
 	private static void seed(RepositoryConnection db, boolean broadPeer) {
