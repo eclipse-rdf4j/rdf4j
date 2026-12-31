@@ -43,6 +43,7 @@ final class NativeRegexAnchor {
 			int point = pattern.codePointAt(i);
 			i += Character.charCount(point);
 			if (!quoted) {
+				int atom = point;
 				switch (point) {
 				case '(':
 					// A mandatory capture or plain non-capturing group consumes its body exactly once.
@@ -92,6 +93,14 @@ final class NativeRegexAnchor {
 				default:
 					break;
 				}
+				// A counted class or wildcard already breaks the run, even for zero repetitions.
+				// Do not consume counts after literals, groups, anchors or other quantifiers.
+				if (point < 0 && (atom == '[' || atom == '.' || atom == '\\') && pattern.startsWith("{", i)) {
+					i = afterCount(pattern, i + 1);
+					if (i < 0) {
+						return null;
+					}
+				}
 				// Never include an atom that may occur zero times. Check the next
 				// token even for escaped punctuation. Repetitions always split runs.
 				if (i < pattern.length() && (pattern.charAt(i) == '?' || pattern.charAt(i) == '*')) {
@@ -118,5 +127,28 @@ final class NativeRegexAnchor {
 			return null;
 		}
 		return run.length() > best.length() ? run.toString() : best;
+	}
+
+	// Only parse small ASCII bounds. The regex engine still owns every width and match decision.
+	private static int afterCount(String pattern, int start) {
+		int min = -1;
+		int value = 0;
+		int digits = 0;
+		for (int i = start; i < pattern.length(); i++) {
+			char c = pattern.charAt(i);
+			if (c >= '0' && c <= '9' && digits < 9) {
+				value = 10 * value + c - '0';
+				digits++;
+			} else if (c == ',' && min < 0 && digits > 0) {
+				min = value;
+				value = 0;
+				digits = 0;
+			} else if (c == '}' && (digits == 0 ? min >= 0 : value >= min)) {
+				return i + 1;
+			} else {
+				return -1;
+			}
+		}
+		return -1;
 	}
 }
