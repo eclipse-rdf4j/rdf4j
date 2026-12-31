@@ -12,6 +12,10 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -21,10 +25,13 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.List;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPageSummaries.Plane;
 import org.eclipse.rdf4j.sail.lmdb.csf.CsfFragmentTestSupport;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.junit.jupiter.api.Test;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
@@ -34,6 +41,45 @@ class LmdbCorrectionBudgetTest {
 	private static final int SLOT = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 	private static final long PREDICATE = 130;
 	private static final int ROOTS = 1 << 21;
+
+	@Test
+	void interruptAfterReservationReleasesOnlyTheUnpublishedCorrections() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var arena = new LmdbAdjacencyArena(4096);
+				var catalog = LmdbAdjacencyArenaCatalog.of(arena)) {
+			var source = new Plane(1, account.tryCharge(MemoryKind.JAVA_METADATA, 256));
+			var rows = changes(arena, catalog, account, 262_144, 0);
+			try {
+				source.characters = LmdbCharacterSummary.create(account, MemoryKind.LEXICAL_SEARCH);
+				source.characters.enableTrigrams(account);
+				source.characters.add(id(1), "helmet".toCharArray(), 6, 6, 1);
+				long held = account.totalChargedBytes();
+				var domain = mock(KeyDomain.class);
+				when(domain.keyCount()).thenReturn((long) ROOTS);
+				var visits = new AtomicInteger();
+				when(domain.contains(anyLong())).thenAnswer(invocation -> {
+					if (visits.incrementAndGet() == 1) {
+						assertThat(account.totalChargedBytes()).isGreaterThan(held);
+						Thread.currentThread().interrupt();
+					}
+					return true;
+				});
+				try {
+					assertThatThrownBy(() -> LmdbLexicalChanges.fold(source, rows, PREDICATE, account, domain))
+							.isInstanceOf(CancellationException.class);
+				} finally {
+					Thread.interrupted();
+				}
+				assertThat(visits.get()).isBetween(1, 1024);
+				assertThat(account.totalChargedBytes()).isEqualTo(held);
+				assertThat(source.characters.candidates("helmet", true)).containsExactly(id(1));
+			} finally {
+				rows.release();
+				source.close();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
 
 	@Test
 	void retainsAcrossCompactBoundary() throws IOException {

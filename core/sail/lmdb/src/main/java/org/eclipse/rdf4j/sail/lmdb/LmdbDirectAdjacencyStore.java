@@ -1981,7 +1981,11 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 						result.rewrite().allocatedNativeBytes());
 				return new Fold<>(result.base(), prefix.generation(prefixCount - 1).revision());
 			} catch (RuntimeException | Error failure) {
-				if (!(failure instanceof LmdbAdjacencyMemoryRefusedException)) {
+				// Shutdown interrupts active workers after the applier has published CLOSED. Propagate the
+				// cancelled outcome for normal retirement without recording it as a strict maintenance fault.
+				boolean cancelledOnClose = closed && failure instanceof CancellationException
+						&& Thread.currentThread().isInterrupted() && failure.getSuppressed().length == 0;
+				if (!cancelledOnClose && !(failure instanceof LmdbAdjacencyMemoryRefusedException)) {
 					rememberUnexpectedMaintenanceFailure(failure);
 				}
 				throw failure;
