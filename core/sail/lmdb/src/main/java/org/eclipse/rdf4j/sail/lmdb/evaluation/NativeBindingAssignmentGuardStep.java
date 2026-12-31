@@ -22,6 +22,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.EmptySet;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
+import org.eclipse.rdf4j.query.algebra.Lateral;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
@@ -29,7 +30,9 @@ import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.Window;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ProjectionIterator;
@@ -129,7 +132,8 @@ class NativeBindingAssignmentGuardStep implements NativeDemandStep, LmdbNativePh
 						bindingAnalysis = QueryAlgebraBindingAnalysis.withGuaranteedInputNames(expr, Set.of());
 					}
 					var frame = bindingAnalysis.contextAt(position);
-					internallyOccupied = !frame.bindingDomainKnown() || frame.maybeBoundNames().contains(name);
+					internallyOccupied = frame.maybeBoundNames().contains(name)
+							|| !frame.bindingDomainKnown() && !freshDerivedTarget(bindingAnalysis, assignment, expr);
 				}
 			}
 			if (targets == null) {
@@ -143,6 +147,49 @@ class NativeBindingAssignmentGuardStep implements NativeDemandStep, LmdbNativePh
 		return targets == null ? Analysis.NONE
 				: new Analysis(Collections.unmodifiableSet(targets), internallyOccupied, prepared,
 						candidates.hasService);
+	}
+
+	// Only prove absence at this assignment. Do not infer guaranteed bindings or change optimizer facts.
+	private static boolean freshDerivedTarget(QueryAlgebraBindingAnalysis analysis, ExtensionElem assignment,
+			TupleExpr root) {
+		if (!(assignment.getParentNode() instanceof Extension extension)) {
+			return false;
+		}
+		String name = assignment.getName();
+		TupleExpr source = extension.getArg();
+		QueryModelNode scope = extension;
+		if (source instanceof Window window) {
+			if (window.getWindowBindingNames().contains(name)) {
+				return false;
+			}
+			source = window.getArg();
+		} else if (extension.getParentNode() instanceof Lateral lateral && lateral.getLeftArg() == extension) {
+			// The left operand runs before the correlated right input is assembled.
+			scope = lateral;
+		} else {
+			return false;
+		}
+		var input = analysis.contextAt(scope);
+		// Keep correlated joins and optional operands on the established path.
+		while (scope != root) {
+			if (!(scope.getParentNode() instanceof UnaryTupleOperator unary) || unary.getArg() != scope) {
+				return false;
+			}
+			scope = unary;
+		}
+		if (!input.bindingDomainKnown() || input.maybeBoundNames().contains(name)) {
+			return false;
+		}
+		for (ExtensionElem element : extension.getElements()) {
+			if (element == assignment) {
+				var facts = analysis.outputFacts(source, input);
+				return facts.possibleOutputsKnown() && !facts.possibleOutputs().contains(name);
+			}
+			if (name.equals(element.getName())) {
+				return false;
+			}
+		}
+		return false;
 	}
 
 	private static QueryModelNode assignmentInput(ExtensionElem assignment) {
