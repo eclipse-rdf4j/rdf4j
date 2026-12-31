@@ -103,6 +103,17 @@ class LmdbMappedPostingReuseTest {
 			// Keep the old index pinned, without pinning the dictionary entry needed for physical reuse.
 			try (var pin = direct.acquire(backing.getTripleStore().getDataRevision());
 					var rows = direct.adjacency(pin, values.getId(predicate), false, true)) {
+				// Confirm the refused tile straddles two physical CSF pages, independently of batch cuts.
+				long first = rows.trigramPosition(candidates.get(FUNDED));
+				long last = rows.trigramPosition(candidates.get(FUNDED + 255));
+				assertThat(first).isNotNegative();
+				assertThat(last).isNotNegative();
+				assertThat(last >>> 32).isEqualTo((first >>> 32) + 1);
+				int boundary = FUNDED;
+				while (rows.trigramPosition(candidates.get(boundary)) >>> 32 == first >>> 32) {
+					boundary++;
+				}
+				shortDemand(c, false, boundary);
 				var stream = rows.lexicalCandidateBatches(PAIR, false, null);
 				assertThat(stream).isNotNull();
 				long[] batch = new long[4096];
@@ -132,9 +143,11 @@ class LmdbMappedPostingReuseTest {
 				assertThat(values.allowsAdjacencyCheckpoint()).isFalse();
 				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 				check(c, true);
+				shortDemand(c, true, boundary);
 				direct.consolidateNowForTest();
 				assertThat(pin.base()).isSameAs(base);
 				check(c, true);
+				shortDemand(c, true, boundary);
 				int tail = stream.applyAsInt(batch);
 				assertThat(tail).isEqualTo(128);
 				for (int i = 0; i < tail; i++) {
@@ -147,6 +160,48 @@ class LmdbMappedPostingReuseTest {
 			repo.shutDown();
 		}
 		return direct;
+	}
+
+	// All funded matches contain 東京. Only three known hits in the uncertain tile and the recycled
+	// value pass the residual. LIMIT without ORDER BY may return any two distinct bindings.
+	private static void shortDemand(RepositoryConnection c, boolean changed, int boundary) {
+		var expected = new HashSet<List<Value>>();
+		var item = VF.createIRI("urn:item:" + (HOLE / 8192));
+		for (int i : new int[] { HOLE - 60, HOLE, HOLE + 60 }) {
+			expected.add(List.of(item, label(i)));
+		}
+		if (changed) {
+			expected.add(List.of(VF.createIRI("urn:item"), REPLACEMENT));
+		}
+		for (int limit : new int[] { 2, 5 }) {
+			var query = (SailTupleQuery) c.prepareTupleQuery("SELECT ?s ?o WHERE { ?s <urn:label> ?o "
+					+ "FILTER(CONTAINS(STR(?o), '" + PAIR + "') && !CONTAINS(STR(?o), '東京')) } LIMIT " + limit);
+			query.setIncludeInferred(false);
+			query.setLmdbResultCacheRequested(false);
+			try (var rows = query.evaluate()) {
+				var actual = rows.stream().map(row -> List.of(row.getValue("s"), row.getValue("o"))).toList();
+				assertThat(actual).hasSize(Math.min(limit, expected.size()))
+						.doesNotHaveDuplicates()
+						.isSubsetOf(expected);
+			}
+			var report = query.explain(Explanation.Level.Telemetry);
+			var root = report.toGenericPlanNode();
+			long segment = MappedPostingFixture.work(root, "lexicalSegmentPostingIdsActual");
+			long ids = MappedPostingFixture.work(root, "lexicalCandidateIdsActual");
+			long verified = MappedPostingFixture.work(root, "lexicalProbeValuesVerifiedActual");
+			assertThat(ids).isEqualTo(segment + (changed ? 1 : 0));
+			if (limit == 2) {
+				assertThat(segment).isBetween(boundary + 1L, FUNDED + 255L);
+				assertThat(verified).isGreaterThan(boundary + (changed ? 1L : 0L));
+			} else {
+				assertThat(segment).isEqualTo(FUNDED + 256L);
+			}
+			assertThat(report.toString()).contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+			assertThat(MappedPostingFixture.work(root, "lexicalBatchAttemptsActual")).isOne();
+			assertThat(MappedPostingFixture.work(root, "lexicalCandidateScansActual")).isOne();
+			assertThat(MappedPostingFixture.work(root, "lexicalRefusedWindowsActual")).isOne();
+			assertThat(MappedPostingFixture.work(root, "lexicalIncompleteWithStreamActual")).isOne();
+		}
 	}
 
 	private static void check(RepositoryConnection c, boolean changed) {
