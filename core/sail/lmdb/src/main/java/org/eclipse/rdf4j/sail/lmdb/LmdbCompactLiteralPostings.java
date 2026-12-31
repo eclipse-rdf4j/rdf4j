@@ -213,43 +213,55 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				return true;
 			};
 		}
-		if (directory == null) {
-			int start = driver.start;
-			int end = start + driver.size;
-			return id -> {
+		return new LongPredicate() {
+			private int hits;
+
+			@Override
+			public boolean test(long id) {
 				int rank = boundRank(id, shift, telemetry);
 				if (rank < 0) {
 					return false;
 				}
-				if (telemetry != null) {
-					telemetry.slice(packed, start, end, 0);
+				long bit = directory == null ? 1 : 1L << directory.group(rank);
+				if ((driver.groups & bit) == 0) {
+					if (telemetry != null) {
+						telemetry.emptyGroup();
+					}
+					return true;
 				}
-				int at = rankLowerBound(start, end, rank);
-				return at == end || rankAt(at) != rank;
-			};
-		}
-		long bits = directory.presence[driver.feature];
-		int first = directory.first[driver.feature];
-		return id -> {
-			int rank = boundRank(id, shift, telemetry);
-			if (rank < 0) {
+				int start = directory == null ? driver.start : directory.firstOffset(driver.feature, bit);
+				int end = directory == null ? start + driver.size : directory.endOffset(driver.feature, bit);
+				if (missing(rank, start, end, telemetry)) {
+					return true;
+				}
+				int peer = driver.peerFeature;
+				if (peer < 0) {
+					return false;
+				}
+				// Sample the second, fourth and every eighth driver hit. After a useful
+				// rejection stay dense until the next possible match. Skips retain the residual.
+				int seen = ++hits;
+				if (seen != 2 && seen != 4 && (seen & 7) != 0) {
+					return false;
+				}
+				int other = directory == null ? (int) packed[peer] : directory.firstOffset(peer, bit);
+				int limit = directory != null ? directory.endOffset(peer, bit)
+						: peer + 1 == features ? used : (int) packed[peer + 1];
+				if (limit - other <= 8L * (end - start) && missing(rank, other, limit, telemetry)) {
+					hits = 1;
+					return true;
+				}
 				return false;
 			}
-			long bit = 1L << directory.group(rank);
-			if ((driver.groups & bit) == 0) {
-				if (telemetry != null) {
-					telemetry.emptyGroup();
-				}
-				return true;
-			}
-			int slice = first + Long.bitCount(bits & (bit - 1));
-			int end = directory.offsets[slice + 1];
-			if (telemetry != null) {
-				telemetry.slice(packed, directory.offsets[slice], end, 0);
-			}
-			int at = rankLowerBound(directory.offsets[slice], end, rank);
-			return at == end || rankAt(at) != rank;
 		};
+	}
+
+	private boolean missing(int rank, int start, int end, LmdbPostingTelemetry telemetry) {
+		if (telemetry != null) {
+			telemetry.slice(packed, start, end, 0);
+		}
+		int at = rankLowerBound(start, end, rank);
+		return at == end || rankAt(at) != rank;
 	}
 
 	LongPredicate buffered(LongPredicate checked, LongPredicate reserve, String needle, boolean lower,
@@ -1565,6 +1577,8 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		int start = 0;
 		int size = roots;
 		int driverFeature = -1;
+		int firstWindow = -1;
+		int lastWindow = -1;
 		int peerFeature = -1;
 		long groups = -1L;
 		int peer = 0;
@@ -1589,6 +1603,12 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 					count = lowerBound((long) first + ordinalMask + 1) - at;
 				} else {
 					feature = featureLowerBound(first);
+					if (single) {
+						if (probes == 1) {
+							firstWindow = feature;
+						}
+						lastWindow = feature;
+					}
 					at = feature == features ? used : (int) packed[feature];
 					count = feature == features || (packed[feature] >>> 32) != first ? 0
 							: (feature + 1 == features ? used : (int) packed[feature + 1]) - at;
@@ -1632,7 +1652,14 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			return null;
 		}
 		long searches = 2L * probes * (Integer.SIZE - Integer.numberOfLeadingZeros(used));
-		if (single || peerSize == roots) {
+		if (single) {
+			// Preserve the complete driver. Prefer a mandatory window at the opposite
+			// endpoint over an overlapping interior gram, ignoring repeated fingerprints.
+			int other = driverFeature == lastWindow ? firstWindow : lastWindow;
+			int complement = other == driverFeature || size == 0 || groups == 0 ? -1 : other;
+			return new Probe(start, size, 0, 0, searches, driverFeature, complement, groups, size, size);
+		}
+		if (peerSize == roots) {
 			peerSize = 0;
 		} else if (peerSize > 8L * size) {
 			// A full merge would cost too much. Both lists use the same sorted owner ranks,
