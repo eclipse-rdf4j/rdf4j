@@ -96,8 +96,10 @@ class LmdbAdjacencySnapshotTest {
 	}
 
 	private static LmdbDirectAdjacencyStore ready(LmdbStore store) throws Exception {
-		assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
 		var direct = store.getBackingStore().directAdjacencyStore();
+		assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS))
+				.as(() -> direct.publicationDiagnostics() + ", startup=" + store.getStartupStatus())
+				.isTrue();
 		assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
 		var base = direct.applierStateForTest().base();
 		base.awaitLexicalForTest();

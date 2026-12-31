@@ -787,10 +787,10 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			if (remaining <= 0 || closed) {
 				return false;
 			}
-			AdjacencyState<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet> state = applierState();
-			if (state.status() != AdjacencyState.Status.SERVING && applier.idle() && !applier.retryPending()
-					&& !applier.buildInFlight() && !applier.suspended()) {
-				// nothing is building, requested or scheduled: no wait will make this revision ready
+			// Publication can finish between a wait slice and the idle check. Read the published
+			// status last so an earlier unavailable state cannot veto the newly serving revision.
+			if (applier.idle() && !applier.retryPending() && !applier.buildInFlight() && !applier.suspended()
+					&& applierState().status() != AdjacencyState.Status.SERVING) {
 				return false;
 			}
 		}
