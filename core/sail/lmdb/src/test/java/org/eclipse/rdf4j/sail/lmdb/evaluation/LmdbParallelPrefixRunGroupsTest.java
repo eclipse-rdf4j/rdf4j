@@ -15,18 +15,22 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
@@ -102,7 +106,7 @@ public class LmdbParallelPrefixRunGroupsTest {
 		long before = LmdbNativeParallelPrefixRuns.PARALLEL_RUNS.get();
 		assertThat(countByBinding("SELECT ?p (COUNT(*) AS ?c) WHERE { ?s ?p ?o } GROUP BY ?p", "p"))
 				.isEqualTo(Map.of(EX + "knows", 3L, EX + "likes", 2L, EX + "tag", 1L));
-		assertThat(LmdbNativeParallelPrefixRuns.PARALLEL_RUNS.get()).isGreaterThan(before);
+		assertParallelRun(before);
 	}
 
 	@Test
@@ -110,6 +114,7 @@ public class LmdbParallelPrefixRunGroupsTest {
 		System.setProperty(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY, "0");
 		openSmallRepository();
 
+		settle();
 		long before = LmdbNativeParallelPrefixRuns.PARALLEL_RUNS.get();
 		try (SailRepositoryConnection conn = repository.getConnection()) {
 			assertThat(QueryResults
@@ -119,7 +124,8 @@ public class LmdbParallelPrefixRunGroupsTest {
 					.sorted())
 							.containsExactly(EX + "knows", EX + "likes", EX + "tag");
 		}
-		assertThat(LmdbNativeParallelPrefixRuns.PARALLEL_RUNS.get()).isGreaterThan(before);
+		lastQuery = "SELECT ?p WHERE { ?s ?p ?o } GROUP BY ?p";
+		assertParallelRun(before);
 	}
 
 	@Test
@@ -140,7 +146,7 @@ public class LmdbParallelPrefixRunGroupsTest {
 		long before = LmdbNativeParallelPrefixRuns.PARALLEL_RUNS.get();
 		assertThat(countByBinding("SELECT ?s (COUNT(*) AS ?c) WHERE { ?s ?p ?o } GROUP BY ?s", "s"))
 				.isEqualTo(expected);
-		assertThat(LmdbNativeParallelPrefixRuns.PARALLEL_RUNS.get()).isGreaterThan(before);
+		assertParallelRun(before);
 	}
 
 	@Test
@@ -172,7 +178,7 @@ public class LmdbParallelPrefixRunGroupsTest {
 		long before = LmdbNativeParallelPrefixRuns.PARALLEL_RUNS.get();
 		assertThat(countByBinding("SELECT ?p (COUNT(DISTINCT ?o) AS ?c) WHERE { ?s ?p ?o } GROUP BY ?p", "p"))
 				.isEqualTo(expected);
-		assertThat(LmdbNativeParallelPrefixRuns.PARALLEL_RUNS.get()).isGreaterThan(before);
+		assertParallelRun(before);
 	}
 
 	@Test
@@ -204,7 +210,7 @@ public class LmdbParallelPrefixRunGroupsTest {
 		long before = LmdbNativeParallelPrefixRuns.PARALLEL_RUNS.get();
 		assertThat(countByBinding("SELECT ?p (COUNT(*) AS ?c) WHERE { ?s ?p ?o } GROUP BY ?p", "p"))
 				.isEqualTo(expected);
-		assertThat(LmdbNativeParallelPrefixRuns.PARALLEL_RUNS.get()).isGreaterThan(before);
+		assertParallelRun(before);
 	}
 
 	private void openSmallRepository() {
@@ -255,8 +261,46 @@ public class LmdbParallelPrefixRunGroupsTest {
 				.setDirectAdjacencyMode(DirectAdjacencyMode.DISABLED);
 	}
 
+	private String lastQuery;
+
+	/**
+	 * The worker sources of a parallel run are further read transactions. Start-up maintenance admits ordinary readers
+	 * of both physical stores for a while after a commit, so a run started before it settles may find too few free
+	 * readers and fall back to the sequential tier.
+	 */
+	private void settle() {
+		try {
+			LmdbTestUtil.awaitBackgroundMaintenance((LmdbStore) repository.getSail(), 60, TimeUnit.SECONDS);
+		} catch (IOException | InterruptedException failure) {
+			throw new AssertionError("background maintenance did not settle", failure);
+		}
+	}
+
+	/** The counter only says that the tier did not run; the route says which tier did. */
+	private void assertParallelRun(long before) {
+		long after = LmdbNativeParallelPrefixRuns.PARALLEL_RUNS.get();
+		assertThat(after).as(after > before ? "" : route(lastQuery)).isGreaterThan(before);
+	}
+
+	private String route(String query) {
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			String text = conn.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+			java.util.regex.Matcher matcher = java.util.regex.Pattern
+					.compile(
+							"(nativeExecutionPath|nativeSealedProjectionRefusal|strategy|nativeAggregate\\w*)[=:] ?[^\\s,)]*")
+					.matcher(text);
+			StringBuilder route = new StringBuilder("route:");
+			while (matcher.find()) {
+				route.append(' ').append(matcher.group());
+			}
+			return route.toString();
+		}
+	}
+
 	private Map<String, Long> countByBinding(String query, String keyBinding) {
 		Map<String, Long> counts = new HashMap<>();
+		lastQuery = query;
+		settle();
 		try (SailRepositoryConnection conn = repository.getConnection()) {
 			for (BindingSet bs : QueryResults.asList(conn.prepareTupleQuery(query).evaluate())) {
 				counts.put(bs.getValue(keyBinding).stringValue(), ((Literal) bs.getValue("c")).longValue());

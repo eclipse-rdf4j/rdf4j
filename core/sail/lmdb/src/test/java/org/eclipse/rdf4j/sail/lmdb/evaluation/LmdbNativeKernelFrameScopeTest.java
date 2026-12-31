@@ -25,6 +25,7 @@ import java.util.stream.Stream;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.rio.RDFFormat;
@@ -99,7 +100,7 @@ class LmdbNativeKernelFrameScopeTest {
 	@ParameterizedTest(name = "{0} adjacency={1}")
 	@MethodSource("kernels")
 	void unionArmWithAFixedValueDoesNotClearItForTheOtherArm(String tier, boolean adjacency) throws Exception {
-		assertRowsAndCounts(tier, adjacency, """
+		assertGroupedRowsAndCounts("PATTERN_SHAPE:Var", tier, adjacency, """
 				:s0 :p0 :d0 ; :p1 :b1 ; :p2 :b2 .
 				:s1 :p0 :d1 ; :p1 :b3 ; :p2 :b4 .
 				""",
@@ -112,7 +113,7 @@ class LmdbNativeKernelFrameScopeTest {
 	@ParameterizedTest(name = "{0} adjacency={1}")
 	@MethodSource("kernels")
 	void unmatchedOptionalWithAFixedValueKeepsTheLeftBinding(String tier, boolean adjacency) throws Exception {
-		assertRowsAndCounts(tier, adjacency, """
+		assertGroupedRowsAndCounts("PATTERN_SHAPE:Var", tier, adjacency, """
 				:d1 :link :x1 .
 				:d2 :link :x2 .
 				:s0 :name :n0 ; :knows :d1 .
@@ -128,7 +129,7 @@ class LmdbNativeKernelFrameScopeTest {
 	@ParameterizedTest(name = "{0} adjacency={1}")
 	@MethodSource("kernels")
 	void optionalBindsAVariableAnEarlierOptionalLeftUnbound(String tier, boolean adjacency) throws Exception {
-		assertRowsAndCounts(tier, adjacency, """
+		assertGroupedRowsAndCounts("PLAN_OPTIONAL", tier, adjacency, """
 				:x1 :p :k ; :q :d1 .
 				:x2 :p :k .
 				:z1 :r :y1 .
@@ -277,7 +278,7 @@ class LmdbNativeKernelFrameScopeTest {
 	@MethodSource("kernels")
 	void nestedOptionalFilterReadsItsLeftSideWhileAnOuterVariableIsHidden(String tier, boolean adjacency)
 			throws Exception {
-		assertRowsAndCounts(tier, adjacency, """
+		assertGroupedRowsAndCounts("PLAN_RECIPE", tier, adjacency, """
 				:e1 :is :k .
 				:e2 :is :k .
 				:c1 :q :a1 ; :s :b1, :b2 .
@@ -295,7 +296,7 @@ class LmdbNativeKernelFrameScopeTest {
 	@ParameterizedTest(name = "{0} adjacency={1}")
 	@MethodSource("kernels")
 	void optionalFilterReadsTheLeftSideOfItsOwnGroup(String tier, boolean adjacency) throws Exception {
-		assertRowsAndCounts(tier, adjacency, PEOPLE,
+		assertGroupedRowsAndCounts("PLAN_OPTIONAL", tier, adjacency, PEOPLE,
 				"?p :worksFor ?o . { ?p :email ?m . OPTIONAL { ?o :phone ?h . FILTER(?m != :m2) } }",
 				List.of("p", "o", "m", "h"),
 				"p1 o1 m1 h1",
@@ -324,7 +325,7 @@ class LmdbNativeKernelFrameScopeTest {
 	@MethodSource("kernels")
 	void existsInsideAnOptionalReadsAVariableSharedWithTheOuterPattern(String tier, boolean adjacency)
 			throws Exception {
-		assertRowsAndCounts(tier, adjacency, KNOWS,
+		assertGroupedRowsAndCounts("PLAN_RECIPE", tier, adjacency, KNOWS,
 				"?b :name ?c . { ?z :tag ?y . OPTIONAL { ?e :knows ?b . FILTER EXISTS { ?b :likes ?s } } }",
 				List.of("b", "c", "z", "y", "e"),
 				"b1 c1 z1 y1 e1");
@@ -434,6 +435,37 @@ class LmdbNativeKernelFrameScopeTest {
 			String select = "SELECT ?" + String.join(" ?", variables) + " { " + pattern + " }";
 			assertThat(rows(repository, select, strategy(tier, "irKernel"), variables)).as(select)
 					.containsExactlyInAnyOrder(expected);
+			assertCounts(repository, tier, pattern, variables, expected);
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	/**
+	 * For a pattern that the sealed plan of a projection does not take, for the reason {@code refusal}: a variable with
+	 * a fixed value (PATTERN_SHAPE), an OPTIONAL that hides a variable of the rows it is joined with (PLAN_OPTIONAL),
+	 * or a filter in such an OPTIONAL (PLAN_RECIPE). The ordinary evaluator then runs the operand of a plain SELECT. A
+	 * grouped query has no such boundary, so the kernel returns every row as the key of a group.
+	 */
+	private void assertGroupedRowsAndCounts(String refusal, String tier, boolean adjacency, String data,
+			String pattern, List<String> variables, String... expected) throws Exception {
+		SailRepository repository = open(adjacency, data);
+		try {
+			String names = "?" + String.join(" ?", variables);
+			String select = "SELECT " + names + " { " + pattern + " }";
+			try (var connection = repository.getConnection();
+					var result = connection.prepareTupleQuery(PREFIX + select).evaluate()) {
+				assertThat(result.stream().map(row -> render(row, variables))).as(select)
+						.containsExactlyInAnyOrder(expected);
+				assertThat(connection.prepareTupleQuery(PREFIX + select)
+						.explain(Explanation.Level.Telemetry)
+						.toString()).as(select).contains("nativeSealedProjectionRefusal=" + refusal);
+			}
+			String grouped = "SELECT " + names + " (COUNT(*) AS ?n) { " + pattern + " } GROUP BY " + names;
+			List<String> columns = new ArrayList<>(variables);
+			columns.add("n");
+			assertThat(rows(repository, grouped, strategy(tier, "irAggregate"), columns)).as(grouped)
+					.containsExactlyInAnyOrder(Stream.of(expected).map(row -> row + " 1").toArray(String[]::new));
 			assertCounts(repository, tier, pattern, variables, expected);
 		} finally {
 			repository.shutDown();

@@ -1,0 +1,118 @@
+theme:index	boundaries	id	parent	exit	wrappers	arg	refusedComposites	offeredLeaves	declined	argHistogram	query shape	planMs	execution (single run, harness 60 s limit)
+LIBRARY:0	0										QueryRoot>Projection>Extension>Group>Filter>LeftJoin | {Extension=2, Filter=1, Group=1, Join=1, LeftJoin=2, Projection=1}	586	
+LIBRARY:1	0										QueryRoot>Projection>Extension>Group>Filter>LeftJoin | {BindingSetAssignment=1, Extension=1, Filter=1, Group=1, Join=3, LeftJoin=1, Projection=1, Union=1}	156	
+LIBRARY:2	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Filter>LeftJoin | {Extension=2, Filter=2, Group=1, Join=1, LeftJoin=1, Projection=1}	68	
+LIBRARY:3	0										QueryRoot>Projection>Extension>Group>Difference | {Difference=1, Extension=2, Filter=2, Group=1, Join=1, LeftJoin=1, Projection=1}	104	
+LIBRARY:4	0										QueryRoot>Projection>Extension>Group>Filter>Filter>LeftJoin | {Extension=1, Filter=2, Group=1, Join=1, LeftJoin=1, Projection=1}	33	
+LIBRARY:5	0										QueryRoot>Projection>Extension>Group>Filter>Filter>Join | {BindingSetAssignment=1, Extension=1, Filter=3, Group=1, Join=2, Projection=1}	95	
+LIBRARY:6	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Filter>LeftJoin | {Extension=3, Filter=2, Group=1, Join=1, LeftJoin=1, Projection=1}	118	
+LIBRARY:7	0										QueryRoot>Projection>Extension>Group>Difference | {Difference=1, Extension=1, Filter=3, Group=1, Join=2, Projection=1}	68	
+LIBRARY:8	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Filter>LeftJoin | {Extension=2, Filter=2, Group=1, Join=6, LeftJoin=1, Projection=1}	131	
+LIBRARY:9	0										QueryRoot>Projection>Extension>Group>Filter>Filter>Filter>LeftJoin | {BindingSetAssignment=1, Extension=1, Filter=4, Group=1, Join=7, LeftJoin=1, Projection=1}	40	
+LIBRARY:10	0										QueryRoot>Projection>Extension>Group>Difference | {Difference=1, Extension=2, Filter=2, Group=1, Join=1, LeftJoin=1, Projection=1, Union=1}	39	
+LIBRARY:11	1	1	null	E3b	[Reduced, Order]	LeftJoin	{'LeftJoin': 9}	{'Join': 1, 'StatementPattern': 9}	0	{Join=5, LeftJoin=9, StatementPattern=15}	QueryRoot>Distinct>Projection>Order>LeftJoin | {Distinct=1, Join=5, LeftJoin=9, Order=1, Projection=1}	109	
+LIBRARY:12	1	2	null	E3b	[Distinct]	LeftJoin	{'LeftJoin': 9, 'Union': 2, 'Extension': 1}	{'StatementPattern': 11, 'Join': 1}	0	{Extension=1, Join=1, LeftJoin=9, StatementPattern=13, Union=2}	QueryRoot>Distinct>Projection>LeftJoin | {Distinct=1, Extension=1, Join=1, LeftJoin=9, Projection=1, Union=2}	41	TIMEOUT>60000ms
+ENGINEERING:0	0										QueryRoot>Projection>Extension>Group>Filter>LeftJoin | {Extension=2, Filter=1, Group=1, LeftJoin=2, Projection=1}	26	
+ENGINEERING:1	0										QueryRoot>Projection>Extension>Group>Filter>LeftJoin | {BindingSetAssignment=1, Extension=1, Filter=1, Group=1, Join=3, LeftJoin=1, Projection=1, Union=1}	49	
+ENGINEERING:2	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Filter>LeftJoin | {Extension=2, Filter=2, Group=1, Join=1, LeftJoin=1, Projection=1}	46	
+ENGINEERING:3	0										QueryRoot>Projection>Extension>Group>Difference | {Difference=1, Extension=2, Filter=2, Group=1, Join=1, LeftJoin=1, Projection=1}	87	
+ENGINEERING:4	0										QueryRoot>Projection>Extension>Group>Filter>Filter>LeftJoin | {Extension=1, Filter=2, Group=1, Join=1, LeftJoin=1, Projection=1}	92	
+ENGINEERING:5	0										QueryRoot>Projection>Extension>Group>Filter>Filter>Join | {BindingSetAssignment=1, Extension=1, Filter=3, Group=1, Join=2, Projection=1}	24	
+ENGINEERING:6	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Filter>LeftJoin | {Extension=3, Filter=2, Group=1, Join=1, LeftJoin=1, Projection=1, Union=1}	106	
+ENGINEERING:7	0										QueryRoot>Projection>Extension>Group>Difference | {Difference=1, Extension=1, Filter=2, Group=1, Join=2, Projection=1}	70	
+ENGINEERING:8	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Filter>Join | {Extension=3, Filter=2, Group=1, Join=3, LeftJoin=1, Projection=1}	127	
+ENGINEERING:9	0										QueryRoot>Projection>Extension>Group>Filter>Filter>Filter>LeftJoin | {BindingSetAssignment=1, Extension=1, Filter=3, Group=1, Join=4, LeftJoin=1, Projection=1}	68	
+ENGINEERING:10	0										QueryRoot>Projection>Extension>Group>Difference | {Difference=1, Extension=2, Filter=2, Group=1, Join=1, LeftJoin=1, Projection=1}	34	
+ENGINEERING:11	1	3	null	E3b	[Reduced, Order]	LeftJoin	{'LeftJoin': 9}	{'Join': 1, 'StatementPattern': 9}	0	{Join=4, LeftJoin=9, StatementPattern=14}	QueryRoot>Distinct>Projection>Order>LeftJoin | {Distinct=1, Join=4, LeftJoin=9, Order=1, Projection=1}	52	
+ENGINEERING:12	1	4	null	E2b	[Distinct]	LeftJoin	{'LeftJoin': 9, 'Union': 2, 'Extension': 1, 'StatementPattern': 1}	{'StatementPattern': 10, 'BindingSetAssignment': 1}	0	{BindingSetAssignment=1, Extension=1, LeftJoin=9, StatementPattern=11, Union=2}	QueryRoot>Distinct>Projection>LeftJoin | {Distinct=1, Extension=1, Filter=1, LeftJoin=9, Projection=1, Union=2}	23	rows=134229 expectedCount=134229 execMs=12782
+HIGHLY_CONNECTED:0	0										QueryRoot>Projection>Extension>Group>Filter>LeftJoin | {Extension=2, Filter=1, Group=1, LeftJoin=2, Projection=1}	16	
+HIGHLY_CONNECTED:1	0										QueryRoot>Projection>Extension>Group>Filter>LeftJoin | {BindingSetAssignment=1, Extension=1, Filter=1, Group=1, Join=2, LeftJoin=1, Projection=1, Union=1}	17	
+HIGHLY_CONNECTED:2	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Filter>LeftJoin | {Extension=2, Filter=2, Group=1, Join=2, LeftJoin=1, Projection=1}	23	
+HIGHLY_CONNECTED:3	0										QueryRoot>Projection>Extension>Group>Difference | {Difference=1, Extension=2, Filter=2, Group=1, LeftJoin=1, Projection=1}	21	
+HIGHLY_CONNECTED:4	0										QueryRoot>Projection>Extension>Group>Filter>Filter>LeftJoin | {Extension=1, Filter=2, Group=1, Join=1, LeftJoin=1, Projection=1}	18	
+HIGHLY_CONNECTED:5	0										QueryRoot>Projection>Extension>Group>Filter>Filter>Join | {BindingSetAssignment=1, Extension=1, Filter=3, Group=1, Join=2, Projection=1}	15	
+HIGHLY_CONNECTED:6	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Filter>LeftJoin | {Extension=3, Filter=2, Group=1, Join=1, LeftJoin=1, Projection=1, Union=1}	12	
+HIGHLY_CONNECTED:7	0										QueryRoot>Projection>Extension>Group>Difference | {Difference=1, Extension=1, Filter=3, Group=1, Join=1, Projection=1}	12	
+HIGHLY_CONNECTED:8	0										QueryRoot>Projection>Extension>Group>Filter>Filter>LeftJoin | {Extension=1, Filter=2, Group=1, Join=2, LeftJoin=1, Projection=1}	23	
+HIGHLY_CONNECTED:9	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Filter>LeftJoin | {Extension=3, Filter=2, Group=1, LeftJoin=1, Projection=1, Union=1}	12	
+HIGHLY_CONNECTED:10	0										QueryRoot>Projection>Extension>Group>Difference | {BindingSetAssignment=1, Difference=1, Extension=1, Filter=3, Group=1, Join=3, Projection=1}	19	
+HIGHLY_CONNECTED:11	1	5	null	E3b	[Distinct]	LeftJoin	{'LeftJoin': 9}	{'Join': 1, 'StatementPattern': 9}	0	{Join=2, LeftJoin=9, StatementPattern=12}	QueryRoot>Distinct>Projection>LeftJoin | {Distinct=1, Join=2, LeftJoin=9, Projection=1}	16	
+HIGHLY_CONNECTED:12	1	6	null	E3b	[]	LeftJoin	{'LeftJoin': 5, 'Filter': 1, 'Union': 2, 'Extension': 1}	{'StatementPattern': 8}	0	{Extension=1, Filter=1, LeftJoin=5, StatementPattern=8, Union=2}	QueryRoot>Projection>Filter>LeftJoin | {Extension=1, Filter=1, LeftJoin=5, Projection=1, Union=2}	19	
+TRAIN:0	0										QueryRoot>Projection>Extension>Group>Filter>LeftJoin | {Extension=2, Filter=1, Group=1, LeftJoin=2, Projection=1}	15	
+TRAIN:1	0										QueryRoot>Projection>Extension>Group>Filter>LeftJoin | {BindingSetAssignment=1, Extension=1, Filter=1, Group=1, Join=3, LeftJoin=1, Projection=1, Union=1}	21	
+TRAIN:2	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Filter>LeftJoin | {Extension=2, Filter=2, Group=1, Join=1, LeftJoin=1, Projection=1}	12	
+TRAIN:3	0										QueryRoot>Projection>Extension>Group>Difference | {Difference=1, Extension=2, Filter=2, Group=1, Join=1, LeftJoin=1, Projection=1}	17	
+TRAIN:4	0										QueryRoot>Projection>Extension>Group>Filter>Filter>LeftJoin | {Extension=1, Filter=2, Group=1, Join=1, LeftJoin=1, Projection=1}	11	
+TRAIN:5	0										QueryRoot>Projection>Extension>Group>Filter>Filter>Join | {BindingSetAssignment=1, Extension=1, Filter=3, Group=1, Join=2, Projection=1}	11	
+TRAIN:6	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Filter>LeftJoin | {Extension=2, Filter=2, Group=1, Join=2, LeftJoin=1, Projection=1, Union=1}	14	
+TRAIN:7	0										QueryRoot>Projection>Extension>Group>Difference | {Difference=1, Extension=1, Filter=3, Group=1, Join=1, Projection=1}	12	
+TRAIN:8	0										QueryRoot>Projection>Extension>Group>Filter>Filter>LeftJoin | {Extension=1, Filter=2, Group=1, Join=5, LeftJoin=1, Projection=1}	10	
+TRAIN:9	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Filter>Filter | {Extension=3, Filter=3, Group=1, Join=1, LeftJoin=1, Projection=1}	12	
+TRAIN:10	0										QueryRoot>Projection>Extension>Group>Difference | {Difference=1, Extension=2, Filter=2, Group=1, Join=1, LeftJoin=1, Projection=1, Union=1}	18	
+TRAIN:11	1	7	null	E3b	[Distinct]	LeftJoin	{'LeftJoin': 11}	{'Join': 1, 'StatementPattern': 11}	0	{Join=4, LeftJoin=11, StatementPattern=16}	QueryRoot>Distinct>Projection>LeftJoin | {Distinct=1, Join=4, LeftJoin=11, Projection=1}	24	TIMEOUT>60000ms
+TRAIN:12	1	8	null	E3b	[]	LeftJoin	{'LeftJoin': 8, 'Union': 2, 'Extension': 1}	{'StatementPattern': 10, 'Join': 1}	0	{Extension=1, Join=1, LeftJoin=8, StatementPattern=12, Union=2}	QueryRoot>Projection>LeftJoin | {Extension=1, Join=1, LeftJoin=8, Projection=1, Union=2}	20	TIMEOUT>60000ms
+ELECTRICAL_GRID:0	0										QueryRoot>Projection>Extension>Group>Filter>LeftJoin | {Extension=2, Filter=1, Group=1, Join=1, LeftJoin=2, Projection=1}	12	
+ELECTRICAL_GRID:1	0										QueryRoot>Projection>Extension>Group>Filter>LeftJoin | {BindingSetAssignment=1, Extension=1, Filter=1, Group=1, Join=4, LeftJoin=1, Projection=1, Union=1}	25	
+ELECTRICAL_GRID:2	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Filter>LeftJoin | {Extension=2, Filter=2, Group=1, Join=2, LeftJoin=1, Projection=1}	13	
+ELECTRICAL_GRID:3	0										QueryRoot>Projection>Extension>Group>Difference | {Difference=1, Extension=2, Filter=2, Group=1, Join=2, LeftJoin=1, Projection=1}	25	
+ELECTRICAL_GRID:4	0										QueryRoot>Projection>Extension>Group>Filter>Filter>LeftJoin | {Extension=1, Filter=2, Group=1, Join=2, LeftJoin=1, Projection=1}	12	
+ELECTRICAL_GRID:5	0										QueryRoot>Projection>Extension>Group>Filter>Filter>Join | {BindingSetAssignment=1, Extension=1, Filter=3, Group=1, Join=2, Projection=1}	27	
+ELECTRICAL_GRID:6	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Filter>LeftJoin | {Extension=3, Filter=2, Group=1, Join=2, LeftJoin=1, Projection=1, Union=1}	18	
+ELECTRICAL_GRID:7	0										QueryRoot>Projection>Extension>Group>Difference | {Difference=1, Extension=1, Filter=3, Group=1, Join=2, Projection=1}	9	
+ELECTRICAL_GRID:8	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Filter>Filter | {Extension=3, Filter=3, Group=1, Join=1, LeftJoin=1, Projection=1}	11	
+ELECTRICAL_GRID:9	0										QueryRoot>Projection>Extension>Group>Difference | {Difference=1, Extension=1, Filter=2, Group=1, Join=1, LeftJoin=1, Projection=1}	33	
+ELECTRICAL_GRID:10	0										QueryRoot>Projection>Extension>Group>Filter>Filter>LeftJoin | {Extension=1, Filter=3, Group=1, Join=3, LeftJoin=1, Projection=1, Union=1}	9	
+ELECTRICAL_GRID:11	1	9	null	E3b	[Distinct]	LeftJoin	{'LeftJoin': 12}	{'Join': 1, 'StatementPattern': 12}	0	{Join=4, LeftJoin=12, StatementPattern=17}	QueryRoot>Distinct>Projection>LeftJoin | {Distinct=1, Join=4, LeftJoin=12, Projection=1}	26	TIMEOUT>60000ms
+ELECTRICAL_GRID:12	1	10	null	E3b	[]	LeftJoin	{'LeftJoin': 10, 'Union': 2, 'Extension': 1}	{'StatementPattern': 12, 'Join': 1}	0	{Extension=1, Join=1, LeftJoin=10, StatementPattern=14, Union=2}	QueryRoot>Projection>LeftJoin | {Extension=1, Join=1, LeftJoin=10, Projection=1, Union=2}	17	rows=621654 expectedCount=621654 execMs=22013
+PHARMA:0	0										QueryRoot>Projection>Extension>Group>Filter>Filter>LeftJoin | {BindingSetAssignment=1, Extension=2, Filter=2, Group=1, Join=7, LeftJoin=1, Projection=1}	89	
+PHARMA:1	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Filter>Filter | {Extension=3, Filter=3, Group=1, Join=3, LeftJoin=1, Projection=1}	43	
+PHARMA:2	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Filter>Filter | {Extension=3, Filter=3, Group=1, Join=4, LeftJoin=1, Projection=1}	24	
+PHARMA:3	1	11	null	E2b	[]	Filter	{'Filter': 3, 'Join': 6, 'StatementPattern': 7, 'Extension': 1}	{}	0	{Extension=1, Filter=3, Join=6, StatementPattern=8}	QueryRoot>Projection>Filter>Filter>Filter>LeftJoin | {Extension=1, Filter=3, Join=5, LeftJoin=1, Projection=1}	11	rows=2216 expectedCount=2216 execMs=682
+PHARMA:4	0										QueryRoot>Projection>Extension>Group>Difference | {Difference=1, Extension=2, Filter=2, Group=1, Join=4, LeftJoin=1, Projection=1, Union=1}	41	
+PHARMA:5	0										QueryRoot>Projection>Extension>Group>Filter>Filter>LeftJoin | {BindingSetAssignment=1, Extension=2, Filter=2, Group=1, Join=5, LeftJoin=1, Projection=1}	59	
+PHARMA:6	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Filter>Filter | {Extension=3, Filter=4, Group=1, Join=4, LeftJoin=1, Projection=1}	21	
+PHARMA:7	0										QueryRoot>Projection>Extension>Group>Filter>Filter>LeftJoin | {Extension=2, Filter=3, Group=1, Join=3, LeftJoin=1, Projection=1, Union=1}	18	
+PHARMA:8	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Difference | {Difference=1, Extension=3, Filter=3, Group=1, Join=1, LeftJoin=1, Projection=1}	29	
+PHARMA:9	0										QueryRoot>Projection>Extension>Group>Filter>Filter>LeftJoin | {Extension=5, Filter=4, Group=2, Join=4, LeftJoin=2, Projection=1, SubSelect=1}	37	
+PHARMA:10	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Filter>Filter | {BindingSetAssignment=1, Extension=3, Filter=3, Group=1, Join=5, LeftJoin=1, Projection=1}	15	
+PHARMA:11	1	12	null	E3b	[Distinct]	LeftJoin	{'LeftJoin': 15}	{'Join': 1, 'StatementPattern': 15}	0	{Join=4, LeftJoin=15, StatementPattern=20}	QueryRoot>Distinct>Projection>LeftJoin | {Distinct=1, Join=4, LeftJoin=15, Projection=1}	28	TIMEOUT>60000ms
+PHARMA:12	1	13	null	E3b	[]	LeftJoin	{'LeftJoin': 11, 'Union': 2, 'Extension': 1}	{'StatementPattern': 13, 'Join': 1}	0	{Extension=1, Join=1, LeftJoin=11, StatementPattern=15, Union=2}	QueryRoot>Projection>LeftJoin | {Extension=1, Join=1, LeftJoin=11, Projection=1, Union=2}	20	rows=25710 expectedCount=25710 execMs=953
+SPARSE:0	0										QueryRoot>Projection>Extension>Group>Filter>Extension>LeftJoin | {Extension=2, Filter=1, Group=1, Join=7, LeftJoin=1, Projection=1}	56	
+SPARSE:1	0										QueryRoot>Projection>Extension>Group>Filter>LeftJoin | {Extension=1, Filter=3, Group=1, Join=2, LeftJoin=1, Projection=1, Union=1}	24	
+SPARSE:2	0										QueryRoot>Projection>Extension>Group>LeftJoin | {Extension=2, Group=1, Join=7, LeftJoin=5, Projection=1}	46	
+SPARSE:3	0										QueryRoot>Projection>Extension>Group>Filter>LeftJoin | {Extension=2, Filter=1, Group=1, Join=6, LeftJoin=2, Projection=1}	112	
+SPARSE:4	0										QueryRoot>Projection>Extension>Group>Filter>LeftJoin | {Extension=2, Filter=1, Group=1, Join=6, LeftJoin=2, Projection=1}	68	
+SPARSE:5	0										QueryRoot>Projection>Extension>Group>Filter>LeftJoin | {Extension=2, Filter=1, Group=1, Join=9, LeftJoin=1, Projection=1}	53	
+SPARSE:6	0										QueryRoot>Projection>Extension>Group>Filter>Join | {Extension=3, Filter=1, Group=1, Join=7, Projection=1, Union=1}	66	
+SPARSE:7	0										QueryRoot>Projection>Extension>Group>LeftJoin | {Extension=1, Filter=2, Group=1, Join=6, LeftJoin=2, Projection=1, Union=1}	41	
+SPARSE:8	0										QueryRoot>Projection>Extension>Group>Filter>LeftJoin | {Extension=2, Filter=1, Group=1, Join=6, LeftJoin=2, Projection=1}	28	
+SPARSE:9	0										QueryRoot>Projection>Extension>Group>LeftJoin | {Extension=2, Group=1, Join=7, LeftJoin=2, Projection=1}	26	
+SPARSE:10	0										QueryRoot>Projection>Extension>Group>Filter>Join | {Extension=1, Filter=1, Group=1, Join=7, LeftJoin=2, Projection=1, Union=1}	65	
+SPARSE:11	0										QueryRoot>Projection>Extension>Group>Filter>Extension>LeftJoin | {Extension=2, Filter=1, Group=1, Join=6, LeftJoin=3, Projection=1}	40	
+SPARSE:12	0										QueryRoot>Projection>Extension>Group>LeftJoin | {Extension=1, Filter=2, Group=1, Join=9, LeftJoin=2, Projection=1, Union=1}	32	
+MEDICAL_RECORDS:0	0										QueryRoot>Projection>Extension>Group>Filter>LeftJoin | {Extension=2, Filter=1, Group=1, Join=1, LeftJoin=2, Projection=1}	8	
+MEDICAL_RECORDS:1	0										QueryRoot>Projection>Extension>Group>Filter>LeftJoin | {BindingSetAssignment=1, Extension=1, Filter=1, Group=1, Join=3, LeftJoin=1, Projection=1, Union=1}	19	
+MEDICAL_RECORDS:2	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Filter>LeftJoin | {Extension=2, Filter=2, Group=1, Join=2, LeftJoin=1, Projection=1}	16	
+MEDICAL_RECORDS:3	0										QueryRoot>Projection>Extension>Group>Difference | {Difference=1, Extension=2, Filter=2, Group=1, Join=2, LeftJoin=1, Projection=1}	38	
+MEDICAL_RECORDS:4	0										QueryRoot>Projection>Extension>Group>Filter>Filter>LeftJoin | {Extension=1, Filter=2, Group=1, Join=2, LeftJoin=1, Projection=1}	10	
+MEDICAL_RECORDS:5	0										QueryRoot>Projection>Extension>Group>Filter>Filter>Join | {BindingSetAssignment=1, Extension=1, Filter=2, Group=1, Join=4, Projection=1}	37	
+MEDICAL_RECORDS:6	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Filter>LeftJoin | {Extension=3, Filter=2, Group=1, LeftJoin=1, Projection=1, Union=1}	9	
+MEDICAL_RECORDS:7	0										QueryRoot>Projection>Extension>Group>Difference | {Difference=1, Extension=1, Filter=3, Group=1, Join=1, Projection=1}	9	
+MEDICAL_RECORDS:8	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Filter>Filter | {Extension=3, Filter=3, Group=1, Join=1, LeftJoin=1, Projection=1}	7	
+MEDICAL_RECORDS:9	0										QueryRoot>Projection>Extension>Group>Difference | {BindingSetAssignment=1, Difference=1, Extension=1, Filter=2, Group=1, Join=4, LeftJoin=1, Projection=1}	15	
+MEDICAL_RECORDS:10	0										QueryRoot>Projection>Extension>Group>Filter>Filter>LeftJoin | {Extension=1, Filter=3, Group=1, Join=4, LeftJoin=1, Projection=1, Union=1}	18	
+MEDICAL_RECORDS:11	1	14	null	E3b	[Reduced, Order]	LeftJoin	{'LeftJoin': 12}	{'Join': 1, 'StatementPattern': 12}	0	{Join=3, LeftJoin=12, StatementPattern=16}	QueryRoot>Distinct>Projection>Order>LeftJoin | {Distinct=1, Join=3, LeftJoin=12, Order=1, Projection=1}	24	rows=199461 expectedCount=199461 execMs=3898
+MEDICAL_RECORDS:12	1	15	null	E3b	[Distinct]	LeftJoin	{'LeftJoin': 8, 'Union': 1, 'Extension': 1}	{'StatementPattern': 9, 'Join': 1}	0	{Extension=1, Join=1, LeftJoin=8, StatementPattern=11, Union=1}	QueryRoot>Distinct>Projection>LeftJoin | {Distinct=1, Extension=1, Join=1, LeftJoin=9, Projection=1, Union=1}	17	
+SOCIAL_MEDIA:0	0										QueryRoot>Projection>Extension>Group>Filter>Extension>Filter>LeftJoin | {BindingSetAssignment=2, Extension=2, Filter=2, Group=1, Join=2, LeftJoin=1, Projection=1}	34	
+SOCIAL_MEDIA:1	0										QueryRoot>Projection>Extension>Group>Difference | {BindingSetAssignment=3, Difference=1, Extension=1, Filter=3, Group=1, Join=8, Projection=1}	19	
+SOCIAL_MEDIA:2	0										QueryRoot>Projection>Extension>Group>Filter>Filter>Filter>LeftJoin | {BindingSetAssignment=2, Extension=1, Filter=3, Group=1, Join=2, LeftJoin=1, Projection=1}	10	
+SOCIAL_MEDIA:3	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Filter>Filter | {BindingSetAssignment=2, Extension=3, Filter=3, Group=1, Join=2, LeftJoin=1, Projection=1}	17	
+SOCIAL_MEDIA:4	0										QueryRoot>Projection>Extension>Group>Filter>Filter>Filter>LeftJoin | {BindingSetAssignment=2, Extension=1, Filter=3, Group=1, Join=2, LeftJoin=1, Projection=1}	8	
+SOCIAL_MEDIA:5	0										QueryRoot>Projection>Extension>Group>Filter>LeftJoin | {BindingSetAssignment=1, Extension=3, Filter=1, Group=1, Join=2, LeftJoin=1, Projection=1, Union=1}	15	
+SOCIAL_MEDIA:6	0										QueryRoot>Projection>Extension>Filter>Extension>Group>Filter>Filter | {BindingSetAssignment=2, Extension=2, Filter=3, Group=1, Join=2, LeftJoin=1, Projection=1}	23	
+SOCIAL_MEDIA:7	0										QueryRoot>Projection>Extension>Group>Filter>LeftJoin | {BindingSetAssignment=2, Difference=1, Extension=1, Filter=3, Group=1, Join=2, LeftJoin=1, Projection=1}	11	
+SOCIAL_MEDIA:8	0										QueryRoot>Projection>Extension>Group>Filter>LeftJoin | {Extension=2, Filter=1, Group=1, Join=2, LeftJoin=1, Projection=1}	15	
+SOCIAL_MEDIA:9	0										QueryRoot>Projection>Extension>Group>Filter>Filter>LeftJoin | {BindingSetAssignment=1, Extension=2, Filter=2, Group=1, Join=4, LeftJoin=1, Projection=1}	28	
+SOCIAL_MEDIA:10	0										QueryRoot>Projection>Extension>Group>Filter>Filter>Filter>LeftJoin | {BindingSetAssignment=5, Extension=1, Filter=4, Group=1, Join=9, LeftJoin=1, Projection=1}	78	
+SOCIAL_MEDIA:11	1	16	null	E3b	[Reduced, Order]	LeftJoin	{'LeftJoin': 6}	{'Join': 1, 'StatementPattern': 6}	0	{Join=2, LeftJoin=6, StatementPattern=9}	QueryRoot>Distinct>Projection>Order>LeftJoin | {Distinct=1, Join=2, LeftJoin=6, Order=1, Projection=1}	14	
+SOCIAL_MEDIA:12	1	17	null	E3b	[Distinct]	LeftJoin	{'LeftJoin': 8, 'Union': 2, 'Extension': 1}	{'StatementPattern': 11}	0	{Extension=1, LeftJoin=8, StatementPattern=11, Union=2}	QueryRoot>Distinct>Projection>LeftJoin | {Distinct=1, Extension=1, LeftJoin=8, Projection=1, Union=2}	11	

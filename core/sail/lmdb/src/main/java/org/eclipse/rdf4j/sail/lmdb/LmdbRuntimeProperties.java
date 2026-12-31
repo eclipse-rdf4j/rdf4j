@@ -14,10 +14,14 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.http.client.QueryExecutionContext;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * One evaluation's view of the LMDB settings it actually uses. A replay or worker shares the same first read, including
@@ -25,6 +29,9 @@ import org.eclipse.rdf4j.http.client.QueryExecutionContext;
  */
 @InternalUseOnly
 public final class LmdbRuntimeProperties implements QueryExecutionContext.WorkerScope {
+	private static final Logger logger = LoggerFactory.getLogger(LmdbRuntimeProperties.class);
+	private static final int MAX_WARNED_VALUES = 64;
+	private static final Set<String> WARNED_VALUES = ConcurrentHashMap.newKeySet();
 	private static final boolean HOT_COUNTERS_ENABLED = !"false"
 			.equalsIgnoreCase(System.getProperty("rdf4j.lmdb.hotCounters"));
 	private static final String TRIPLE_TERMS = "rdf4j.lmdb.nativeTripleTerms.enabled";
@@ -153,6 +160,39 @@ public final class LmdbRuntimeProperties implements QueryExecutionContext.Worker
 		return active().tripleTermsEnabled();
 	}
 
+	/**
+	 * The decimal value of a system property, or {@code defaultValue} when it is absent or blank. A value that is not a
+	 * number, or is outside {@code minimum} to {@code maximum}, also means the default, with a warning.
+	 */
+	public static long longProperty(String name, long defaultValue, long minimum, long maximum) {
+		String configured = System.getProperty(name);
+		if (configured == null || configured.isBlank()) {
+			return defaultValue;
+		}
+		try {
+			long value = Long.parseLong(configured.trim());
+			if (value >= minimum && value <= maximum) {
+				return value;
+			}
+		} catch (NumberFormatException malformed) {
+			// Reported below, like a value out of range.
+		}
+		warnInvalid(name, configured, defaultValue);
+		return defaultValue;
+	}
+
+	/**
+	 * Logs that an unusable setting was replaced by its default. Settings are read for every query, so each value is
+	 * reported once.
+	 */
+	public static void warnInvalid(String name, Object value, Object defaultValue) {
+		if (WARNED_VALUES.size() < MAX_WARNED_VALUES && WARNED_VALUES.add(name + '=' + value)) {
+			logger.warn("Ignoring invalid value '{}' of system property {}; using the default {}", value, name,
+					defaultValue);
+		}
+	}
+
+	/** Returns the instrumentation setting captured at class initialization, without a per-event property lookup. */
 	public static boolean hotCountersEnabled() {
 		return HOT_COUNTERS_ENABLED;
 	}
@@ -394,7 +434,7 @@ public final class LmdbRuntimeProperties implements QueryExecutionContext.Worker
 		MERGE_JOIN_MIN_ROWS("rdf4j.lmdb.mergeJoin.minRows", Long::decode),
 		NATIVE_FUSED_MAX_BYTES("rdf4j.lmdb.native.fused.maxBytes", Long::decode),
 		NATIVE_BATCH_ROWS("rdf4j.lmdb.nativeBatch.rows", s -> Math.clamp(Integer.decode(s), 1, 1 << 16)),
-		NATIVE_GROUP_MAX_BYTES("rdf4j.lmdb.nativeGroup.maxBytes", Long::valueOf),
+		NATIVE_GROUP_MAX_BYTES("rdf4j.lmdb.nativeGroup.maxBytes", raw -> Long.valueOf(raw.trim())),
 		HASH_JOIN_MAX_BUILD_ROWS("rdf4j.lmdb.nativeHashJoin.maxBuildRows", Integer::decode),
 		HASH_JOIN_MIN_ROWS("rdf4j.lmdb.nativeHashJoin.minRows", Long::decode),
 		NATIVE_PARALLEL_DONATION_WINDOW_KEYS("rdf4j.lmdb.nativeParallel.donationWindowKeys", Integer::decode),
@@ -418,7 +458,7 @@ public final class LmdbRuntimeProperties implements QueryExecutionContext.Worker
 		PARALLEL_STARTUP_WORK("rdf4j.lmdb.parallel.startupWork", Double::valueOf),
 		PARALLEL_THREADS("rdf4j.lmdb.parallel.threads", Integer::decode),
 		PREFIX_RUN_PARALLEL_MIN_ESTIMATE("rdf4j.lmdb.prefixRun.parallelMinEstimate", Long::decode),
-		RUNTIME_VALUES_MAX_BYTES("rdf4j.lmdb.runtimeValues.maxBytes", Long::valueOf),
+		RUNTIME_VALUES_MAX_BYTES("rdf4j.lmdb.runtimeValues.maxBytes", raw -> Long.valueOf(raw.trim())),
 		WCOJ_PARALLEL_MIN_CANDIDATES("rdf4j.lmdb.wcoj.parallelMinCandidates", Integer::decode);
 
 		final String key;
@@ -1105,23 +1145,16 @@ public final class LmdbRuntimeProperties implements QueryExecutionContext.Worker
 		return configured == null ? 1024 * 16 : configured;
 	}
 
+	/** The group memory limit. A value that is not a number of at least 4096 means no limit, with one warning. */
 	public long nativeGroupMaxBytes() {
 		Object configured = value(Value.NATIVE_GROUP_MAX_BYTES);
-		if (configured == null) {
-			return Long.MAX_VALUE;
+		if (configured instanceof Long bytes && bytes >= 4096L) {
+			return bytes;
 		}
-		if (configured instanceof String invalid) {
-			try {
-				return Long.parseLong(invalid);
-			} catch (NumberFormatException failure) {
-				throw new IllegalArgumentException("Invalid " + Value.NATIVE_GROUP_MAX_BYTES.key, failure);
-			}
+		if (configured != null && !configured.toString().isBlank()) {
+			warnInvalid(Value.NATIVE_GROUP_MAX_BYTES.key, configured, Long.MAX_VALUE);
 		}
-		long bytes = (Long) configured;
-		if (bytes < 4096L) {
-			throw new IllegalArgumentException(Value.NATIVE_GROUP_MAX_BYTES.key + " must be at least 4096");
-		}
-		return bytes;
+		return Long.MAX_VALUE;
 	}
 
 	public int hashJoinMaxBuildRows() {
@@ -1224,12 +1257,16 @@ public final class LmdbRuntimeProperties implements QueryExecutionContext.Worker
 		return configured == null ? 500_000L : configured;
 	}
 
-	public Long runtimeValuesMaxBytes() {
+	/** The limit for runtime values. A value that is not a positive number means the default, with one warning. */
+	public long runtimeValuesMaxBytes(long defaultLimit) {
 		Object configured = value(Value.RUNTIME_VALUES_MAX_BYTES);
-		if (configured instanceof String invalid) {
-			return Long.valueOf(invalid);
+		if (configured instanceof Long bytes && bytes >= 1L) {
+			return bytes;
 		}
-		return (Long) configured;
+		if (configured != null && !configured.toString().isBlank()) {
+			warnInvalid(Value.RUNTIME_VALUES_MAX_BYTES.key, configured, defaultLimit);
+		}
+		return defaultLimit;
 	}
 
 	public int wcojParallelMinCandidates() {

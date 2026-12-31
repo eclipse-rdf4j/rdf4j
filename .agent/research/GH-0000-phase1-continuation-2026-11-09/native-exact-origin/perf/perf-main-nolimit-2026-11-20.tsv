@@ -1,0 +1,47 @@
+query	rows	min_ms	median_ms	max_ms	route	paths
+j01-star2	120000	188.4	201.1	209.9	native	irKernel
+j02-star3	120000	208.8	215.8	225.5	native	irKernel | irKernelParallel
+j03-chain2	120000	224.3	228.7	247.2	native	irKernel
+j04-chain3	120000	235.3	241.8	247.6	native	irKernel | irKernelParallel
+j05-selective-star	0	1.0	1.2	1.4	native	nestedLoop
+j06-object-bound	0	0.9	1.1	1.3	native	nestedLoop
+j07-type-star	120000	173.9	175.1	178.2	native	irKernel
+j08-scan	120000	161.0	166.1	183.4	native	batch
+f01-range	1200	6.6	7.9	12.1	native	nestedLoop
+f02-strstarts	1111	10.3	10.8	11.4	native	batch
+f03-two-vars	59760	105.6	107.7	110.3	native	irKernel
+f04-exists	40001	59.0	60.5	64.5	native	batch
+f05-not-exists	79999	108.5	112.6	116.8	native	batch
+o01-optional	120000	154.4	160.0	167.6	native	irKernel
+o02-optional-cond	120000	164.7	169.4	189.7	native	irKernel
+o03-union	220000	296.3	301.3	307.0	native	irKernel
+o04-union-bind	220000	316.3	324.8	328.8	native	irKernel
+o05-minus	79999	103.2	104.2	107.0	native	irKernel
+b01-bind-computed	120000	212.4	216.1	228.8	native	irKernel
+b02-bind-coalesce	120000	168.5	171.5	176.4	native	batch
+b03-bind-string	100000	153.5	159.7	163.7	native	batch
+s01-nested-count	120000	439.1	457.2	496.3	native	irKernel|keyedSubqueryJoin(generic|adjacencyAggregate
+s02-nested-plain	120000	363.8	374.2	389.7	native	irKernel|batch
+s03-distinct-subq	100000	162.1	170.0	174.6	native	irKernel|prefixRun
+g01-graph-const	20000	26.7	29.4	37.1	native	batch
+g02-graph-var	20000	30.0	31.7	33.2	native	batch
+m01-order-limit	100	10.9	11.5	11.7	native	batch | orderedTopK
+m02-order-limit-bind	100	29.4	30.4	31.2	native	batch | orderedTopK
+m03-order-all	100000	502.6	515.7	524.1	native	batch | orderedFullSort
+m04-distinct	1000	1.1	1.2	1.5	native	prefixRun
+m05-distinct-join	100000	108.7	111.7	115.0	native	irKernelDistinct
+m06-limit	100	0.7	0.7	1.1	native	nestedLoop
+m07-order-join-limit	50	40.1	41.3	43.4	native	orderedFactorizedTopK
+a01-count-join	1	2.4	9.6	11.2	native	irAggregateParallel
+a02-group	1000	4.0	4.5	4.8	native	adjacencyAggregate
+a03-group-join-sum	1000	24.2	25.0	26.2	native	irAggregate
+a04-count-distinct	1	0.8	0.8	1.5	native	adjacencyAggregate
+a05-agg-bind	1	3.6	4.5	5.3	native	irAggregateParallel
+a06-min-max-avg	1	8.5	9.0	11.1	native	parallelAggregation(workers=15
+a07-group-having	300	1.9	2.7	3.0	native	adjacencyAggregate
+a08-chain-count	1	11.0	11.7	12.0	native	irAggregate
+p01-seq	0	0.3	0.4	1.9	native	nestedLoop
+p02-plus-const	2000	3.2	3.6	7.7	native	nestedLoop
+p03-alt	220000	305.2	312.3	332.4	native	irKernel
+v01-values-subjects	8	0.5	0.7	0.9	native	nestedLoop
+v02-values-objects	0	0.4	0.6	0.6	native	irKernel

@@ -48,9 +48,11 @@ import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.OrderElem;
+import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
@@ -83,7 +85,6 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
-import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * The root host (M-A1a): every root query the native engine sees must produce a classified plan — a native compile when
@@ -247,9 +248,9 @@ public class LmdbNativeGenericRootHostTest {
 			var pattern = new StatementPattern(Var.of("s"), Var.of("p", values.createIRI(EX, "p")), Var.of("o"));
 			var root = new QueryRoot(new Order(pattern, new ObservedOrderElem()));
 			OrderedEvaluation.require(root);
-			var step = strategy.precompile(root, new QueryEvaluationContext.Minimal(null));
+			var step = prepareHosted(root,
+					() -> strategy.precompile(root, new QueryEvaluationContext.Minimal(null)));
 
-			assertThat(step).isInstanceOf(GenericRootPlan.class);
 			assertThat(QueryResults.asList(step.evaluate(EmptyBindingSet.getInstance())))
 					.extracting(row -> row.getValue("o"))
 					.containsExactly(values.createLiteral("Bravo"), values.createLiteral("alpha"));
@@ -280,9 +281,10 @@ public class LmdbNativeGenericRootHostTest {
 			var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, dataset),
 					null, null, 0L, new EvaluationStatistics(), false);
 			var pattern = new StatementPattern(Var.of("s"), Var.of("p", values.createIRI(EX, "p")), Var.of("o"));
-			var step = strategy.precompile(new ObservedRoot(pattern), new QueryEvaluationContext.Minimal(null));
+			var root = new ObservedRoot(pattern);
+			var step = prepareNative(root,
+					() -> strategy.precompile(root, new QueryEvaluationContext.Minimal(null)));
 
-			assertThat(step).isNotInstanceOf(GenericRootPlan.class);
 			assertThat(QueryResults.asList(step.evaluate(EmptyBindingSet.getInstance())))
 					.extracting(row -> row.getValue("o"))
 					.containsExactlyInAnyOrder(values.createLiteral("Bravo"), values.createLiteral("alpha"));
@@ -448,20 +450,45 @@ public class LmdbNativeGenericRootHostTest {
 				assertThat(QueryResults.asList(step.evaluate(EmptyBindingSet.getInstance()))).hasSize(2);
 				assertThat(pattern.getResultSizeActual()).isEqualTo(2);
 				assertThat(pattern.getTotalTimeNanosActual()).isNotNegative();
+				assertThat(root.getResultSizeActual()).isEqualTo(2);
 			}
 		});
 	}
 
+	/** A root that keeps native children is hosted by its own strategy, and its rows are still counted once. */
+	@Test
+	void hostedRootWithNativeChildrenRecordsActualRowsOnce() {
+		loadData();
+		String columns = IntStream.range(0, LmdbNativeAggregateCompiler.MAX_NATIVE_SLOTS)
+				.mapToObj(i -> "?v" + i)
+				.collect(Collectors.joining(" "));
+		String query = "SELECT ?s ?now WHERE { { SELECT ?s " + columns + " WHERE { ?s <" + EX
+				+ "p> ?o } } BIND(NOW() AS ?now) }";
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			var strategy = new LmdbNativeEvaluationStrategy(
+					new SailDatasetTripleTermSource(repository.getValueFactory(), dataset), null, null, 0L,
+					new EvaluationStatistics(), false);
+			strategy.setTrackResultSize(true);
+			var root = withoutProjection(new SPARQLParser().parseQuery(query, null).getTupleExpr());
+			var step = prepareHosted(root,
+					() -> strategy.precompile(root, new QueryEvaluationContext.Minimal(null)));
+
+			assertThat(QueryResults.asList(step.evaluate(EmptyBindingSet.getInstance()))).hasSize(2);
+			assertThat(root.getArg().getResultSizeActual()).isEqualTo(2);
+			assertThat(root.getResultSizeActual()).isEqualTo(2);
+		}
+	}
+
 	@ParameterizedTest
-	@ValueSource(booleans = { false, true })
-	void hostedNowHonorsExplicitClock(boolean decorated) {
+	@CsvSource({ "false, true", "true, true", "false, false", "true, false" })
+	void hostedNowHonorsExplicitClock(boolean decorated, boolean projected) {
 		try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
 			var values = repository.getValueFactory();
 			var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, dataset),
 					null, null, 0L, new EvaluationStatistics(), false);
 			Literal fixed = values.createLiteral("2001-02-03T04:05:06Z", XSD.DATETIME);
 			var context = new QueryEvaluationContext.Minimal(fixed, null);
-			var step = prepareHostedNow(strategy, context, decorated);
+			var step = prepareHostedNow(strategy, context, decorated, projected);
 
 			assertThat(evaluateHostedNow(step)).isEqualTo(fixed);
 			assertThat(evaluateHostedNow(step)).isEqualTo(fixed);
@@ -469,8 +496,10 @@ public class LmdbNativeGenericRootHostTest {
 	}
 
 	@ParameterizedTest
-	@CsvSource({ "false, false", "true, false", "false, true", "true, true" })
-	void retainedHostedNowUsesCallerFactoryOncePerExecution(boolean decorated, boolean customSource) {
+	@CsvSource({ "false, false, true", "true, false, true", "false, true, true", "true, true, true",
+			"false, false, false", "true, false, false" })
+	void retainedHostedNowUsesCallerFactoryOncePerExecution(boolean decorated, boolean customSource,
+			boolean projected) {
 		try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
 			var calls = new AtomicInteger();
 			var clock = new SimpleValueFactory() {
@@ -487,7 +516,7 @@ public class LmdbNativeGenericRootHostTest {
 			}
 			var context = new QueryEvaluationContext.Minimal(null, clock);
 			assertThat(context.getNow().getLabel()).isEqualTo("2008-01-03T00:00:01Z");
-			var step = prepareHostedNow(strategy, context, decorated);
+			var step = prepareHostedNow(strategy, context, decorated, projected);
 			assertThat(calls.get()).isOne();
 			assertThat(evaluateHostedNow(step).stringValue()).isEqualTo("2008-01-03T00:00:02Z");
 			assertThat(evaluateHostedNow(step).stringValue()).isEqualTo("2008-01-03T00:00:03Z");
@@ -496,8 +525,8 @@ public class LmdbNativeGenericRootHostTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(booleans = { false, true })
-	void retainedHostedNowRespectsOverriddenClock(boolean decorated) {
+	@CsvSource({ "false, true", "true, true", "false, false", "true, false" })
+	void retainedHostedNowRespectsOverriddenClock(boolean decorated, boolean projected) {
 		try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
 			var values = repository.getValueFactory();
 			var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, dataset),
@@ -509,22 +538,22 @@ public class LmdbNativeGenericRootHostTest {
 					return fixed;
 				}
 			};
-			var step = prepareHostedNow(strategy, context, decorated);
+			var step = prepareHostedNow(strategy, context, decorated, projected);
 			assertThat(evaluateHostedNow(step)).isEqualTo(fixed);
 			assertThat(evaluateHostedNow(step)).isEqualTo(fixed);
 		}
 	}
 
 	@ParameterizedTest
-	@ValueSource(booleans = { false, true })
-	void retainedHostedNowRefreshesPreviouslyComputedClock(boolean decorated) {
+	@CsvSource({ "false, true", "true, true", "false, false", "true, false" })
+	void retainedHostedNowRefreshesPreviouslyComputedClock(boolean decorated, boolean projected) {
 		try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
 			var values = repository.getValueFactory();
 			var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, dataset),
 					null, null, 0L, new EvaluationStatistics(), false);
 			var context = new QueryEvaluationContext.Minimal(null);
 			Literal previouslyComputed = context.getNow();
-			var step = prepareHostedNow(strategy, context, decorated);
+			var step = prepareHostedNow(strategy, context, decorated, projected);
 
 			Value first = evaluateHostedNow(step);
 			assertThat(first).isInstanceOf(Literal.class).isNotSameAs(previouslyComputed);
@@ -534,8 +563,13 @@ public class LmdbNativeGenericRootHostTest {
 		}
 	}
 
+	/**
+	 * Prepares a query that is too wide for the native compiler. The projection boundary takes a projection of a
+	 * nullable name and prepares the operators below it in every execution. Without the projection, or without a native
+	 * source, the root has a generic host.
+	 */
 	private static QueryEvaluationStep prepareHostedNow(LmdbNativeEvaluationStrategy strategy,
-			QueryEvaluationContext context, boolean decorated) {
+			QueryEvaluationContext context, boolean decorated, boolean projected) {
 		var columns = IntStream.range(0, LmdbNativeAggregateCompiler.MAX_NATIVE_SLOTS)
 				.mapToObj(i -> "v" + i)
 				.toList();
@@ -544,8 +578,48 @@ public class LmdbNativeGenericRootHostTest {
 				+ "BIND(NOW() AS ?now) }";
 		var queryContext = decorated ? strategy.createArrayBindingContext(context,
 				Stream.concat(Stream.of("x", "now"), columns.stream()).toArray(String[]::new)) : context;
-		var step = strategy.precompile(new SPARQLParser().parseQuery(query, null).getTupleExpr(), queryContext);
-		assertThat(step).isInstanceOf(GenericRootPlan.class);
+		var parsed = new SPARQLParser().parseQuery(query, null).getTupleExpr();
+		var root = projected ? parsed : withoutProjection(parsed);
+		if (!projected || strategy.nativeSource() == null) {
+			return prepareHosted(root, () -> strategy.precompile(root, queryContext));
+		}
+		var step = prepareNative(root, () -> strategy.precompile(root, queryContext));
+		assertThat(root.getStringMetricPlanned(LmdbNativeExplain.PHYSICAL_PLAN))
+				.isEqualTo("NativeProjection(arg=EvaluationScopedSubtree(Extension))");
+		return step;
+	}
+
+	private static QueryRoot withoutProjection(TupleExpr query) {
+		return new QueryRoot(((Projection) ((QueryRoot) query).getArg()).getArg());
+	}
+
+	/**
+	 * The strategy returns the entry of the query, which passes the caller's bindings on to the root it compiled. The
+	 * host counter and the plan recorded on the root say what that entry runs.
+	 */
+	private static QueryEvaluationStep prepareHosted(TupleExpr root, Supplier<QueryEvaluationStep> preparation) {
+		root.setExecutionSummaryEnabled(true);
+		long hostedBefore = LmdbNativeAggregateCompiler.HOSTED_GENERIC.get();
+		var step = preparation.get();
+		assertThat(LmdbNativeAggregateCompiler.HOSTED_GENERIC.get() - hostedBefore)
+				.as("the root must have one generic host")
+				.isEqualTo(1);
+		assertThat(root.getStringMetricPlanned(LmdbNativeExplain.PHYSICAL_PLAN)).startsWith("GenericRootPlan(reason=");
+		return step;
+	}
+
+	/** Like {@link #prepareHosted}, for a root that the native compiler claims. */
+	private static QueryEvaluationStep prepareNative(TupleExpr root, Supplier<QueryEvaluationStep> preparation) {
+		root.setExecutionSummaryEnabled(true);
+		long hostedBefore = LmdbNativeAggregateCompiler.HOSTED_GENERIC.get();
+		long compiledBefore = LmdbNativeAggregateCompiler.COMPILED.get();
+		var step = preparation.get();
+		assertThat(LmdbNativeAggregateCompiler.HOSTED_GENERIC.get() - hostedBefore)
+				.as("a natively compiled root has no generic host")
+				.isZero();
+		assertThat(LmdbNativeAggregateCompiler.COMPILED.get() - compiledBefore)
+				.as("the native compiler must claim the root")
+				.isPositive();
 		return step;
 	}
 
@@ -581,8 +655,8 @@ public class LmdbNativeGenericRootHostTest {
 					call.addArg(new FunctionCall("NOW"));
 					call.addResultVar(Var.of("implementation"));
 					call.addResultVar(Var.of("observed"));
-					var step = strategy.precompile(new QueryRoot(call));
-					assertThat(step).isInstanceOf(GenericRootPlan.class);
+					var root = new QueryRoot(call);
+					var step = prepareHosted(root, () -> strategy.precompile(root));
 					var input = EmptyBindingSet.getInstance();
 					var first = QueryResults.asList(step.evaluate(input));
 					assertThat(first).hasSize(1);
@@ -643,10 +717,10 @@ public class LmdbNativeGenericRootHostTest {
 				var registry = TupleFunctionRegistry.getInstance();
 				var previous = registry.add(function);
 				try {
-					var innerStep = inner.precompile(reentrantNowRoot(function.getURI(), values, true), innerContext);
-					var outerStep = outer.precompile(reentrantNowRoot(function.getURI(), values, false), outerContext);
-					assertThat(innerStep).isInstanceOf(GenericRootPlan.class);
-					assertThat(outerStep).isInstanceOf(GenericRootPlan.class);
+					var innerRoot = reentrantNowRoot(function.getURI(), values, true);
+					var outerRoot = reentrantNowRoot(function.getURI(), values, false);
+					var innerStep = prepareHosted(innerRoot, () -> inner.precompile(innerRoot, innerContext));
+					var outerStep = prepareHosted(outerRoot, () -> outer.precompile(outerRoot, outerContext));
 					nestedPlan.set(innerStep);
 					assertThat(QueryResults.asList(outerStep.evaluate(input))).hasSize(1);
 				} finally {
@@ -659,15 +733,18 @@ public class LmdbNativeGenericRootHostTest {
 
 	private static Stream<Arguments> nativeCallbackQueries() {
 		String bind = "SELECT ?s ?n WHERE { %s BIND(NOW() AS ?n) }";
-		return Stream.of(Arguments.of(bind, false, false), Arguments.of(bind, true, false),
-				Arguments.of(bind + " ORDER BY STR(?s) LIMIT 2", false, true),
-				Arguments.of("SELECT ?s (NOW() AS ?n) WHERE { %s } GROUP BY ?s", false, true));
+		String boundary = "NativeProjection(arg=EvaluationScopedSubtree(Extension))";
+		return Stream.of(Arguments.of(bind, false, false, boundary), Arguments.of(bind, true, false, boundary),
+				Arguments.of(bind + " ORDER BY STR(?s) LIMIT 2", false, true,
+						"RootPipeline(stages=[Slice(offset=-1, limit=2)], "),
+				Arguments.of("SELECT ?s (NOW() AS ?n) WHERE { %s } GROUP BY ?s", false, true,
+						"NativeProjection(arg=NativeBindingSetExtension(assignments=1, arg=NativeGroup("));
 	}
 
 	@ParameterizedTest
 	@MethodSource("nativeCallbackQueries")
 	void hostedCallbackKeepsIndependentNativeInvocationsIsolated(String query, boolean occupiedTarget,
-			boolean sameStrategy) {
+			boolean sameStrategy, String nativePlan) {
 		loadData();
 		try (var outerDataset = NativeQuerySourceAccess.openExplicitDataset(store);
 				var innerDataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
@@ -680,9 +757,10 @@ public class LmdbNativeGenericRootHostTest {
 			assertThat(inner.getQueryExecutionPolicy()).isSameAs(outer.getQueryExecutionPolicy());
 			var parser = new SPARQLParser();
 			String pattern = "?s <" + EX + "p> ?o . ";
-			var nested = inner.precompile(parser.parseQuery(query.formatted(pattern), null).getTupleExpr(),
-					new QueryEvaluationContext.Minimal(null));
-			assertThat(nested).isInstanceOf(NativeResultStep.class);
+			var nestedRoot = parser.parseQuery(query.formatted(pattern), null).getTupleExpr();
+			var nested = prepareNative(nestedRoot,
+					() -> inner.precompile(nestedRoot, new QueryEvaluationContext.Minimal(null)));
+			assertThat(nestedRoot.getStringMetricPlanned(LmdbNativeExplain.PHYSICAL_PLAN)).startsWith(nativePlan);
 			var input = new MapBindingSet();
 			if (occupiedTarget) {
 				input.addBinding("n", values.createLiteral(1));
@@ -720,15 +798,16 @@ public class LmdbNativeGenericRootHostTest {
 			var registry = FunctionRegistry.getInstance();
 			var previous = registry.add(callback);
 			try {
-				// A wide subquery forces generic hosting while still allowing native children.
+				// A wide subquery forces generic hosting while still allowing native children. The projection of the
+				// assigned names is left out, because it is a native step of its own.
 				String columns = IntStream.range(0, LmdbNativeAggregateCompiler.MAX_NATIVE_SLOTS)
 						.mapToObj(i -> "?v" + i)
 						.collect(Collectors.joining(" "));
 				String host = "SELECT ?s ?checked ?after WHERE { { SELECT ?s " + columns + " WHERE { " + pattern
 						+ "} } BIND(<" + callback.getURI() + ">(NOW()) AS ?checked) BIND(NOW() AS ?after) }";
-				var step = outer.precompile(parser.parseQuery(host, null).getTupleExpr(),
-						new QueryEvaluationContext.Minimal(null));
-				assertThat(step).isInstanceOf(GenericRootPlan.class);
+				var hostRoot = withoutProjection(parser.parseQuery(host, null).getTupleExpr());
+				var step = prepareHosted(hostRoot,
+						() -> outer.precompile(hostRoot, new QueryEvaluationContext.Minimal(null)));
 				var rows = QueryResults.asList(step.evaluate(EmptyBindingSet.getInstance()));
 				assertThat(rows).hasSize(2)
 						.allSatisfy(row -> assertThat(row.getValue("after"))

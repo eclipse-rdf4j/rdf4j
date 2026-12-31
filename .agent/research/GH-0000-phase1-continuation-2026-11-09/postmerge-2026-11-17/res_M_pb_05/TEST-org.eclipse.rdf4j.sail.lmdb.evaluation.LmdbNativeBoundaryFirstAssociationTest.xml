@@ -1,0 +1,1155 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://maven.apache.org/surefire/maven-surefire-plugin/xsd/surefire-test-report.xsd" version="3.0.2" name="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest" time="3.824" tests="14" errors="0" skipped="0" failures="14" flakes="0">
+  <properties>
+    <property name="maven.compiler.showWarnings" value="false"/>
+    <property name="java.specification.version" value="27"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.predicateBucketCount" value="64"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.subjectBucketCount" value="4096"/>
+    <property name="sun.jnu.encoding" value="UTF-8"/>
+    <property name="formatter.skip" value="true"/>
+    <property name="java.class.path" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/datasketches/datasketches-java/9.0.0/datasketches-java-9.0.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-base/6.2.0-SNAPSHOT/rdf4j-sail-base-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-api/6.2.0-SNAPSHOT/rdf4j-sail-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-transaction/6.2.0-SNAPSHOT/rdf4j-common-transaction-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-order/6.2.0-SNAPSHOT/rdf4j-common-order-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-evaluation/6.2.0-SNAPSHOT/rdf4j-queryalgebra-evaluation-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-sparql/6.2.0-SNAPSHOT/rdf4j-repository-sparql-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-sparqlxml/6.2.0-SNAPSHOT/rdf4j-queryresultio-sparqlxml-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-iterator/6.2.0-SNAPSHOT/rdf4j-common-iterator-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client/6.2.0-SNAPSHOT/rdf4j-http-client-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-api/6.2.0-SNAPSHOT/rdf4j-http-client-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-jdk/6.2.0-SNAPSHOT/rdf4j-http-client-jdk-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-apache5/6.2.0-SNAPSHOT/rdf4j-http-client-apache5-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/client5/httpclient5/5.6.5/httpclient5-5.6.5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5/5.4.4/httpcore5-5.4.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5-h2/5.4.4/httpcore5-h2-5.4.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-binary/6.2.0-SNAPSHOT/rdf4j-queryresultio-binary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-collection-factory-api/6.2.0-SNAPSHOT/rdf4j-collection-factory-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-math3/3.6.1/commons-math3-3.6.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-model/6.2.0-SNAPSHOT/rdf4j-queryalgebra-model-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-query/6.2.0-SNAPSHOT/rdf4j-query-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-api/6.2.0-SNAPSHOT/rdf4j-rio-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-xml/6.2.0-SNAPSHOT/rdf4j-common-xml-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-codec/commons-codec/1.22.1/commons-codec-1.22.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/no/hasmac/hasmac-json-ld/0.10.2/hasmac-json-ld-0.10.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/github/jsonld-java/jsonld-java/0.13.6/jsonld-java-0.13.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-annotations/2.22/jackson-annotations-2.22.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-core/3.2.4/jackson-core-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-databind/3.2.4/jackson-databind-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-text/1.15.0/commons-text-1.15.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-lang3/3.21.0/commons-lang3-3.21.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model/6.2.0-SNAPSHOT/rdf4j-model-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-api/6.2.0-SNAPSHOT/rdf4j-model-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-annotation/6.2.0-SNAPSHOT/rdf4j-common-annotation-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-vocabulary/6.2.0-SNAPSHOT/rdf4j-model-vocabulary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-exception/6.2.0-SNAPSHOT/rdf4j-common-exception-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-text/6.2.0-SNAPSHOT/rdf4j-common-text-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-io/6.2.0-SNAPSHOT/rdf4j-common-io-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-collection-factory-mapdb3/6.2.0-SNAPSHOT/rdf4j-collection-factory-mapdb3-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/mapdb/3.1.0/mapdb-3.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/kotlin/kotlin-stdlib/1.9.25/kotlin-stdlib-1.9.25.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-api/10.4.0/eclipse-collections-api-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections/10.4.0/eclipse-collections-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-forkjoin/10.4.0/eclipse-collections-forkjoin-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/elsa/3.0.0-M5/elsa-3.0.0-M5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/janino/3.1.12/janino-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/commons-compiler/3.1.12/commons-compiler-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/slf4j/slf4j-api/2.0.20/slf4j-api-2.0.20.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/guava/33.7.2-jre/guava-33.7.2-jre.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/failureaccess/1.0.3/failureaccess-1.0.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jspecify/jspecify/1.0.1/jspecify-1.0.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/at/yawk/lz4/lz4-java/1.11.4/lz4-java-1.11.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/it/unimi/dsi/fastutil/8.5.18/fastutil-8.5.18.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-testsuite/6.2.0-SNAPSHOT/rdf4j-sail-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-api/6.2.0-SNAPSHOT/rdf4j-repository-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryparser-api/6.2.0-SNAPSHOT/rdf4j-queryparser-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-ntriples/6.2.0-SNAPSHOT/rdf4j-rio-ntriples-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-api/6.1.3/junit-jupiter-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/opentest4j/opentest4j/1.3.0/opentest4j-1.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-commons/6.1.3/junit-platform-commons-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-memory/6.2.0-SNAPSHOT/rdf4j-sail-memory-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-testsuite/6.2.0-SNAPSHOT/rdf4j-repository-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-api/6.2.0-SNAPSHOT/rdf4j-queryresultio-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-engine/6.1.3/junit-platform-suite-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-api/6.1.3/junit-platform-suite-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/vintage/junit-vintage-engine/6.1.3/junit-vintage-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/junit/junit/4.13.2/junit-4.13.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest-core/3.0/hamcrest-core-3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-sail/6.2.0-SNAPSHOT/rdf4j-repository-sail-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-turtle/6.2.0-SNAPSHOT/rdf4j-rio-turtle-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-manager/6.2.0-SNAPSHOT/rdf4j-repository-manager-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-event/6.2.0-SNAPSHOT/rdf4j-repository-event-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-http/6.2.0-SNAPSHOT/rdf4j-repository-http-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-binary/6.2.0-SNAPSHOT/rdf4j-rio-binary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-protocol/6.2.0-SNAPSHOT/rdf4j-http-protocol-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-nquads/6.2.0-SNAPSHOT/rdf4j-rio-nquads-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-datatypes/6.2.0-SNAPSHOT/rdf4j-rio-datatypes-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-languages/6.2.0-SNAPSHOT/rdf4j-rio-languages-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-io/commons-io/2.22.0/commons-io-2.22.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-testsuite/6.2.0-SNAPSHOT/rdf4j-model-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-benchmark-common/6.2.0-SNAPSHOT/rdf4j-benchmark-common-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-databind/2.22.4/jackson-databind-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-core/2.22.4/jackson-core-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-core/1.37/jmh-core-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/sf/jopt-simple/jopt-simple/5.0.4/jopt-simple-5.0.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-generator-annprocess/1.37/jmh-generator-annprocess-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-params/6.1.3/junit-jupiter-params-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apiguardian/apiguardian-api/1.1.2/apiguardian-api-1.1.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/awaitility/awaitility/4.3.0/awaitility-4.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest/3.0/hamcrest-3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-launcher/6.1.3/junit-platform-launcher-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-engine/6.1.3/junit-platform-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit-pioneer/junit-pioneer/2.3.0/junit-pioneer-2.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT-tests.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/code/gson/gson/2.14.0/gson-2.14.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/errorprone/error_prone_annotations/2.48.0/error_prone_annotations-2.48.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryparser-sparql/6.2.0-SNAPSHOT/rdf4j-queryparser-sparql-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-trig/6.2.0-SNAPSHOT/rdf4j-rio-trig-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/annotations/26.1.0/annotations-26.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-engine/6.1.3/junit-jupiter-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/assertj/assertj-core/3.27.7/assertj-core-3.27.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy/1.18.3/byte-buddy-1.18.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-core/5.24.0/mockito-core-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy-agent/1.17.7/byte-buddy-agent-1.17.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/objenesis/objenesis/3.3/objenesis-3.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-junit-jupiter/5.24.0/mockito-junit-jupiter-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-classic/1.6.6/logback-classic-1.6.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-core/1.6.6/logback-core-1.6.6.jar"/>
+    <property name="skipFrontend" value="true"/>
+    <property name="java.vm.vendor" value="Azul Systems, Inc."/>
+    <property name="sun.arch.data.model" value="64"/>
+    <property name="maven.test.redirectTestOutputToFile" value="true"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.contextBucketCount" value="16"/>
+    <property name="rdf4j.lmdb.test.forkCount" value="2"/>
+    <property name="java.vendor.url" value="http://www.azul.com/"/>
+    <property name="user.timezone" value="Europe/Oslo"/>
+    <property name="java.vm.specification.version" value="27"/>
+    <property name="os.name" value="Mac OS X"/>
+    <property name="sun.java.launcher" value="SUN_STANDARD"/>
+    <property name="user.country" value="US"/>
+    <property name="sun.boot.library.path" value="/Users/havardottestad/.sdkman/candidates/java/27.0.1.0+9-zulu/lib"/>
+    <property name="sun.java.command" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire/surefirebooter-20261118054520086_6.jar /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire 2026-11-18T05-45-17_772-jvmRun2 surefire-20261118054520086_1tmp surefire_1-20261118054520086_4tmp"/>
+    <property name="http.nonProxyHosts" value="local|*.local|169.254/16|*.169.254/16"/>
+    <property name="jdk.debug" value="release"/>
+    <property name="test" value="LmdbLegacyCalendarCodecTest,LmdbLegacyCalendarNativeCodecTest,LmdbLegacyColdSynopsisFreshnessTest,LmdbLegacyDatatypeGcControlTest,LmdbLegacyEstimatorV2CompatibilityTest,LmdbLegacyFeedbackCommitRaceTest,LmdbLegacyFeedbackFailureRecoveryTest,LmdbLegacyFeedbackReentrantCommitTest,LmdbLegacyFileLifecycleTest,LmdbLegacyFilterReentrantCommitTest,LmdbLegacyFrontierOldWriterTest,LmdbLegacyIndexDiscoveryTest,LmdbLegacyIngestionComplexityTest,LmdbLegacyLanguageTagStoreTest,LmdbLegacyLogicalIdentityTest,LmdbLegacyMalformedOwnerReclamationRegressionTest,LmdbLegacyNoOpMarkerRegressionTest,LmdbLegacyNoneImportCollisionTest,LmdbLegacyPersistedFilterFreshnessTest,LmdbLegacyPersistedOperatorFreshnessTest,LmdbLegacyPolicyStabilityTest,LmdbLegacyPredicateDomainFreshnessTest,LmdbLegacyPreparedBulkCompatibilityTest,LmdbLegacyReferenceCountRepairTest,LmdbLegacyRetirementQueueBootstrapTest,LmdbLegacySemanticStoreTest,LmdbLegacySemiAntiReentrantCommitTest,LmdbLegacySynopsisOldWriterTest,LmdbLegacyUnmarkedDomainLifecycleTest,LmdbLegacyV4EarlyFenceTest,LmdbLeoRolloutProfileFailClosedTest,LmdbLeoSurfaceStatsTest,LmdbLibraryLoanCountRegressionTest,LmdbLibraryQ9CatalogExpectationTest,LmdbLiteralEqualsTest,LmdbLiteralInlinedCoreDatatypeTest,LmdbLiteralJoinKeyRouteDifferentialTest,LmdbLongLiteralContainsFilterTest,LmdbLoweredGraphInputAuthorityTest,LmdbMainDatabaseOpenContractTest,LmdbMaintenanceCleanupFailureIsolationTest,LmdbMaintenanceGrowthTest,LmdbMapGrowthCoordinatorTest,LmdbMapGrowthMetricsTest,LmdbMapGrowthReplayLifecycleTest,LmdbMappedOperatorLearningContextTest,LmdbMappedPlanningPublicationRaceTest,LmdbMappedSemanticKindLearningTest,LmdbMappedStatisticalLineageTest,LmdbMappedWholeOperatorSurfaceTest,LmdbMappingAnchorTest,LmdbMarkerWritersPublicTest,LmdbMedicalValuesUnionFilterCountTest,LmdbMemoizedPriceClosureTest,LmdbMemoryOverflowMigrationTest,LmdbMergeJoinLeapfrogTest,LmdbMinusAntiJoinSemanticsTest,LmdbMinusReferencedVariablesTest,LmdbMixedPlaneSnapshotTest,LmdbMutationStampRegressionTest,LmdbNativeAccessFactsTest,LmdbNativeAccumulateJoinTest,LmdbNativeAdaptiveFilterPlacementTest,LmdbNativeAdaptiveHashJoinTest,LmdbNativeAdjacencyBatchContractTest,LmdbNativeAdjacencySemijoinAdmissionTest,LmdbNativeAdmissionDeadlineTest,LmdbNativeAdvisoryLearnerTest,LmdbNativeAggregateDemandTest,LmdbNativeAggregateExplanationRouteTest,LmdbNativeAggregateExpressionTest,LmdbNativeAggregateFilterSemanticsTest,LmdbNativeAggregateOverOptionalCoalesceTest,LmdbNativeAggregateParallelWarmupTest,LmdbNativeAggregateRangeOrderFirstRedTest,LmdbNativeAggregateValuesCompilerTest,LmdbNativeAgmBoundTest,LmdbNativeAlgebraCensusTest,LmdbNativeAliasJoinEncounterOrderTest,LmdbNativeAliasJoinWorkTest,LmdbNativeAndUnknownBindingContractTest,LmdbNativeApiParameterParityTest,LmdbNativeBNodeExpressionTest,LmdbNativeBatchDistinctSampledBoundTest,LmdbNativeBatchExecutionTest,LmdbNativeBatchedProbeTest,LmdbNativeBoundaryFirstAssociationTest,LmdbNativeCardinalityCoverageTest,LmdbNativeCensusAggregateTest,LmdbNativeCensusCancellationTest,LmdbNativeCensusGraphDatasetTest,LmdbNativeChunkHashBuildTest,LmdbNativeChunkPipelineSetupFailureTest,LmdbNativeChunkPipelineTest,LmdbNativeChunkPrefixRowStateTest,LmdbNativeComparisonCompilerTest,LmdbNativeCompatibilityRegressionTest,LmdbNativeCompositeOptionalDifferentialTest,LmdbNativeCompoundExistsPlacementTest,LmdbNativeCompoundExistsSemanticsTest"/>
+    <property name="surefire.test.class.path" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/datasketches/datasketches-java/9.0.0/datasketches-java-9.0.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-base/6.2.0-SNAPSHOT/rdf4j-sail-base-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-api/6.2.0-SNAPSHOT/rdf4j-sail-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-transaction/6.2.0-SNAPSHOT/rdf4j-common-transaction-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-order/6.2.0-SNAPSHOT/rdf4j-common-order-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-evaluation/6.2.0-SNAPSHOT/rdf4j-queryalgebra-evaluation-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-sparql/6.2.0-SNAPSHOT/rdf4j-repository-sparql-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-sparqlxml/6.2.0-SNAPSHOT/rdf4j-queryresultio-sparqlxml-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-iterator/6.2.0-SNAPSHOT/rdf4j-common-iterator-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client/6.2.0-SNAPSHOT/rdf4j-http-client-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-api/6.2.0-SNAPSHOT/rdf4j-http-client-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-jdk/6.2.0-SNAPSHOT/rdf4j-http-client-jdk-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-apache5/6.2.0-SNAPSHOT/rdf4j-http-client-apache5-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/client5/httpclient5/5.6.5/httpclient5-5.6.5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5/5.4.4/httpcore5-5.4.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5-h2/5.4.4/httpcore5-h2-5.4.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-binary/6.2.0-SNAPSHOT/rdf4j-queryresultio-binary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-collection-factory-api/6.2.0-SNAPSHOT/rdf4j-collection-factory-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-math3/3.6.1/commons-math3-3.6.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-model/6.2.0-SNAPSHOT/rdf4j-queryalgebra-model-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-query/6.2.0-SNAPSHOT/rdf4j-query-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-api/6.2.0-SNAPSHOT/rdf4j-rio-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-xml/6.2.0-SNAPSHOT/rdf4j-common-xml-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-codec/commons-codec/1.22.1/commons-codec-1.22.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/no/hasmac/hasmac-json-ld/0.10.2/hasmac-json-ld-0.10.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/github/jsonld-java/jsonld-java/0.13.6/jsonld-java-0.13.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-annotations/2.22/jackson-annotations-2.22.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-core/3.2.4/jackson-core-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-databind/3.2.4/jackson-databind-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-text/1.15.0/commons-text-1.15.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-lang3/3.21.0/commons-lang3-3.21.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model/6.2.0-SNAPSHOT/rdf4j-model-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-api/6.2.0-SNAPSHOT/rdf4j-model-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-annotation/6.2.0-SNAPSHOT/rdf4j-common-annotation-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-vocabulary/6.2.0-SNAPSHOT/rdf4j-model-vocabulary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-exception/6.2.0-SNAPSHOT/rdf4j-common-exception-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-text/6.2.0-SNAPSHOT/rdf4j-common-text-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-io/6.2.0-SNAPSHOT/rdf4j-common-io-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-collection-factory-mapdb3/6.2.0-SNAPSHOT/rdf4j-collection-factory-mapdb3-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/mapdb/3.1.0/mapdb-3.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/kotlin/kotlin-stdlib/1.9.25/kotlin-stdlib-1.9.25.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-api/10.4.0/eclipse-collections-api-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections/10.4.0/eclipse-collections-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-forkjoin/10.4.0/eclipse-collections-forkjoin-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/elsa/3.0.0-M5/elsa-3.0.0-M5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/janino/3.1.12/janino-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/commons-compiler/3.1.12/commons-compiler-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/slf4j/slf4j-api/2.0.20/slf4j-api-2.0.20.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/guava/33.7.2-jre/guava-33.7.2-jre.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/failureaccess/1.0.3/failureaccess-1.0.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jspecify/jspecify/1.0.1/jspecify-1.0.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/at/yawk/lz4/lz4-java/1.11.4/lz4-java-1.11.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/it/unimi/dsi/fastutil/8.5.18/fastutil-8.5.18.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-testsuite/6.2.0-SNAPSHOT/rdf4j-sail-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-api/6.2.0-SNAPSHOT/rdf4j-repository-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryparser-api/6.2.0-SNAPSHOT/rdf4j-queryparser-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-ntriples/6.2.0-SNAPSHOT/rdf4j-rio-ntriples-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-api/6.1.3/junit-jupiter-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/opentest4j/opentest4j/1.3.0/opentest4j-1.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-commons/6.1.3/junit-platform-commons-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-memory/6.2.0-SNAPSHOT/rdf4j-sail-memory-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-testsuite/6.2.0-SNAPSHOT/rdf4j-repository-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-api/6.2.0-SNAPSHOT/rdf4j-queryresultio-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-engine/6.1.3/junit-platform-suite-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-api/6.1.3/junit-platform-suite-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/vintage/junit-vintage-engine/6.1.3/junit-vintage-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/junit/junit/4.13.2/junit-4.13.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest-core/3.0/hamcrest-core-3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-sail/6.2.0-SNAPSHOT/rdf4j-repository-sail-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-turtle/6.2.0-SNAPSHOT/rdf4j-rio-turtle-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-manager/6.2.0-SNAPSHOT/rdf4j-repository-manager-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-event/6.2.0-SNAPSHOT/rdf4j-repository-event-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-http/6.2.0-SNAPSHOT/rdf4j-repository-http-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-binary/6.2.0-SNAPSHOT/rdf4j-rio-binary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-protocol/6.2.0-SNAPSHOT/rdf4j-http-protocol-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-nquads/6.2.0-SNAPSHOT/rdf4j-rio-nquads-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-datatypes/6.2.0-SNAPSHOT/rdf4j-rio-datatypes-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-languages/6.2.0-SNAPSHOT/rdf4j-rio-languages-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-io/commons-io/2.22.0/commons-io-2.22.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-testsuite/6.2.0-SNAPSHOT/rdf4j-model-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-benchmark-common/6.2.0-SNAPSHOT/rdf4j-benchmark-common-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-databind/2.22.4/jackson-databind-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-core/2.22.4/jackson-core-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-core/1.37/jmh-core-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/sf/jopt-simple/jopt-simple/5.0.4/jopt-simple-5.0.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-generator-annprocess/1.37/jmh-generator-annprocess-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-params/6.1.3/junit-jupiter-params-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apiguardian/apiguardian-api/1.1.2/apiguardian-api-1.1.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/awaitility/awaitility/4.3.0/awaitility-4.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest/3.0/hamcrest-3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-launcher/6.1.3/junit-platform-launcher-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-engine/6.1.3/junit-platform-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit-pioneer/junit-pioneer/2.3.0/junit-pioneer-2.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT-tests.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/code/gson/gson/2.14.0/gson-2.14.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/errorprone/error_prone_annotations/2.48.0/error_prone_annotations-2.48.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryparser-sparql/6.2.0-SNAPSHOT/rdf4j-queryparser-sparql-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-trig/6.2.0-SNAPSHOT/rdf4j-rio-trig-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/annotations/26.1.0/annotations-26.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-engine/6.1.3/junit-jupiter-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/assertj/assertj-core/3.27.7/assertj-core-3.27.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy/1.18.3/byte-buddy-1.18.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-core/5.24.0/mockito-core-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy-agent/1.17.7/byte-buddy-agent-1.17.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/objenesis/objenesis/3.3/objenesis-3.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-junit-jupiter/5.24.0/mockito-junit-jupiter-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-classic/1.6.6/logback-classic-1.6.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-core/1.6.6/logback-core-1.6.6.jar"/>
+    <property name="sun.cpu.endian" value="little"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.nominalEntries" value="64"/>
+    <property name="user.home" value="/Users/havardottestad"/>
+    <property name="user.language" value="en"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.objectBucketCount" value="4096"/>
+    <property name="java.specification.vendor" value="Oracle Corporation"/>
+    <property name="rdf4j.build.root" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build"/>
+    <property name="java.version.date" value="2026-10-20"/>
+    <property name="java.home" value="/Users/havardottestad/.sdkman/candidates/java/27.0.1.0+9-zulu"/>
+    <property name="file.separator" value="/"/>
+    <property name="basedir" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb"/>
+    <property name="java.vm.compressedOopsMode" value="Zero based"/>
+    <property name="line.separator" value="&#10;"/>
+    <property name="java.vm.specification.vendor" value="Oracle Corporation"/>
+    <property name="java.specification.name" value="Java Platform API Specification"/>
+    <property name="rdf4j.test.tmpDirectory" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.contextPairSketchesEnabled" value="false"/>
+    <property name="rdf4j.test.tmpRoot" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05"/>
+    <property name="skipITs" value="true"/>
+    <property name="java.awt.headless" value="true"/>
+    <property name="rdf4j.test.outputDirectory" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT"/>
+    <property name="apple.awt.application.name" value="ForkedBooter"/>
+    <property name="surefire.real.class.path" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire/surefirebooter-20261118054520086_6.jar"/>
+    <property name="rdf4j.lmdb.test.forkTmpDirectory" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2"/>
+    <property name="sun.management.compiler" value="HotSpot 64-Bit Tiered Compilers"/>
+    <property name="ftp.nonProxyHosts" value="local|*.local|169.254/16|*.169.254/16"/>
+    <property name="java.runtime.version" value="27.0.1+9"/>
+    <property name="user.name" value="havardottestad"/>
+    <property name="stdout.encoding" value="UTF-8"/>
+    <property name="path.separator" value=":"/>
+    <property name="junit.jupiter.execution.timeout.mode.default" value="enabled"/>
+    <property name="os.version" value="26.7.2"/>
+    <property name="java.runtime.name" value="OpenJDK Runtime Environment"/>
+    <property name="org.lwjgl.librarypath" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/lwjgl_havardottestad/3.4.2+13/arm64"/>
+    <property name="file.encoding" value="UTF-8"/>
+    <property name="rdf4j.lmdb.test.forkNumber" value="2"/>
+    <property name="rdf4j.lmdb.test.surefire" value="true"/>
+    <property name="surefire.failIfNoSpecifiedTests" value="false"/>
+    <property name="java.vm.name" value="OpenJDK 64-Bit Server VM"/>
+    <property name="java.vendor.version" value="Zulu27.30+107-CA"/>
+    <property name="localRepository" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository"/>
+    <property name="java.vendor.url.bug" value="http://www.azul.com/support/"/>
+    <property name="java.io.tmpdir" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2"/>
+    <property name="java.version" value="27.0.1"/>
+    <property name="user.dir" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb"/>
+    <property name="junit.jupiter.execution.timeout.default" value="10 m"/>
+    <property name="os.arch" value="aarch64"/>
+    <property name="java.vm.specification.name" value="Java Virtual Machine Specification"/>
+    <property name="native.encoding" value="UTF-8"/>
+    <property name="java.library.path" value="/Users/havardottestad/Library/Java/Extensions:/Library/Java/Extensions:/Network/Library/Java/Extensions:/System/Library/Java/Extensions:/usr/lib/java:."/>
+    <property name="java.vm.info" value="mixed mode, sharing"/>
+    <property name="stderr.encoding" value="UTF-8"/>
+    <property name="java.vendor" value="Azul Systems, Inc."/>
+    <property name="java.vm.version" value="27.0.1+9"/>
+    <property name="stdin.encoding" value="UTF-8"/>
+    <property name="japicmp.skip" value="true"/>
+    <property name="impsort.skip" value="true"/>
+    <property name="sun.io.unicode.encoding" value="UnicodeBig"/>
+    <property name="maven.repo.local" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo"/>
+    <property name="socksNonProxyHosts" value="local|*.local|169.254/16|*.169.254/16"/>
+    <property name="java.class.version" value="71.0"/>
+    <property name="maven.repo.local.head" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository"/>
+  </properties>
+  <testcase name="boundaryNameDependenciesRefuseTheLeadingAlternative(String)[1]" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest" time="0.351">
+    <failure message="&#10;Expecting actual:&#10;  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@6fad6889, expression=Projection&#10;   ProjectionElemList&#10;      ProjectionElem &quot;s&quot;&#10;      ProjectionElem &quot;n&quot;&#10;      ProjectionElem &quot;o&quot;&#10;      ProjectionElem &quot;c&quot;&#10;      ProjectionElem &quot;u&quot;&#10;   Join (JoinIterator)&#10;      Join (JoinIterator)&#10;         Projection (new scope)&#10;            ProjectionElemList&#10;               ProjectionElem &quot;c&quot;&#10;               ProjectionElem &quot;u&quot;&#10;            Extension&#10;               Filter&#10;                  Not&#10;                     Bound&#10;                        Var (name=n)&#10;                  BindingSetAssignment ([[u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], [u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], []])&#10;               ExtensionElem (c)&#10;                  PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)&#10;                     ValueConstant (value=&quot;a&quot;)&#10;                     ValueConstant (value=&quot;b&quot;)&#10;         StatementPattern&#10;            Var (name=s)&#10;            Var (name=_q, value=http://example.com/boundary-first/q)&#10;            Var (name=n)&#10;      StatementPattern&#10;         Var (name=s)&#10;         Var (name=_p, value=http://example.com/boundary-first/p)&#10;         Var (name=o)&#10;, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@ff0cecd, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@3702d014]&#10;to be an instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep&#10;but was instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary" type="java.lang.AssertionError"><![CDATA[java.lang.AssertionError: 
+
+Expecting actual:
+  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@6fad6889, expression=Projection
+   ProjectionElemList
+      ProjectionElem "s"
+      ProjectionElem "n"
+      ProjectionElem "o"
+      ProjectionElem "c"
+      ProjectionElem "u"
+   Join (JoinIterator)
+      Join (JoinIterator)
+         Projection (new scope)
+            ProjectionElemList
+               ProjectionElem "c"
+               ProjectionElem "u"
+            Extension
+               Filter
+                  Not
+                     Bound
+                        Var (name=n)
+                  BindingSetAssignment ([[u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], [u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], []])
+               ExtensionElem (c)
+                  PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)
+                     ValueConstant (value="a")
+                     ValueConstant (value="b")
+         StatementPattern
+            Var (name=s)
+            Var (name=_q, value=http://example.com/boundary-first/q)
+            Var (name=n)
+      StatementPattern
+         Var (name=s)
+         Var (name=_p, value=http://example.com/boundary-first/p)
+         Var (name=o)
+, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@ff0cecd, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@3702d014]
+to be an instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep
+but was instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.compile(LmdbNativeBoundaryFirstAssociationTest.java:637)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.boundaryNameDependenciesRefuseTheLeadingAlternative(LmdbNativeBoundaryFirstAssociationTest.java:271)
+]]></failure>
+    <system-out><![CDATA[05:50:46.143 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-534276010284074342/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-534276010284074342/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8125)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implForce(FileChannelImpl.java:631)
+	at java.base/sun.nio.ch.FileChannelImpl.force(FileChannelImpl.java:639)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:43)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+	... 5 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="boundaryNameDependenciesRefuseTheLeadingAlternative(String)[2]" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest" time="0.338">
+    <failure message="&#10;Expecting actual:&#10;  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@7c21c92e, expression=Projection&#10;   ProjectionElemList&#10;      ProjectionElem &quot;s&quot;&#10;      ProjectionElem &quot;n&quot;&#10;      ProjectionElem &quot;o&quot;&#10;      ProjectionElem &quot;c&quot;&#10;      ProjectionElem &quot;u&quot;&#10;   Join (JoinIterator)&#10;      Join (JoinIterator)&#10;         Projection (new scope)&#10;            ProjectionElemList&#10;               ProjectionElem &quot;s&quot;&#10;               ProjectionElem &quot;c&quot;&#10;               ProjectionElem &quot;u&quot;&#10;            Extension&#10;               Join (JoinIterator)&#10;                  BindingSetAssignment ([[s=http://example.com/boundary-first/s1], [s=http://example.com/boundary-first/s2]])&#10;                  BindingSetAssignment ([[u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], [u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], []])&#10;               ExtensionElem (c)&#10;                  PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)&#10;                     ValueConstant (value=&quot;a&quot;)&#10;                     ValueConstant (value=&quot;b&quot;)&#10;         StatementPattern&#10;            Var (name=s)&#10;            Var (name=_q, value=http://example.com/boundary-first/q)&#10;            Var (name=n)&#10;      StatementPattern&#10;         Var (name=s)&#10;         Var (name=_p, value=http://example.com/boundary-first/p)&#10;         Var (name=o)&#10;, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@3c22dda3, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@5b93011f]&#10;to be an instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep&#10;but was instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary" type="java.lang.AssertionError"><![CDATA[java.lang.AssertionError: 
+
+Expecting actual:
+  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@7c21c92e, expression=Projection
+   ProjectionElemList
+      ProjectionElem "s"
+      ProjectionElem "n"
+      ProjectionElem "o"
+      ProjectionElem "c"
+      ProjectionElem "u"
+   Join (JoinIterator)
+      Join (JoinIterator)
+         Projection (new scope)
+            ProjectionElemList
+               ProjectionElem "s"
+               ProjectionElem "c"
+               ProjectionElem "u"
+            Extension
+               Join (JoinIterator)
+                  BindingSetAssignment ([[s=http://example.com/boundary-first/s1], [s=http://example.com/boundary-first/s2]])
+                  BindingSetAssignment ([[u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], [u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], []])
+               ExtensionElem (c)
+                  PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)
+                     ValueConstant (value="a")
+                     ValueConstant (value="b")
+         StatementPattern
+            Var (name=s)
+            Var (name=_q, value=http://example.com/boundary-first/q)
+            Var (name=n)
+      StatementPattern
+         Var (name=s)
+         Var (name=_p, value=http://example.com/boundary-first/p)
+         Var (name=o)
+, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@3c22dda3, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@5b93011f]
+to be an instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep
+but was instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.compile(LmdbNativeBoundaryFirstAssociationTest.java:637)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.boundaryNameDependenciesRefuseTheLeadingAlternative(LmdbNativeBoundaryFirstAssociationTest.java:271)
+]]></failure>
+    <system-out><![CDATA[05:50:46.479 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-9656532996308279074/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-9656532996308279074/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8125)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implForce(FileChannelImpl.java:631)
+	at java.base/sun.nio.ch.FileChannelImpl.force(FileChannelImpl.java:639)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:43)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+	... 5 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="nativeAssociationsKeepTheirFullBagAndQualifiedPhysicalCore(Association)[1]" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest" time="0.289">
+    <failure message="&#10;Expecting actual:&#10;  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@63a4deab, expression=Projection&#10;   ProjectionElemList&#10;      ProjectionElem &quot;s&quot;&#10;      ProjectionElem &quot;n&quot;&#10;      ProjectionElem &quot;c&quot;&#10;      ProjectionElem &quot;u&quot;&#10;      ProjectionElem &quot;o&quot;&#10;   Join (JoinIterator)&#10;      Join (JoinIterator)&#10;         Projection (new scope)&#10;            ProjectionElemList&#10;               ProjectionElem &quot;c&quot;&#10;               ProjectionElem &quot;u&quot;&#10;            Extension&#10;               BindingSetAssignment ([[u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], [u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], []])&#10;               ExtensionElem (c)&#10;                  PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)&#10;                     ValueConstant (value=&quot;a&quot;)&#10;                     ValueConstant (value=&quot;b&quot;)&#10;         StatementPattern&#10;            Var (name=s)&#10;            Var (name=_q, value=http://example.com/boundary-first/q)&#10;            Var (name=n)&#10;      StatementPattern&#10;         Var (name=s)&#10;         Var (name=_p, value=http://example.com/boundary-first/p)&#10;         Var (name=o)&#10;, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@ed0fc32, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@19b21f52]&#10;to be an instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep&#10;but was instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary" type="java.lang.AssertionError"><![CDATA[java.lang.AssertionError: 
+
+Expecting actual:
+  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@63a4deab, expression=Projection
+   ProjectionElemList
+      ProjectionElem "s"
+      ProjectionElem "n"
+      ProjectionElem "c"
+      ProjectionElem "u"
+      ProjectionElem "o"
+   Join (JoinIterator)
+      Join (JoinIterator)
+         Projection (new scope)
+            ProjectionElemList
+               ProjectionElem "c"
+               ProjectionElem "u"
+            Extension
+               BindingSetAssignment ([[u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], [u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], []])
+               ExtensionElem (c)
+                  PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)
+                     ValueConstant (value="a")
+                     ValueConstant (value="b")
+         StatementPattern
+            Var (name=s)
+            Var (name=_q, value=http://example.com/boundary-first/q)
+            Var (name=n)
+      StatementPattern
+         Var (name=s)
+         Var (name=_p, value=http://example.com/boundary-first/p)
+         Var (name=o)
+, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@ed0fc32, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@19b21f52]
+to be an instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep
+but was instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.compile(LmdbNativeBoundaryFirstAssociationTest.java:637)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.nativeAssociationsKeepTheirFullBagAndQualifiedPhysicalCore(LmdbNativeBoundaryFirstAssociationTest.java:134)
+]]></failure>
+    <system-out><![CDATA[05:50:46.810 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-2989988472446796804/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-2989988472446796804/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8125)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+	at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+	... 5 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="nativeAssociationsKeepTheirFullBagAndQualifiedPhysicalCore(Association)[2]" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest" time="0.283">
+    <failure message="&#10;Expecting actual:&#10;  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@6b072a8f, expression=Projection&#10;   ProjectionElemList&#10;      ProjectionElem &quot;s&quot;&#10;      ProjectionElem &quot;n&quot;&#10;      ProjectionElem &quot;c&quot;&#10;      ProjectionElem &quot;u&quot;&#10;      ProjectionElem &quot;o&quot;&#10;      ProjectionElem &quot;d&quot;&#10;      ProjectionElem &quot;v&quot;&#10;   Join (JoinIterator)&#10;      Join (JoinIterator)&#10;         Join (HashJoinIteration)&#10;            Projection (new scope)&#10;               ProjectionElemList&#10;                  ProjectionElem &quot;c&quot;&#10;                  ProjectionElem &quot;u&quot;&#10;               Extension&#10;                  BindingSetAssignment ([[u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], [u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], []])&#10;                  ExtensionElem (c)&#10;                     PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)&#10;                        ValueConstant (value=&quot;a&quot;)&#10;                        ValueConstant (value=&quot;b&quot;)&#10;            Projection (new scope)&#10;               ProjectionElemList&#10;                  ProjectionElem &quot;d&quot;&#10;                  ProjectionElem &quot;v&quot;&#10;               Extension&#10;                  BindingSetAssignment ([[v=&quot;2&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], [v=&quot;2&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;]])&#10;                  ExtensionElem (d)&#10;                     PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)&#10;                        ValueConstant (value=&quot;c&quot;)&#10;                        ValueConstant (value=&quot;d&quot;)&#10;         StatementPattern&#10;            Var (name=s)&#10;            Var (name=_q, value=http://example.com/boundary-first/q)&#10;            Var (name=n)&#10;      StatementPattern&#10;         Var (name=s)&#10;         Var (name=_p, value=http://example.com/boundary-first/p)&#10;         Var (name=o)&#10;, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@34994ac3, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@39f784a4]&#10;to be an instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep&#10;but was instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary" type="java.lang.AssertionError"><![CDATA[java.lang.AssertionError: 
+
+Expecting actual:
+  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@6b072a8f, expression=Projection
+   ProjectionElemList
+      ProjectionElem "s"
+      ProjectionElem "n"
+      ProjectionElem "c"
+      ProjectionElem "u"
+      ProjectionElem "o"
+      ProjectionElem "d"
+      ProjectionElem "v"
+   Join (JoinIterator)
+      Join (JoinIterator)
+         Join (HashJoinIteration)
+            Projection (new scope)
+               ProjectionElemList
+                  ProjectionElem "c"
+                  ProjectionElem "u"
+               Extension
+                  BindingSetAssignment ([[u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], [u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], []])
+                  ExtensionElem (c)
+                     PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)
+                        ValueConstant (value="a")
+                        ValueConstant (value="b")
+            Projection (new scope)
+               ProjectionElemList
+                  ProjectionElem "d"
+                  ProjectionElem "v"
+               Extension
+                  BindingSetAssignment ([[v="2"^^<http://www.w3.org/2001/XMLSchema#integer>], [v="2"^^<http://www.w3.org/2001/XMLSchema#integer>]])
+                  ExtensionElem (d)
+                     PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)
+                        ValueConstant (value="c")
+                        ValueConstant (value="d")
+         StatementPattern
+            Var (name=s)
+            Var (name=_q, value=http://example.com/boundary-first/q)
+            Var (name=n)
+      StatementPattern
+         Var (name=s)
+         Var (name=_p, value=http://example.com/boundary-first/p)
+         Var (name=o)
+, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@34994ac3, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@39f784a4]
+to be an instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep
+but was instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.compile(LmdbNativeBoundaryFirstAssociationTest.java:637)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.nativeAssociationsKeepTheirFullBagAndQualifiedPhysicalCore(LmdbNativeBoundaryFirstAssociationTest.java:134)
+]]></failure>
+    <system-out><![CDATA[05:50:47.107 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-15703110443072206827/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-15703110443072206827/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8125)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+	at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+	... 5 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="nativeAssociationsKeepTheirFullBagAndQualifiedPhysicalCore(Association)[3]" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest" time="0.198">
+    <failure message="&#10;Expecting actual:&#10;  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@545090fe, expression=Projection&#10;   ProjectionElemList&#10;      ProjectionElem &quot;s&quot;&#10;      ProjectionElem &quot;n&quot;&#10;      ProjectionElem &quot;c&quot;&#10;      ProjectionElem &quot;u&quot;&#10;      ProjectionElem &quot;o&quot;&#10;   Join (JoinIterator)&#10;      Join (JoinIterator)&#10;         Projection (new scope)&#10;            ProjectionElemList&#10;               ProjectionElem &quot;c&quot;&#10;               ProjectionElem &quot;u&quot;&#10;            Projection (new scope)&#10;               ProjectionElemList&#10;                  ProjectionElem &quot;c&quot;&#10;                  ProjectionElem &quot;u&quot;&#10;               Extension&#10;                  BindingSetAssignment ([[u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], [u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], []])&#10;                  ExtensionElem (c)&#10;                     PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)&#10;                        ValueConstant (value=&quot;a&quot;)&#10;                        ValueConstant (value=&quot;b&quot;)&#10;         StatementPattern&#10;            Var (name=s)&#10;            Var (name=_q, value=http://example.com/boundary-first/q)&#10;            Var (name=n)&#10;      StatementPattern&#10;         Var (name=s)&#10;         Var (name=_p, value=http://example.com/boundary-first/p)&#10;         Var (name=o)&#10;, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@60196aa8, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@b50ed48]&#10;to be an instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep&#10;but was instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary" type="java.lang.AssertionError"><![CDATA[java.lang.AssertionError: 
+
+Expecting actual:
+  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@545090fe, expression=Projection
+   ProjectionElemList
+      ProjectionElem "s"
+      ProjectionElem "n"
+      ProjectionElem "c"
+      ProjectionElem "u"
+      ProjectionElem "o"
+   Join (JoinIterator)
+      Join (JoinIterator)
+         Projection (new scope)
+            ProjectionElemList
+               ProjectionElem "c"
+               ProjectionElem "u"
+            Projection (new scope)
+               ProjectionElemList
+                  ProjectionElem "c"
+                  ProjectionElem "u"
+               Extension
+                  BindingSetAssignment ([[u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], [u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], []])
+                  ExtensionElem (c)
+                     PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)
+                        ValueConstant (value="a")
+                        ValueConstant (value="b")
+         StatementPattern
+            Var (name=s)
+            Var (name=_q, value=http://example.com/boundary-first/q)
+            Var (name=n)
+      StatementPattern
+         Var (name=s)
+         Var (name=_p, value=http://example.com/boundary-first/p)
+         Var (name=o)
+, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@60196aa8, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@b50ed48]
+to be an instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep
+but was instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.compile(LmdbNativeBoundaryFirstAssociationTest.java:637)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.nativeAssociationsKeepTheirFullBagAndQualifiedPhysicalCore(LmdbNativeBoundaryFirstAssociationTest.java:134)
+]]></failure>
+    <system-out><![CDATA[05:50:47.311 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-17611636315550078436/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-17611636315550078436/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8125)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+	at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+	... 5 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="nativeAssociationsKeepTheirFullBagAndQualifiedPhysicalCore(Association)[4]" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest" time="0.287">
+    <failure message="&#10;Expecting actual:&#10;  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@456d28c5, expression=Projection&#10;   ProjectionElemList&#10;      ProjectionElem &quot;s&quot;&#10;      ProjectionElem &quot;n&quot;&#10;      ProjectionElem &quot;c&quot;&#10;      ProjectionElem &quot;u&quot;&#10;      ProjectionElem &quot;o&quot;&#10;      ProjectionElem &quot;r&quot;&#10;   Join (JoinIterator)&#10;      Join (JoinIterator)&#10;         Projection (new scope)&#10;            ProjectionElemList&#10;               ProjectionElem &quot;c&quot;&#10;               ProjectionElem &quot;u&quot;&#10;            Extension&#10;               BindingSetAssignment ([[u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], [u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], []])&#10;               ExtensionElem (c)&#10;                  PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)&#10;                     ValueConstant (value=&quot;a&quot;)&#10;                     ValueConstant (value=&quot;b&quot;)&#10;         StatementPattern&#10;            Var (name=s)&#10;            Var (name=_q, value=http://example.com/boundary-first/q)&#10;            Var (name=n)&#10;      Join&#10;         StatementPattern&#10;            Var (name=s)&#10;            Var (name=_p, value=http://example.com/boundary-first/p)&#10;            Var (name=o)&#10;         StatementPattern&#10;            Var (name=s)&#10;            Var (name=_r, value=http://example.com/boundary-first/r)&#10;            Var (name=r)&#10;, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@4adfd89f, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@352ac5dd]&#10;to be an instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep&#10;but was instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary" type="java.lang.AssertionError"><![CDATA[java.lang.AssertionError: 
+
+Expecting actual:
+  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@456d28c5, expression=Projection
+   ProjectionElemList
+      ProjectionElem "s"
+      ProjectionElem "n"
+      ProjectionElem "c"
+      ProjectionElem "u"
+      ProjectionElem "o"
+      ProjectionElem "r"
+   Join (JoinIterator)
+      Join (JoinIterator)
+         Projection (new scope)
+            ProjectionElemList
+               ProjectionElem "c"
+               ProjectionElem "u"
+            Extension
+               BindingSetAssignment ([[u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], [u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], []])
+               ExtensionElem (c)
+                  PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)
+                     ValueConstant (value="a")
+                     ValueConstant (value="b")
+         StatementPattern
+            Var (name=s)
+            Var (name=_q, value=http://example.com/boundary-first/q)
+            Var (name=n)
+      Join
+         StatementPattern
+            Var (name=s)
+            Var (name=_p, value=http://example.com/boundary-first/p)
+            Var (name=o)
+         StatementPattern
+            Var (name=s)
+            Var (name=_r, value=http://example.com/boundary-first/r)
+            Var (name=r)
+, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@4adfd89f, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@352ac5dd]
+to be an instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep
+but was instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.compile(LmdbNativeBoundaryFirstAssociationTest.java:637)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.nativeAssociationsKeepTheirFullBagAndQualifiedPhysicalCore(LmdbNativeBoundaryFirstAssociationTest.java:134)
+]]></failure>
+    <system-out><![CDATA[05:50:47.586 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-13195028592965537452/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-13195028592965537452/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8125)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implForce(FileChannelImpl.java:631)
+	at java.base/sun.nio.ch.FileChannelImpl.force(FileChannelImpl.java:639)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:43)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+	... 5 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="nativeAssociationsKeepTheirFullBagAndQualifiedPhysicalCore(Association)[5]" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest" time="0.209">
+    <failure message="&#10;Expecting actual:&#10;  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@15325e82, expression=Projection&#10;   ProjectionElemList&#10;      ProjectionElem &quot;s&quot;&#10;      ProjectionElem &quot;n&quot;&#10;      ProjectionElem &quot;c&quot;&#10;      ProjectionElem &quot;u&quot;&#10;      ProjectionElem &quot;o&quot;&#10;      ProjectionElem &quot;r&quot;&#10;   Join (JoinIterator)&#10;      Join (JoinIterator)&#10;         Projection (new scope)&#10;            ProjectionElemList&#10;               ProjectionElem &quot;c&quot;&#10;               ProjectionElem &quot;u&quot;&#10;            Extension&#10;               BindingSetAssignment ([[u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], [u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], []])&#10;               ExtensionElem (c)&#10;                  PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)&#10;                     ValueConstant (value=&quot;a&quot;)&#10;                     ValueConstant (value=&quot;b&quot;)&#10;         Join&#10;            StatementPattern&#10;               Var (name=s)&#10;               Var (name=_q, value=http://example.com/boundary-first/q)&#10;               Var (name=n)&#10;            StatementPattern&#10;               Var (name=s)&#10;               Var (name=_p, value=http://example.com/boundary-first/p)&#10;               Var (name=o)&#10;      StatementPattern&#10;         Var (name=s)&#10;         Var (name=_r, value=http://example.com/boundary-first/r)&#10;         Var (name=r)&#10;, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@6edc81d, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@35ba286]&#10;to be an instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep&#10;but was instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary" type="java.lang.AssertionError"><![CDATA[java.lang.AssertionError: 
+
+Expecting actual:
+  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@15325e82, expression=Projection
+   ProjectionElemList
+      ProjectionElem "s"
+      ProjectionElem "n"
+      ProjectionElem "c"
+      ProjectionElem "u"
+      ProjectionElem "o"
+      ProjectionElem "r"
+   Join (JoinIterator)
+      Join (JoinIterator)
+         Projection (new scope)
+            ProjectionElemList
+               ProjectionElem "c"
+               ProjectionElem "u"
+            Extension
+               BindingSetAssignment ([[u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], [u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], []])
+               ExtensionElem (c)
+                  PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)
+                     ValueConstant (value="a")
+                     ValueConstant (value="b")
+         Join
+            StatementPattern
+               Var (name=s)
+               Var (name=_q, value=http://example.com/boundary-first/q)
+               Var (name=n)
+            StatementPattern
+               Var (name=s)
+               Var (name=_p, value=http://example.com/boundary-first/p)
+               Var (name=o)
+      StatementPattern
+         Var (name=s)
+         Var (name=_r, value=http://example.com/boundary-first/r)
+         Var (name=r)
+, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@6edc81d, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@35ba286]
+to be an instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep
+but was instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.compile(LmdbNativeBoundaryFirstAssociationTest.java:637)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.nativeAssociationsKeepTheirFullBagAndQualifiedPhysicalCore(LmdbNativeBoundaryFirstAssociationTest.java:134)
+]]></failure>
+    <system-out><![CDATA[05:50:47.822 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-279861733819464616/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-279861733819464616/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8125)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+	at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+	... 5 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="nativeAssociationsKeepTheirFullBagAndQualifiedPhysicalCore(Association)[6]" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest" time="0.253">
+    <failure message="&#10;Expecting actual:&#10;  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@32ac75ad, expression=Projection&#10;   ProjectionElemList&#10;      ProjectionElem &quot;s&quot;&#10;      ProjectionElem &quot;n&quot;&#10;      ProjectionElem &quot;c&quot;&#10;      ProjectionElem &quot;u&quot;&#10;      ProjectionElem &quot;o&quot;&#10;   Join (JoinIterator)&#10;      Join (HashJoinIteration)&#10;         StatementPattern&#10;            Var (name=s)&#10;            Var (name=_q, value=http://example.com/boundary-first/q)&#10;            Var (name=n)&#10;         Projection (new scope)&#10;            ProjectionElemList&#10;               ProjectionElem &quot;c&quot;&#10;               ProjectionElem &quot;u&quot;&#10;            Extension&#10;               BindingSetAssignment ([[u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], [u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], []])&#10;               ExtensionElem (c)&#10;                  PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)&#10;                     ValueConstant (value=&quot;a&quot;)&#10;                     ValueConstant (value=&quot;b&quot;)&#10;      StatementPattern&#10;         Var (name=s)&#10;         Var (name=_p, value=http://example.com/boundary-first/p)&#10;         Var (name=o)&#10;, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@25c38518, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@45d35095]&#10;to be an instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep&#10;but was instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary" type="java.lang.AssertionError"><![CDATA[java.lang.AssertionError: 
+
+Expecting actual:
+  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@32ac75ad, expression=Projection
+   ProjectionElemList
+      ProjectionElem "s"
+      ProjectionElem "n"
+      ProjectionElem "c"
+      ProjectionElem "u"
+      ProjectionElem "o"
+   Join (JoinIterator)
+      Join (HashJoinIteration)
+         StatementPattern
+            Var (name=s)
+            Var (name=_q, value=http://example.com/boundary-first/q)
+            Var (name=n)
+         Projection (new scope)
+            ProjectionElemList
+               ProjectionElem "c"
+               ProjectionElem "u"
+            Extension
+               BindingSetAssignment ([[u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], [u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], []])
+               ExtensionElem (c)
+                  PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)
+                     ValueConstant (value="a")
+                     ValueConstant (value="b")
+      StatementPattern
+         Var (name=s)
+         Var (name=_p, value=http://example.com/boundary-first/p)
+         Var (name=o)
+, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@25c38518, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@45d35095]
+to be an instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep
+but was instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.compile(LmdbNativeBoundaryFirstAssociationTest.java:637)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.nativeAssociationsKeepTheirFullBagAndQualifiedPhysicalCore(LmdbNativeBoundaryFirstAssociationTest.java:134)
+]]></failure>
+    <system-out><![CDATA[05:50:48.038 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-12621613765487805583/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-12621613765487805583/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8125)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implForce(FileChannelImpl.java:631)
+	at java.base/sun.nio.ch.FileChannelImpl.force(FileChannelImpl.java:639)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:43)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+	... 5 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="nativeAssociationsKeepTheirFullBagAndQualifiedPhysicalCore(Association)[7]" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest" time="0.248">
+    <failure message="&#10;Expecting actual:&#10;  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@13084ca2, expression=Projection&#10;   ProjectionElemList&#10;      ProjectionElem &quot;s&quot;&#10;      ProjectionElem &quot;n&quot;&#10;      ProjectionElem &quot;c&quot;&#10;      ProjectionElem &quot;u&quot;&#10;      ProjectionElem &quot;o&quot;&#10;   Join (JoinIterator)&#10;      Projection (new scope)&#10;         ProjectionElemList&#10;            ProjectionElem &quot;c&quot;&#10;            ProjectionElem &quot;u&quot;&#10;         Extension&#10;            BindingSetAssignment ([[u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], [u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], []])&#10;            ExtensionElem (c)&#10;               PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)&#10;                  ValueConstant (value=&quot;a&quot;)&#10;                  ValueConstant (value=&quot;b&quot;)&#10;      Join&#10;         StatementPattern&#10;            Var (name=s)&#10;            Var (name=_q, value=http://example.com/boundary-first/q)&#10;            Var (name=n)&#10;         StatementPattern&#10;            Var (name=s)&#10;            Var (name=_p, value=http://example.com/boundary-first/p)&#10;            Var (name=o)&#10;, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@7846b975, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@565bbce4]&#10;to be an instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep&#10;but was instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary" type="java.lang.AssertionError"><![CDATA[java.lang.AssertionError: 
+
+Expecting actual:
+  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@13084ca2, expression=Projection
+   ProjectionElemList
+      ProjectionElem "s"
+      ProjectionElem "n"
+      ProjectionElem "c"
+      ProjectionElem "u"
+      ProjectionElem "o"
+   Join (JoinIterator)
+      Projection (new scope)
+         ProjectionElemList
+            ProjectionElem "c"
+            ProjectionElem "u"
+         Extension
+            BindingSetAssignment ([[u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], [u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], []])
+            ExtensionElem (c)
+               PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)
+                  ValueConstant (value="a")
+                  ValueConstant (value="b")
+      Join
+         StatementPattern
+            Var (name=s)
+            Var (name=_q, value=http://example.com/boundary-first/q)
+            Var (name=n)
+         StatementPattern
+            Var (name=s)
+            Var (name=_p, value=http://example.com/boundary-first/p)
+            Var (name=o)
+, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@7846b975, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@565bbce4]
+to be an instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep
+but was instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.compile(LmdbNativeBoundaryFirstAssociationTest.java:637)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.nativeAssociationsKeepTheirFullBagAndQualifiedPhysicalCore(LmdbNativeBoundaryFirstAssociationTest.java:134)
+]]></failure>
+    <system-out><![CDATA[05:50:48.281 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-3676605693966554630/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-3676605693966554630/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8125)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implForce(FileChannelImpl.java:631)
+	at java.base/sun.nio.ch.FileChannelImpl.force(FileChannelImpl.java:639)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:43)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+	... 5 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="nativeAssociationsKeepTheirFullBagAndQualifiedPhysicalCore(Association)[8]" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest" time="0.276">
+    <failure message="&#10;Expecting actual:&#10;  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@6338988c, expression=Projection&#10;   ProjectionElemList&#10;      ProjectionElem &quot;s&quot;&#10;      ProjectionElem &quot;n&quot;&#10;      ProjectionElem &quot;c&quot;&#10;      ProjectionElem &quot;u&quot;&#10;   Join (JoinIterator)&#10;      Projection (new scope)&#10;         ProjectionElemList&#10;            ProjectionElem &quot;c&quot;&#10;            ProjectionElem &quot;u&quot;&#10;         Extension&#10;            BindingSetAssignment ([[u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], [u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], []])&#10;            ExtensionElem (c)&#10;               PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)&#10;                  ValueConstant (value=&quot;a&quot;)&#10;                  ValueConstant (value=&quot;b&quot;)&#10;      StatementPattern&#10;         Var (name=s)&#10;         Var (name=_q, value=http://example.com/boundary-first/q)&#10;         Var (name=n)&#10;, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@28f69e9b, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@6154719a]&#10;to be an instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep&#10;but was instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary" type="java.lang.AssertionError"><![CDATA[java.lang.AssertionError: 
+
+Expecting actual:
+  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@6338988c, expression=Projection
+   ProjectionElemList
+      ProjectionElem "s"
+      ProjectionElem "n"
+      ProjectionElem "c"
+      ProjectionElem "u"
+   Join (JoinIterator)
+      Projection (new scope)
+         ProjectionElemList
+            ProjectionElem "c"
+            ProjectionElem "u"
+         Extension
+            BindingSetAssignment ([[u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], [u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], []])
+            ExtensionElem (c)
+               PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)
+                  ValueConstant (value="a")
+                  ValueConstant (value="b")
+      StatementPattern
+         Var (name=s)
+         Var (name=_q, value=http://example.com/boundary-first/q)
+         Var (name=n)
+, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@28f69e9b, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@6154719a]
+to be an instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep
+but was instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.compile(LmdbNativeBoundaryFirstAssociationTest.java:637)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.nativeAssociationsKeepTheirFullBagAndQualifiedPhysicalCore(LmdbNativeBoundaryFirstAssociationTest.java:134)
+]]></failure>
+    <system-out><![CDATA[05:50:48.549 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-12969341131135493804/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-12969341131135493804/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8125)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implForce(FileChannelImpl.java:631)
+	at java.base/sun.nio.ch.FileChannelImpl.force(FileChannelImpl.java:639)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:43)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+	... 5 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="aRealLateralFrameRefusesMovementEvenAcrossUnrelatedNames" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest" time="0.277">
+    <failure message="&#10;Expecting actual:&#10;  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@79977c09, expression=Projection&#10;   ProjectionElemList&#10;      ProjectionElem &quot;s&quot;&#10;      ProjectionElem &quot;n&quot;&#10;      ProjectionElem &quot;o&quot;&#10;      ProjectionElem &quot;c&quot;&#10;      ProjectionElem &quot;u&quot;&#10;   Lateral (new scope)&#10;      Join&#10;         StatementPattern&#10;            Var (name=s)&#10;            Var (name=_q, value=http://example.com/boundary-first/q)&#10;            Var (name=n)&#10;         StatementPattern&#10;            Var (name=s)&#10;            Var (name=_p, value=http://example.com/boundary-first/p)&#10;            Var (name=o)&#10;      Projection (new scope)&#10;         ProjectionElemList&#10;            ProjectionElem &quot;s&quot;&#10;            ProjectionElem &quot;c&quot;&#10;            ProjectionElem &quot;u&quot;&#10;         Extension&#10;            BindingSetAssignment ([[u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], [u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], []])&#10;            ExtensionElem (c)&#10;               PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)&#10;                  ValueConstant (value=&quot;a&quot;)&#10;                  ValueConstant (value=&quot;b&quot;)&#10;, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@66c114e8, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@2f244abb]&#10;to be an instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep&#10;but was instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary" type="java.lang.AssertionError"><![CDATA[java.lang.AssertionError: 
+
+Expecting actual:
+  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@79977c09, expression=Projection
+   ProjectionElemList
+      ProjectionElem "s"
+      ProjectionElem "n"
+      ProjectionElem "o"
+      ProjectionElem "c"
+      ProjectionElem "u"
+   Lateral (new scope)
+      Join
+         StatementPattern
+            Var (name=s)
+            Var (name=_q, value=http://example.com/boundary-first/q)
+            Var (name=n)
+         StatementPattern
+            Var (name=s)
+            Var (name=_p, value=http://example.com/boundary-first/p)
+            Var (name=o)
+      Projection (new scope)
+         ProjectionElemList
+            ProjectionElem "s"
+            ProjectionElem "c"
+            ProjectionElem "u"
+         Extension
+            BindingSetAssignment ([[u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], [u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], []])
+            ExtensionElem (c)
+               PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)
+                  ValueConstant (value="a")
+                  ValueConstant (value="b")
+, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@66c114e8, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@2f244abb]
+to be an instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep
+but was instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.compile(LmdbNativeBoundaryFirstAssociationTest.java:637)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.aRealLateralFrameRefusesMovementEvenAcrossUnrelatedNames(LmdbNativeBoundaryFirstAssociationTest.java:290)
+]]></failure>
+    <system-out><![CDATA[05:50:48.825 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-10972875930074202999/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-10972875930074202999/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8125)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implForce(FileChannelImpl.java:631)
+	at java.base/sun.nio.ch.FileChannelImpl.force(FileChannelImpl.java:639)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:43)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+	... 5 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="volatileLeadingBoundaryKeepsFullBindingsAndFreshEvaluationState" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest" time="0.303">
+    <failure message="&#10;Expecting actual:&#10;  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@3c899495, expression=Projection&#10;   ProjectionElemList&#10;      ProjectionElem &quot;s&quot;&#10;      ProjectionElem &quot;n&quot;&#10;      ProjectionElem &quot;o&quot;&#10;      ProjectionElem &quot;c&quot;&#10;   Join&#10;      Join&#10;         Projection (new scope)&#10;            ProjectionElemList&#10;               ProjectionElem &quot;c&quot;&#10;            Extension&#10;               SingletonSet&#10;               ExtensionElem (c)&#10;                  FunctionCall (UUID)&#10;         StatementPattern&#10;            Var (name=s)&#10;            Var (name=_q, value=http://example.com/boundary-first/q)&#10;            Var (name=n)&#10;      StatementPattern&#10;         Var (name=s)&#10;         Var (name=_p, value=http://example.com/boundary-first/p)&#10;         Var (name=o)&#10;, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@6a25a8e1, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@41530e5e]&#10;to be an instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep&#10;but was instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary" type="java.lang.AssertionError"><![CDATA[java.lang.AssertionError: 
+
+Expecting actual:
+  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@3c899495, expression=Projection
+   ProjectionElemList
+      ProjectionElem "s"
+      ProjectionElem "n"
+      ProjectionElem "o"
+      ProjectionElem "c"
+   Join
+      Join
+         Projection (new scope)
+            ProjectionElemList
+               ProjectionElem "c"
+            Extension
+               SingletonSet
+               ExtensionElem (c)
+                  FunctionCall (UUID)
+         StatementPattern
+            Var (name=s)
+            Var (name=_q, value=http://example.com/boundary-first/q)
+            Var (name=n)
+      StatementPattern
+         Var (name=s)
+         Var (name=_p, value=http://example.com/boundary-first/p)
+         Var (name=o)
+, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@6a25a8e1, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@41530e5e]
+to be an instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep
+but was instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.compile(LmdbNativeBoundaryFirstAssociationTest.java:637)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.volatileLeadingBoundaryKeepsFullBindingsAndFreshEvaluationState(LmdbNativeBoundaryFirstAssociationTest.java:312)
+]]></failure>
+    <system-out><![CDATA[05:50:49.125 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-11444025770987733779/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-11444025770987733779/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8125)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implForce(FileChannelImpl.java:631)
+	at java.base/sun.nio.ch.FileChannelImpl.force(FileChannelImpl.java:639)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:43)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+	... 5 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="sharedBoundaryDemandsSelectOneGraphBeforeAnyOpen(boolean)[1]" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest" time="0.246">
+    <failure message="&#10;Expecting actual:&#10;  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@44ea93a0, expression=Projection&#10;   ProjectionElemList&#10;      ProjectionElem &quot;s&quot;&#10;      ProjectionElem &quot;n&quot;&#10;      ProjectionElem &quot;c&quot;&#10;      ProjectionElem &quot;u&quot;&#10;      ProjectionElem &quot;o&quot;&#10;   Join (JoinIterator)&#10;      Join (HashJoinIteration)&#10;         StatementPattern&#10;            Var (name=s)&#10;            Var (name=_q, value=http://example.com/boundary-first/q)&#10;            Var (name=n)&#10;         Projection (new scope)&#10;            ProjectionElemList&#10;               ProjectionElem &quot;c&quot;&#10;               ProjectionElem &quot;u&quot;&#10;            Extension&#10;               BindingSetAssignment ([[u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], [u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], []])&#10;               ExtensionElem (c)&#10;                  PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)&#10;                     ValueConstant (value=&quot;a&quot;)&#10;                     ValueConstant (value=&quot;b&quot;)&#10;      StatementPattern&#10;         Var (name=s)&#10;         Var (name=_p, value=http://example.com/boundary-first/p)&#10;         Var (name=o)&#10;, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@6746ea8, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@55aaaedc]&#10;to be an instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep&#10;but was instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary" type="java.lang.AssertionError"><![CDATA[java.lang.AssertionError: 
+
+Expecting actual:
+  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@44ea93a0, expression=Projection
+   ProjectionElemList
+      ProjectionElem "s"
+      ProjectionElem "n"
+      ProjectionElem "c"
+      ProjectionElem "u"
+      ProjectionElem "o"
+   Join (JoinIterator)
+      Join (HashJoinIteration)
+         StatementPattern
+            Var (name=s)
+            Var (name=_q, value=http://example.com/boundary-first/q)
+            Var (name=n)
+         Projection (new scope)
+            ProjectionElemList
+               ProjectionElem "c"
+               ProjectionElem "u"
+            Extension
+               BindingSetAssignment ([[u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], [u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], []])
+               ExtensionElem (c)
+                  PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)
+                     ValueConstant (value="a")
+                     ValueConstant (value="b")
+      StatementPattern
+         Var (name=s)
+         Var (name=_p, value=http://example.com/boundary-first/p)
+         Var (name=o)
+, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@6746ea8, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@55aaaedc]
+to be an instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep
+but was instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.compile(LmdbNativeBoundaryFirstAssociationTest.java:637)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.sharedBoundaryDemandsSelectOneGraphBeforeAnyOpen(LmdbNativeBoundaryFirstAssociationTest.java:193)
+]]></failure>
+    <system-out><![CDATA[05:50:49.388 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-7960906844232847318/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-7960906844232847318/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8125)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implForce(FileChannelImpl.java:631)
+	at java.base/sun.nio.ch.FileChannelImpl.force(FileChannelImpl.java:639)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:43)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+	... 5 common frames omitted
+]]></system-out>
+  </testcase>
+  <testcase name="sharedBoundaryDemandsSelectOneGraphBeforeAnyOpen(boolean)[2]" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest" time="0.259">
+    <failure message="&#10;Expecting actual:&#10;  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@603e6188, expression=Projection&#10;   ProjectionElemList&#10;      ProjectionElem &quot;s&quot;&#10;      ProjectionElem &quot;n&quot;&#10;      ProjectionElem &quot;c&quot;&#10;      ProjectionElem &quot;u&quot;&#10;      ProjectionElem &quot;o&quot;&#10;   Join (JoinIterator)&#10;      Join (JoinIterator)&#10;         Projection (new scope)&#10;            ProjectionElemList&#10;               ProjectionElem &quot;c&quot;&#10;               ProjectionElem &quot;u&quot;&#10;            Extension&#10;               BindingSetAssignment ([[u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], [u=&quot;1&quot;^^&lt;http://www.w3.org/2001/XMLSchema#integer&gt;], []])&#10;               ExtensionElem (c)&#10;                  PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)&#10;                     ValueConstant (value=&quot;a&quot;)&#10;                     ValueConstant (value=&quot;b&quot;)&#10;         StatementPattern&#10;            Var (name=s)&#10;            Var (name=_q, value=http://example.com/boundary-first/q)&#10;            Var (name=n)&#10;      StatementPattern&#10;         Var (name=s)&#10;         Var (name=_p, value=http://example.com/boundary-first/p)&#10;         Var (name=o)&#10;, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@8c2345a, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@375de67c]&#10;to be an instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep&#10;but was instance of:&#10;  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary" type="java.lang.AssertionError"><![CDATA[java.lang.AssertionError: 
+
+Expecting actual:
+  ProjectionBoundary[arg=org.eclipse.rdf4j.sail.lmdb.evaluation.NativeBindingSetProjectionStep@603e6188, expression=Projection
+   ProjectionElemList
+      ProjectionElem "s"
+      ProjectionElem "n"
+      ProjectionElem "c"
+      ProjectionElem "u"
+      ProjectionElem "o"
+   Join (JoinIterator)
+      Join (JoinIterator)
+         Projection (new scope)
+            ProjectionElemList
+               ProjectionElem "c"
+               ProjectionElem "u"
+            Extension
+               BindingSetAssignment ([[u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], [u="1"^^<http://www.w3.org/2001/XMLSchema#integer>], []])
+               ExtensionElem (c)
+                  PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#concat)
+                     ValueConstant (value="a")
+                     ValueConstant (value="b")
+         StatementPattern
+            Var (name=s)
+            Var (name=_q, value=http://example.com/boundary-first/q)
+            Var (name=n)
+      StatementPattern
+         Var (name=s)
+         Var (name=_p, value=http://example.com/boundary-first/p)
+         Var (name=o)
+, source=org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$LmdbSailDataset@8c2345a, strategy=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy@375de67c]
+to be an instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRowsStep
+but was instance of:
+  org.eclipse.rdf4j.sail.lmdb.evaluation.NativeRootPipeline.ProjectionBoundary
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.compile(LmdbNativeBoundaryFirstAssociationTest.java:637)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBoundaryFirstAssociationTest.sharedBoundaryDemandsSelectOneGraphBeforeAnyOpen(LmdbNativeBoundaryFirstAssociationTest.java:193)
+]]></failure>
+    <system-out><![CDATA[05:50:49.674 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-3313816917871003454/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/junit-3313816917871003454/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8125)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implForce(FileChannelImpl.java:631)
+	at java.base/sun.nio.ch.FileChannelImpl.force(FileChannelImpl.java:639)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:43)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+	... 5 common frames omitted
+]]></system-out>
+  </testcase>
+</testsuite>

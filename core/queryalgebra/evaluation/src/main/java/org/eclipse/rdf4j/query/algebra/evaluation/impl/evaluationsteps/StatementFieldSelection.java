@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 
 /**
  * Optional capability used by a private query scan to defer statement fields that its filter and binding converter do
@@ -28,6 +29,7 @@ public interface StatementFieldSelection {
 
 	/** A certificate held by the private statement binding converter. */
 	final class Demand {
+		private final StatementPattern statementPattern;
 		private final int deferredFields;
 		private final int sameTermFields;
 		private final boolean defersContext;
@@ -37,13 +39,26 @@ public interface StatementFieldSelection {
 		}
 
 		Demand(int deferredFields, int sameTermFields) {
-			this(deferredFields, sameTermFields, false);
+			this(null, deferredFields, sameTermFields, false);
 		}
 
 		Demand(int deferredFields, int sameTermFields, boolean defersContext) {
+			this(null, deferredFields, sameTermFields, defersContext);
+		}
+
+		Demand(StatementPattern statementPattern, int deferredFields, int sameTermFields) {
+			this(statementPattern, deferredFields, sameTermFields, false);
+		}
+
+		Demand(StatementPattern statementPattern, int deferredFields, int sameTermFields, boolean defersContext) {
+			this.statementPattern = statementPattern;
 			this.deferredFields = deferredFields;
 			this.sameTermFields = sameTermFields;
 			this.defersContext = defersContext;
+		}
+
+		public StatementPattern statementPattern() {
+			return statementPattern;
 		}
 
 		public int deferredFields() {

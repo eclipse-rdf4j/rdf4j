@@ -19,6 +19,7 @@ import java.util.List;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -48,18 +49,40 @@ class LmdbNativeDeferredGraphLabelScopeTest {
 			List<Integer> expected = rows(memory, query);
 			assertThat(expected).containsExactly(1, 2, 3);
 
-			long compiledBefore = LmdbNativeAggregateCompiler.COMPILED.get();
-			long hostedBefore = LmdbNativeAggregateCompiler.HOSTED_GENERIC.get();
-			List<Integer> actual = rows(lmdb, query);
-			long compiled = LmdbNativeAggregateCompiler.COMPILED.get() - compiledBefore;
-			long hosted = LmdbNativeAggregateCompiler.HOSTED_GENERIC.get() - hostedBefore;
-			assertThat(actual).as("named GRAPH label parity; native compiled=%s, generic hosted=%s", compiled, hosted)
-					.containsExactlyElementsOf(expected);
-			assertThat(compiled).as("a deferred labeled GRAPH body must not claim a native root").isZero();
-			assertThat(hosted).as("the GRAPH body must retain one generic label table").isPositive();
+			assertThat(rows(lmdb, query)).as("named GRAPH label parity").containsExactlyElementsOf(expected);
+			try (var connection = lmdb.getConnection()) {
+				assertThat(connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.as("the projection boundary keeps the labeled GRAPH body in one ordinary subtree")
+						.contains("nativePhysicalPlan=NativeProjection(arg=EvaluationScopedSubtree(Graph))",
+								"nativeExecutionPath=nativeProjectionBoundary");
+			}
 		} finally {
 			lmdb.shutDown();
 			memory.shutDown();
+		}
+	}
+
+	/** An aggregate root has no projection boundary, so its deferred GRAPH body still needs the generic root. */
+	@Test
+	void countedDeferredGraphBodySharesLabeledBNodeScopeWithItsFilter() {
+		String query = "SELECT (COUNT(*) AS ?row) WHERE { GRAPH ?g { ?s <urn:p> ?o . "
+				+ "BIND(BNODE(\"x\") AS ?a) FILTER(sameTerm(?a, BNODE(\"x\"))) } }";
+		SailRepository lmdb = new SailRepository(new LmdbStore(directory,
+				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)));
+		lmdb.init();
+		try {
+			load(lmdb);
+			long compiledBefore = LmdbNativeAggregateCompiler.COMPILED.get();
+			long hostedBefore = LmdbNativeAggregateCompiler.HOSTED_GENERIC.get();
+			assertThat(rows(lmdb, query)).containsExactly(3);
+			assertThat(LmdbNativeAggregateCompiler.COMPILED.get() - compiledBefore)
+					.as("a deferred labeled GRAPH body must not claim a native root")
+					.isZero();
+			assertThat(LmdbNativeAggregateCompiler.HOSTED_GENERIC.get() - hostedBefore)
+					.as("the GRAPH body must retain one generic label table")
+					.isPositive();
+		} finally {
+			lmdb.shutDown();
 		}
 	}
 

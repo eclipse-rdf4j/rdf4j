@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -71,7 +72,9 @@ class RestrictionOperatorLawTest {
 
 	@Test
 	void optionalMustPreserveWitnessesExcludedByTheCombinedExternalFrame() {
-		var left = assignment("s");
+		// A VALUES block without rows assures no name on this branch (BindingSetAssignmentTest
+		// #emptyValuesRelationHasNoAssuredBindings), and only an assured left name is absorbed by the right side.
+		var left = assuring("s");
 		var right = assignment("s", "x", "y");
 		var optional = new LeftJoin(left, right);
 		List<RestrictionFrame> rightFrames = new ArrayList<>();
@@ -245,6 +248,17 @@ class RestrictionOperatorLawTest {
 				var rows = invocation.probe(frame)) {
 			return QueryResults.asList(rows);
 		}
+	}
+
+	private static BindingSetAssignment assuring(String... names) {
+		var assignment = new BindingSetAssignment();
+		assignment.setBindingNames(Set.of(names));
+		var bindings = new HashMap<String, Value>();
+		for (String name : names) {
+			bindings.put(name, ZERO);
+		}
+		assignment.setBindingSets(List.of(row(bindings)));
+		return assignment;
 	}
 
 	private static BindingSetAssignment assignment(String... names) {

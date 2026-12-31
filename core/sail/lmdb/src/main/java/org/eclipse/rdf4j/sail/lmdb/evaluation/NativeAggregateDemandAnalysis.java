@@ -15,9 +15,11 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.AbstractAggregateOperator;
@@ -69,6 +71,10 @@ final class NativeAggregateDemandAnalysis {
 	static NativeAggregateDemandAnalysis analyze(TupleExpr root) {
 		Builder builder = new Builder();
 		builder.observeAll(builder.tuple(root, Map.of()), Builder.FULL);
+		if (builder.unprovedRows) {
+			// Rows nobody may inspect can bind any name, so none of the aggregate results is proved unobserved.
+			builder.aggregates.values().forEach(definition -> builder.observe(definition, Builder.FULL));
+		}
 		builder.propagate();
 		IdentityHashMap<GroupElem, Evidence> demands = new IdentityHashMap<>();
 		builder.aggregates.forEach((element, definition) -> demands.put(element, new Evidence(
@@ -87,6 +93,65 @@ final class NativeAggregateDemandAnalysis {
 	Object definition(GroupElem element) {
 		Evidence evidence = demands.get(element);
 		return evidence == null ? null : evidence.definition();
+	}
+
+	/**
+	 * Carries demands across an optimizer that rebuilt aggregate elements. Demands are keyed by element identity, and a
+	 * rewrite that materializes a new Group (the packed planner does) leaves every element of the optimized tree
+	 * unknown, which would silently demand full RDF values. An element is matched to its analysed counterpart only by
+	 * name and complete definition; several analysed or rewritten elements with one definition keep a demand only when
+	 * all analysed ones agree, and never share the proved-definition token.
+	 */
+	NativeAggregateDemandAnalysis rebind(TupleExpr optimized) {
+		List<GroupElem> rewritten = new ArrayList<>();
+		optimized.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(GroupElem element) {
+				if (!demands.containsKey(element)) {
+					rewritten.add(element);
+				}
+				super.meet(element);
+			}
+		});
+		if (rewritten.isEmpty()) {
+			return this;
+		}
+		IdentityHashMap<GroupElem, Evidence> result = new IdentityHashMap<>(demands);
+		for (GroupElem element : rewritten) {
+			List<GroupElem> analysed = new ArrayList<>();
+			for (GroupElem known : demands.keySet()) {
+				if (known.getName().equals(element.getName()) && sameDefinition(known, element)) {
+					analysed.add(known);
+				}
+			}
+			if (analysed.isEmpty()) {
+				continue;
+			}
+			NativeAggregateResultDemand demand = demands.get(analysed.get(0)).demand();
+			boolean agree = true;
+			for (GroupElem known : analysed) {
+				agree &= demands.get(known).demand() == demand;
+			}
+			if (!agree) {
+				continue;
+			}
+			boolean unique = analysed.size() == 1 && rewritten.stream()
+					.filter(other -> other.getName().equals(element.getName()) && sameDefinition(other, element))
+					.count() == 1;
+			result.put(element,
+					new Evidence(demand, unique ? demands.get(analysed.get(0)).definition() : new Object()));
+		}
+		return new NativeAggregateDemandAnalysis(result);
+	}
+
+	private static boolean sameDefinition(GroupElem left, GroupElem right) {
+		AggregateOperator a = left.getOperator(), b = right.getOperator();
+		if (!Objects.equals(a, b)) {
+			return false;
+		}
+		// GroupConcat's equality omits its separator, which is part of the definition.
+		return !(a instanceof GroupConcat concat && b instanceof GroupConcat other)
+				|| Objects.equals(concat.getSeparator(), other.getSeparator());
 	}
 
 	NativeAggregateDemandAnalysis copySubtree(QueryModelNode original, QueryModelNode copy) {
@@ -161,6 +226,7 @@ final class NativeAggregateDemandAnalysis {
 		static final int FULL = 3;
 		final IdentityHashMap<GroupElem, Definition> aggregates = new IdentityHashMap<>();
 		final ArrayDeque<Definition> pending = new ArrayDeque<>();
+		boolean unprovedRows;
 
 		Map<String, Definition> tuple(TupleExpr expression, Map<String, Definition> inherited) {
 			if (expression instanceof QueryRoot root) {
@@ -245,7 +311,15 @@ final class NativeAggregateDemandAnalysis {
 			}
 			if (expression instanceof StatementPattern || expression instanceof BindingSetAssignment) {
 				Map<String, Definition> result = new HashMap<>(inherited);
-				for (String name : expression.getBindingNames()) {
+				Set<String> names = expression.getBindingNames();
+				if (expression instanceof BindingSetAssignment values) {
+					// The declared header does not bound what the rows bind: an actual row may carry an undeclared
+					// column, and rows that cannot be inspected without consuming them prove nothing.
+					names = new LinkedHashSet<>(names);
+					names.addAll(values.getPossibleBindingNames());
+					unprovedRows |= values.getBindingSets() != null && !values.hasRepeatableBindingSets();
+				}
+				for (String name : names) {
 					observe(inherited.get(name), FULL);
 					result.putIfAbsent(name, new Definition(null));
 				}

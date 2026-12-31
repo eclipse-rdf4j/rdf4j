@@ -154,6 +154,23 @@ public class MapDb3CollectionFactoryTest {
 	}
 
 	@Test
+	void largeSetOfBindingSetsIsHeldByMapDb() {
+		try (MapDb3CollectionFactory factory = new MapDb3CollectionFactory(4)) {
+			Set<BindingSet> rows = factory.createSetOfBindingSets();
+			for (int i = 0; i < 64; i++) {
+				assertTrue(rows.add(row(new MapBindingSet(), i)));
+			}
+			int stored = 0;
+			for (Object collection : factory.db.getAll().values()) {
+				if (collection instanceof Set<?> set) {
+					stored += set.size();
+				}
+			}
+			assertEquals(64, stored, "MapDB must hold the rows of a large set");
+		}
+	}
+
+	@Test
 	void spilledValueAndGenericSetsAnswerNullAndForeignProbesWithoutThrowing() {
 		SimpleValueFactory vf = SimpleValueFactory.getInstance();
 		try (MapDb3CollectionFactory factory = new MapDb3CollectionFactory(4)) {

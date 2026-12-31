@@ -15,11 +15,14 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
+import org.assertj.core.api.SoftAssertions;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
@@ -29,6 +32,7 @@ import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.Repository;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -43,6 +47,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
  * Pins where the LMDB native planner must fold a multi-row {@code VALUES} table that is consumed only by an equality
@@ -54,13 +59,23 @@ import org.junit.jupiter.params.provider.ValueSource;
  * but an OR-of-equals condition over one other variable. Every shape, folded or not, must return exactly what the
  * generic engine over a {@link MemoryStore} returns.
  */
+// Pins the planner allowance to counted work so the asserted plan shape does not depend on machine load, and the search
+// mode itself: the shapes are those of the default (auto) search. A mode left behind by an earlier class of the same
+// JVM made one shape plan in exact mode, where the search with stored anchors ends at its retained-state limit and
+// keeps the user's VALUES table.
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "auto")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.minPlanningMillis", value = "60000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "60000")
 class LmdbNativeValuesFilterFoldShapesTest {
 
 	private static final String EX = "http://example.com/";
 	private static final String PREFIXES = "PREFIX ex: <" + EX + ">\n"
 			+ "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n";
+	private static final String WINDOW_PREFIX = "PREFIX winf: <http://rdf4j.org/function/window#>\n";
 	private static final String EXACT_DOMAIN_DRIVE = "ExactDomainDrive(";
 	private static final String VALUES_TABLE = "Values(rows=";
+	private static final String USER_VALUES_TABLE = "Values(rows=2)";
 
 	enum Expectation {
 		/** The VALUES table disappears and the filtered pattern is driven by the exact value domain. */
@@ -80,7 +95,7 @@ class LmdbNativeValuesFilterFoldShapesTest {
 	private static SailRepository memoryRepository;
 
 	@BeforeAll
-	static void setUp() {
+	static void setUp() throws Exception {
 		lmdbRepository = new SailRepository(new LmdbStore(directory, new LmdbStoreConfig("spoc,posc,ospc")
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -88,6 +103,19 @@ class LmdbNativeValuesFilterFoldShapesTest {
 		memoryRepository = new SailRepository(new MemoryStore());
 		load(lmdbRepository);
 		load(memoryRepository);
+		// The finite-anchor rewrite and the exact-domain choice depend on the published statistics generation; with
+		// the generation built in the background, the first shapes were planned against either state.
+		LmdbStore store = (LmdbStore) lmdbRepository.getSail();
+		LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
+		LmdbFrontierTestAccess.settle(store, 30, TimeUnit.SECONDS);
+		org.assertj.core.api.Assertions.assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS))
+				.as("the exact-domain probes need the direct adjacency view: %s",
+						store.getDirectAdjacencyReadinessDescription())
+				.isTrue();
+		// The compile counters are those of the whole process, and the start-up queries of the store move them too.
+		org.assertj.core.api.Assertions.assertThat(store.awaitQueryWarmup(Duration.ofSeconds(60)))
+				.as("the start-up queries are over")
+				.isTrue();
 	}
 
 	@AfterAll
@@ -107,12 +135,18 @@ class LmdbNativeValuesFilterFoldShapesTest {
 				.as("LMDB rows must equal MemoryStore rows for:\n" + query + "\n" + rendered)
 				.isEqualTo(expected);
 
+		// A ValuesInputGuard prints two branches: the folded plan that runs when the guard admits the input, and the
+		// retained (unfolded) fallback. The fold expectations are about the folded branch; KEEP_VALUES looks at
+		// the whole text.
+		String folded = foldedPlan(rendered);
 		switch (expectation) {
-		case DOMAIN_DRIVE -> assertThat(rendered)
+		// The planner may add finite-anchor tables of its own (a stored-id domain of another size, for example
+		// Values(rows=6) ahead of a type pattern); the user's two-row VALUES table is the one that must disappear.
+		case DOMAIN_DRIVE -> assertThat(folded)
 				.as("VALUES consumed only by an equality FILTER must become exact-domain probes:\n" + query)
 				.contains(EXACT_DOMAIN_DRIVE)
-				.doesNotContain(VALUES_TABLE);
-		case NO_VALUES_TABLE -> assertThat(rendered)
+				.doesNotContain(USER_VALUES_TABLE);
+		case NO_VALUES_TABLE -> assertThat(folded)
 				.as("a single-row VALUES must be inlined, not joined as a table:\n" + query)
 				.doesNotContain(VALUES_TABLE);
 		case RETAIN_VALUES_TABLE -> assertThat(rendered)
@@ -126,6 +160,79 @@ class LmdbNativeValuesFilterFoldShapesTest {
 			}
 		}
 		}
+	}
+
+	/**
+	 * Pins the size of the planner's search, not a plan. Every predicate of this fixture has a complete finite stored
+	 * domain (at most 64 values), which used to give every pattern group an extra stored-domain anchor and parallel
+	 * alternatives of its observers: the search over these five relations ran to the 64 MB retained-state limit (24.0K
+	 * work units, 16.6K retained candidates, 556 groups) and kept whatever incumbent it had at the cut, so the plan of
+	 * this query depended on where the cut fell. Without the anchors the search completes in a few hundred units. The
+	 * anchors are on by default (other planner capabilities depend on them), so this test switches them off: it records
+	 * what the restriction buys, as the target for a narrower anchor rule.
+	 */
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.storedAnchorEverywhere", value = "false")
+	void joinOverAValuesTableAndFiniteStoredDomainsCompletesItsSearchWithinBoundedWork() {
+		String query = PREFIXES + """
+				SELECT (COUNT(DISTINCT ?p) AS ?count) WHERE {
+				  VALUES ?t { "DX-200" "DX-201" }
+				  ?p a ex:Patient ; ex:hasCondition ?e .
+				  ?e ex:code ?code .
+				  FILTER(?code = ?t)
+				}
+				""";
+		GenericPlanNode root;
+		try (RepositoryConnection connection = lmdbRepository.getConnection()) {
+			root = connection.prepareTupleQuery(query).explain(Explanation.Level.Optimized).toGenericPlanNode();
+		}
+		GenericPlanNode searched = searchRoot(root);
+		assertThat(searched).as("a planned root must carry the search metrics").isNotNull();
+		assertThat(searched.getStringMetricPlanned("optimizer.cascadesCompleteness"))
+				.as("the search must finish, not stop at a resource limit")
+				.isEqualTo("COMPLETE");
+		assertThat(searched.getDoubleMetricPlanned("optimizer.cascadesWorkUnits")).isLessThan(2_000d);
+		assertThat(searched.getDoubleMetricPlanned("optimizer.cascadesRetainedCandidates")).isLessThan(1_000d);
+	}
+
+	private static GenericPlanNode searchRoot(
+			GenericPlanNode node) {
+		if (node.getDoubleMetricPlanned("optimizer.cascadesWorkUnits") != null) {
+			return node;
+		}
+		if (node.getPlans() != null) {
+			for (var child : node.getPlans()) {
+				var found = searchRoot(child);
+				if (found != null) {
+					return found;
+				}
+			}
+		}
+		return null;
+	}
+
+	@Test
+	void nonDistinctExistingValuesFilterKeepsUserBagMultiplicityInNativeExecution() {
+		String query = PREFIXES + """
+				SELECT ?e ?code WHERE {
+				  VALUES ?code { "DX-200" "DX-200" }
+				  ?e a ex:Condition ; ex:code ?code .
+				  FILTER(?code = "DX-200")
+				}
+				""";
+		List<String> expected = rows(memoryRepository, query);
+		assertThat(expected).hasSize(4).as("two matching statements crossed with two user VALUES rows");
+		assertThat(new java.util.HashSet<>(expected)).hasSize(2);
+		List<String> actual = rows(lmdbRepository, query);
+		assertThat(actual)
+				.as("LMDB must retain the ordinary VALUES bag:\n" + query)
+				.containsExactlyElementsOf(expected);
+		String planned = explain(query);
+		String telemetry = explain(lmdbRepository, Explanation.Level.Telemetry, query);
+		assertThat(telemetry)
+				.as("the matching bag above must come from actual LMDB execution; planned diagnostics:\n" + planned)
+				.startsWith("LMDB native physical plan (executed)")
+				.contains("nativeExecutionPath=");
 	}
 
 	@Test
@@ -170,23 +277,52 @@ class LmdbNativeValuesFilterFoldShapesTest {
 		}
 	}
 
-	@Test
-	void distinctRetainsOptionalThatOverwritesAssuredProjectedBinding() {
-		for (String right : List.of(
-				"VALUES ?replacement { ex:c1 ex:c2 } BIND(?replacement AS ?e)",
-				"VALUES ?replacement { ex:c1 ex:c2 } OPTIONAL { BIND(?replacement AS ?e) }")) {
-			String query = PREFIXES + "SELECT DISTINCT ?e WHERE { ?e a ex:Condition . OPTIONAL { " + right + " } }";
-			List<String> expected = rows(memoryRepository, query);
-			assertThat(expected).as(query).hasSize(2);
-			long nativeBefore = KernelExecutionTestAccess.semanticNativeCompiles();
-			long hostedBefore = KernelExecutionTestAccess.hostedGenericCompiles();
-			List<String> actual = rows(lmdbRepository, query);
-			long nativeAfter = KernelExecutionTestAccess.semanticNativeCompiles();
-			long hostedAfter = KernelExecutionTestAccess.hostedGenericCompiles();
-			assertThat(actual).as("%s%n%s", query, explain(query)).isEqualTo(expected);
-			assertThat(nativeAfter).isEqualTo(nativeBefore);
-			assertThat(hostedAfter).isGreaterThan(hostedBefore);
+	@ParameterizedTest(name = "direct adjacency = {0}")
+	@ValueSource(booleans = { true, false })
+	void distinctRetainsOptionalThatOverwritesAssuredProjectedBinding(boolean adjacency, @TempDir File other)
+			throws Exception {
+		SailRepository repository = lmdbRepository;
+		if (!adjacency) {
+			repository = new SailRepository(new LmdbStore(other, new LmdbStoreConfig("spoc,posc,ospc")
+					.setNativeEvaluationEnabled(true)
+					.setDirectAdjacencyEnabled(false)));
+			load(repository);
 		}
+		try {
+			String retained = PREFIXES + "SELECT DISTINCT ?e WHERE { ?e a ex:Condition }";
+			assertThat(rows(memoryRepository, retained)).as("the rows without the OPTIONAL").hasSize(6);
+			assertOverwritingOptional(repository, "BIND(?replacement AS ?e)", 3);
+			assertOverwritingOptional(repository, "OPTIONAL { BIND(?replacement AS ?e) }", 4);
+		} finally {
+			if (repository != lmdbRepository) {
+				repository.shutDown();
+			}
+		}
+	}
+
+	/**
+	 * The projection boundary owns the root, because ?e is the target of a BIND, and keeps the ordinary OPTIONAL and
+	 * BIND; only the leaves below them have native plans of their own.
+	 */
+	private static void assertOverwritingOptional(SailRepository repository, String assignment, int nativeCompiles) {
+		String query = PREFIXES + "SELECT DISTINCT ?e WHERE { ?e a ex:Condition . OPTIONAL { "
+				+ "VALUES ?replacement { ex:c1 ex:c2 } " + assignment + " } }";
+		List<String> expected = rows(memoryRepository, query);
+		assertThat(expected).as(query).hasSize(2);
+		long nativeBefore = KernelExecutionTestAccess.semanticNativeCompiles();
+		long hostedBefore = KernelExecutionTestAccess.hostedGenericCompiles();
+		long islandsBefore = KernelExecutionTestAccess.islandCompiles();
+		List<String> actual = rows(repository, query);
+		long nativeAfter = KernelExecutionTestAccess.semanticNativeCompiles();
+		long hostedAfter = KernelExecutionTestAccess.hostedGenericCompiles();
+		long islandsAfter = KernelExecutionTestAccess.islandCompiles();
+		String executed = explain(repository, Explanation.Level.Telemetry, query);
+		assertThat(actual).as("%s%n%s", query, executed).isEqualTo(expected);
+		assertThat(nativeAfter - nativeBefore).as("the boundary and its leaves:%n%s", executed)
+				.isEqualTo(nativeCompiles);
+		assertThat(hostedAfter).as("no generic root").isEqualTo(hostedBefore);
+		assertThat(islandsAfter).as("no generic island").isEqualTo(islandsBefore);
+		assertThat(executed).contains("nativeExecutionPath=nativeProjectionBoundary", "LeftJoin (", "Extension (");
 	}
 
 	@Test
@@ -214,6 +350,68 @@ class LmdbNativeValuesFilterFoldShapesTest {
 		// c6 has both codes but no single ?t agrees with both.
 		assertThat(rows(memoryRepository, query)).isEmpty();
 		assertThat(rows(lmdbRepository, query)).as("%s%n%s", query, explain(query)).isEmpty();
+	}
+
+	/**
+	 * The packed planner declines a query with a window function, so the filters stay where the static optimizer put
+	 * them: below the VALUES join, one in each operand that binds a filtered variable. All of them read one ?t. The
+	 * native engine folds the table where the window function reads the groups of a COUNT(DISTINCT).
+	 */
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("filtersOnOneValuesVariable")
+	void filtersBelowTheValuesJoinNeedTheSameValuesRow(String body, List<String> expected) {
+		String distinct = PREFIXES + WINDOW_PREFIX + "SELECT ?e (winf:rowNumber(winf:orderBy(?e)) AS ?r) WHERE { "
+				+ "{ SELECT DISTINCT ?e WHERE { " + body + " } } }";
+		List<String> numbered = new ArrayList<>();
+		for (int i = 0; i < expected.size(); i++) {
+			numbered.add("{e=" + EX + expected.get(i) + ", r=\"" + (i + 1) + "\"^^<" + XSD.INTEGER + ">}");
+		}
+		assertThat(rows(memoryRepository, distinct)).as("MemoryStore:\n%s", distinct).isEqualTo(numbered);
+		assertThat(rows(lmdbRepository, distinct)).as(distinct).isEqualTo(numbered);
+
+		String count = countBelowAWindow(body);
+		List<String> counted = List.of(
+				"{n=\"" + expected.size() + "\"^^<" + XSD.INTEGER + ">, r=\"1\"^^<" + XSD.INTEGER + ">}");
+		assertThat(rows(memoryRepository, count)).as("MemoryStore:\n%s", count).isEqualTo(counted);
+		assertThat(rows(lmdbRepository, count)).as(count).isEqualTo(counted);
+	}
+
+	static Stream<Arguments> filtersOnOneValuesVariable() {
+		String values = "VALUES ?t { \"DX-200\" \"RX-1\" } ";
+		String codes = "?e ex:code ?code ; ex:altCode ?alt . ";
+		return Stream.of(
+				// c6 has both codes but no single ?t agrees with both
+				Arguments.of(values + codes + "FILTER(?code = ?t) FILTER(?alt = ?t)", List.of()),
+				Arguments.of(codes + values + "FILTER(?code = ?t) FILTER(?alt = ?t)", List.of()),
+				Arguments.of(values + codes + "FILTER(?code = ?t && ?alt = ?t)", List.of()),
+				Arguments.of(values + codes + "FILTER(?code IN (?t, \"DX-203\")) FILTER(?alt IN (?t, \"DX-202\"))",
+						List.of()),
+				Arguments.of(values + "{ ?e ex:code ?code } UNION { ?e ex:name ?code } ?e ex:altCode ?alt . "
+						+ "FILTER(?code = ?t) FILTER(?alt = ?t)", List.of()),
+				// the second pattern has a match for "DX-200" only, so c6 with its "RX-1" is not a solution
+				Arguments.of(values + "?e ex:code ?code . ?f ex:altCode ?alt . "
+						+ "FILTER(?code = ?t) FILTER(?alt = ?t)", List.of("c1", "c5", "m1")),
+				Arguments.of(values + "?e ex:code ?code . ?f ex:altCode ?alt . ?g ex:code ?other . "
+						+ "FILTER(?code = ?t) FILTER(?alt = ?t) FILTER(?other = ?t)", List.of("c1", "c5", "m1")),
+				// one observer in every joined row
+				Arguments.of(values + "?e ex:code ?code . FILTER(?code = ?t)", List.of("c1", "c5", "c6", "m1")),
+				Arguments.of(values + "{ ?e ex:code ?code } UNION { ?e ex:altCode ?code } FILTER(?code = ?t)",
+						List.of("c1", "c5", "c6", "m1")));
+	}
+
+	/** Without this route the test above would only repeat the shapes of the packed planner. */
+	@Test
+	void aCountBelowAWindowFunctionStillFoldsOneFilter() {
+		// not a query of the test above, whose plan could already be cached
+		String query = countBelowAWindow("VALUES ?t { \"RX-1\" \"DX-201\" } ?e ex:code ?code . FILTER(?code = ?t)");
+		long before = LmdbCascadesOptimizer.cascadesFallbackCount();
+		assertThat(explain(query)).contains(EXACT_DOMAIN_DRIVE);
+		assertThat(LmdbCascadesOptimizer.cascadesFallbackCount()).isGreaterThan(before);
+	}
+
+	private static String countBelowAWindow(String body) {
+		return PREFIXES + WINDOW_PREFIX + "SELECT (COUNT(DISTINCT ?e) AS ?n) (winf:rank() AS ?r) WHERE { " + body
+				+ " }";
 	}
 
 	@Test
@@ -362,15 +560,18 @@ class LmdbNativeValuesFilterFoldShapesTest {
 			for (Repository repository : List.of(nativeStore, genericStore)) {
 				try (RepositoryConnection connection = repository.getConnection()) {
 					// only a predicate whose objects are all small xsd:integer values gets an ordered range scan
+					// ex:far makes the range too wide for the packed planner to list its values instead of scanning it
 					connection.prepareUpdate(PREFIXES + """
 							INSERT DATA {
 							  ex:a ex:size 1 ; ex:kind ex:k1 . ex:b ex:size 2 ; ex:kind ex:k2 .
 							  ex:c ex:size 3 ; ex:kind ex:k3 . ex:d ex:size 4 ; ex:kind ex:k1 .
+							  ex:far ex:size -100000 .
 							  ex:box ex:holds ex:a , ex:b , ex:c , ex:d .
 							}
 							""").execute();
 				}
 			}
+			SoftAssertions soft = new SoftAssertions();
 			for (String optional : List.of(
 					"?e ex:size ?n FILTER(?e IN (ex:c, ex:d))",
 					"?e ex:size ?n VALUES ?e { ex:c ex:d }",
@@ -381,9 +582,11 @@ class LmdbNativeValuesFilterFoldShapesTest {
 				List<String> expected = rows(genericStore, query);
 				assertThat(expected).as("MemoryStore:\n%s", query).isNotEmpty();
 				String plan = explain(nativeStore, query);
-				assertThat(plan).as("the range must be part of the scan:\n%s", query).contains("range=posc[");
-				assertThat(rows(nativeStore, query)).as("%s\n%s", query, plan).isEqualTo(expected);
+				// the rows are checked for every form, also when an earlier form has lost its range scan
+				soft.assertThat(rows(nativeStore, query)).as("%s\n%s", query, plan).isEqualTo(expected);
+				soft.assertThat(plan).as("the range must be part of the scan:\n%s", query).contains("range=posc[");
 			}
+			soft.assertAll();
 		} finally {
 			nativeStore.shutDown();
 			genericStore.shutDown();
@@ -587,6 +790,25 @@ class LmdbNativeValuesFilterFoldShapesTest {
 						"}")));
 		fold(shapes, "conjunction with an unrelated range predicate", String.join("\n",
 				"SELECT (COUNT(DISTINCT ?e) AS ?count) WHERE {",
+				"  VALUES ?t { \"DX-200\" \"DX-201\" }",
+				"  ?e a ex:Condition ; ex:code ?code ; ex:severity ?sev .",
+				"  FILTER(?code = ?t && ?sev > 1)",
+				"}"));
+		fold(shapes, "the range predicate as a separate filter", String.join("\n",
+				"SELECT (COUNT(DISTINCT ?e) AS ?count) WHERE {",
+				"  VALUES ?t { \"DX-200\" \"DX-201\" }",
+				"  ?e a ex:Condition ; ex:code ?code ; ex:severity ?sev .",
+				"  FILTER(?code = ?t)",
+				"  FILTER(?sev > 1)",
+				"}"));
+		fold(shapes, "conjunction with the range predicate first", String.join("\n",
+				"SELECT (COUNT(DISTINCT ?e) AS ?count) WHERE {",
+				"  VALUES ?t { \"DX-200\" \"DX-201\" }",
+				"  ?e a ex:Condition ; ex:code ?code ; ex:severity ?sev .",
+				"  FILTER(?sev > 1 && ?code = ?t)",
+				"}"));
+		fold(shapes, "conjunction under SELECT DISTINCT", String.join("\n",
+				"SELECT DISTINCT ?e WHERE {",
 				"  VALUES ?t { \"DX-200\" \"DX-201\" }",
 				"  ?e a ex:Condition ; ex:code ?code ; ex:severity ?sev .",
 				"  FILTER(?code = ?t && ?sev > 1)",
@@ -874,13 +1096,68 @@ class LmdbNativeValuesFilterFoldShapesTest {
 		shapes.add(Arguments.of(name, Expectation.KEEP_VALUES, body));
 	}
 
+	private static final String GUARD = "ValuesInputGuard(";
+	private static final String FOLDED_MARK = ", folded=";
+	private static final String RETAINED_MARK = ", retained=";
+
+	/**
+	 * Replaces every {@code ValuesInputGuard(names=.., folded=F, retained=R)} by {@code F}, recursively, and asserts
+	 * that each guard states a non-empty retained branch. Branches are delimited by balanced parentheses, so nested
+	 * plans cannot cut a branch short. Text without a guard is returned unchanged.
+	 */
+	private static String foldedPlan(String rendered) {
+		StringBuilder out = new StringBuilder();
+		int at = 0;
+		while (true) {
+			int guard = rendered.indexOf(GUARD, at);
+			if (guard < 0) {
+				out.append(rendered, at, rendered.length());
+				return out.toString();
+			}
+			out.append(rendered, at, guard);
+			int foldedStart = rendered.indexOf(FOLDED_MARK, guard);
+			assertThat(foldedStart).as("a ValuesInputGuard names its folded branch: " + rendered).isGreaterThan(guard);
+			foldedStart += FOLDED_MARK.length();
+			int foldedEnd = endOfBranch(rendered, foldedStart, RETAINED_MARK);
+			int retainedStart = foldedEnd + RETAINED_MARK.length();
+			int retainedEnd = endOfBranch(rendered, retainedStart, ")");
+			assertThat(rendered.substring(retainedStart, retainedEnd))
+					.as("a ValuesInputGuard keeps its retained fallback branch: " + rendered)
+					.isNotBlank();
+			out.append(foldedPlan(rendered.substring(foldedStart, foldedEnd)));
+			at = retainedEnd + 1;
+		}
+	}
+
+	/** Index of the first {@code terminator} at parenthesis depth zero, scanning from {@code from}. */
+	private static int endOfBranch(String text, int from, String terminator) {
+		int depth = 0;
+		for (int i = from; i < text.length(); i++) {
+			char c = text.charAt(i);
+			if (depth == 0 && text.startsWith(terminator, i)) {
+				return i;
+			}
+			if (c == '(') {
+				depth++;
+			} else if (c == ')') {
+				depth--;
+				assertThat(depth).as("unbalanced ValuesInputGuard branch in: " + text).isGreaterThanOrEqualTo(0);
+			}
+		}
+		throw new AssertionError("unterminated ValuesInputGuard branch in: " + text);
+	}
+
 	private static String explain(String query) {
 		return explain(lmdbRepository, query);
 	}
 
 	private static String explain(Repository repository, String query) {
+		return explain(repository, Explanation.Level.Optimized, query);
+	}
+
+	private static String explain(Repository repository, Explanation.Level level, String query) {
 		try (RepositoryConnection connection = repository.getConnection()) {
-			return connection.prepareTupleQuery(query).explain(Explanation.Level.Optimized).toString();
+			return connection.prepareTupleQuery(query).explain(level).toString();
 		}
 	}
 
@@ -999,4 +1276,5 @@ class LmdbNativeValuesFilterFoldShapesTest {
 		connection.add(subject, RDF.TYPE, type);
 		return subject;
 	}
+
 }

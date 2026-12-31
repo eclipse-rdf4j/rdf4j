@@ -26,6 +26,7 @@ import static org.lwjgl.util.lmdb.LMDB.mdb_dbi_open;
 import static org.lwjgl.util.lmdb.LMDB.mdb_del;
 import static org.lwjgl.util.lmdb.LMDB.mdb_env_close;
 import static org.lwjgl.util.lmdb.LMDB.mdb_env_create;
+import static org.lwjgl.util.lmdb.LMDB.mdb_env_info;
 import static org.lwjgl.util.lmdb.LMDB.mdb_env_open;
 import static org.lwjgl.util.lmdb.LMDB.mdb_env_set_maxdbs;
 import static org.lwjgl.util.lmdb.LMDB.mdb_get;
@@ -42,12 +43,15 @@ import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.zip.ZipInputStream;
 
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.util.lmdb.MDBEnvInfo;
 import org.lwjgl.util.lmdb.MDBStat;
 import org.lwjgl.util.lmdb.MDBVal;
 
@@ -193,6 +197,43 @@ public final class LmdbCompatibilityFixtures {
 
 	static long nativeTripleEntryCount(Path directory, String database) throws IOException {
 		return nativeEntryCount(directory.resolve("triples"), database);
+	}
+
+	/**
+	 * The entry counts of several triple databases in one snapshot, with the ID of the LMDB transaction that committed
+	 * the snapshot and the newest ID the environment knows.
+	 */
+	record NativeTripleCounts(long transaction, long lastTransaction, Map<String, Long> entries) {
+	}
+
+	/** Opens the closed triple environment once and counts all databases in the same read transaction. */
+	static NativeTripleCounts nativeTripleCounts(Path directory, List<String> databases) throws IOException {
+		long env = NULL;
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			PointerBuffer handle = stack.mallocPointer(1);
+			E(mdb_env_create(handle));
+			env = handle.get(0);
+			E(mdb_env_set_maxdbs(env, 49));
+			E(mdb_env_open(env, directory.resolve("triples").toString(), MDB_NOTLS | MDB_RDONLY, 0664));
+			MDBEnvInfo info = MDBEnvInfo.calloc(stack);
+			E(mdb_env_info(env, info));
+			long last = info.me_last_txnid();
+			return LmdbUtil.readTransaction(env, (inner, txn) -> {
+				Map<String, Long> entries = new LinkedHashMap<>();
+				var databaseHandle = inner.mallocInt(1);
+				MDBStat stat = MDBStat.calloc(inner);
+				for (String database : databases) {
+					E(mdb_dbi_open(txn, database, 0, databaseHandle));
+					E(mdb_stat(txn, databaseHandle.get(0), stat));
+					entries.put(database, stat.ms_entries());
+				}
+				return new NativeTripleCounts(mdb_txn_id(txn), last, entries);
+			});
+		} finally {
+			if (env != NULL) {
+				mdb_env_close(env);
+			}
+		}
 	}
 
 	static long nativeValueEntryCount(Path directory, String database) throws IOException {

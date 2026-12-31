@@ -97,6 +97,11 @@ final class NativeReplayBindingList extends AbstractList<BindingSet> implements 
 				NativeResultRow row;
 				while ((row = rows.next()) != null) {
 					add(row);
+					// The source is still live here; retain a distinct actual producer before its EOF/close. A
+					// ranked output copies the row into its own retained set and publishes no replay.
+					if (replay != null) {
+						replay.retainProducerAuthority(rows);
+					}
 				}
 			}
 		}
@@ -206,7 +211,10 @@ final class NativeReplayBindingList extends AbstractList<BindingSet> implements 
 			NativeResultRow row = input.next();
 			if (row != null) {
 				NativeExecutionContext context = input.executionContext();
-				replay = new NativeResultReplay(row.schema(), context, owner.cancellation, ledger, false, mode)
+				NativeExecutionContext enclosingOwner = owner.source instanceof SyntheticValueSource synthetic
+						? synthetic.executionContext()
+						: null;
+				replay = new NativeResultReplay(row.schema(), context, owner.cancellation, ledger, enclosingOwner, mode)
 						.resolvingStoreTermsWith(owner.source);
 				int tick = 0;
 				do {

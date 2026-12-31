@@ -111,7 +111,7 @@ class LmdbMaintenanceCleanupFailureIsolationTest {
 		LmdbStoreConfig config = explicitMaintenanceConfig();
 		FailureInjectingStore store = new FailureInjectingStore(directory.toFile(), config);
 		ForeignWriterAfterCommitFailure injected = new ForeignWriterAfterCommitFailure(
-				VF.createIRI("urn:cleanup-failure:foreign-retirement-writer"));
+				VF.createIRI("urn:cleanup-failure:foreign-retirement-writer"), false);
 		store.init();
 		try {
 			ValueStore values = LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
@@ -125,7 +125,8 @@ class LmdbMaintenanceCleanupFailureIsolationTest {
 					() -> store.getBackingStore().recoverRetiredValueIds());
 
 			assertSame(injected.failure(), failure, "the original post-commit IOException must be preserved");
-			assertTrue(injected.foreignMappingReady(), "the foreign native mapping must exist before cleanup starts");
+			assertTrue(injected.awaitForeignMapping(),
+					"the foreign writer waits for the retirement owner and is admitted once the failure has left it");
 			assertNotEquals(LmdbValue.UNKNOWN_ID, injected.assignedId());
 			assertSame(injected.foreignTransaction(), values.currentWriterTransaction(),
 					"retirement cleanup must leave the admitted writer publication intact before it resumes native calls");
@@ -253,9 +254,9 @@ class LmdbMaintenanceCleanupFailureIsolationTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketches) throws IOException, SailException {
-			return new LmdbSailStore(directory, properties, config, sketches,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(directory, properties, config,
 					(valueDirectory, valueProperties, valueConfig) -> new ValueStore(valueDirectory, valueProperties,
 							valueConfig) {
 						@Override
@@ -330,9 +331,9 @@ class LmdbMaintenanceCleanupFailureIsolationTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketches) throws IOException, SailException {
-			return new LmdbSailStore(directory, properties, config, sketches,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(directory, properties, config,
 					(valueDirectory, valueProperties, valueConfig) -> new ValueStore(valueDirectory, valueProperties,
 							valueConfig) {
 						@Override
@@ -415,8 +416,25 @@ class LmdbMaintenanceCleanupFailureIsolationTest {
 		private final AtomicReference<Throwable> workerFailure = new AtomicReference<>();
 		private Map<String, LmdbStore.LmdbDatabaseStats> maintenanceStats;
 
+		private final boolean admittedInsideHook;
+
 		private ForeignWriterAfterCommitFailure(Value value) {
+			this(value, true);
+		}
+
+		/**
+		 * @param admittedInsideHook whether the foreign writer is admitted while the maintenance commit's hook still
+		 *                           runs. A retirement owner keeps its writer admission until it returns (the writer
+		 *                           must wait for the reclamation publication owner), so there the writer is admitted
+		 *                           only after the injected failure has left the owner.
+		 */
+		private ForeignWriterAfterCommitFailure(Value value, boolean admittedInsideHook) {
 			this.value = value;
+			this.admittedInsideHook = admittedInsideHook;
+		}
+
+		private boolean awaitForeignMapping() throws InterruptedException {
+			return mappingReady.await(10L, TimeUnit.SECONDS);
 		}
 
 		private void afterMaintenanceCommit(ValueStore values) throws IOException {
@@ -452,6 +470,9 @@ class LmdbMaintenanceCleanupFailureIsolationTest {
 			});
 			foreignThread.set(worker);
 			worker.start();
+			if (!admittedInsideHook) {
+				throw failure;
+			}
 			try {
 				if (!mappingReady.await(10L, TimeUnit.SECONDS)) {
 					Throwable problem = workerFailure.get();

@@ -65,16 +65,49 @@ final class LmdbGcTestMaintenance {
 		return values;
 	}
 
-	static void drainRetirements(LmdbSailStore store) {
-		assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
+	/** Returns the number of explicit recovery rounds; zero when the queue was found empty at once. */
+	static int drainRetirements(LmdbSailStore store) {
+		return assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
 			ValueStore values = store.valueStore();
+			int rounds = 0;
 			while (values.hasRetiredIds()) {
+				rounds++;
 				long before = values.lastTransactionId();
 				store.recoverRetiredValueIds();
 				assertTrue(!values.hasRetiredIds() || values.lastTransactionId() > before,
 						"each explicit recovery round must commit progress on its durable batch");
 			}
+			return rounds;
 		});
+	}
+
+	/** The state that decides whether a retirement can be drained, for the message of a failed assertion. */
+	static String describeRetirements(LmdbSailStore store) throws IOException {
+		ValueStore values = store.valueStore();
+		RetiredValueIdStore.DrainBatch queued = values.pollRetiredIds(Long.MAX_VALUE, 64);
+		return "[hasRetiredIds=" + values.hasRetiredIds()
+				+ ", queued=" + (queued == null ? null : queued.ids)
+				+ ", minPinnedSnapshotRevision="
+				+ store.getTripleStore().getTxnManager().minPinnedSnapshotRevision()
+				+ ", dataRevision=" + store.getTripleStore().getDataRevision()
+				+ ", lastTransactionId=" + values.lastTransactionId() + "]";
+	}
+
+	/**
+	 * Drains like {@link #drainRetirements} and returns only when no other drain is still at work. The drain that the
+	 * release of a reader started leaves the queue non-empty until its native commit, but it still owns the publication
+	 * when {@link LmdbSailStore#hasRetiredValueIds()} turns false. Every drain holds the publication until its commit
+	 * has returned, so after an empty queue seen by the publication owner nothing is left for a later drain to commit.
+	 */
+	static void drainRetirementsUntilCommitted(LmdbSailStore store) {
+		while (true) {
+			drainRetirements(store);
+			try (SailClosable publication = store.getExplicitSailSource().beginPublication()) {
+				if (!store.hasRetiredValueIds()) {
+					return;
+				}
+			}
+		}
 	}
 
 	/** Runs one explicit bounded physical-reclamation batch for fixtures that require reusable IDs. */

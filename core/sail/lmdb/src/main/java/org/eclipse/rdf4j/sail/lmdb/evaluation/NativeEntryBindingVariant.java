@@ -170,6 +170,8 @@ final class EntryBindingCompatibilityCursor implements FactorizedRowCursor {
 	final RowState row;
 	final int[] slots;
 	final long[] ids;
+	/** Taken from every input row, so that an incompatible row does not come again for each of its copies. */
+	private final JoinWeightDelivery weights = new JoinWeightDelivery();
 	int restoreMark = -1;
 
 	EntryBindingCompatibilityCursor(RowCursor arg, RowState row, int[] slots, long[] ids) {
@@ -181,8 +183,12 @@ final class EntryBindingCompatibilityCursor implements FactorizedRowCursor {
 
 	@Override
 	public boolean next() throws IOException {
+		if (weights.repeat(row)) {
+			return true;
+		}
 		releaseRestoredBindings();
 		while (arg.next()) {
+			long weight = JoinWeightDelivery.claim(arg);
 			boolean compatible = true;
 			for (int i = 0; i < slots.length; i++) {
 				long current = row.slots[slots[i]];
@@ -204,6 +210,7 @@ final class EntryBindingCompatibilityCursor implements FactorizedRowCursor {
 				}
 			}
 			if (compatible) {
+				weights.emit(weight);
 				return true;
 			}
 		}
@@ -221,7 +228,7 @@ final class EntryBindingCompatibilityCursor implements FactorizedRowCursor {
 
 	@Override
 	public long multiplicity() {
-		return arg instanceof FactorizedRowCursor factorized ? factorized.multiplicity() : 1L;
+		return weights.multiplicity();
 	}
 
 	private void releaseRestoredBindings() {

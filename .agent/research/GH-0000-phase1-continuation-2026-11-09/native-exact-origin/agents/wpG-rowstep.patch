@@ -1,0 +1,38 @@
+diff --git a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeRowStep.java b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeRowStep.java
+index 486a4bf239..76160655bd 100644
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeRowStep.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeRowStep.java
+@@ -1125,11 +1125,14 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
+ 								.dispatch(null);
+ 				if (ordered != null) {
+ 					try {
+-						row.acceptScalarFilterAttempt();
+ 						Throwable failure = ordered.finish(null);
+ 						if (failure != null) {
+ 							NativeContextClosingIteration.throwFailure(failure);
+ 						}
++						// Retiring the selection closes its filters, which may raise the parent's cancellation; the
++						// scalar attempt is accepted only after that cleanup succeeded.
++						row.cancellation.check();
++						row.acceptScalarFilterAttempt();
+ 						return ordered.value();
+ 					} catch (RuntimeException | Error failure) {
+ 						Throwable retained = ordered.value() instanceof AutoCloseable resource
+@@ -3910,6 +3913,17 @@ final class NativeUnorderedInput implements AutoCloseable {
+ 		if (primary == failure || retired != primary) {
+ 			failure = retired;
+ 		}
++		if (failure == null && selectedInputAccepted && scalarFilterAcceptanceGuard != null) {
++			// Retiring the filters can itself raise the parent's cancellation (a filter close); the guard must see it
++			// before the attempt is accepted.
++			try {
++				scalarFilterAcceptanceGuard.run();
++			} catch (RuntimeException | Error problem) {
++				failure = KernelRuntime.closeResource(() -> {
++					throw problem;
++				}, failure);
++			}
++		}
+ 		batch = null;
+ 		if (failure != null) {
+ 			failScalarFilterAttempt(failure, true);

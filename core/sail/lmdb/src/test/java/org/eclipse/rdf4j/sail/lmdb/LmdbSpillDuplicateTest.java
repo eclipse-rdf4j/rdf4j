@@ -44,7 +44,7 @@ class LmdbSpillDuplicateTest {
 		var owner = new LmdbStore(root.resolve("store").toFile(), config);
 		owner.init();
 		try (var cleanup = LmdbTestUtil.onClose(owner::shutDown);
-				var spill = owner.createOverflowStore(Files.createDirectory(root.resolve("spill")).toFile(), false);
+				var spill = owner.createOverflowStore(Files.createDirectory(root.resolve("spill")).toFile());
 				var model = new SailSourceModel(spill)) {
 			var graph = VF.createBNode("graph");
 			var datatype = VF.createIRI("urn:" + "a".repeat(4096) + ":datatype");
@@ -73,7 +73,7 @@ class LmdbSpillDuplicateTest {
 		var owner = new LmdbStore(root.resolve("store").toFile(), config);
 		owner.init();
 		try (var cleanup = LmdbTestUtil.onClose(owner::shutDown);
-				var spill = owner.createOverflowStore(Files.createDirectory(root.resolve("spill")).toFile(), false);
+				var spill = owner.createOverflowStore(Files.createDirectory(root.resolve("spill")).toFile());
 				var model = new SailSourceModel(spill, new LinkedHashModel())) {
 			for (int i = 0; i < ROWS; i++) {
 				assertTrue(model.add(row(i)));

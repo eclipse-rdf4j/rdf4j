@@ -464,7 +464,7 @@ public final class ScopeChangeOptimizer implements QueryOptimizer {
 	public static Set<String> restrictionSeekNames(TupleExpr operand, EvaluationStrategy preparingStrategy) {
 		if (!(operand.getQueryModelMetadata(RESTRICTION_ACCESS) instanceof RestrictionAccess access)
 				|| access.operand.get() != operand || access.pass.source.get() == null
-				|| preparingStrategy != null && preparingStrategy != access.pass.strategy.get()) {
+				|| preparingStrategy != null && !sameRestrictionOwner(preparingStrategy, access.pass.strategy.get())) {
 			return Set.of();
 		}
 		TupleExpr root = access.pass.root.get();
@@ -480,6 +480,18 @@ public final class ScopeChangeOptimizer implements QueryOptimizer {
 		}
 		// The planner and the final preparation both ask for evidence about their current operand and consumer.
 		return originalOutputSeeks(operand);
+	}
+
+	/**
+	 * Whether two strategies prepare for the same restriction owner: the same object, or views
+	 * ({@link RestrictionOwner}) of one owner, or a view and its owner.
+	 */
+	static boolean sameRestrictionOwner(Object preparing, Object certified) {
+		return restrictionOwnerOf(preparing) == restrictionOwnerOf(certified);
+	}
+
+	private static Object restrictionOwnerOf(Object strategy) {
+		return strategy instanceof RestrictionOwner view ? view.restrictionOwner() : strategy;
 	}
 
 	/** Whether the current root contains an occurrence registered for access analysis. */

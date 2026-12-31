@@ -103,7 +103,9 @@ class GroupMemberFieldSelectionTest {
 		var strategy = new DefaultEvaluationStrategy(new CountingTripleSource(), null);
 		var bindings = EmptyBindingSet.getInstance();
 		var filter = new Filter(pattern(), new IsLiteral(Var.of("o")));
-		var prepared = strategy.precompile(filter, new QueryEvaluationContext.Minimal(null));
+		// A GROUP prepares its argument as an operand of a larger compilation, not as an entry that receives the
+		// request's input rows, so the operand is prepared the same way here.
+		var prepared = strategy.precompileRuntimeSubtree(filter, new QueryEvaluationContext.Minimal(null));
 
 		assertThat(RebindableQueryEvaluationStep.selectGroupMemberFields(filter, prepared, Set.of("s"), bindings))
 				.isNotSameAs(prepared);

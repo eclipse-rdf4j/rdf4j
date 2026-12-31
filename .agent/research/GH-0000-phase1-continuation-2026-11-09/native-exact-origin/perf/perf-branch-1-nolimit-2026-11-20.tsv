@@ -1,0 +1,47 @@
+query	rows	min_ms	median_ms	max_ms	route	paths
+j01-star2	120000	208.0	212.7	223.5	native	irKernelInterpreted
+j02-star3	120000	218.1	226.1	646.7	native	irKernel | irKernelParallelInterpreted
+j03-chain2	120000	218.4	223.3	240.7	native	irKernelInterpreted
+j04-chain3	120000	246.5	249.5	254.0	native	irKernel | irKernelParallelInterpreted
+j05-selective-star	0	1.4	1.9	2.5	native	nestedLoop
+j06-object-bound	0	1.5	1.6	2.2	native	nestedLoop
+j07-type-star	120000	180.9	185.7	201.8	native	irKernelInterpreted
+j08-scan	120000	169.1	171.2	180.2	native	batch
+f01-range	1200	109.4	112.7	117.4	native	irKernelInterpreted
+f02-strstarts	1111	10.9	11.5	20.1	native	batch
+f03-two-vars	59760	110.1	113.7	150.9	native	irKernelInterpreted
+f04-exists	40001	65.1	68.1	72.5	sealed	nativeProjectionBoundary|batch
+f05-not-exists	79999	130.7	136.9	147.6	sealed	nativeProjectionBoundary|batch
+o01-optional	120000	183.4	189.5	197.8	sealed	nativeProjectionBoundary|irKernelInterpreted
+o02-optional-cond	120000	196.7	205.6	208.3	sealed	nativeProjectionBoundary|irKernelInterpreted
+o03-union	220000	307.5	314.2	324.5	native	irKernelInterpreted
+o04-union-bind	220000	362.3	369.4	380.2	sealed	nativeProjectionBoundary|irKernelInterpreted
+o05-minus	79999	128.7	129.8	135.4	sealed	nativeProjectionBoundary|batch
+b01-bind-computed	120000	226.7	232.3	238.5	sealed	nativeProjectionBoundary|irKernelInterpreted
+b02-bind-coalesce	120000	186.4	191.3	202.9	sealed	nativeProjectionBoundary|batch
+b03-bind-string	100000	169.7	173.1	178.1	sealed	nativeProjectionBoundary|batch
+s01-nested-count	120000	797.6	912.1	4338.0	sealed	nativeProjectionBoundary|irKernelInterpreted | keyedSubqueryJoin(generic|adjacencyAggregate
+s02-nested-plain	120000	456.0	496.9	656.1	sealed	nativeProjectionBoundary|irKernelInterpreted|batch
+s03-distinct-subq	100000	184.9	188.1	219.1	sealed	nativeProjectionBoundary|irKernelInterpreted|prefixRun
+g01-graph-const	20000	29.0	30.7	31.2	sealed	nativeProjectionBoundary|batch
+g02-graph-var	20000	29.8	30.1	33.6	sealed	nativeProjectionBoundary|batch
+m01-order-limit	100	7.2	7.6	8.2	native	batch | orderedTopK
+m02-order-limit-bind	100	62.3	65.6	138.3	sealed	nativeProjectionBoundary|batch
+m03-order-all	100000	550.2	562.9	597.7	native	batch | orderedFullSort
+m04-distinct	1000	1.9	2.3	3.0	native	prefixRun
+m05-distinct-join	100000	117.6	125.1	136.2	native	irKernelDistinctInterpreted
+m06-limit	100	1.0	1.1	2.1	native	nestedLoop
+m07-order-join-limit	50	151.7	159.9	166.0	native	orderedFactorizedTopK
+a01-count-join	1	4.4	11.9	16.1	native	irAggregateParallelInterpreted
+a02-group	1000	4.4	4.6	5.3	native	adjacencyAggregate
+a03-group-join-sum	1000	26.2	26.5	38.8	native	irAggregateInterpreted
+a04-count-distinct	1	0.8	1.4	1.6	native	adjacencyAggregate
+a05-agg-bind	1	4.3	4.9	6.0	native	irAggregateParallelInterpreted
+a06-min-max-avg	1	4.8	8.6	11.7	native	parallelAggregation(workers=15
+a07-group-having	300	2.1	2.7	3.7	native	adjacencyAggregate
+a08-chain-count	1	11.3	11.6	13.7	native	irAggregateInterpreted
+p01-seq	0	0.7	1.1	4.6	native	nestedLoop
+p02-plus-const	2000	4.9	5.8	8.6	sealed	nativeProjectionBoundary|nestedLoop
+p03-alt	220000	324.7	326.4	342.0	native	irKernel
+v01-values-subjects	8	1.4	1.6	1.8	native	nestedLoop
+v02-values-objects	0	0.5	0.8	1.1	sealed	nativeProjectionBoundary|nestedLoop

@@ -166,10 +166,7 @@ public final class FragmentCompiler {
 			long left = argumentAt(leftIndex, a0, a1, a2);
 			long right = rightArgumentIndex >= 0 ? argumentAt(rightArgumentIndex, a0, a1, a2)
 					: binding.constants[rightConstantSlot];
-			if (left == -1L || right == -1L) {
-				return PredicateStatus.ERROR;
-			}
-			return left == right ? PredicateStatus.TRUE : PredicateStatus.FALSE;
+			return FragmentInterpreter.sameTerm(left, right);
 		};
 	}
 
@@ -184,13 +181,13 @@ public final class FragmentCompiler {
 			if (first == -1L) {
 				return PredicateStatus.ERROR;
 			}
-			if (!ValueIds.isOrderedInteger(first)) {
+			if (!IdCapability.ORDERED_INTEGER.test(first)) {
 				return PredicateStatus.ESCAPE;
 			}
 			if (second == -1L) {
 				return PredicateStatus.ERROR;
 			}
-			if (!ValueIds.isOrderedInteger(second)) {
+			if (!IdCapability.ORDERED_INTEGER.test(second)) {
 				return PredicateStatus.ESCAPE;
 			}
 			return op.test(ValueIds.compareOrderedIntegers(id, constant)) ? PredicateStatus.TRUE
@@ -205,14 +202,14 @@ public final class FragmentCompiler {
 			if (left == -1L) {
 				return PredicateStatus.ERROR;
 			}
-			if (!ValueIds.isOrderedInteger(left)) {
+			if (!IdCapability.ORDERED_INTEGER.test(left)) {
 				return PredicateStatus.ESCAPE;
 			}
 			long right = argumentAt(rightIndex, a0, a1, a2);
 			if (right == -1L) {
 				return PredicateStatus.ERROR;
 			}
-			if (!ValueIds.isOrderedInteger(right)) {
+			if (!IdCapability.ORDERED_INTEGER.test(right)) {
 				return PredicateStatus.ESCAPE;
 			}
 			return op.test(ValueIds.compareOrderedIntegers(left, right)) ? PredicateStatus.TRUE : PredicateStatus.FALSE;
@@ -229,7 +226,7 @@ public final class FragmentCompiler {
 			if (left == -1L || right == -1L) {
 				return PredicateStatus.ERROR;
 			}
-			if (ValueIds.isOrderedInteger(left) && ValueIds.isOrderedInteger(right)) {
+			if (IdCapability.ORDERED_INTEGER.test(left) && IdCapability.ORDERED_INTEGER.test(right)) {
 				return op.test(ValueIds.compareOrderedIntegers(left, right)) ? PredicateStatus.TRUE
 						: PredicateStatus.FALSE;
 			}
@@ -308,13 +305,13 @@ public final class FragmentCompiler {
 
 	private static PredicateStatus orderedSideStatus(long id, long constant, FragmentCompareOp op) {
 		// argument is the left operand in the recognized range shape: its ESCAPE precedes the constant's status
-		if (!ValueIds.isOrderedInteger(id)) {
+		if (!IdCapability.ORDERED_INTEGER.test(id)) {
 			return PredicateStatus.ESCAPE;
 		}
 		if (constant == -1L) {
 			return PredicateStatus.ERROR;
 		}
-		if (!ValueIds.isOrderedInteger(constant)) {
+		if (!IdCapability.ORDERED_INTEGER.test(constant)) {
 			return PredicateStatus.ESCAPE;
 		}
 		return op.test(ValueIds.compareOrderedIntegers(id, constant)) ? PredicateStatus.TRUE : PredicateStatus.FALSE;

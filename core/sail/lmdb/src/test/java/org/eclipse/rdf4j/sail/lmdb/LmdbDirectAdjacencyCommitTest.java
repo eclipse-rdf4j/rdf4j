@@ -470,6 +470,34 @@ class LmdbDirectAdjacencyCommitTest {
 	}
 
 	/**
+	 * The housekeeping requests the build and ends while a committer looks at both. The request must be seen: it was
+	 * made before the housekeeping ended.
+	 */
+	@Test
+	void aStartupBuildRequestedWhileTheCommitterLooksIsStillAwaited() throws Exception {
+		recreateStore(Map.of(LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, "true"));
+		AtomicBoolean endHousekeeping = new AtomicBoolean();
+		store.pauseApplierForTest(true);
+		store.setStartupScheduling(new CompletableFuture<Void>() {
+			@Override
+			public boolean isDone() {
+				if (endHousekeeping.compareAndSet(true, false)) {
+					store.requestRebuild();
+					complete(null);
+				}
+				return super.isDone();
+			}
+		});
+		endHousekeeping.set(true);
+		assertThat(store.synchronousUpdatesActivatedForTest())
+				.as("the requested startup build is on its way")
+				.isTrue();
+		assertThat(endHousekeeping).as("the housekeeping ended during the look").isFalse();
+		store.pauseApplierForTest(false);
+		assertThat(store.awaitCurrentRevisionReady(30, TimeUnit.SECONDS)).as(store.publicationDiagnostics()).isTrue();
+	}
+
+	/**
 	 * The counterpart that keeps the wait from becoming a hang: when the housekeeping ends without requesting a build
 	 * (an initial import closing the store, a disabled build on start), the committer stops waiting and LMDB stays
 	 * authoritative.
@@ -1265,6 +1293,56 @@ class LmdbDirectAdjacencyCommitTest {
 		assertThat(store.publishedStateForTest().appliedRevision()).isEqualTo(tripleStore.getDataRevision());
 	}
 
+	/**
+	 * The startup housekeeping waits for the writer of an initial import and requests its build only then. The rebuild
+	 * after the import has started by that time and covers all that the startup build would.
+	 */
+	@Test
+	void aStartupBuildRequestedAfterAnInitialImportIsNotASecondBuild() throws Exception {
+		long buildsBefore = store.snapshotMetrics().buildsStarted;
+		store.pauseApplierForTest(true);
+		store.deferMaintenanceForInitialImport();
+		commitQuads(new long[][] { add(S1, P1, O1, 0, true) });
+		store.resumeMaintenanceAfterInitialImport();
+		ApplierStepping.stepUntil(store, store::buildInFlightForTest, "the rebuild after the import started");
+		store.triggerBuild();
+		store.pauseApplierForTest(false);
+
+		assertThat(store.awaitCurrentRevisionReady(30, TimeUnit.SECONDS)).as(store.publicationDiagnostics()).isTrue();
+		assertThat(store.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+		assertThat(store.snapshotMetrics().buildsStarted - buildsBefore).isEqualTo(1);
+		try (LmdbAdjacencyReadView view = store.acquire(tripleStore.getDataRevision())) {
+			assertThat(view.isExact()).isTrue();
+			assertThat(probe(view, S1, P1, O1, 0, true)).hasSize(1);
+		}
+	}
+
+	/** No view is ever served below the minimum memory cap, so the end of an initial import must not build one. */
+	@Test
+	void anInitialImportBuildsNothingWhenTheMemoryCapIsRefused() throws Exception {
+		store.close();
+		LmdbStoreConfig auto = new LmdbStoreConfig("spoc,posc")
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER);
+		LmdbDirectAdjacencyOptions refused = LmdbDirectAdjacencyOptions.resolve(auto, 128L << 20, name -> null, 4);
+		assertThat(refused.memoryRefused()).isTrue();
+		store = new LmdbDirectAdjacencyStore(tripleStore, null, new AtomicBoolean(false), refused);
+
+		// the sequence of LmdbSailStore: the import runs without a commit collector and with maintenance deferred
+		tripleStore.setDirectAdjacencyCommitHooks(null, null);
+		store.deferMaintenanceForInitialImport();
+		commitQuads(new long[][] { add(S1, P1, O1, 0, true) });
+		tripleStore.setDirectAdjacencyCommitHooks(store.commitListener(), store.newCommitDelta());
+		store.resumeMaintenanceAfterInitialImport();
+
+		assertThat(store.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+		assertThat(store.snapshotMetrics().buildsStarted).isZero();
+		try (LmdbAdjacencyReadView view = store.acquire(tripleStore.getDataRevision())) {
+			assertThat(view.isExact()).isFalse();
+			assertThat(view.fallbackReason()).isEqualTo(FallbackReason.MEMORY_REFUSED);
+		}
+	}
+
 	@Test
 	void synchronousCommitDoesNotWaitBehindARebuildOverALiveBase() throws Exception {
 		commitQuads(new long[][] { add(S1, P1, O1, 0, true) });
@@ -1450,32 +1528,51 @@ class LmdbDirectAdjacencyCommitTest {
 		}
 	}
 
+	/**
+	 * The applier is paused, so the prepared delta stays charged and unpublished until {@code close()} lets the applier
+	 * run again: close must first consume that apply and only then retire the base.
+	 */
 	@Test
 	void closeWaitsForInFlightApplyBeforeRetiringPublishedBase() throws Exception {
+		long committedRevision = submitLargeApplyToAWorkerOfThePausedApplier();
+		assertThat(store.awaitWorkersIdleForTest(60, TimeUnit.SECONDS)).as("the delta is prepared").isTrue();
+		LmdbAdjacencyMemoryAccount account = store.memoryAccount();
+		assertThat(account.chargedBytes(MemoryKind.DELTA)).as("the apply is reserved").isPositive();
+		assertThat(store.prepareInFlightForTest()).as("its outcome is not consumed").isTrue();
+		assertThat(store.publishedStateForTest().appliedRevision()).as("the apply is unpublished")
+				.isLessThan(committedRevision);
+
+		closeAndAssertEverythingIsReleased(account);
+	}
+
+	/** The same, but close comes while the worker may still be preparing the delta. */
+	@Test
+	void closeWaitsForAnApplyThatIsStillWithItsWorker() throws Exception {
+		long committedRevision = submitLargeApplyToAWorkerOfThePausedApplier();
+		assertThat(store.publishedStateForTest().appliedRevision()).as("the apply is unpublished")
+				.isLessThan(committedRevision);
+
+		closeAndAssertEverythingIsReleased(store.memoryAccount());
+	}
+
+	/** Commits a delta too large to be prepared inline and steps the applier until a worker has it. */
+	private long submitLargeApplyToAWorkerOfThePausedApplier() throws Exception {
 		commitQuads(new long[][] { add(S1, P1, O1, 0, true) });
 		recreateStore(Map.of(LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, "false"));
 		assertThat(store.buildNowForTest()).isTrue();
+		store.pauseApplierForTest(true);
 
 		long[][] additions = new long[65_536][];
 		for (int i = 0; i < additions.length; i++) {
 			additions[i] = add(uri(10_000L + i), P1, uri(1_000_000L + i), 0, true);
 		}
 		commitQuads(additions);
-		long committedRevision = tripleStore.getDataRevision();
-		LmdbAdjacencyMemoryAccount account = store.memoryAccount();
-		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-		boolean observedInFlight = false;
-		while (System.nanoTime() < deadline) {
-			LmdbAdjacencyPublishedState state = store.publishedStateForTest();
-			if (account.chargedBytes(MemoryKind.DELTA) > 0
-					&& state.appliedRevision() < committedRevision) {
-				observedInFlight = true;
-				break;
-			}
-			Thread.onSpinWait();
-		}
-		assertThat(observedInFlight).as("delta apply must reach its reserved-but-unpublished phase").isTrue();
+		assertThat(store.awaitHeadSealedForTest(60, TimeUnit.SECONDS)).as("the committed record seals").isTrue();
+		ApplierStepping.stepUntil(store, store::prepareInFlightForTest, "the delta was handed to a worker");
+		return tripleStore.getDataRevision();
+	}
 
+	private void closeAndAssertEverythingIsReleased(LmdbAdjacencyMemoryAccount account) {
 		LmdbDirectAdjacencyStore closingStore = store;
 		closingStore.close();
 		store = null;

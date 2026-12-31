@@ -54,7 +54,7 @@ class LmdbNativePredicatePlanesTest {
 
 	@Test
 	void serialAndPartitionedScansNeverBindExcludedPredicatePlanes() throws IOException {
-		var lowered = lower(new ValueSetFilter(source, 1, new long[] { D, B, B, E }));
+		var lowered = lower(new ValueSetFilter(source, 1, new long[] { D, B, B, E }, null, true, false));
 		var view = open(lowered, A, B, C, D);
 		try (var cursor = KernelProjectionCursor.wildcard(view)) {
 			List<Long> selected = new ArrayList<>();
@@ -73,7 +73,7 @@ class LmdbNativePredicatePlanesTest {
 
 	@Test
 	void selectivePredicateCoordinatesSurviveWorkerWindowsAndIndependentSnapshots() throws IOException {
-		var lowered = lower(new ValueSetFilter(source, 1, new long[] { D, B, B, E }));
+		var lowered = lower(new ValueSetFilter(source, 1, new long[] { D, B, B, E }, null, true, false));
 		var view = open(lowered, A, B, C, D);
 		var left = new LmdbNativeKernelPartitions.WildcardPredicateWindow(view, 0, 1);
 		var right = new LmdbNativeKernelPartitions.WildcardPredicateWindow(view, 1, 2);

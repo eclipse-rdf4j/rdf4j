@@ -81,6 +81,9 @@ public class Create extends AbstractQueryModelNode implements UpdateExpr {
 	 * @param graph The graph to set.
 	 */
 	public void setGraph(ValueConstant graph) {
+		if (graph != null) {
+			graph.setParentNode(this);
+		}
 		this.graph = graph;
 	}
 

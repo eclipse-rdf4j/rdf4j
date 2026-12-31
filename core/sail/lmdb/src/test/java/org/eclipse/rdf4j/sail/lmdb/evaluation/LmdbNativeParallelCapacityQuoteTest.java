@@ -85,7 +85,7 @@ class LmdbNativeParallelCapacityQuoteTest {
 		var ranges = new LmdbNativeExchange.PartitionClaims(new LmdbRootScanPartition[] { range, empty, empty }, 3);
 		doReturn(mock(RecordIterator.class)).when(source)
 				.partitionStatements(anyLong(), anyLong(), anyLong(),
-						anyLong(), org.mockito.ArgumentMatchers.eq(empty), any());
+						anyLong(), org.mockito.ArgumentMatchers.eq(empty), any(), any(), any());
 		var root = edge(0, 1L, 1, 2048);
 		RowState first = row(source);
 		RowState second = row(source);
@@ -107,7 +107,7 @@ class LmdbNativeParallelCapacityQuoteTest {
 		}).when(scan).fill(any(long[].class), anyInt());
 		doReturn(scan).when(source)
 				.partitionStatements(anyLong(), anyLong(), anyLong(), anyLong(),
-						org.mockito.ArgumentMatchers.eq(range), any());
+						org.mockito.ArgumentMatchers.eq(range), any(), any(), any());
 		var failure = new AtomicReference<Throwable>();
 		var stop = new AtomicBoolean();
 		try (var owner = new LmdbNativeExchange.PartitionCursor(ranges, root, first, failure, stop);
@@ -249,7 +249,7 @@ class LmdbNativeParallelCapacityQuoteTest {
 					new LmdbRootScanPartition(0, new LmdbKeyRange(new byte[] { 1, 1, 1, 1 }, null, "posc")) };
 			doReturn(partitions).when(fixture.source)
 					.planRootScanPartitions(anyLong(), anyLong(), anyLong(),
-							anyLong(), anyInt());
+							anyLong(), anyInt(), any());
 			try (var owner = new NativeGroupIteration(fixture.source, fixture.join, fixture.row.layout,
 					new int[0], new AggregateSpec[] { AggregateSpec.star("n") }, false,
 					fixture.row.base, null, null, false, null);

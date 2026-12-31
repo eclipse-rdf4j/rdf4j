@@ -406,8 +406,12 @@ public final class BlankNodeAllocationScope {
 			return tables.computeIfAbsent(allocation, ignored -> new SolutionTable());
 		}
 
-		private synchronized boolean hasLabels(BlankNodeAllocationScope allocation) {
-			SolutionTable table = tables == null ? null : tables.get(allocation);
+		private synchronized SolutionTable existingTable(BlankNodeAllocationScope allocation) {
+			return tables == null ? null : tables.get(allocation);
+		}
+
+		private boolean hasLabels(BlankNodeAllocationScope allocation) {
+			SolutionTable table = existingTable(allocation);
 			return table != null && table.hasLabels;
 		}
 
@@ -467,6 +471,17 @@ public final class BlankNodeAllocationScope {
 			table.occurrences.put(new OwnerReference(target, table.expired), occurrence);
 		}
 		return activateSolution(table, occurrence);
+	}
+
+	/**
+	 * Whether any solution occurrence is registered or active on this thread. While none is, no mapping carries
+	 * labelled blank nodes, so an operator that evaluates nothing able to allocate one (plain variables as sort keys)
+	 * may pass its rows on without visiting, snapshotting and restoring an occurrence for each of them.
+	 */
+	public synchronized boolean tracksSolutions() {
+		var execution = ACTIVE_SOLUTIONS.get();
+		SolutionTable table = execution == null ? standaloneSolutions : execution.existingTable(this);
+		return table != null && (!table.occurrences.isEmpty() || table.current.get() != null);
 	}
 
 	/**

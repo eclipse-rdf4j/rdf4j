@@ -67,7 +67,7 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 		if (!count || !extrema) {
 			return null;
 		}
-		var groups = prepare(owner.arg, owner.groupSlots, owner.aggregates, row);
+		var groups = prepare(owner.patternInput(), owner.groupSlots, owner.aggregates, row);
 		if (groups == null || groups.bridge == null || !groups.bridge.outgoing
 				|| !(groups.plan.expression() instanceof Input)
 				|| Arrays.stream(owner.aggregates).anyMatch(spec -> spec.slot != groups.plan.rootSlot())) {

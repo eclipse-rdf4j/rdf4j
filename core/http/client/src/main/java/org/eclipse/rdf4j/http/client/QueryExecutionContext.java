@@ -58,10 +58,9 @@ public final class QueryExecutionContext {
 		QueryCircuitBreakerHandle normalizedHandle = Objects.requireNonNull(handle, "Handle was null");
 		State previous = CURRENT.get();
 		State next = new State(normalizedHandle, previous);
-		normalizedHandle.attachCurrentThread(null);
-		CURRENT.set(next);
-		QueryCircuitBreaker.getInstance().refreshHeavyOperatorExecutionState();
-		return () -> {
+		// Here and below, what ends an activation is allocated before the activation takes effect: when that fails, the
+		// caller has nothing with which to end it.
+		Activation activation = () -> {
 			State current = CURRENT.get();
 			if (current != next) {
 				return;
@@ -72,6 +71,10 @@ public final class QueryExecutionContext {
 				CURRENT.set(previous);
 			}
 		};
+		normalizedHandle.attachCurrentThread(null);
+		CURRENT.set(next);
+		QueryCircuitBreaker.getInstance().refreshHeavyOperatorExecutionState();
+		return activation;
 	}
 
 	public static QueryCircuitBreakerHandle getHandle() {
@@ -128,14 +131,15 @@ public final class QueryExecutionContext {
 		ReplaySafepoint previous = state.safepoint;
 		ReplaySafepoint next = new ReplaySafepoint(Objects.requireNonNull(checkpoint, "Checkpoint was null"), previous,
 				workerScopeCapture);
-		state.safepoint = next;
-		return () -> {
+		Activation activation = () -> {
 			next.checkpoint = null;
 			next.workerScopeCapture = null;
 			if (state.safepoint == next) {
 				state.safepoint = previous;
 			}
 		};
+		state.safepoint = next;
+		return activation;
 	}
 
 	/** Defers cooperative replay checks while invoking synchronous extension code. */
@@ -145,8 +149,9 @@ public final class QueryExecutionContext {
 			// Nothing to defer; keep per-row extension calls allocation free for stores without replay.
 			return NOOP_ACTIVATION;
 		}
+		ReplayDeferral deferral = new ReplayDeferral(state);
 		state.deferralDepth++;
-		return new ReplayDeferral(state);
+		return deferral;
 	}
 
 	/**
@@ -159,12 +164,13 @@ public final class QueryExecutionContext {
 		Consumer<Value> previous = REPLAY.get().externalValueInitializer;
 		Consumer<Value> next = Objects.requireNonNull(initializer, "Initializer was null");
 		AtomicBoolean active = new AtomicBoolean(true);
-		REPLAY.get().externalValueInitializer = next;
-		return () -> {
+		Activation activation = () -> {
 			if (active.compareAndSet(true, false) && REPLAY.get().externalValueInitializer == next) {
 				setExternalValueInitializer(previous);
 			}
 		};
+		REPLAY.get().externalValueInitializer = next;
+		return activation;
 	}
 
 	/**
@@ -200,16 +206,18 @@ public final class QueryExecutionContext {
 				state = REPLAY.get();
 			}
 			ReplayState state = this.state;
-			previousInitializer = state.externalValueInitializer;
-			state.externalValueInitializer = initializer;
-			previousSafepoint = state.safepoint;
+			ReplaySafepoint previous = state.safepoint;
 			ReplaySafepoint next = safepoint;
 			if (next == null) {
-				next = new ReplaySafepoint(WORKER_ADMISSION_ONLY, previousSafepoint, workerScopeCapture);
+				next = new ReplaySafepoint(WORKER_ADMISSION_ONLY, previous, workerScopeCapture);
 				safepoint = next;
 			} else {
-				next.previous = previousSafepoint;
+				next.previous = previous;
 			}
+			// Nothing below allocates: a scope is entered as a whole or not at all.
+			previousSafepoint = previous;
+			previousInitializer = state.externalValueInitializer;
+			state.externalValueInitializer = initializer;
 			state.safepoint = next;
 			entered = true;
 		}
@@ -478,6 +486,8 @@ public final class QueryExecutionContext {
 
 	/** A captured replay checkpoint stack that can be installed around one unit of worker-thread work. */
 	public static final class ReplayContext {
+		private static final Activation[] NO_ACTIVATIONS = {};
+
 		private final ReplaySafepoint safepoint;
 		private final boolean deferral;
 		private final Consumer<Value> initializer;
@@ -586,31 +596,45 @@ public final class QueryExecutionContext {
 		private Activation install(ReplaySafepoint previousSafepoint, int previousDeferral) {
 			InstalledReplayContext previousContext = INSTALLED_REPLAY_CONTEXT.get();
 			Consumer<Value> previousInitializer = REPLAY.get().externalValueInitializer;
-			List<Activation> activations = workerScopes.isEmpty() ? List.of() : new ArrayList<>(workerScopes.size());
+			Activation[] activations = workerScopes.isEmpty() ? NO_ACTIVATIONS : new Activation[workerScopes.size()];
+			// Allocated before a scope is activated: only this can give the scopes back.
+			Activation installation = () -> {
+				Throwable failure = null;
+				try {
+					failure = closeWorkerScopes(activations, null);
+				} finally {
+					restore(previousSafepoint, previousDeferral, previousContext, previousInitializer);
+				}
+				if (failure instanceof RuntimeException runtime) {
+					throw runtime;
+				}
+				if (failure instanceof Error error) {
+					throw error;
+				}
+			};
 			setReplayContext(safepoint, deferral);
 			setExternalValueInitializer(initializer);
 			try {
-				for (WorkerScope scope : workerScopes) {
-					activations.add(Objects.requireNonNull(scope.activate(), "Worker scope activation was null"));
+				for (int i = 0; i < activations.length; i++) {
+					activations[i] = Objects.requireNonNull(workerScopes.get(i).activate(),
+							"Worker scope activation was null");
 				}
 				INSTALLED_REPLAY_CONTEXT
 						.set(new InstalledReplayContext(this, replay().safepoint, replay().deferralDepth > 0,
 								REPLAY.get().externalValueInitializer));
 			} catch (RuntimeException | Error failure) {
+				Throwable outcome = failure;
 				try {
-					closeWorkerScopes(activations, failure);
+					outcome = closeWorkerScopes(activations, failure);
 				} finally {
 					restore(previousSafepoint, previousDeferral, previousContext, previousInitializer);
+				}
+				if (outcome instanceof Error error) {
+					throw error;
 				}
 				throw failure;
 			}
-			return () -> {
-				try {
-					closeWorkerScopes(activations, null);
-				} finally {
-					restore(previousSafepoint, previousDeferral, previousContext, previousInitializer);
-				}
-			};
+			return installation;
 		}
 
 		private static void restore(ReplaySafepoint safepoint, int deferralDepth,
@@ -624,25 +648,29 @@ public final class QueryExecutionContext {
 			}
 		}
 
-		private static void closeWorkerScopes(List<Activation> activations, Throwable primary) {
+		/** Closes every scope that was activated, whatever fails; returns the failure to report, or null. */
+		private static Throwable closeWorkerScopes(Activation[] activations, Throwable primary) {
 			Throwable failure = primary;
-			for (int i = activations.size() - 1; i >= 0; i--) {
+			for (int i = activations.length - 1; i >= 0; i--) {
+				if (activations[i] == null) {
+					continue;
+				}
 				try {
-					activations.get(i).close();
+					activations[i].close();
 				} catch (RuntimeException | Error closeFailure) {
 					if (failure == null) {
 						failure = closeFailure;
 					} else if (failure != closeFailure) {
-						failure.addSuppressed(closeFailure);
+						try {
+							failure.addSuppressed(closeFailure);
+						} catch (Error notAttached) {
+							// There are scopes left to close. An Error is reported in either case.
+							failure = failure instanceof Error ? failure : notAttached;
+						}
 					}
 				}
 			}
-			if (primary == null && failure != null) {
-				if (failure instanceof RuntimeException runtime) {
-					throw runtime;
-				}
-				throw (Error) failure;
-			}
+			return failure;
 		}
 
 		private boolean isCurrentContext(ReplaySafepoint currentSafepoint, int currentDeferralDepth) {

@@ -18,8 +18,10 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -167,9 +169,13 @@ class NativeSerialReducerCorrectnessTest {
 		assertEquals(VALUES.createLiteral(0.0), result.cell("avg").value());
 	}
 
+	/**
+	 * The integer and the float round to one double, and the third number lies between them. The order of the exact
+	 * values has no cycle, so a later copy of a term cannot change the extreme, in any encounter order.
+	 */
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void distinctExtremaKeepOnlyTheFirstEncounterOfEachTerm(boolean maximum) {
+	void repeatedTermsDoNotChangeTheExtremeOfRoundedNumbers(boolean maximum) {
 		int sign = maximum ? -1 : 1;
 		Value leastRounded = VALUES.createLiteral(sign * 16777216f);
 		Value intermediate = VALUES.createLiteral(sign * 16777216.5);
@@ -178,15 +184,60 @@ class NativeSerialReducerCorrectnessTest {
 		AggregateSpec[] specs = {
 				AggregateSpec.slot("all", INPUT_SLOT, false, kind),
 				AggregateSpec.slot("distinct", INPUT_SLOT, true, kind) };
-		NativeResultRow result = reduce(source, specs, false, new long[] { 2, 3, 4, 3 },
-				new long[] { 1, 1, 1, 1 });
-		assertEquals(leastRounded, result.cell("all").value());
-		assertEquals(intermediate, result.cell("distinct").value());
+		for (long[] values : new long[][] { { 2, 3, 4, 3 }, { 2, 4, 3, 2 }, { 3, 2, 4, 2 }, { 3, 4, 2, 4 },
+				{ 4, 2, 3, 4 }, { 4, 3, 2, 4 } }) {
+			NativeResultRow result = reduce(source, specs, false, values, new long[] { 1, 1, 1, 1 });
+			assertEquals(leastRounded, result.cell("all").value(), () -> Arrays.toString(values));
+			assertEquals(leastRounded, result.cell("distinct").value(), () -> Arrays.toString(values));
+		}
 	}
 
+	/** The context does not cache a triple term, so each contribution to an extreme reads its term once more. */
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void malformedNumericExtremaNeedEncounterOrderEvenWithoutTies(boolean maximum) {
+	void distinctExtremaContributeOnlyTheFirstEncounterOfEachTerm(boolean maximum) {
+		Value low = tripleTerm("a");
+		Value high = tripleTerm("b");
+		AggKind kind = maximum ? AggKind.MAX : AggKind.MIN;
+		for (boolean distinct : new boolean[] { false, true }) {
+			var source = source(maximum ? high : low, maximum ? low : high);
+			AggregateSpec[] specs = { AggregateSpec.slot("extreme", INPUT_SLOT, distinct, kind) };
+			NativeResultRow result = reduce(source, specs, false, new long[] { 2, 3, 3, 3 },
+					new long[] { 1, 1, 1, 1 });
+			assertEquals(maximum ? high : low, result.cell("extreme").value());
+			verify(source, times(distinct ? 1 : 3)).lazyValue(eq(3L), anyInt());
+		}
+	}
+
+	/** Equal numbers of different datatypes tie, and the first one that the group meets represents them. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void tiedExtremaKeepTheFirstEncounteredTerm(boolean maximum) {
+		Value[] tied = { VALUES.createLiteral(BigInteger.ONE), VALUES.createLiteral(new BigDecimal("1.0")),
+				VALUES.createLiteral(1f), VALUES.createLiteral(1.0) };
+		var source = source(tied);
+		AggKind kind = maximum ? AggKind.MAX : AggKind.MIN;
+		AggregateSpec[] specs = {
+				AggregateSpec.slot("all", INPUT_SLOT, false, kind),
+				AggregateSpec.slot("distinct", INPUT_SLOT, true, kind) };
+		for (int first = 0; first < tied.length; first++) {
+			long[] values = new long[tied.length + 1];
+			for (int index = 0; index < values.length; index++) {
+				values[index] = 2L + (first + index) % tied.length;
+			}
+			NativeResultRow result = reduce(source, specs, false, values, new long[] { 1, 1, 1, 1, 1 });
+			assertEquals(tied[first], result.cell("all").value());
+			assertEquals(tied[first], result.cell("distinct").value());
+		}
+	}
+
+	/**
+	 * A number without a value comes after every number, whichever of them the group meets first. An unordered
+	 * reduction still leaves such an input to the ordered one.
+	 */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void malformedNumericExtremaAreOrderedAfterNumbersAndReplayedInEncounterOrder(boolean maximum) {
 		Value two = VALUES.createLiteral(BigInteger.TWO);
 		Value ten = VALUES.createLiteral(BigInteger.TEN);
 		Value malformed = VALUES.createLiteral("15x", CoreDatatype.XSD.INTEGER);
@@ -198,11 +249,11 @@ class NativeSerialReducerCorrectnessTest {
 		var order = maximum ? comparator.reversed() : comparator;
 		Value expected = List.of(two, ten, malformed).stream().min(order).orElseThrow();
 		NativeResultRow ordered = reduce(source, specs, false, new long[] { 2, 3, 4 }, new long[] { 1, 1, 1 });
-		assertEquals(malformed, expected);
+		assertEquals(maximum ? malformed : two, expected);
 		assertEquals(expected, ordered.cell("extreme").value());
 		Value reverseExpected = List.of(malformed, ten, two).stream().min(order).orElseThrow();
 		NativeResultRow reversed = reduce(source, specs, false, new long[] { 4, 3, 2 }, new long[] { 1, 1, 1 });
-		assertEquals(two, reverseExpected);
+		assertEquals(expected, reverseExpected);
 		assertEquals(reverseExpected, reversed.cell("extreme").value());
 
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("group", 0, "value", INPUT_SLOT), null);
@@ -426,6 +477,11 @@ class NativeSerialReducerCorrectnessTest {
 			accept.add(row, weights[index]);
 			row.rollback(mark);
 		}
+	}
+
+	private static Value tripleTerm(String object) {
+		return VALUES.createTripleTerm(VALUES.createIRI("urn:s"), VALUES.createIRI("urn:p"),
+				VALUES.createLiteral(object));
 	}
 
 	private static NativeLmdbQuerySource source(Value... input) {

@@ -28,6 +28,8 @@ import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
@@ -340,7 +342,8 @@ class LmdbNativeKernelLoweringTest {
 						pattern(Term.slot(2), Term.slot(3)) }, new MaskedFilter[0]);
 				var vf = SimpleValueFactory.getInstance();
 				ValueSetFilter in = new ValueSetFilter(source, 3, new long[] { 50L, 60L, 70L },
-						new Value[] { vf.createLiteral(50), vf.createLiteral(60), vf.createLiteral(70) });
+						new Value[] { vf.createLiteral(50), vf.createLiteral(60), vf.createLiteral(70) }, true,
+						false);
 				StatementPatternExistsFilter condition = new StatementPatternExistsFilter(source, Term.slot(1),
 						Term.constant(PRED + 256), Term.unbound(), Term.unbound(),
 						ContextConstraint.UNRESTRICTED, false);
@@ -630,6 +633,32 @@ class LmdbNativeKernelLoweringTest {
 		assertFalse(key.contains("u{"), "the union must collapse into the shared domain root: " + key);
 		assertTrue(key.contains("ED(d0,k0"), key);
 		assertTrue(key.contains("x{"), "the probe suffix must fold into an existential witness: " + key);
+	}
+
+	@Test
+	void distinctCountOverCommonRootUnionHasPartitionableDomain() {
+		long clazz = 9L << 7 | 1L << 1;
+		long firstPredicate = 11L << 7 | 1L << 1;
+		long secondPredicate = 12L << 7 | 1L << 1;
+		PatternPlan firstType = new PatternPlan(Term.slot(0), Term.constant(PRED), Term.constant(clazz), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 10D);
+		PatternPlan secondType = new PatternPlan(Term.slot(0), Term.constant(PRED), Term.constant(clazz),
+				Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 10D);
+		PatternPlan firstArm = new PatternPlan(Term.slot(0), Term.constant(firstPredicate), Term.slot(1),
+				Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 10D);
+		PatternPlan secondArm = new PatternPlan(Term.slot(0), Term.constant(secondPredicate), Term.slot(2),
+				Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 10D);
+		UnionPlan union = new UnionPlan(
+				new MultiJoinPlan(new SlotPlan[] { firstType, firstArm }, new MaskedFilter[0]),
+				new MultiJoinPlan(new SlotPlan[] { secondType, secondArm }, new MaskedFilter[0]));
+		LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerAggregate(union, freshRow(),
+				new int[0], new AggregateSpec[] { AggregateSpec.slot("count", 0, true, AggKind.COUNT) }, null);
+		assertNotNull(lowered, "both union arms must lower through the native aggregate path");
+		assertTrue(LmdbNativeKernelPartitions.partitionableRootDomain(lowered.kernel.pipeline) >= 0,
+				() -> "the shared root domain must remain partitionable: " + lowered.kernel.shapeKey());
 	}
 
 	/** A variable predicate has no adjacency view; with scan sources on it lowers to a direct quad scan instead. */
@@ -1009,7 +1038,7 @@ class LmdbNativeKernelLoweringTest {
 
 		assertNotNull(lowered, "a runtime OPTIONAL entry binding must remain inside the generated root");
 		String key = lowered.kernel.shapeKey();
-		assertTrue(key.contains("ec(v2,c0);ba(c0->2);"), key);
+		assertTrue(key.contains("ec(v2,c0);ba(c0->2:false);"), key);
 		assertArrayEquals(new long[] { 777L }, lowered.bindings.constants);
 	}
 
@@ -1479,7 +1508,7 @@ class LmdbNativeKernelLoweringTest {
 		for (int i = 0; i < ids.length; i++) {
 			ids[i] = ((long) (1001 - i) << 7) | 2;
 		}
-		var membership = new MaskedFilter(new ValueSetFilter(source, 2, ids), 1L << 2);
+		var membership = new MaskedFilter(new ValueSetFilter(source, 2, ids, null, true, false), 1L << 2);
 		var join = new MultiJoinPlan(
 				new SlotPlan[] { pattern(Term.slot(0), Term.slot(1)), pattern(Term.slot(1), Term.slot(2)) },
 				new MaskedFilter[] { membership });
@@ -2938,8 +2967,13 @@ class LmdbNativeKernelLoweringTest {
 			var filter = new Filter(new SingletonSet(), expression);
 			var lease = new NativeFilterLease();
 			var observed = lease.borrow(new RecordingNativeBooleanFilter(predicate, filter, statistics));
+			// The outcome belongs to the evaluation: a committed lease hands it to the context, which publishes one
+			// completed observation after the root is exhausted and everything it opened is closed.
+			var evaluation = new SyntheticValueSource(new StubSource(), PlanValueCatalog.EMPTY).forEvaluation();
+			var context = evaluation.executionContext();
+			var row = freshRow(evaluation);
 			var lowered = LmdbNativeKernelLowering.lowerRows(
-					new FilterPlan(pattern(Term.slot(0), Term.slot(1)), observed, 3L), freshRow(), null);
+					new FilterPlan(pattern(Term.slot(0), Term.slot(1)), observed, 3L), row, null);
 			assertNotNull(lowered);
 			assertTrue(lowered.kernel.shapeKey().contains("fragment="), lowered.kernel.shapeKey());
 			var direct = recipe.directPredicate();
@@ -2950,7 +2984,7 @@ class LmdbNativeKernelLoweringTest {
 			assertTrue(direct.test(3L, 4L, -1L));
 			var execution = compiled ? KernelCompilationTestSupport.compile(lowered.kernel)
 					: LmdbNativeKernelInterpreter.forRows(lowered.kernel);
-			var hooks = new LmdbNativeKernelHooks(freshRow(), lowered.bindings);
+			var hooks = new LmdbNativeKernelHooks(row, lowered.bindings);
 			try {
 				var adjacency = new CseAdjacency(lowered.bindings.adjacencies[0].bySubject);
 				execution.bind(new KernelContext(new NativeAdjacency[] { adjacency }, lowered.bindings.constants,
@@ -2963,12 +2997,18 @@ class LmdbNativeKernelLoweringTest {
 				assertEquals(5, rows);
 				// The producer visits three unique pairs and emits two of them twice. Feedback counts tests.
 				assertEquals(3L, execution.workCounters().valueFilterEvaluations());
+				assertTrue(execution.filterInputExhausted());
 			} finally {
+				hooks.closeFilters(execution.filterInputExhausted());
 				execution.close();
-				hooks.closeFilters();
 				lease.commit();
 			}
-			verify(statistics).recordFilterOutcome(filter, 3L, 0L);
+			verifyNoInteractions(statistics);
+			context.filterRootExhausted();
+			context.close();
+			verify(statistics).recordFilterOutcome(filter,
+					EvaluationStatistics.FilterOutcomeObservation.completed(3L, 0L));
+			verifyNoMoreInteractions(statistics);
 		}
 	}
 
@@ -3260,6 +3300,99 @@ class LmdbNativeKernelLoweringTest {
 	}
 
 	@Test
+	void columnBehindAnotherProducerOfItsUnionBranchIsNotGloballyOrdered() {
+		SlotPlan twice = new JoinPlan(classExtent(3, 19L), classExtent(0, 17L));
+
+		LmdbNativeKernelLowering.Lowered lowered = lowerDistinctCountingWithUnions(
+				new UnionPlan(twice, classExtent(1, 18L)), 0);
+
+		assertNotNull(lowered);
+		assertEquals(-1, aggregateOutput(lowered).orderedDomain,
+				"the first producer of the branch starts the second one again for each of its rows");
+	}
+
+	@Test
+	void columnBehindAnotherProducerOfALexicalLeftArmIsNotGloballyOrdered() {
+		RowState row = freshRow();
+		row.bind(2, 777L);
+		SlotPlan twice = new JoinPlan(classExtent(3, 19L), classExtent(0, 17L));
+		SlotPlan plan = SlotPlan.lexicalFrameLeftJoin(twice, pattern(Term.slot(0), Term.slot(2)), new int[] { 2 });
+
+		LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerAggregate(plan, row, new int[0],
+				new AggregateSpec[] { AggregateSpec.slot("count", 0, true, AggKind.COUNT) }, null);
+
+		assertNotNull(lowered);
+		assertEquals(-1, aggregateOutput(lowered).orderedDomain,
+				"the first producer of the left arm starts the second one again for each of its rows");
+	}
+
+	@Test
+	void copyInAUnionBranchDoesNotReadTheColumnOfAnotherBranch() {
+		SlotPlan copyBeforeSource = new JoinPlan(
+				new ExtensionPlan(pattern(Term.slot(0), Term.slot(2)), new CopyBinding[] { CopyBinding.slot(3, 1) }),
+				pattern(Term.slot(0), Term.slot(1)));
+		SlotPlan plan = new JoinPlan(classExtent(0, 17L),
+				new UnionPlan(pattern(Term.slot(0), Term.slot(1)), copyBeforeSource));
+
+		LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerRows(plan, freshRow(), null);
+
+		assertNotNull(lowered);
+		int copies = 0;
+		for (LmdbNativeKernelIr.Node node : lowered.kernel.pipeline) {
+			if (node instanceof LmdbNativeKernelIr.Union union) {
+				for (LmdbNativeKernelIr.Node inBranch : union.branches.get(1)) {
+					if (inBranch instanceof LmdbNativeKernelIr.BindAlias copy) {
+						copies++;
+						assertNotEquals(LmdbNativeKernelIr.Operand.COL, copy.source.kind, lowered.kernel.shapeKey());
+					}
+				}
+			}
+		}
+		assertEquals(1, copies, lowered.kernel.shapeKey());
+	}
+
+	/** The null row of the first OPTIONAL would overwrite the value of the BIND after a full batch. */
+	@Test
+	void anOptionalDoesNotBindTheColumnOfAnEarlierOptionalByAnExpression() {
+		SlotPlan first = new LeftJoinPlan(pattern(Term.slot(0), Term.slot(1)), pattern(Term.slot(0), Term.slot(2)));
+		SlotPlan plan = new LeftJoinPlan(first, new ExtensionPlan(pattern(Term.slot(0), Term.slot(3)),
+				new CopyBinding[] { CopyBinding.constant(2, PRED) }));
+		String previousBridge = System.getProperty(LmdbNativeKernelLowering.PLAN_BRIDGE_PROPERTY);
+		System.setProperty(LmdbNativeKernelLowering.PLAN_BRIDGE_PROPERTY, "false");
+		try {
+			SingletonSet target = new SingletonSet();
+			target.setRuntimeTelemetryEnabled(true);
+			assertNull(LmdbNativeKernelLowering.lowerRows(plan, freshRow(), target));
+			assertTrue(LmdbNativeAttemptMetrics.dispatchTrace(target).declineReasons().contains("bind-target-bound"),
+					LmdbNativeAttemptMetrics.dispatchTrace(target).declineReasons());
+		} finally {
+			restoreProperty(LmdbNativeKernelLowering.PLAN_BRIDGE_PROPERTY, previousBridge);
+		}
+	}
+
+	/** The frame clears what its right arm writes, so the right arm must not write a column of the left arm. */
+	@Test
+	void lexicalRightArmDoesNotClearAColumnOfTheLeftArm() {
+		SlotPlan right = SlotPlan.join(pattern(Term.slot(0), Term.slot(2)),
+				pattern(Term.slot(3), Term.constantSlot(1, 23L)));
+		SlotPlan frame = SlotPlan.lexicalFrameLeftJoin(pattern(Term.slot(0), Term.constantSlot(1, 23L)), right,
+				new int[] { 2 });
+
+		LmdbNativeKernelLowering.Lowered lowered = LmdbNativeKernelLowering.lowerRows(
+				new JoinPlan(classExtent(2, 19L), frame), freshRow(), null);
+
+		// without a plan here the query runs outside the kernel
+		for (LmdbNativeKernelIr.Node node : lowered == null ? List.<LmdbNativeKernelIr.Node>of()
+				: lowered.kernel.pipeline) {
+			if (node instanceof LmdbNativeKernelIr.LexicalFrameLeftJoin join) {
+				BitSet left = new BitSet();
+				join.left.forEach(producer -> producer.produced(left));
+				assertTrue(Arrays.stream(join.resetColumns()).noneMatch(left::get), lowered.kernel.shapeKey());
+			}
+		}
+	}
+
+	@Test
 	void unionExpansionKeepsOrderingOfAnOuterColumn() {
 		SlotPlan expansion = new UnionPlan(pattern(Term.slot(0), Term.slot(1)),
 				pattern(Term.slot(0), Term.slot(2)));
@@ -3436,7 +3569,7 @@ class LmdbNativeKernelLoweringTest {
 		try (var compiler = mockStatic(LmdbNativeAggregateCompiler.class)) {
 			QueryEvaluationStep scope = bindings -> QueryEvaluationStep.EMPTY_ITERATION;
 			compiler.when(() -> LmdbNativeAggregateCompiler.tryCompileSemanticSubquery(slice, context, strategy,
-					source, Set.of(), Set.of(), Set.of())).thenReturn(scope);
+					source, Set.of(), Set.of(), Set.of(), false)).thenReturn(scope);
 			var root = planner.compileTuple(slice, false);
 			assertTrue(root instanceof NativeSubqueryPlan);
 			assertEquals(1L, root.producedMask());
@@ -3447,7 +3580,7 @@ class LmdbNativeKernelLoweringTest {
 	@Test
 	void automaticSubqueryRowQuoteNeedsABoundedChildPrice() {
 		var root = new NativeSubqueryPlan(bindings -> QueryEvaluationStep.EMPTY_ITERATION, new int[] { 0 },
-				new String[] { "a" }, new int[0], new String[0], new String[0], new String[0], null, null,
+				new String[] { "a" }, new int[0], new String[0], new String[0], new String[0], null, null, null,
 				worker -> null, null, true, 2L, 1L);
 		var input = new JoinPlan(root, pattern(Term.slot(0), Term.slot(1)));
 		var row = freshRow(new FanOutStubSource(PRED, true, 80_000D));
@@ -3468,7 +3601,7 @@ class LmdbNativeKernelLoweringTest {
 		};
 		var row = freshRow(source);
 		var root = spy(new NativeSubqueryPlan(bindings -> QueryEvaluationStep.EMPTY_ITERATION, new int[] { 0 },
-				new String[] { "a" }, new int[0], new String[0], new String[0], new String[0], null, null,
+				new String[] { "a" }, new int[0], new String[0], new String[0], new String[0], null, null, null,
 				worker -> null, null, true, 2L, 1L));
 		var selected = mock(NativeSubqueryPlan.class);
 		var evidence = mock(NativePhysicalOutputEvidence.class);
@@ -3492,7 +3625,7 @@ class LmdbNativeKernelLoweringTest {
 	void automaticSubqueryRowQuoteUsesTheDownstreamRunAndChargesItsSetup() {
 		for (long assured : new long[] { 1L, 0L }) {
 			var root = spy(new NativeSubqueryPlan(bindings -> QueryEvaluationStep.EMPTY_ITERATION, new int[] { 0 },
-					new String[] { "a" }, new int[0], new String[0], new String[0], new String[0], null, null,
+					new String[] { "a" }, new int[0], new String[0], new String[0], new String[0], null, null, null,
 					worker -> null, null, true, 2L, assured));
 			var input = new JoinPlan(root, pattern(Term.slot(0), Term.slot(1)));
 			for (boolean interpreted : List.of(true, false)) {

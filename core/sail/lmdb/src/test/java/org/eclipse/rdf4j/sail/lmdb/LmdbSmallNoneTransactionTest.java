@@ -203,9 +203,9 @@ class LmdbSmallNoneTransactionTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchEnabled) throws IOException {
-			return new LmdbSailStore(directory, properties, config, sketchEnabled, null,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config, null,
 					(tripleDir, storeProperties, settings, values) -> {
 						triples = new ThreadRecordingTripleStore(tripleDir, storeProperties, settings, values);
 						return triples;

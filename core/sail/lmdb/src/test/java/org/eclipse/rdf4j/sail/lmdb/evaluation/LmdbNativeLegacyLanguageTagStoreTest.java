@@ -42,8 +42,9 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 
 /**
- * Genuine cold-process aliases must match an independently populated MemoryStore under both dispatcher settings. Legacy
- * IDs and bytes remain intact while RDF language equality governs joins, DISTINCT, and grouping.
+ * Genuine cold-process aliases must match an independently populated MemoryStore under both dispatcher settings.
+ * Opening the legacy store merges its case-variant language literals into one id, and RDF language equality governs
+ * joins, DISTINCT, and grouping.
  */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 public class LmdbNativeLegacyLanguageTagStoreTest {
@@ -173,7 +174,9 @@ public class LmdbNativeLegacyLanguageTagStoreTest {
 		List<BindingSet> results = rows(query, nativeEnabled);
 		assertThat(results)
 				.extracting(row -> ((Literal) row.getValue("label")).getLanguage().orElseThrow())
-				.containsExactlyInAnyOrder("en", "EN");
+				// Opening a byte-exact legacy store merges its case-variant language literals into the smallest id,
+				// which keeps its lower-case payload (see LmdbLegacyLanguageTagStoreTest): both rows read "en".
+				.containsExactly("en", "en");
 		Literal expected = SimpleValueFactory.getInstance().createLiteral("en");
 		assertThat(results)
 				.as("LANG projection with native evaluation enabled=%s", nativeEnabled)

@@ -13,12 +13,31 @@ package org.eclipse.rdf4j.query.algebra.evaluation.function.aggregate.ext;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.vocabulary.AGGF;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.support.ValueOrderAware;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
+import org.eclipse.rdf4j.query.parser.sparql.aggregate.AggregateNAryFunctionFactory;
 
 /**
  * agg:argMin(value, key): the {@code value} of the row with the smallest {@code key} (SPARQL ordering).
  */
 @Experimental
-public class ArgMinAggregateFactory extends AbstractNAryAggregateFactory {
+public class ArgMinAggregateFactory extends AbstractNAryAggregateFactory
+		implements ValueOrderAware<AggregateNAryFunctionFactory> {
+
+	private final ValueComparator order;
+
+	public ArgMinAggregateFactory() {
+		this(new ValueComparator());
+	}
+
+	private ArgMinAggregateFactory(ValueComparator order) {
+		this.order = order;
+	}
+
+	@Override
+	public ArgMinAggregateFactory withValueOrder(ValueComparator order) {
+		return new ArgMinAggregateFactory(order);
+	}
 
 	@Override
 	public String getIri() {
@@ -27,6 +46,6 @@ public class ArgMinAggregateFactory extends AbstractNAryAggregateFactory {
 
 	@Override
 	public ExtensionCollector getCollector() {
-		return new ArgExtremumCollector(true);
+		return new ArgExtremumCollector(true, order);
 	}
 }

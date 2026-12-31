@@ -47,6 +47,10 @@ import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 /**
  * Removes a UNION scope boundary only when its branches can accept every possible incoming row without changing
  * expression inputs, BIND targets, or the result bag.
+ * <p>
+ * An arm of a UNION that is the optional part of an OPTIONAL only sees the solutions of its own group. A name that only
+ * the left side binds therefore has no value in a FILTER or BIND of the arm. If hiding such names is not enough, for
+ * example because an EXISTS in the arm reads one, the UNION keeps its boundary.
  *
  * @author Jeen Broekstra
  */

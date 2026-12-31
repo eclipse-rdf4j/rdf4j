@@ -1,0 +1,42 @@
+--- core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregateValuesCompiler.java	2026-11-06 07:46:46
++++ core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregateValuesCompiler.java	2026-11-16 12:27:59
+@@ -658,9 +658,37 @@
+ 		return false;
+ 	}
+ 
+-	private static boolean references(TupleExpr expr, String variable) {
++	static boolean references(TupleExpr expr, String variable) {
+ 		var observed = org.eclipse.rdf4j.query.algebra.helpers.TupleExprs.tupleBindingObservationDomain(expr);
+-		return !observed.known() || expr.getBindingNames().contains(variable) || observed.names().contains(variable);
++		if (!observed.known()) {
++			return referencesDespiteConstantVars(expr, variable);
++		}
++		return expr.getBindingNames().contains(variable) || observed.names().contains(variable);
++	}
++
++	/**
++	 * The model's observation table lists exact classes, so a pattern whose constants are a {@code Var} subclass (the
++	 * store's value-carrying constants) is reported as unknown. A constant {@code Var} that carries a value is never a
++	 * binding name, so for patterns and joins of patterns decide from the pattern's own variables. Everything else
++	 * that is unknown, including a non-constant {@code Var} subclass, a constant without a value, and any other node
++	 * type, still counts as referencing.
++	 */
++	private static boolean referencesDespiteConstantVars(TupleExpr expr, String variable) {
++		if (expr instanceof Join join) {
++			return references(join.getLeftArg(), variable) || references(join.getRightArg(), variable);
++		}
++		if (expr instanceof org.eclipse.rdf4j.query.algebra.StatementPattern pattern) {
++			for (Var var : pattern.getVarList()) {
++				if (var == null || var.hasValue() && var.isConstant()) {
++					continue;
++				}
++				if (var.getClass() != Var.class || variable.equals(var.getName())) {
++					return true;
++				}
++			}
++			return false;
++		}
++		return true;
+ 	}
+ 
+ 	private DomainDrivenPlan compileFoldingValues(TupleExpr expr, ValuesLeaf leaf, BindingSetAssignment values,

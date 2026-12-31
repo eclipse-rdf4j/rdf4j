@@ -1,0 +1,138 @@
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeAggregateDemandAnalysis.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeAggregateDemandAnalysis.java
+@@ -86,8 +86,66 @@
+ 	Object definition(GroupElem element) {
+ 		Evidence evidence = demands.get(element);
+ 		return evidence == null ? null : evidence.definition();
++	}
++
++	/**
++	 * Carries demands across an optimizer that rebuilt aggregate elements. Demands are keyed by element identity, and a
++	 * rewrite that materializes a new Group (the packed planner does) leaves every element of the optimized tree
++	 * unknown, which would silently demand full RDF values. An element is matched to its analysed counterpart only by
++	 * name and complete definition; several analysed or rewritten elements with one definition keep a demand only when
++	 * all analysed ones agree, and never share the proved-definition token.
++	 */
++	NativeAggregateDemandAnalysis rebind(TupleExpr optimized) {
++		List<GroupElem> rewritten = new ArrayList<>();
++		optimized.visit(new AbstractQueryModelVisitor<RuntimeException>() {
++			@Override
++			public void meet(GroupElem element) {
++				if (!demands.containsKey(element)) {
++					rewritten.add(element);
++				}
++				super.meet(element);
++			}
++		});
++		if (rewritten.isEmpty()) {
++			return this;
++		}
++		IdentityHashMap<GroupElem, Evidence> result = new IdentityHashMap<>(demands);
++		for (GroupElem element : rewritten) {
++			List<GroupElem> analysed = new ArrayList<>();
++			for (GroupElem known : demands.keySet()) {
++				if (known.getName().equals(element.getName()) && sameDefinition(known, element)) {
++					analysed.add(known);
++				}
++			}
++			if (analysed.isEmpty()) {
++				continue;
++			}
++			NativeAggregateResultDemand demand = demands.get(analysed.get(0)).demand();
++			boolean agree = true;
++			for (GroupElem known : analysed) {
++				agree &= demands.get(known).demand() == demand;
++			}
++			if (!agree) {
++				continue;
++			}
++			boolean unique = analysed.size() == 1 && rewritten.stream()
++					.filter(other -> other.getName().equals(element.getName()) && sameDefinition(other, element))
++					.count() == 1;
++			result.put(element, new Evidence(demand, unique ? demands.get(analysed.get(0)).definition() : new Object()));
++		}
++		return new NativeAggregateDemandAnalysis(result);
+ 	}
+ 
++	private static boolean sameDefinition(GroupElem left, GroupElem right) {
++		AggregateOperator a = left.getOperator(), b = right.getOperator();
++		if (!Objects.equals(a, b)) {
++			return false;
++		}
++		// GroupConcat's equality omits its separator, which is part of the definition.
++		return !(a instanceof GroupConcat concat && b instanceof GroupConcat other)
++				|| Objects.equals(concat.getSeparator(), other.getSeparator());
++	}
++
+ 	NativeAggregateDemandAnalysis copySubtree(QueryModelNode original, QueryModelNode copy) {
+ 		IdentityHashMap<GroupElem, Evidence> result = new IdentityHashMap<>();
+ 		if (!original.equals(copy) || !copy(original, copy, result)) {
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeValuePositionAnalysis.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeValuePositionAnalysis.java
+@@ -127,6 +127,13 @@
+ 		return null;
+ 	}
+ 
++	/** The same lexical analysis with aggregate demands carried onto aggregate elements an optimizer rebuilt. */
++	NativeValuePositionAnalysis rebindAggregateDemands(TupleExpr optimized) {
++		NativeAggregateDemandAnalysis rebound = aggregateDemands.rebind(optimized);
++		return rebound == aggregateDemands ? this
++				: new NativeValuePositionAnalysis(scopes, groupInputs, rebound, fullAggregateValues);
++	}
++
+ 	NativeValuePositionAnalysis copySubtree(QueryModelNode original, QueryModelNode copy) {
+ 		IdentityHashMap<QueryModelNode, Map<String, Integer>> copiedScopes = new IdentityHashMap<>();
+ 		IdentityHashMap<Group, Map<String, Integer>> copiedInputs = new IdentityHashMap<>();
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeSubSelectScopeBoundaryStep.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeSubSelectScopeBoundaryStep.java
+@@ -137,7 +137,19 @@
+ 
+ 		static Templates capture(TupleExpr root, LmdbNativeEvaluationStrategy strategy) {
+ 			Templates current = PREPARATION.get();
+-			return current == null ? new Templates(root, strategy) : current;
++			// A nested compile of a detached, pinned copy of a unit is not part of the active snapshot's tree: its
++			// nodes have no template there, so it must pin its own.
++			return current != null && current.covers(root) ? current : new Templates(root, strategy);
++		}
++
++		private boolean covers(TupleExpr node) {
++			for (org.eclipse.rdf4j.query.algebra.QueryModelNode ancestor = node; ancestor != null; ancestor = ancestor
++					.getParentNode()) {
++				if (ancestor == root) {
++					return true;
++				}
++			}
++			return false;
+ 		}
+ 
+ 		TupleExpr pinnedUnit(TupleExpr unit) {
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeEvaluationStrategy.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeEvaluationStrategy.java
+@@ -143,7 +143,13 @@
+ 			}
+ 			setValuePositions(positions);
+ 			NativeValuePositionAnalysis frozen = positions;
+-			return withValuePositions(frozen, () -> super.optimize(prepared, statistics, bindings));
++			TupleExpr optimized = withValuePositions(frozen, () -> super.optimize(prepared, statistics, bindings));
++			// An optimizer that rebuilds aggregate elements must not erase the analysed result demands.
++			NativeValuePositionAnalysis rebound = frozen.rebindAggregateDemands(optimized);
++			if (rebound != frozen) {
++				setValuePositions(rebound);
++			}
++			return optimized;
+ 		});
+ 	}
+ 
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregatePlanner.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregatePlanner.java
+@@ -2017,7 +2017,9 @@
+ 		// operand itself would recurse into the same boundary; only descendant boundaries need new frames.
+ 		TupleExpr previous = lexicalCompileRoot;
+ 		QueryAlgebraBindingAnalysis previousAnalysis = lexicalBindingAnalysis;
+-		lexicalCompileRoot = expr;
++		// The input of a Group is not the boundary being compiled: a nested SELECT that is directly the grouped input
++		// still needs its own native frame, as it has when anything else sits between it and the Group.
++		lexicalCompileRoot = expr.getParentNode() instanceof Group group && group.getArg() == expr ? group : expr;
+ 		QueryAlgebraBindingAnalysis input = QueryAlgebraBindingAnalysis.withBindingValues(expr,
+ 				EmptyBindingSet.getInstance());
+ 		lexicalBindingAnalysis = QueryAlgebraBindingAnalysis.withInputContextAndPossibleInputs(expr,

@@ -30,11 +30,15 @@ import java.util.function.Function;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
+import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.Avg;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Count;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
@@ -42,6 +46,7 @@ import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.GroupConcat;
 import org.eclipse.rdf4j.query.algebra.GroupElem;
+import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
@@ -51,6 +56,7 @@ import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPredicateRange;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
@@ -97,6 +103,37 @@ final class LmdbNativeGroupedFold implements NativeAggregateAlternative.Prepared
 		}
 	}
 
+	/**
+	 * Values joined to a pattern for the keys of one of its planes. The planner puts the complete stored domain of a
+	 * variable in front of a scan. Such a list keeps every row of the pattern exactly once.
+	 */
+	private record KeyList(Plane plane, List<Value> values) {
+		boolean coversEveryKey(RowState row) throws IOException {
+			long predicate = plane.predicateId(row);
+			if (predicate <= 0L || row.source.adjacencyKeyDomainCardinality(predicate, plane.groupBySubject)
+					.orElse(-1L) != values.size()) {
+				return false;
+			}
+			int position = plane.groupBySubject ? ValuePosition.SUBJECT : ValuePosition.OBJECT;
+			var ids = new HashSet<Long>();
+			try (var probe = row.source.newProbe(row.cursorCancellation());
+					var adjacency = probe.adjacency(predicate, plane.groupBySubject)) {
+				if (adjacency == null) {
+					return false;
+				}
+				for (Value value : values) {
+					row.cancellation.check();
+					long id = row.source.idOf(value, position);
+					long handle = id <= 0L ? 0L : adjacency.find(id);
+					if (handle <= 0L || adjacency.size(handle) <= 0L || !ids.add(id)) {
+						return false;
+					}
+				}
+			}
+			return true;
+		}
+	}
+
 	private record Scope(Plane plane, List<Long> contexts) {
 		long[] contextIds() {
 			return contexts == null ? null : contexts.stream().mapToLong(Long::longValue).toArray();
@@ -133,7 +170,7 @@ final class LmdbNativeGroupedFold implements NativeAggregateAlternative.Prepared
 	}
 
 	private record Input(Plane plane, StatementPattern pattern, Map<String, GroupElem> definitions,
-			Map<String, Column> columns) {
+			Map<String, Column> columns, List<KeyList> keyLists) {
 	}
 
 	private record Arm(Scope scope, Map<String, Column> columns) {
@@ -148,10 +185,12 @@ final class LmdbNativeGroupedFold implements NativeAggregateAlternative.Prepared
 	private final Group target;
 	private final List<Lane> lanes;
 	private final Map<Scope, Demand> demands;
+	private final List<KeyList> keyLists;
 	private final String path;
 
-	private LmdbNativeGroupedFold(Group target, List<Lane> lanes) {
+	private LmdbNativeGroupedFold(Group target, List<Lane> lanes, List<KeyList> keyLists) {
 		this.target = target;
+		this.keyLists = List.copyOf(keyLists);
 		this.lanes = List.copyOf(lanes);
 		this.demands = new LinkedHashMap<>();
 		boolean length = false;
@@ -193,7 +232,8 @@ final class LmdbNativeGroupedFold implements NativeAggregateAlternative.Prepared
 			}
 			lanes.add(lane);
 		}
-		var fold = new LmdbNativeGroupedFold(outer, lanes);
+		var keyLists = inputs.stream().flatMap(input -> input.keyLists.stream()).distinct().toList();
+		var fold = new LmdbNativeGroupedFold(outer, lanes, keyLists);
 		return new NativeGroupStep.Alternative(fold, fold.path);
 	}
 
@@ -272,8 +312,10 @@ final class LmdbNativeGroupedFold implements NativeAggregateAlternative.Prepared
 		if (node instanceof Union union) {
 			return inputs(union.getLeftArg(), result) && inputs(union.getRightArg(), result);
 		}
-		if (node instanceof Group group && group.getArg() instanceof StatementPattern pattern) {
-			Input input = group(group, pattern);
+		if (node instanceof Group group) {
+			Map<String, List<Value>> lists = new HashMap<>();
+			StatementPattern pattern = relation(group.getArg(), lists);
+			Input input = pattern == null ? null : group(group, pattern, lists);
 			if (input == null) {
 				return false;
 			}
@@ -297,7 +339,7 @@ final class LmdbNativeGroupedFold implements NativeAggregateAlternative.Prepared
 						return false;
 					}
 				}
-				result.set(index, new Input(child.plane, child.pattern, Map.of(), output));
+				result.set(index, new Input(child.plane, child.pattern, Map.of(), output, child.keyLists));
 			}
 			return true;
 		}
@@ -320,12 +362,47 @@ final class LmdbNativeGroupedFold implements NativeAggregateAlternative.Prepared
 				definitions.remove(name);
 				output.put(name, column);
 			}
-			result.set(index, new Input(child.plane, child.pattern, definitions, output));
+			result.set(index, new Input(child.plane, child.pattern, definitions, output, child.keyLists));
 		}
 		return true;
 	}
 
-	private static Input group(Group group, StatementPattern pattern) {
+	/** The only pattern of a grouped relation, or null. Lists of values joined to it are added to {@code lists}. */
+	private static StatementPattern relation(TupleExpr node, Map<String, List<Value>> lists) {
+		TupleExpr rest = node;
+		while (rest.getClass() == Join.class) {
+			Join join = (Join) rest;
+			boolean leading = join.getLeftArg() instanceof BindingSetAssignment;
+			TupleExpr list = leading ? join.getLeftArg() : join.getRightArg();
+			if (!(list instanceof BindingSetAssignment assignment) || !addList(assignment, lists)) {
+				return null;
+			}
+			rest = leading ? join.getRightArg() : join.getLeftArg();
+		}
+		return rest instanceof StatementPattern pattern ? pattern : null;
+	}
+
+	private static boolean addList(BindingSetAssignment assignment, Map<String, List<Value>> lists) {
+		Set<String> names = assignment.getDeclaredBindingNames();
+		if (names.size() != 1 || !assignment.hasRepeatableBindingSets()) {
+			return false;
+		}
+		String name = names.iterator().next();
+		List<Value> values = new ArrayList<>();
+		for (BindingSet row : assignment.getBindingSets()) {
+			Value value = row.size() == 1 ? row.getValue(name) : null;
+			// Terms that differ in the case of a language tag only are equal, but can have several IDs.
+			boolean oneId = value instanceof IRI || value instanceof BNode
+					|| value instanceof Literal literal && literal.getLanguage().isEmpty();
+			if (!oneId || values.size() == PackedPredicateRange.MAX_FINITE_ANCHOR_VALUES) {
+				return false;
+			}
+			values.add(value);
+		}
+		return lists.putIfAbsent(name, List.copyOf(values)) == null;
+	}
+
+	private static Input group(Group group, StatementPattern pattern, Map<String, List<Value>> lists) {
 		if (group.getGroupBindingNames().size() != 1
 				|| pattern.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS || pattern.getContextVar() != null
 				|| !(pattern.getPredicateVar().getValue() instanceof IRI predicate)) {
@@ -353,7 +430,15 @@ final class LmdbNativeGroupedFold implements NativeAggregateAlternative.Prepared
 			}
 			definitions.put(reduction.getName(), reduction);
 		}
-		return new Input(plane, pattern, definitions, columns);
+		List<KeyList> keyLists = new ArrayList<>(lists.size());
+		for (var list : lists.entrySet()) {
+			boolean subjects = list.getKey().equals(subject);
+			if (!subjects && !list.getKey().equals(object)) {
+				return null;
+			}
+			keyLists.add(new KeyList(new Plane(predicate, subjects), list.getValue()));
+		}
+		return new Input(plane, pattern, definitions, columns, keyLists);
 	}
 
 	private static Column aggregate(GroupElem reduction, String key, String neighbor) {
@@ -411,6 +496,11 @@ final class LmdbNativeGroupedFold implements NativeAggregateAlternative.Prepared
 
 	@Override
 	public Prepared prepare(RowState row) throws IOException {
+		for (KeyList list : keyLists) {
+			if (!list.coversEveryKey(row)) {
+				return null;
+			}
+		}
 		Map<Scope, PreparedScope> prepared = new LinkedHashMap<>();
 		for (var entry : demands.entrySet()) {
 			Scope scope = entry.getKey();

@@ -86,10 +86,10 @@ public sealed interface FragmentNode {
 
 	/**
 	 * Predicate: SPARQL {@code sameTerm} — RDF term identity over id-valued operands, never value equality. An unbound
-	 * side is ERROR; otherwise id equality decides both directions, because the store encodes each term to exactly one
-	 * id (the invariant the exact tier's sameTerm compiler relies on). Unlike {@link Compare} EQ, equal-valued inline
-	 * numerics of different datatypes ({@code "1"^^xsd:int} vs {@code "1"^^xsd:long}) are different ids and therefore
-	 * FALSE, and an id equal to itself is TRUE even for doubles (NaN is the same term as itself).
+	 * side is ERROR; equal ids are TRUE, even for doubles (NaN is the same term as itself). Unequal ids are FALSE when
+	 * both belong to the store, which has one id for each term, and ESCAPE when one of them is a
+	 * {@link IdCapability#QUERY_TERM}. Unlike {@link Compare} EQ, equal-valued inline numerics of different datatypes
+	 * ({@code "1"^^xsd:int} vs {@code "1"^^xsd:long}) are different ids and therefore FALSE.
 	 */
 	@Experimental
 	record SameTerm(FragmentNode left, FragmentNode right) implements FragmentNode {

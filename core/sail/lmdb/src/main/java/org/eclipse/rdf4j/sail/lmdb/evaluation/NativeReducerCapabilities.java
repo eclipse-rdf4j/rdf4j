@@ -147,8 +147,8 @@ final class NativeReducerCapabilities {
 	}
 
 	/**
-	 * Values admitted to unordered extrema have a consistent comparison domain. Floating promotion can create
-	 * nontransitive ties, and malformed numeric operands can mix value ordering with lexical ordering.
+	 * Values admitted to unordered extrema. {@code ValueComparator} also gives floating point numbers and malformed
+	 * numbers a place in its total order, but unordered reducers have only been checked for the values admitted here.
 	 */
 	static boolean supportsUnorderedExtrema(Value value) {
 		if (value == null || value.isIRI() || value.isBNode()) {

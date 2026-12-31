@@ -156,7 +156,8 @@ class LmdbStatementMatchesTest {
 				assertMatches(dataset, OBJECT, 3);
 				assertMatches(dataset, OBJECT, 1, (Resource) null);
 				assertMatches(dataset, OBJECT, 1, FIRST_GRAPH);
-				assertMatches(dataset, OBJECT, 3, FIRST_GRAPH, SECOND_GRAPH, FIRST_GRAPH, MISSING);
+				// A repeated graph name is requested once, as in the ordinary statement lookup.
+				assertMatches(dataset, OBJECT, 2, FIRST_GRAPH, SECOND_GRAPH, FIRST_GRAPH, MISSING);
 				fixture.graphLookups.set(0);
 				try (var firstMatch = dataset.tryGetStatementMatches(SUBJECT, PREDICATE, OBJECT, FIRST_GRAPH,
 						SECOND_GRAPH, MISSING)) {
@@ -199,7 +200,7 @@ class LmdbStatementMatchesTest {
 						assertSame(Boolean.TRUE, matches.next());
 						count++;
 					}
-					assertEquals(3, count);
+					assertEquals(2, count, "the repeated graph name is requested once");
 					assertFalse(matches.hasNext());
 				}
 			}
@@ -218,8 +219,7 @@ class LmdbStatementMatchesTest {
 					assertSame(Boolean.TRUE, matches.next());
 					assertEquals("ledger", graph.getID());
 					graph.setID("missing");
-					assertSame(Boolean.TRUE, matches.next());
-					assertFalse(matches.hasNext());
+					assertFalse(matches.hasNext(), "the repeated graph name is requested once");
 				}
 			}
 		}
@@ -249,8 +249,8 @@ class LmdbStatementMatchesTest {
 						(Resource) foreignGraph, (Resource) missingGraph, (Resource) foreignGraph);
 						var statements = dataset.getStatements(SUBJECT, PREDICATE, OBJECT, graph, MISSING, graph)) {
 					snapshot.close();
-					assertEquals(List.of(graph, graph), statements.stream().map(Statement::getContext).toList());
-					assertSame(Boolean.TRUE, matches.next());
+					assertEquals(List.of(graph), statements.stream().map(Statement::getContext).toList(),
+							"the repeated graph name is requested once");
 					assertSame(Boolean.TRUE, matches.next());
 					assertFalse(matches.hasNext());
 				}
@@ -516,9 +516,9 @@ class LmdbStatementMatchesTest {
 					.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL);
 			store = new LmdbStore(directory, config) {
 				@Override
-				LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig settings,
-						boolean sketches) throws IOException {
-					return new LmdbSailStore(dataDir, properties, settings, sketches,
+				LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig settings)
+						throws IOException {
+					return new LmdbSailStore(dataDir, properties, settings,
 							(valueDir, valueProperties, valueSettings) -> new ValueStore(valueDir, valueProperties,
 									valueSettings) {
 								@Override

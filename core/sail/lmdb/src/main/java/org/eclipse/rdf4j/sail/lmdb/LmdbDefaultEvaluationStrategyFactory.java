@@ -14,8 +14,8 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
-import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizerPipeline;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
@@ -24,7 +24,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 
 /** The standard evaluator with LMDB's physical join planning. */
 @InternalUseOnly
-final class LmdbDefaultEvaluationStrategyFactory extends DefaultEvaluationStrategyFactory {
+class LmdbDefaultEvaluationStrategyFactory extends DefaultEvaluationStrategyFactory {
 
 	LmdbDefaultEvaluationStrategyFactory(FederatedServiceResolver resolver) {
 		super(resolver);
@@ -41,20 +41,23 @@ final class LmdbDefaultEvaluationStrategyFactory extends DefaultEvaluationStrate
 	}
 
 	@Override
-	public EvaluationStrategy createEvaluationStrategy(Dataset dataset, TripleSource tripleSource,
-			EvaluationStatistics evaluationStatistics) {
-		EvaluationStatistics effectiveStatistics = evaluationStatistics == null ? new EvaluationStatistics()
-				: evaluationStatistics;
-		EvaluationStrategy strategy = super.createEvaluationStrategy(dataset, tripleSource, effectiveStatistics);
-		if (getOptimizerPipeline().isEmpty()) {
-			// Steer join ordering and mark the leading pattern for partitioned DISTINCT. Only done here: the
-			// native engine has its own planner and must keep its optimizer output unchanged.
-			QueryOptimizerPipeline pipeline = effectiveStatistics.supportsJoinEstimation()
-					? new LmdbQueryOptimizerPipeline(strategy, tripleSource, effectiveStatistics, false, true)
-					: new LmdbStandardQueryOptimizerPipeline(strategy, tripleSource, effectiveStatistics, false,
-							true);
-			strategy.setOptimizerPipeline(pipeline);
-		}
+	public EvaluationStrategy createEvaluationStrategy(Dataset dataset, TripleSource source,
+			EvaluationStatistics statistics) {
+		return createEvaluationStrategy(dataset, source, statistics, QueryExecutionPolicy.DEFAULT);
+	}
+
+	@Override
+	public EvaluationStrategy createEvaluationStrategy(Dataset dataset, TripleSource source,
+			EvaluationStatistics statistics, QueryExecutionPolicy policy) {
+		EvaluationStatistics effective = statistics == null ? new EvaluationStatistics() : statistics;
+		LmdbEvaluationStrategy.bindExecutionSnapshot(effective, source, dataset);
+		DefaultEvaluationStrategy strategy = createStrategy(dataset, source, effective);
+		strategy.setQueryExecutionPolicy(policy);
+		strategy.setOptimizerPipeline(getOptimizerPipeline()
+				.orElseGet(() -> effective.supportsJoinEstimation()
+						? new LmdbQueryOptimizerPipeline(strategy, source, effective)
+						: new LmdbStandardQueryOptimizerPipeline(strategy, source, effective, false, true)));
+		strategy.setCollectionFactory(getCollectionFactorySupplier());
 		return strategy;
 	}
 

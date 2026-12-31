@@ -1,0 +1,112 @@
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbBackupMetadataTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbBackupMetadataTest.java
+index 13d31e6819..473b8e1b17 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbBackupMetadataTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbBackupMetadataTest.java
+@@ -18,6 +18,7 @@ import java.nio.file.Files;
+ import java.nio.file.Path;
+ import java.nio.file.StandardOpenOption;
+ import java.util.List;
++import java.util.concurrent.TimeUnit;
+ import java.util.stream.Stream;
+ import java.util.zip.ZipFile;
+ 
+@@ -69,6 +70,9 @@ class LmdbBackupMetadataTest {
+ 		LmdbStore store = new LmdbStore(source.toFile(), config());
+ 		store.init();
+ 		try {
++			// Owner metadata is published by deferred post-ready initialization; settle it before the test
++			// appends its own bytes, or the background rewrite replaces them.
++			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+ 			try (SailConnection connection = store.getConnection()) {
+ 				connection.begin();
+ 				for (Literal literal : literals()) {
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbLegacyPreparedBulkCompatibilityTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbLegacyPreparedBulkCompatibilityTest.java
+index 6c4e7f4052..85244ac9e4 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbLegacyPreparedBulkCompatibilityTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbLegacyPreparedBulkCompatibilityTest.java
+@@ -98,6 +98,7 @@ class LmdbLegacyPreparedBulkCompatibilityTest {
+ 		LmdbStore initial = store(inline);
+ 		SailRepository repository = new SailRepository(initial);
+ 		repository.init();
++		LmdbTestUtil.awaitPostReadyInitialization(initial, 30, TimeUnit.SECONDS);
+ 		String expectedDomainVersion = initial.getBackingStore().getTripleStore().effectiveRdfTermDomainsVersion();
+ 		assertThat(((ValueStore) initial.getValueFactory()).languageTagKeyMode())
+ 				.as("v2 keeps its physical format while applying the independent canonical language-key migration")
+@@ -133,11 +134,11 @@ class LmdbLegacyPreparedBulkCompatibilityTest {
+ 		assertThat(UUID.fromString(initialStoreId).toString()).isEqualTo(initialStoreId);
+ 		Properties expectedProperties = new Properties();
+ 		expectedProperties.load(new ByteArrayInputStream(originalProperties));
+-		expectedProperties.setProperty(StoreProperties.LANGUAGE_TAG_KEY,
+-				StoreProperties.LANGUAGE_TAG_KEY_CANONICAL);
++		// A legacy owner's no-op language inspection adopts canonical lookup in memory only; it never adds
++		// language-tag-key to the original sidecar (ValueStore.adoptLegacyCanonicalLanguageLookup).
+ 		expectedProperties.setProperty(StoreProperties.STORE_ID_KEY, initialStoreId);
+ 		expectedProperties.setProperty(StoreProperties.PREDICATE_OBJECT_DOMAINS_VERSION_KEY, expectedDomainVersion);
+-		assertThat(initializedProperties).as("only the three source-owned startup metadata fields are added")
++		assertThat(initializedProperties).as("only the source-owned store identity and domain version are added")
+ 				.isEqualTo(expectedProperties);
+ 
+ 		List<Value> objects = objects();
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbStatementPatternIdNormalizationTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbStatementPatternIdNormalizationTest.java
+index 089ac83ff3..9a5269229b 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbStatementPatternIdNormalizationTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbStatementPatternIdNormalizationTest.java
+@@ -347,6 +347,11 @@ class LmdbStatementPatternIdNormalizationTest {
+ 			}
+ 			assertFalse(roleAwareInputs.isEmpty(), "The query must exercise real role-aware LMDB statement lookups");
+ 			for (PatternInput input : roleAwareInputs) {
++				if (input.planning()) {
++					// Planning reads (constant resolution, estimators) resolve identifiers into the plan, not into
++					// the caller's value; only execution-time consumers must retain them.
++					continue;
++				}
+ 				LmdbValue nativeValue = assertInstanceOf(LmdbValue.class, input.value(),
+ 						"Statement-pattern inputs and graph restrictions must enter lookup as LMDB values, positions="
+ 								+ input.positions());
+@@ -458,7 +463,7 @@ class LmdbStatementPatternIdNormalizationTest {
+ 			long entryId = value instanceof LmdbValue nativeValue ? nativeValue.getInternalIdentity().id()
+ 					: LmdbValue.UNKNOWN_ID;
+ 			long resolvedId = super.getStatementId(snapshot, value, positions);
+-			roleAwareInputs.add(new PatternInput(value, positions, entryId, resolvedId));
++			roleAwareInputs.add(new PatternInput(value, positions, entryId, resolvedId, planningDepth.get() > 0));
+ 			return resolvedId;
+ 		}
+ 
+@@ -476,7 +481,16 @@ class LmdbStatementPatternIdNormalizationTest {
+ 
+ 		@Override
+ 		SailClosable pinPlanningReads(ReadSnapshot snapshot) {
+-			SailClosable delegate = super.pinPlanningReads(snapshot);
++			return observePlanning(super.pinPlanningReads(snapshot));
++		}
++
++		@Override
++		SailClosable pinQueryPlanningReads(ReadSnapshot snapshot) {
++			// The planner resolves constants and estimator inputs under the whole-query planning dictionary.
++			return observePlanning(super.pinQueryPlanningReads(snapshot));
++		}
++
++		private SailClosable observePlanning(SailClosable delegate) {
+ 			int previous = planningDepth.get();
+ 			planningDepth.set(previous + 1);
+ 			return new SailClosable() {
+@@ -734,7 +748,10 @@ class LmdbStatementPatternIdNormalizationTest {
+ 										Value object, Resource... contexts) {
+ 									try (SailClosable ignored = values.observeStatementRequest()) {
+ 										observePatternRequest(subject, predicate, object, contexts);
+-										return super.getStatementCount(pattern, subject, predicate, object, contexts);
++										long count = super.getStatementCount(pattern, subject, predicate, object, contexts);
++										// A fully bound probe is answered by a count; it is the statement route for that join order.
++										observeStatementIterator(subject, predicate, object, contexts);
++										return count;
+ 									}
+ 								}
+ 							});
+@@ -808,6 +825,6 @@ class LmdbStatementPatternIdNormalizationTest {
+ 		}
+ 	}
+ 
+-	private record PatternInput(Value value, int positions, long entryId, long resolvedId) {
++	private record PatternInput(Value value, int positions, long entryId, long resolvedId, boolean planning) {
+ 	}
+ }

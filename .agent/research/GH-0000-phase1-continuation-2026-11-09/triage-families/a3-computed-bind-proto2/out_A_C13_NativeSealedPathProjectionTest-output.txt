@@ -1,0 +1,3 @@
+04:10:04.569 [main] WARN  Waiting for join estimator persist executor to terminate
+04:10:08.341 [main] WARN  Waiting for join estimator persist executor to terminate
+04:10:15.751 [main] WARN  Waiting for join estimator persist executor to terminate

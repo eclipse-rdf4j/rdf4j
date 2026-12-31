@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps;
 
 import java.util.List;
+import java.util.function.Function;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -47,6 +48,7 @@ final class NamedGraphQuadAccess {
 	private final QueryEvaluationStep values;
 	private final boolean localSeek;
 	private final DefaultEvaluationStrategy strategy;
+	private final Function<QueryEvaluationStep, QueryEvaluationStep> statementTracking;
 	private final int subjectSlot;
 	private final int predicateSlot;
 	private final int objectSlot;
@@ -62,6 +64,10 @@ final class NamedGraphQuadAccess {
 				.stream()
 				.anyMatch(var -> !var.isConstant() && localValues.getAssuredBindingNames().contains(var.getName()));
 		this.strategy = strategy;
+		// Instrumentation is bound once, while the enclosing query is compiled, so every probe's rows are booked on the
+		// pattern through that compilation. A decorator created per probe is its own compilation root and publishes
+		// after its first evaluation, which lost the counts of the later keys of a local VALUES seek.
+		this.statementTracking = strategy.preparedStepDecorator(original);
 		this.subjectSlot = slot(original.getSubjectVar(), layout);
 		this.predicateSlot = slot(original.getPredicateVar(), layout);
 		this.objectSlot = slot(original.getObjectVar(), layout);
@@ -186,8 +192,9 @@ final class NamedGraphQuadAccess {
 		}
 		// Only the physical statement lookup receives probe constraints. The local VALUES still see the original
 		// semantic input. A compatible quad both supplies the statement bindings and witnesses its graph.
-		QueryEvaluationStep statement = strategy.trackPreparedStep(original,
-				bindings -> quads.evaluateRestricted(bindings, frame, subjectSlot, predicateSlot, objectSlot));
+		QueryEvaluationStep statement = AdaptiveFilterEvaluationStep.decorate(
+				bindings -> quads.evaluateRestricted(bindings, frame, subjectSlot, predicateSlot, objectSlot),
+				statementTracking);
 		var rows = values == null ? statement.evaluate(input) : JoinIterator.getInstance(values, statement, input);
 		return RestrictionCompiler.residual(rows, frame);
 	}

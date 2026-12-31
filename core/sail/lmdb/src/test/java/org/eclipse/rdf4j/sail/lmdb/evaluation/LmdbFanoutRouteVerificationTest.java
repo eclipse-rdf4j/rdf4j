@@ -15,10 +15,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.List;
 
 import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
@@ -26,6 +29,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAttemptMetrics.PhysicalTrace;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAttemptMetrics.Terminal;
+import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -35,6 +39,13 @@ import org.junitpioneer.jupiter.RestoreSystemProperties;
 
 import tools.jackson.databind.json.JsonMapper;
 
+/**
+ * The cases that pin an estimate need the join order of the native planner, and two settings keep the query planner out
+ * of it. {@code cascades.storedAnchorEverywhere=false} stops it from listing the few subjects, because a pattern per
+ * subject has no edge fanout to estimate. {@code cascades.auto.planningNanosPerWorkUnit} ends its search at the first
+ * plan, because a longer search, which depends on the clock, can already pick the order that the estimate should find.
+ * With the default settings {@link #defaultSettingsReturnTheReferenceRows} pins the rows and not the estimate.
+ */
 @Isolated("Records the actual serving operator on this invocation")
 class LmdbFanoutRouteVerificationTest {
 	@ParameterizedTest
@@ -43,6 +54,8 @@ class LmdbFanoutRouteVerificationTest {
 	void fanoutRoute(boolean skew, boolean force, @TempDir File directory) {
 		System.setProperty("rdf4j.lmdb.adjacency.degreeSynopsis.directions", "0");
 		System.clearProperty("rdf4j.lmdb.directAdjacency.plannerStats.enabled");
+		// Without this the query planner lists the four subjects, and a pattern per subject has no edge fanout.
+		System.setProperty("rdf4j.optimizer.lmdb.cascades.storedAnchorEverywhere", "false");
 		long old = run(skew, force, false, directory, false);
 		long next = run(skew, force, true, directory, false);
 		if (!force) {
@@ -62,6 +75,8 @@ class LmdbFanoutRouteVerificationTest {
 	@RestoreSystemProperties
 	void sampledPrefixChangesThirdProbe(@TempDir File directory) {
 		System.clearProperty("rdf4j.lmdb.directAdjacency.plannerStats.enabled");
+		// One unit of search uses the planning time up, so that the query planner keeps the order of its first plan.
+		System.setProperty("rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", "1000000000");
 		System.setProperty("rdf4j.lmdb.adjacency.degreeSynopsis.directions", "0");
 		assertThat(run(true, true, false, directory, true)).isEqualTo(1 + 544 + 1600);
 		System.setProperty("rdf4j.lmdb.adjacency.degreeSynopsis.directions", "8");
@@ -75,46 +90,15 @@ class LmdbFanoutRouteVerificationTest {
 		} else {
 			System.setProperty(name, "false");
 		}
-		var config = new LmdbStoreConfig("spoc,posc,ospc")
-				.setNativeEvaluationEnabled(true)
-				.setDirectAdjacencyEnabled(true)
-				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
-				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
-				.setDirectAdjacencyBuildOnStart(false)
-				.setSketchEstimatorEnabled(false);
-		var store = new LmdbStore(new File(directory, Boolean.toString(enabled)), config);
+		var store = new LmdbStore(new File(directory, Boolean.toString(enabled)), config());
 		var repository = new SailRepository(store);
 		repository.init();
 		try (var connection = repository.getConnection()) {
-			var expected = new ArrayList<String>();
-			var vf = repository.getValueFactory();
 			connection.begin();
-			int subjects = sampledPair ? 512 : 4;
-			int tail = sampledPair ? 2 : 4;
-			for (int i = 0; i < subjects; ++i) {
-				int count = skew ? (i == 0 ? (sampledPair ? 33 : 9) : 1) : 3;
-				var subject = vf.createIRI("urn:s:" + i);
-				for (int j = 0; j < count; ++j) {
-					connection.add(subject, vf.createIRI("urn:p"), vf.createIRI("urn:o:" + j));
-					if (sampledPair) {
-						connection.add(subject, vf.createIRI("urn:r"), vf.createIRI("urn:o:" + j));
-					}
-					for (int k = 0; k < count; ++k) {
-						for (int l = 0; l < tail; ++l) {
-							expected.add(subject.stringValue() + "/urn:o:" + j + "/urn:o:" + k + "/urn:o:" + l);
-						}
-					}
-				}
-				for (int j = 0; j < tail; ++j) {
-					connection.add(subject, vf.createIRI("urn:q"), vf.createIRI("urn:o:" + j));
-				}
-			}
+			var expected = addStars(connection, skew, sampledPair);
 			connection.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
-			var query = connection.prepareTupleQuery(QueryLanguage.SPARQL,
-					"SELECT ?s ?a ?b ?c WHERE { ?s <urn:p> ?a . ?s <%s> ?b . ?s <urn:q> ?c }"
-							.formatted(sampledPair ? "urn:r" : "urn:p"),
-					null);
+			var query = connection.prepareTupleQuery(QueryLanguage.SPARQL, query(sampledPair), null);
 			query.setIncludeInferred(false);
 			if (force) {
 				query.setForcedLmdbExecutionStrategy("irKernelInterpreted");
@@ -128,19 +112,16 @@ class LmdbFanoutRouteVerificationTest {
 				}
 			});
 			try (var rows = query.evaluate()) {
-				var actual = rows.stream()
-						.map(row -> row.getValue("s").stringValue() + "/" +
-								row.getValue("a").stringValue() + "/" + row.getValue("b").stringValue() + "/" +
-								row.getValue("c").stringValue())
-						.sorted()
-						.toList();
+				var actual = rows(rows);
 				expected.sort(null);
 				assertThat(actual).hasSize(sampledPair ? 3200 : skew ? 336 : 144).isEqualTo(expected);
 			} finally {
 				LmdbNativeDispatchLoop.observeSelections(null);
 			}
 			assertThat(targets).hasSize(1);
-			var raw = targets.getFirst().getStringMetricActual(LmdbNativeExplain.PHYSICAL_ACCESS_TRACE);
+			// A sealed plan runs a private copy of the query and reports on the node that the copy stands for.
+			var raw = LmdbNativeExplain.logicalOrigin(targets.getFirst())
+					.getStringMetricActual(LmdbNativeExplain.PHYSICAL_ACCESS_TRACE);
 			var trace = JsonMapper.builder().build().readValue(raw, PhysicalTrace.class);
 			assertThat(trace.truncated()).isFalse();
 			var serving = trace.attempts().getLast();
@@ -172,5 +153,94 @@ class LmdbFanoutRouteVerificationTest {
 		} finally {
 			repository.shutDown();
 		}
+	}
+
+	/** The planner's own settings choose the order here, so only the rows are certain. */
+	@ParameterizedTest
+	@CsvSource({ "true,false", "false,false", "true,true" })
+	void defaultSettingsReturnTheReferenceRows(boolean skew, boolean sampledPair, @TempDir File directory) {
+		var store = new LmdbStore(directory, config());
+		var repository = new SailRepository(store);
+		var reference = new SailRepository(new MemoryStore());
+		try {
+			for (var target : List.of(repository, reference)) {
+				try (var connection = target.getConnection()) {
+					connection.begin();
+					addStars(connection, skew, sampledPair);
+					connection.commit();
+				}
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			try (var connection = repository.getConnection(); var ordinary = reference.getConnection()) {
+				List<String> expected;
+				try (var rows = ordinary.prepareTupleQuery(query(sampledPair)).evaluate()) {
+					expected = rows(rows);
+				}
+				assertThat(expected).hasSize(sampledPair ? 3200 : skew ? 336 : 144);
+				for (String strategy : new String[] { null, "irKernelInterpreted" }) {
+					var query = connection.prepareTupleQuery(QueryLanguage.SPARQL, query(sampledPair), null);
+					query.setForcedLmdbExecutionStrategy(strategy);
+					try (var rows = query.evaluate()) {
+						assertThat(rows(rows)).as("strategy %s", strategy).isEqualTo(expected);
+					}
+				}
+			}
+		} finally {
+			try {
+				repository.shutDown();
+			} finally {
+				reference.shutDown();
+			}
+		}
+	}
+
+	private static LmdbStoreConfig config() {
+		return new LmdbStoreConfig("spoc,posc,ospc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setSketchEstimatorEnabled(false);
+	}
+
+	private static String query(boolean sampledPair) {
+		return "SELECT ?s ?a ?b ?c WHERE { ?s <urn:p> ?a . ?s <%s> ?b . ?s <urn:q> ?c }"
+				.formatted(sampledPair ? "urn:r" : "urn:p");
+	}
+
+	/** Adds a star for each subject, and returns the rows that the query has for them. */
+	private static List<String> addStars(SailRepositoryConnection connection, boolean skew, boolean sampledPair) {
+		var expected = new ArrayList<String>();
+		var vf = connection.getValueFactory();
+		int subjects = sampledPair ? 512 : 4;
+		int tail = sampledPair ? 2 : 4;
+		for (int i = 0; i < subjects; ++i) {
+			int count = skew ? (i == 0 ? (sampledPair ? 33 : 9) : 1) : 3;
+			var subject = vf.createIRI("urn:s:" + i);
+			for (int j = 0; j < count; ++j) {
+				connection.add(subject, vf.createIRI("urn:p"), vf.createIRI("urn:o:" + j));
+				if (sampledPair) {
+					connection.add(subject, vf.createIRI("urn:r"), vf.createIRI("urn:o:" + j));
+				}
+				for (int k = 0; k < count; ++k) {
+					for (int l = 0; l < tail; ++l) {
+						expected.add(subject.stringValue() + "/urn:o:" + j + "/urn:o:" + k + "/urn:o:" + l);
+					}
+				}
+			}
+			for (int j = 0; j < tail; ++j) {
+				connection.add(subject, vf.createIRI("urn:q"), vf.createIRI("urn:o:" + j));
+			}
+		}
+		return expected;
+	}
+
+	private static List<String> rows(TupleQueryResult rows) {
+		return rows.stream()
+				.map(row -> row.getValue("s").stringValue() + "/" + row.getValue("a").stringValue() + "/"
+						+ row.getValue("b").stringValue() + "/" + row.getValue("c").stringValue())
+				.sorted()
+				.toList();
 	}
 }

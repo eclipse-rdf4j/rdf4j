@@ -1,0 +1,53 @@
+Per-row costs, ORDER BY + LIMIT over a BIND (m02) and row-heavy shapes, 2026-11-21
+==================================================================================
+150 executions per query and run, ms, adjacency scan (root scans pinned), branch and main alternated in one
+session. The machine was shared: load average 7-30, so medians of one run move by several percent; "best" is the
+minimum over all executions of all runs of that tree.
+
+Round 3: all three edits (cancellation loop, 64-bit integer arithmetic, one metric lookup per row). Order of runs: r3a r3m r3b r3n.
+query                  | main median (r3m,r3n) | branch median (r3a,r3b) | main best | branch best | best/best
+j01-star2              | 181.5 175.7            | 190.0 182.1                  |  166.0 |  171.8 | 1.03x
+j08-scan               | 152.3 150.0            | 156.7 153.2                  |  140.4 |  144.3 | 1.03x
+b01-bind-computed      | 198.4 196.0            | 207.1 201.6                  |  182.8 |  188.7 | 1.03x
+m01-order-limit        | 9.8 9.8                | 10.2 10.4                    |    9.5 |    9.5 | 1.00x
+m02-order-limit-bind   | 29.1 27.9              | 28.3 28.6                    |   27.0 |   26.7 | 0.99x
+m03-order-all          | 479.7 464.9            | 488.6 472.8                  |  451.4 |  456.6 | 1.01x
+m07-order-join-limit   | 38.9 38.7              | 39.5 39.5                    |   37.4 |   37.7 | 1.01x
+
+Rounds 1-2: the first two edits only. Order: r1a r1m r1b, then r2m r2a r2n r2b. Load average 7-30 during these runs.
+query                  | main median (r1m,r2m,r2n) | branch median (r1a,r1b,r2a,r2b) | main best | branch best | best/best
+j01-star2              | 187.9 179.4 175.4      | 210.7 182.7 180.1 182.6      |  167.1 |  172.2 | 1.03x
+j08-scan               | 157.6 149.4 148.2      | 175.0 153.1 150.3 148.5      |  139.8 |  142.4 | 1.02x
+b01-bind-computed      | 223.1 195.7 195.2      | 235.5 200.5 201.5 200.1      |  186.4 |  184.0 | 0.99x
+m01-order-limit        | 11.0 9.8 9.7           | 11.4 10.0 9.8 10.1           |    9.5 |    9.3 | 0.98x
+m02-order-limit-bind   | 29.9 29.0 27.1         | 31.0 29.2 29.2 29.6          |   26.5 |   28.5 | 1.08x
+m03-order-all          | 507.3 470.9 460.3      | 502.4 474.4 468.6 478.0      |  451.5 |  447.0 | 0.99x
+m07-order-join-limit   | 38.3 38.3 38.0         | 38.6 37.8 37.9 38.4          |   37.6 |   36.9 | 0.98x
+
+Before these edits (perf/topk-pin-steady-state-2026-11-21.txt): m02 32.4-35.0 vs 26.8 = 1.22x.
+
+Where the 1.22x was (prof_pm02now vs prof_pm02main, 25,685 vs 21,511 samples):
+  - NativeCancellationToken.isCancellationRequested 2,413 vs 1,410: identical source, but the parent chain is up to
+    5 tokens here and 3 on main, and the walk was recursive. Now a loop (nothingPending): 375 vs 506 on main.
+  - Integer arithmetic through BigInteger (toBigInteger x2, multiply, new BigDecimal): 1,761 on both trees. Now 64-bit.
+  - LmdbNativeExplain.addRuntimeMetric x3 per row from NativeExpressionDomain.uncached: each call resolves the
+    logical origin through the node's metadata map (HashMap.get behind an interface call): 666 of 9,647 samples
+    after the first two edits; main 39. Now one resolution per row.
+
+Not changed, measured:
+  - Per query (not per row), m02: 1,105 vs 426 samples = about 1.4 ms vs 0.55 ms per execution. On this branch
+    LmdbQueryOptimizerPipeline.context 227 (PackedPlanCache.structuralKey 138, tree copy, planningConfiguration scans
+    and sorts every system property on each query), getOrComputePlan 172, precompile 422 (NativeSealedProjection
+    compile 177, EvaluationScopedSubtree.prepare 111 for the ordinary fallback). Main runs the plain optimizer
+    sequence: 143 + 116. This is the small-query gap (1.2-1.5x).
+  - Per result row, b01 (120,000 rows; prof_p2now vs prof_p2main, 67,265 vs 62,338 samples):
+    LmdbStoreConnection.executeObservedRead self 2,652 vs 49 and its thread-locals (ThreadLocal.setInitialValue
+    1,738 vs 403: enterReadResourceContext, activateExternalValueInitializer), entered once per hasNext and once per
+    next; ValueStore.publishCanonicalValue 2,483 vs 917. This is the 1.03x on j01 / j08 / b01.
+  - A computed integer still goes decode -> BigDecimal -> label -> Literal -> value-table lookup to get its id
+    (about a third of m02 on both trees). Packing the inline id from the long would skip the last three steps; it
+    needs a long-based twin of LmdbStoreFormat.tryInline and a proof that both give the same id.
+  - LmdbNativeProbeDeadline.poll thread-local per expression evaluation: a fast path was tried earlier and gave no
+    measurable gain.
+
+Tools: perf/tree.py, perf/tree2.py, perf/under.py (subtree views of a collapsed profile), perf/callers.py.

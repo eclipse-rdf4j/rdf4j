@@ -33,13 +33,12 @@ import static org.lwjgl.util.lmdb.LMDB.mdb_txn_id;
 import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.IntBuffer;
-import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
@@ -49,6 +48,12 @@ import org.lwjgl.util.lmdb.MDBVal;
 /**
  * Reads LMDB pages either as zero-copy views over the environment's existing native map or, for constructors without an
  * explicit main database handle, through positional file reads.
+ *
+ * <p>
+ * All query threads of a store share one instance, and cancellation interrupts query threads. The file is therefore
+ * read through {@link RandomAccessFile}: an interrupt neither fails its reads nor closes it. A
+ * {@link java.nio.channels.FileChannel} is closed for every thread when one reader is interrupted.
+ * </p>
  */
 final class LmdbDataFile implements Closeable {
 
@@ -60,7 +65,9 @@ final class LmdbDataFile implements Closeable {
 	private static final int NO_MAIN_DBI = -1;
 
 	private final File dataFile;
-	private final FileChannel channel;
+	/** Also the monitor for its file pointer and for {@link #transfer}. */
+	private final RandomAccessFile file;
+	private byte[] transfer = new byte[META_PROBE_BYTES];
 	private final long env;
 	private final int mainDbi;
 	private final ByteOrder byteOrder;
@@ -91,14 +98,14 @@ final class LmdbDataFile implements Closeable {
 		this.dataFile = dataFile;
 		this.env = env;
 		this.mainDbi = mainDbi;
-		this.channel = FileChannel.open(dataFile.toPath(), StandardOpenOption.READ);
+		this.file = new RandomAccessFile(dataFile, "r");
 		try {
 			validateEnvironmentFile();
 			this.byteOrder = detectByteOrder();
 			this.pageSize = probePageSize(byteOrder);
 		} catch (IOException | RuntimeException | Error failure) {
 			try {
-				channel.close();
+				file.close();
 			} catch (IOException closeFailure) {
 				failure.addSuppressed(closeFailure);
 			}
@@ -120,7 +127,7 @@ final class LmdbDataFile implements Closeable {
 		this.dataFile = dataFile;
 		this.env = NO_NATIVE_MAP;
 		this.mainDbi = NO_MAIN_DBI;
-		this.channel = FileChannel.open(dataFile.toPath(), StandardOpenOption.READ);
+		this.file = new RandomAccessFile(dataFile, "r");
 		this.byteOrder = byteOrder;
 		this.pageSize = pageSize;
 	}
@@ -132,6 +139,8 @@ final class LmdbDataFile implements Closeable {
 	 * LMDB alternates between two meta pages. Reading whichever page has the greatest transaction id would race a
 	 * writer and could combine a newer tree root with the caller's older read view. The exact transaction is preferred;
 	 * the newest older meta is accepted because read-only transactions can legitimately outlive later commits.
+	 *
+	 * @throws LmdbSnapshotMetaUnavailableException when both meta pages are valid and newer than the read transaction
 	 */
 	LmdbMeta readMetaForTxn(long pinnedTxnId) throws IOException {
 		LmdbMeta meta0 = readMetaPage(0);
@@ -151,10 +160,23 @@ final class LmdbDataFile implements Closeable {
 			}
 		}
 		if (selected == null) {
+			if (meta0 != null && meta1 != null) {
+				throw new LmdbSnapshotMetaUnavailableException("Both LMDB meta pages (txn " + meta0.txnId() + " and "
+						+ meta1.txnId() + ") are newer than pinned txn " + pinnedTxnId + " in " + dataFile);
+			}
 			throw new IOException("No valid LMDB meta page for pinned txn " + pinnedTxnId + " in " + dataFile);
 		}
 
 		return selected;
+	}
+
+	/**
+	 * Reads the meta page that the commit of exactly {@code txnId} wrote, or returns null when it is damaged or already
+	 * replaced. LMDB writes the meta page of a commit to the page with the parity of its transaction ID.
+	 */
+	LmdbMeta readMetaOfCommit(long txnId) throws IOException {
+		LmdbMeta meta = readMetaPage((int) (txnId & 1L));
+		return meta != null && meta.txnId() == txnId ? meta : null;
 	}
 
 	/**
@@ -218,7 +240,7 @@ final class LmdbDataFile implements Closeable {
 
 	@Override
 	public void close() throws IOException {
-		channel.close();
+		file.close();
 	}
 
 	/** The returned views borrow {@code readTxn}; the caller must keep it pinned until all page reads finish. */
@@ -525,21 +547,24 @@ final class LmdbDataFile implements Closeable {
 		return buffer;
 	}
 
+	/** Leaves the interrupt status of the calling thread as it is; its owner handles the cancellation. */
 	private void readFully(ByteBuffer destination, long offset) throws IOException {
-		int zeroReads = 0;
-		while (destination.hasRemaining()) {
-			int read = channel.read(destination, offset + destination.position());
-			if (read < 0) {
-				throw new IOException("Unexpected EOF while reading " + dataFile + " at "
-						+ (offset + destination.position()));
+		int length = destination.remaining();
+		synchronized (file) {
+			if (transfer.length < length) {
+				transfer = new byte[length];
 			}
-			if (read == 0 && ++zeroReads > 16) {
-				throw new IOException("No progress while reading " + dataFile + " at "
-						+ (offset + destination.position()));
+			file.seek(offset);
+			int total = 0;
+			while (total < length) {
+				// Blocks until at least one byte is available or the file ends, so the loop always advances.
+				int read = file.read(transfer, total, length - total);
+				if (read < 0) {
+					throw new IOException("Unexpected EOF while reading " + dataFile + " at " + (offset + total));
+				}
+				total += read;
 			}
-			if (read > 0) {
-				zeroReads = 0;
-			}
+			destination.put(transfer, 0, length);
 		}
 	}
 

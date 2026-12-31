@@ -474,6 +474,25 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 		shutdownSpillWaitStarted = hook;
 	}
 
+	/**
+	 * Admits the writer of the last publication before the store closes. It takes a place of its own instead of waiting
+	 * for a free one, because the worker that frees the places has stopped. {@link #prepareSpool()} takes its stream.
+	 */
+	void admitBeforeClose(Object owner) {
+		lock.lock();
+		try {
+			reservations++;
+			producerContainerCapacity = Math.max(producerContainerCapacity, producers.size() + 1);
+			// The dictionary identity follows with the first native write, as for any writer that does not wait.
+			Candidates stream = new Candidates(null, true);
+			stream.ready = true;
+			producers.put(owner, stream);
+			updateHighWater();
+		} finally {
+			lock.unlock();
+		}
+	}
+
 	boolean hasProducer(Object owner) {
 		lock.lock();
 		try {
@@ -482,6 +501,11 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 		} finally {
 			lock.unlock();
 		}
+	}
+
+	/** Whether {@link #admit} would refuse this owner because the store is shutting down. */
+	boolean refusesAtShutdown(Object owner) {
+		return stopping && !hasProducer(owner);
 	}
 
 	boolean hasProducer(Object owner, Object generation) {
@@ -787,15 +811,17 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 					progress = processor.idle();
 				}
 				backoffMillis = progress ? 10 : Math.min(1000, backoffMillis * 2);
-			} catch (IOException | RuntimeException failure) {
+			} catch (IOException | RuntimeException | Error failure) {
+				// An Error, in practice an exhausted heap, must not end the thread: nothing starts another one, and
+				// once the queued streams hold every admission slot the store would refuse all writers.
+				backoffMillis = Math.min(1000, backoffMillis * 2);
 				lock.lock();
 				try {
 					failedBatches++;
 				} finally {
 					lock.unlock();
 				}
-				logger.warn("Async LMDB value cleanup retained its batch for retry", failure);
-				backoffMillis = Math.min(1000, backoffMillis * 2);
+				logRetainedBatch(failure);
 			} finally {
 				lock.lock();
 				try {
@@ -833,11 +859,24 @@ final class AsyncValueRetirementCoordinator implements ValueRetirementCoordinato
 		}
 	}
 
+	private static void logRetainedBatch(Throwable failure) {
+		try {
+			logger.warn("Async LMDB value cleanup retained its batch for retry", failure);
+		} catch (OutOfMemoryError exhausted) {
+			// There is no heap to format the message with. The failure is counted and the batch is still queued.
+		}
+	}
+
 	/** Stops admission immediately; failure to quiesce MUST prevent the caller from closing either environment. */
 	void stopAndAwait() {
 		Thread current;
 		lock.lock();
 		try {
+			if (stopping && !shutdownJoinFailed && admissionSpillers == 0 && (worker == null || !worker.isAlive())) {
+				// The shutdown stopped the cleanup before it closed the connections. An interrupt since then must not
+				// keep the caller from draining and closing the native stores.
+				return;
+			}
 			if (!stopping || shutdownJoinFailed) {
 				shutdownDeadline = System.nanoTime() + shutdownTimeoutNanos;
 				shutdownJoinFailed = false;

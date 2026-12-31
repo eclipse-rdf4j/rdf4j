@@ -93,6 +93,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
+import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -292,6 +293,53 @@ public class LmdbNativeLazyProjectedResultTest {
 			query.evaluate(compact);
 			assertThat(bytes.toByteArray()).isEqualTo(expected.toByteArray());
 			assertThat(NativeProjectedBindingSet.WRITER_UTF8_ROWS.get() - before).isEqualTo(29L);
+		}
+	}
+
+	@Test
+	void projectedNameThatTheBodyNeverBindsHasTheReferenceRows() {
+		var reference = new SailRepository(new MemoryStore());
+		try (var connection = repository.getConnection(); var expected = reference.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI(EX, "kind");
+			for (var target : List.of(connection, expected)) {
+				target.begin();
+				for (int i = 0; i < 20; i++) {
+					target.add(vf.createIRI(EX, "item" + i), predicate, vf.createIRI(EX, "kind" + (i % 7)));
+				}
+				target.commit();
+			}
+			for (String modifier : List.of("", "DISTINCT ")) {
+				String text = "SELECT " + modifier + "?missing ?kind WHERE { ?s <" + predicate + "> ?kind }";
+				for (boolean supplied : new boolean[] { false, true }) {
+					var query = connection.prepareTupleQuery(text);
+					var ordinary = expected.prepareTupleQuery(text);
+					if (supplied) {
+						query.setBinding("missing", vf.createLiteral("supplied"));
+						ordinary.setBinding("missing", vf.createLiteral("supplied"));
+					}
+					assertThat(QueryResults.asList(query.evaluate())).as("%s supplied=%s", text, supplied)
+							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(ordinary.evaluate()));
+				}
+				for (boolean first : new boolean[] { false, true }) {
+					// One prepared query, which takes the value and loses it again, in either order.
+					var query = connection.prepareTupleQuery(text);
+					for (boolean supplied : new boolean[] { first, !first, first }) {
+						var ordinary = expected.prepareTupleQuery(text);
+						if (supplied) {
+							query.setBinding("missing", vf.createLiteral("supplied"));
+							ordinary.setBinding("missing", vf.createLiteral("supplied"));
+						} else {
+							query.removeBinding("missing");
+						}
+						assertThat(QueryResults.asList(query.evaluate()))
+								.as("%s first=%s supplied=%s", text, first, supplied)
+								.containsExactlyInAnyOrderElementsOf(QueryResults.asList(ordinary.evaluate()));
+					}
+				}
+			}
+		} finally {
+			reference.shutDown();
 		}
 	}
 

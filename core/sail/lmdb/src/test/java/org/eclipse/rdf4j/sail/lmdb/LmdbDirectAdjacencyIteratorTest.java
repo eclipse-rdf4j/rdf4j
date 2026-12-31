@@ -129,6 +129,44 @@ class LmdbDirectAdjacencyIteratorTest {
 	}
 
 	@Test
+	void reportsTheEdgesItReadAlsoAfterCloseAndPerUse() {
+		var iterator = new LmdbDirectAdjacencyIterator();
+		iterator.init(null, catalog, contexts, handle, KEY, PRED, -1, LmdbDirectAdjacencyIterator.BY_SUBJECT, "");
+		assertCounts(iterator, 0, 0, 0);
+		assertThat(iterator.next()).isNotNull();
+		assertCounts(iterator, 1, 1, 0);
+		assertThat(iterator.fill(new long[4 * 8], 8)).isEqualTo(4);
+		iterator.close();
+		assertCounts(iterator, 5, 5, 0);
+
+		iterator.initBoundNeighbor(null, catalog, contexts, handle, KEY, PRED, 10, -1,
+				LmdbDirectAdjacencyIterator.BY_SUBJECT, "");
+		while (iterator.nextBoundMatch()) {
+			// drain
+		}
+		assertCounts(iterator, 2, 2, 0);
+
+		iterator.init(null, catalog, contexts, handle, KEY, PRED, G1, LmdbDirectAdjacencyIterator.BY_SUBJECT, "");
+		while (iterator.next() != null) {
+			// drain
+		}
+		assertThat(iterator.getSourceRowsMatchedActual()).isEqualTo(2);
+		assertThat(iterator.getSourceRowsScannedActual()).isBetween(2L, 5L)
+				.isEqualTo(2 + iterator.getSourceRowsFilteredActual());
+
+		iterator.init(null, catalog, contexts, LmdbInMemoryAdjacencyIndex.NOT_FOUND, KEY, PRED, -1,
+				LmdbDirectAdjacencyIterator.BY_SUBJECT, "");
+		assertThat(iterator.next()).isNull();
+		assertCounts(iterator, 0, 0, 0);
+	}
+
+	private static void assertCounts(RecordIterator iterator, long scanned, long matched, long filtered) {
+		assertThat(iterator.getSourceRowsScannedActual()).isEqualTo(scanned);
+		assertThat(iterator.getSourceRowsMatchedActual()).isEqualTo(matched);
+		assertThat(iterator.getSourceRowsFilteredActual()).isEqualTo(filtered);
+	}
+
+	@Test
 	void cachedMatchingEdgeChargesTheSharedBudgetOnce() {
 		CursorCancellation owner = mock(CursorCancellation.class);
 		when(owner.forWorker()).thenReturn(owner);

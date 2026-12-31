@@ -32,7 +32,10 @@ import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFilteredRowMultiplicityTest.Consumer;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 class LmdbNativeChunkHashBuildTest {
 
@@ -283,6 +286,35 @@ class LmdbNativeChunkHashBuildTest {
 		assertThat(telemetry.getLongMetricActual("adaptiveFilterPlacementAdmitted"))
 				.as("one adaptive session must decorate every ordinary suffix opened by this factorized cursor")
 				.isEqualTo(1L);
+	}
+
+	/** The values of a name that is not projected are only counted, and the row stands for all of them. */
+	@ParameterizedTest
+	@EnumSource(Consumer.class)
+	void factorizedRowsGiveEverySolution(Consumer consumer) throws Exception {
+		for (int[] projected : new int[][] { { 0 }, { 0, 1 }, { 0, 1, 2 } }) {
+			EnumMaterializationSource source = new EnumMaterializationSource(2, Map.of(100L, 2, 200L, 3));
+			NativeSlotLayout layout = new NativeSlotLayout(Map.of("key", 0, "left", 1, "right", 2), null);
+			layout.freeze(List.of("key", "left", "right"));
+			RowState row = new RowState(source, layout, EmptyBindingSet.getInstance());
+			Arrays.fill(row.slots, UNKNOWN);
+			row.recomputeBoundMask();
+			ValuesPlan prefix = new ValuesPlan(new ValuesRow[] { new ValuesRow(new int[] { 0 }, new long[] { 100L }),
+					new ValuesRow(new int[] { 0 }, new long[] { 200L }) });
+			PatternPlan left = new PatternPlan(Term.slot(0), Term.constant(ENUM_PREDICATE), Term.slot(1),
+					Term.unbound(), ContextConstraint.UNRESTRICTED, false, 2D);
+			PatternPlan right = new PatternPlan(Term.slot(0), Term.constant(ENUM_PREDICATE + 1L), Term.slot(2),
+					Term.unbound(), ContextConstraint.UNRESTRICTED, false, 2D);
+			MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[] { prefix, left, right }, new MaskedFilter[0]);
+			LmdbNativeFactorizedRows factorized = LmdbNativeFactorizedRows.tryCreate(plan,
+					plan.derivedFactorizedPlan(row), row, row.boundMask(), projected, false);
+			assertThat(factorized).isNotNull();
+			assertThat(factorized.branches).hasSize(2);
+
+			assertThat(consumer.drain(factorized.open(row))).as("%s projected", projected.length)
+					.isEqualTo(2L * 2L + 3L * 3L);
+			row.memoryScope.close();
+		}
 	}
 
 	@Test
@@ -2107,9 +2139,11 @@ class LmdbNativeChunkHashBuildTest {
 		}
 		SlotPlan[] children = new SlotPlan[slotCount];
 		children[0] = new ValuesPlan(prefixRows);
+		// every key has a row in every branch, so each relation is as large as the prefix
 		for (int branch = 0; branch < ORDERED_ENUM_BRANCHES; branch++) {
 			children[branch + 1] = new PatternPlan(Term.slot(0), Term.constant(ENUM_PREDICATE + branch),
-					Term.slot(branch + 1), Term.unbound(), ContextConstraint.UNRESTRICTED, false, 1D);
+					Term.slot(branch + 1), Term.unbound(), ContextConstraint.UNRESTRICTED, false,
+					ORDERED_ENUM_PREFIX_ROWS);
 		}
 		MultiJoinPlan plan = new MultiJoinPlan(children, new MaskedFilter[0]);
 		return new NativeRowsStep(source, plan, layout, sourceSlots, targetNames, false, new int[] { 0 },

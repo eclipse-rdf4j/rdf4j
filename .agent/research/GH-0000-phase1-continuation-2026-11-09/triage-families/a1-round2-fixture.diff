@@ -1,0 +1,32 @@
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeTrailingRegionDependencyTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeTrailingRegionDependencyTest.java
+@@ -29,11 +29,10 @@
+ import org.eclipse.rdf4j.query.Dataset;
+ import org.eclipse.rdf4j.query.QueryLanguage;
+ import org.eclipse.rdf4j.query.QueryResults;
+-import org.eclipse.rdf4j.query.algebra.Bound;
+-import org.eclipse.rdf4j.query.algebra.Compare;
+ import org.eclipse.rdf4j.query.algebra.Filter;
+ import org.eclipse.rdf4j.query.algebra.Join;
+ import org.eclipse.rdf4j.query.algebra.Lateral;
++import org.eclipse.rdf4j.query.algebra.ListMemberOperator;
+ import org.eclipse.rdf4j.query.algebra.Projection;
+ import org.eclipse.rdf4j.query.algebra.ProjectionElem;
+ import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
+@@ -644,8 +643,14 @@
+ 	}
+ 
+ 	private static Filter relocatable(TupleExpr input, String left, String right) {
+-		return new Filter(input, new Compare(new Bound(new Var(left)), new Bound(new Var(right)),
+-				Compare.CompareOp.EQ));
++		// ?left IN (?left, ?right) is true for every row that binds ?left (the first list member is the left
++		// operand itself) and reads exactly the two named variables. FilterConditionSimplifier cannot decide it:
++		// it rewrites BOUND(?x) to true once ?x is proved bound, replaces a variable with a fixed value (the VALUES
++		// column ?c) by that constant, and does not look inside an IN list, so no dependency is folded away. A
++		// conjunction would also be split into separate filters by the optimizer, so the test uses a single operator.
++		ListMemberOperator member = new ListMemberOperator();
++		member.setArguments(List.of(new Var(left), new Var(left), new Var(right)));
++		return new Filter(input, member);
+ 	}
+ 
+ 	private List<BindingSet> dependencyHand(Dependency dependency) {

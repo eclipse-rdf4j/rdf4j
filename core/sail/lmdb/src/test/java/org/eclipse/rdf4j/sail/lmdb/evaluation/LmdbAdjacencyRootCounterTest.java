@@ -132,6 +132,33 @@ public class LmdbAdjacencyRootCounterTest {
 		assertThat(fixture.cursors).allMatch(cursor -> cursor.closed);
 	}
 
+	/** A dirty writer keeps new cursors away from the adjacency; the caller then counts in another way. */
+	@Test
+	public void aSmallerKeyWithoutARootCursorIsNotCounted() throws IOException {
+		Fixture fixture = withMetadata();
+		try (LmdbAdjacencyRootCounter counter = new LmdbAdjacencyRootCounter(
+				grain -> fixture.cursors.isEmpty() ? fixture.open(grain) : null, ROOT, NEIGHBOR, () -> {
+				})) {
+			assertThat(counter.distinctNeighbors(20)).isEqualTo(3);
+			assertThat(counter.distinctNeighbors(10)).as("10 has two neighbours").isEqualTo(-1);
+		}
+		assertThat(fixture.cursors).allMatch(cursor -> cursor.closed);
+	}
+
+	@Test
+	public void aRootWithoutAFinerCursorIsNotCountedAsAbsent() throws IOException {
+		Fixture fixture = new Fixture(false);
+		fixture.root(10, 100, 101);
+		try (LmdbAdjacencyRootCounter counter = new LmdbAdjacencyRootCounter(
+				grain -> grain ? null : fixture.open(false), ROOT, NEIGHBOR, () -> {
+				})) {
+			assertThat(counter.distinctNeighbors(10)).as("10 has two neighbours").isEqualTo(-1);
+			assertThat(counter.distinctNeighbors(15)).as("15 is no root").isZero();
+			assertThat(counter.decodeCounts()).isZero();
+		}
+		assertThat(fixture.cursors).allMatch(cursor -> cursor.closed);
+	}
+
 	/** Neighbour lists per root plus the cursors a counter opened over them. */
 	static final class Fixture {
 		final boolean metadata;
@@ -154,16 +181,18 @@ public class LmdbAdjacencyRootCounterTest {
 		}
 
 		LmdbAdjacencyRootCounter counter(Runnable cancellation) {
-			return new LmdbAdjacencyRootCounter(grain -> {
-				FakeCursor cursor = new FakeCursor(this, grain);
-				cursors.add(cursor);
-				if (grain) {
-					fineOpens++;
-				} else {
-					rootOpens++;
-				}
-				return cursor;
-			}, ROOT, NEIGHBOR, cancellation);
+			return new LmdbAdjacencyRootCounter(this::open, ROOT, NEIGHBOR, cancellation);
+		}
+
+		FakeCursor open(boolean neighborGrain) {
+			FakeCursor cursor = new FakeCursor(this, neighborGrain);
+			cursors.add(cursor);
+			if (neighborGrain) {
+				fineOpens++;
+			} else {
+				rootOpens++;
+			}
+			return cursor;
 		}
 	}
 

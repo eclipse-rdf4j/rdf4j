@@ -15,31 +15,50 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
+import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Graph;
+import org.eclipse.rdf4j.query.algebra.Group;
+import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.Lateral;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.MultiProjection;
+import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.ProjectionElem;
+import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.Service;
+import org.eclipse.rdf4j.query.algebra.SubQueryValueOperator;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.VariableScopeChange;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceIdentity;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 
 /**
  * Assigns values to variables based on a supplied set of bindings, and removes the {@code VALUES} rows that disagree
@@ -56,6 +75,28 @@ public class BindingAssignerOptimizer implements QueryOptimizer {
 			VarVisitor visitor = new VarVisitor(analysis);
 			tupleExpr.visit(visitor);
 			visitor.apply();
+		}
+	}
+
+	/**
+	 * Substitutes the supplied bindings into {@code tupleExpr} the way SPARQL's {@code substitute()} does for an EXISTS
+	 * body: a variable is replaced wherever it is in scope, but a sub-select only exposes the variables it projects.
+	 * Inside a nested {@link Projection} (or {@link MultiProjection}) only variables that are projected source names of
+	 * that projection, and of every enclosing projection, are replaced; every other variable of the sub-select is fresh
+	 * inside it and is left untouched. A VALUES column is joined with the binding instead, within the same scopes. In a
+	 * SERVICE the block stays as it is written, because the endpoint receives it that way; where the binding does not
+	 * reach the SERVICE as input, its rows are joined with the binding. {@link #optimize}, which serves the query's
+	 * external bindings, keeps treating them as constants in the whole query.
+	 *
+	 * @param tupleExpr the expression to substitute into; it is modified in place
+	 * @param bindings  the bindings to substitute
+	 */
+	@InternalUseOnly
+	public static void substituteInScope(TupleExpr tupleExpr, BindingSet bindings) {
+		if (!bindings.isEmpty()) {
+			ScopedVarVisitor visitor = new ScopedVarVisitor(bindings);
+			tupleExpr.visit(visitor);
+			visitor.joinServicesWithRow();
 		}
 	}
 
@@ -225,6 +266,304 @@ public class BindingAssignerOptimizer implements QueryOptimizer {
 		}
 
 		private record Replacement(Var variable, Value value) {
+		}
+	}
+
+	/**
+	 * Runtime substitution narrows names at projections independently of the optimizer's external-binding proofs.
+	 */
+	private static final class ScopedVarVisitor extends AbstractSimpleQueryModelVisitor<RuntimeException> {
+
+		private final BindingSet bindings;
+
+		/** The names that may be substituted at the current position, or {@code null} for all bound names. */
+		private Set<String> visible;
+
+		/** Whether the current position is in the body of a SERVICE. */
+		private boolean insideService;
+
+		/** Whether the current position is in an operand that may be evaluated without the row as input. */
+		private boolean inIndependentOperand;
+
+		/**
+		 * The values to join with the rows of a SERVICE, by the root of the joins that the SERVICE is an operand of.
+		 */
+		private final Map<TupleExpr, Map<String, Value>> serviceRowValues = new IdentityHashMap<>();
+
+		private ScopedVarVisitor(BindingSet bindings) {
+			super(true);
+			this.bindings = bindings;
+		}
+
+		@Override
+		public void meet(Var var) {
+			if (!var.hasValue() && (visible == null || visible.contains(var.getName()))
+					&& bindings.hasBinding(var.getName())) {
+				Value value = bindings.getValue(var.getName());
+				var.replaceWith(Var.of(var.getName(), value, var.isAnonymous(), var.isConstant()));
+			}
+		}
+
+		/**
+		 * A VALUES column is not a term that can be replaced: its rows are joined with the substituted values, as the
+		 * evaluation of the block does when it receives them as input. A row with another value is dropped and an UNDEF
+		 * cell takes the value. Without this the block would keep rows that contradict the replaced variables around
+		 * it, because a sub-select is evaluated without the bindings of the row.
+		 */
+		@Override
+		public void meet(BindingSetAssignment node) {
+			if (insideService || !node.hasRepeatableBindingSets()) {
+				// The endpoint evaluates the text of the SERVICE, which keeps its rows: the local copy has to describe
+				// what the endpoint returns. A source that may be read only once belongs to the evaluation.
+				return;
+			}
+			Map<String, Value> substituted = visibleValues(node.getDeclaredBindingNames());
+			if (substituted.isEmpty()) {
+				return;
+			}
+			List<BindingSet> joined = new ArrayList<>();
+			for (BindingSet row : node.getBindingSets()) {
+				BindingSet compatible = join(row, substituted);
+				if (compatible != null) {
+					joined.add(compatible);
+				}
+			}
+			node.setBindingSets(BindingSetAssignment.snapshotBindingSets(joined));
+		}
+
+		private Map<String, Value> visibleValues(Set<String> names) {
+			Map<String, Value> values = new LinkedHashMap<>();
+			for (String name : names) {
+				Value value = visible == null || visible.contains(name) ? bindings.getValue(name) : null;
+				if (value != null) {
+					values.put(name, value);
+				}
+			}
+			return values;
+		}
+
+		/** The row extended with the values, or {@code null} if it has another value under one of their names. */
+		private static BindingSet join(BindingSet row, Map<String, Value> values) {
+			QueryBindingSet extended = null;
+			for (Map.Entry<String, Value> entry : values.entrySet()) {
+				Value present = row.getValue(entry.getKey());
+				if (present == null) {
+					if (extended == null) {
+						extended = new QueryBindingSet(row);
+					}
+					extended.setBinding(entry.getKey(), entry.getValue());
+				} else if (!present.equals(entry.getValue())) {
+					return null;
+				}
+			}
+			return extended == null ? row : extended;
+		}
+
+		@Override
+		public void meet(Service node) {
+			if (insideService) {
+				super.meet(node);
+				return;
+			}
+			// Where the row arrives as input, the SERVICE already sends its values to the endpoint.
+			boolean mayMissRow = visible != null || inIndependentOperand;
+			Map<String, Value> values = mayMissRow ? visibleValues(joinedNames(node.getServiceExpr())) : Map.of();
+			insideService = true;
+			try {
+				super.meet(node);
+			} finally {
+				insideService = false;
+			}
+			if (!values.isEmpty()) {
+				keepUnsentValues(node, values);
+			}
+			if (!values.isEmpty()) {
+				serviceRowValues.computeIfAbsent(joinRoot(node), root -> new LinkedHashMap<>()).putAll(values);
+			}
+		}
+
+		/** Removes the values that the SERVICE recovers from its variables, and those it has no column for. */
+		private static void keepUnsentValues(Service service, Map<String, Value> values) {
+			BindingSet noInput = EmptyBindingSet.getInstance();
+			QueryAlgebraBindingAnalysis analysis = QueryAlgebraBindingAnalysis
+					.withBindingValues(service.getServiceExpr(), noInput);
+			QueryAlgebraBindingAnalysis.OutputFacts outputs = analysis.outputFacts(service.getServiceExpr());
+			if (outputs.possibleOutputsKnown()) {
+				values.keySet().retainAll(outputs.possibleOutputs());
+			}
+			values.keySet()
+					.removeAll(FederatedServiceIdentity
+							.runtimeAssignedInputs(service, noInput, Set.copyOf(values.keySet()), analysis)
+							.getBindingNames());
+		}
+
+		private static TupleExpr joinRoot(Service service) {
+			TupleExpr root = service;
+			while (root.getParentNode() instanceof Join join) {
+				root = join;
+			}
+			return root;
+		}
+
+		/**
+		 * Joins the rows of each SERVICE that does not get the row as input with the values of the row. The request
+		 * keeps its text, so this holds for every kind of endpoint. The values are joined above all joins that the
+		 * SERVICE is an operand of: a SERVICE that is a right operand stays one, and its join keeps sending one request
+		 * for all left rows.
+		 */
+		private void joinServicesWithRow() {
+			serviceRowValues.forEach((root, values) -> {
+				QueryModelNode parent = root.getParentNode();
+				if (!(parent instanceof UnaryTupleOperator || parent instanceof BinaryTupleOperator
+						|| parent instanceof SubQueryValueOperator)) {
+					// An operator of another evaluator, such as FedX, decides itself what it can hold.
+					return;
+				}
+				QueryBindingSet row = new QueryBindingSet();
+				values.forEach(row::setBinding);
+				BindingSetAssignment block = new BindingSetAssignment();
+				block.setDeclaredBindingNames(Set.copyOf(values.keySet()));
+				block.setBindingSets(BindingSetAssignment.snapshotBindingSets(List.of(row)));
+
+				Join join = new Join();
+				root.replaceWith(join);
+				join.setLeftArg(root);
+				join.setRightArg(block);
+				if (root instanceof VariableScopeChange scope) {
+					join.setVariableScopeChange(scope.isVariableScopeChange());
+					scope.setVariableScopeChange(false);
+				}
+			});
+		}
+
+		/**
+		 * The names of a SERVICE body for which a join of its rows with a value gives the same rows as the value inside
+		 * the body: names of its patterns, VALUES blocks and sub-selects. A name that only an OPTIONAL or a MINUS reads
+		 * is none of them, and neither is a target of BIND or of an aggregate, which assigns without comparing.
+		 */
+		private static Set<String> joinedNames(TupleExpr body) {
+			Set<String> names = new HashSet<>();
+			Set<String> assigned = new HashSet<>();
+			body.visit(new AbstractSimpleQueryModelVisitor<RuntimeException>(true) {
+				@Override
+				public void meet(Var var) {
+					if (!var.isAnonymous() && !var.isConstant()) {
+						names.add(var.getName());
+					}
+				}
+
+				@Override
+				public void meet(BindingSetAssignment values) {
+					names.addAll(values.getDeclaredBindingNames());
+				}
+
+				@Override
+				public void meet(Projection projection) {
+					Set<String> inner = joinedNames(projection.getArg());
+					for (ProjectionElem element : projection.getProjectionElemList().getElements()) {
+						if (inner.contains(element.getName())) {
+							names.add(element.getProjectionAlias().orElse(element.getName()));
+						}
+					}
+				}
+
+				@Override
+				public void meet(LeftJoin optional) {
+					optional.getLeftArg().visit(this);
+				}
+
+				@Override
+				public void meet(Difference minus) {
+					minus.getLeftArg().visit(this);
+				}
+
+				@Override
+				public void meet(Filter filter) {
+					filter.getArg().visit(this);
+				}
+
+				@Override
+				public void meet(Order order) {
+					order.getArg().visit(this);
+				}
+
+				@Override
+				public void meet(Group group) {
+					assigned.addAll(group.getAggregateBindingNames());
+					group.getArg().visit(this);
+				}
+
+				@Override
+				public void meet(Extension extension) {
+					for (ExtensionElem element : extension.getElements()) {
+						assigned.add(element.getName());
+					}
+					extension.getArg().visit(this);
+				}
+			});
+			names.removeAll(assigned);
+			return names;
+		}
+
+		@Override
+		public void meet(Difference node) {
+			node.getLeftArg().visit(this);
+			meetIndependentOperand(node.getRightArg());
+		}
+
+		@Override
+		public void meet(Lateral node) {
+			node.getLeftArg().visit(this);
+			meetIndependentOperand(node.getRightArg());
+		}
+
+		private void meetIndependentOperand(TupleExpr operand) {
+			boolean outer = inIndependentOperand;
+			inIndependentOperand = true;
+			try {
+				operand.visit(this);
+			} finally {
+				inIndependentOperand = outer;
+			}
+		}
+
+		@Override
+		public void meet(Projection node) {
+			Set<String> names = new HashSet<>();
+			addSourceNames(names, node.getProjectionElemList());
+			meetScoped(node, names);
+		}
+
+		@Override
+		public void meet(MultiProjection node) {
+			Set<String> names = new HashSet<>();
+			for (ProjectionElemList projection : node.getProjections()) {
+				addSourceNames(names, projection);
+			}
+			meetScoped(node, names);
+		}
+
+		private void meetScoped(TupleExpr node, Set<String> sourceNames) {
+			Set<String> outer = visible;
+			if (outer != null) {
+				sourceNames.retainAll(outer);
+			}
+			if (sourceNames.isEmpty()) {
+				// nothing bound is visible inside the sub-select
+				return;
+			}
+			visible = sourceNames;
+			try {
+				node.visitChildren(this);
+			} finally {
+				visible = outer;
+			}
+		}
+
+		private static void addSourceNames(Set<String> names, ProjectionElemList projection) {
+			for (ProjectionElem element : projection.getElements()) {
+				names.add(element.getName());
+			}
 		}
 	}
 }

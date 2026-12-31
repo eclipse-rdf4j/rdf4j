@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
@@ -104,7 +105,11 @@ public class BindingSetAssignmentQueryEvaluationStep implements QueryEvaluationS
 					for (Binding ignored : assignedBindings) {
 						assignedValueCount++;
 					}
-					if (assignedValueCount == assignedBindings.getBindingNames().size()) {
+					// A row that is the invocation frame's own object (the empty binding set serves as both an
+					// all-UNDEF row and an empty frame) would be taken for the input passed through, and the block's
+					// columns would not become local names on it. Such a row gets a row object of its own below.
+					if (assignedValueCount == assignedBindings.getBindingNames().size()
+							&& assignedBindings != bindings) {
 						return assignedBindings;
 					}
 
@@ -193,6 +198,9 @@ public class BindingSetAssignmentQueryEvaluationStep implements QueryEvaluationS
 					protected BindingSet getNextElement() throws QueryEvaluationException {
 						while (assignments.hasNext()) {
 							final BindingSet assignedBindings = assignments.next();
+							if (assignedBindings.isEmpty()) {
+								return bindings;
+							}
 							// A row that disagrees with an existing binding has no compatible merge. Find that out
 							// before the incoming row is copied: most rows of a VALUES block disagree.
 							if (!compatible(assignedBindings, bindings)) {
@@ -228,6 +236,11 @@ public class BindingSetAssignmentQueryEvaluationStep implements QueryEvaluationS
 			}
 		}
 
+		// A nullable finite column remains a local output even in an UNDEF row. An opaque source cannot grant
+		// request authority through an undeclared column; its complete invocation frame therefore remains strict.
+		Set<String> localNames = node.hasRepeatableBindingSets() ? node.getPossibleBindingNames()
+				: bindings.getBindingNames();
+		result = BindingSetOrigin.produced(result, localNames, bindings);
 		if (!node.isRuntimeTelemetryEnabled()) {
 			return result;
 		}

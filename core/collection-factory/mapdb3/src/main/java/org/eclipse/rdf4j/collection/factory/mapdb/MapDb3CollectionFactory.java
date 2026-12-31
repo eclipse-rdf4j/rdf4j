@@ -20,7 +20,6 @@ import java.util.AbstractQueue;
 import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -501,6 +500,8 @@ public class MapDb3CollectionFactory implements CollectionFactory {
 	 */
 	protected class MemoryTillSizeXSet<V> extends AbstractSet<V> {
 		private Set<V> wrapped;
+		// The in-memory set can be any implementation the delegate chooses, so its class does not tell where it is.
+		private boolean onDisk;
 		private final long setName;
 		private final Serializer<V> valueSerializer;
 		private final long switchToDiskAtSize;
@@ -515,20 +516,22 @@ public class MapDb3CollectionFactory implements CollectionFactory {
 
 		@Override
 		public boolean add(V e) {
-			if (wrapped instanceof HashSet && wrapped.size() > switchToDiskAtSize) {
+			if (!onDisk && wrapped.size() > switchToDiskAtSize) {
 				Set<V> disk = db.hashSet(Long.toHexString(setName), valueSerializer).create();
 				disk.addAll(wrapped);
 				wrapped = disk;
+				onDisk = true;
 			}
 			return wrapped.add(e);
 		}
 
 		@Override
 		public boolean addAll(Collection<? extends V> arg0) {
-			if (wrapped instanceof HashSet && arg0.size() > switchToDiskAtSize) {
+			if (!onDisk && arg0.size() > switchToDiskAtSize) {
 				Set<V> disk = db.hashSet(Long.toHexString(setName), valueSerializer).create();
 				disk.addAll(wrapped);
 				wrapped = disk;
+				onDisk = true;
 			}
 			return wrapped.addAll(arg0);
 		}

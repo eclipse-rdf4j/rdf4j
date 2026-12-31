@@ -23,7 +23,10 @@ import static org.lwjgl.util.lmdb.LMDB.mdb_txn_abort;
 import java.io.File;
 import java.io.IOException;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
@@ -44,7 +47,6 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.junitpioneer.jupiter.SetSystemProperty;
 
 /** Real capacity pressure, with publication faults at two distinct native boundaries. */
 @Timeout(90)
@@ -71,6 +73,7 @@ class LmdbLexicalCheckpointTest {
 			VF.createLiteral("not published"));
 	private static final int FIRST_LARGE = ROWS - 96;
 	private static final String LARGE = "雪".repeat(48 * 1024);
+	private static final String POST_READY = "LmdbStore-PostReady";
 
 	private enum Cut {
 		COMMIT,
@@ -84,17 +87,19 @@ class LmdbLexicalCheckpointTest {
 
 	@ParameterizedTest
 	@ValueSource(ints = { 1024, ROWS })
-	@SetSystemProperty(key = PROPERTY, value = "false")
 	void disabledControlNeedsRealStatementReplay(int count, @TempDir File dir) throws Exception {
 		// Keep the same late oversized suffix after a cheap prefix, including at the sampling boundary.
-		exercise(dir, Cut.COMMIT, false, null, ROWS - count);
+		try (var ignored = LmdbTestSystemProperties.set(PROPERTY, "false")) {
+			exercise(dir, Cut.COMMIT, false, null, ROWS - count);
+		}
 	}
 
 	@ParameterizedTest
 	@EnumSource(Cut.class)
-	@SetSystemProperty(key = PROPERTY, value = "true")
 	void valueOnlyGrowthPreservesPublicationAndReaderIsolation(Cut cut, @TempDir File dir) throws Exception {
-		exercise(dir, cut, true);
+		try (var ignored = LmdbTestSystemProperties.set(PROPERTY, "true")) {
+			exercise(dir, cut, true);
+		}
 	}
 
 	private static Statement row(int i) {
@@ -116,9 +121,22 @@ class LmdbLexicalCheckpointTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	@SetSystemProperty(key = PROPERTY, value = "true")
 	void reclaimCheckpointAfterFailedPublication(boolean async, @TempDir File dir) throws Exception {
-		exercise(dir, Cut.BEFORE_FINAL_DICTIONARY, true, async);
+		try (var ignored = LmdbTestSystemProperties.set(PROPERTY, "true")) {
+			exercise(dir, Cut.BEFORE_FINAL_DICTIONARY, true, async);
+		}
+	}
+
+	/**
+	 * The startup qualification of the RDF term domains becomes runnable while the writer has a durable dictionary
+	 * checkpoint and an open statement transaction. It must wait for that writer, and add only its own commit.
+	 */
+	@ParameterizedTest
+	@EnumSource(value = Cut.class, names = { "COMMIT", "BEFORE_FINAL_DICTIONARY" })
+	void startupDomainQualificationWaitsForCheckpointedWriter(Cut cut, @TempDir File dir) throws Exception {
+		try (var ignored = LmdbTestSystemProperties.set(PROPERTY, "true")) {
+			exercise(dir, cut, true, null, 0, new CountDownLatch(1));
+		}
 	}
 
 	private static void exercise(File dir, Cut cut, boolean enabled, Boolean cleanup) throws Exception {
@@ -126,13 +144,19 @@ class LmdbLexicalCheckpointTest {
 	}
 
 	private static void exercise(File dir, Cut cut, boolean enabled, Boolean cleanup, int firstRow) throws Exception {
+		exercise(dir, cut, enabled, cleanup, firstRow, null);
+	}
+
+	/** @param startup holds back the post-ready maintenance until the writer has checkpointed, or null */
+	private static void exercise(File dir, Cut cut, boolean enabled, Boolean cleanup, int firstRow,
+			CountDownLatch startup) throws Exception {
 		boolean lateTerm = cut == Cut.LATE_TERM_BEFORE_FINAL_DICTIONARY;
 		var settings = lateTerm ? config().setBulkOperationSize(LATE_TERM_BATCH) : config();
 		if (cleanup != null) {
 			settings.setBulkOperationSize(128).setAsyncValueCleanup(cleanup);
 		}
 		AtomicBoolean interruptDrain = new AtomicBoolean(cleanup != null);
-		Probe store = new Probe(dir, settings, interruptDrain);
+		Probe store = new Probe(dir, settings, interruptDrain, startup);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		Set<Statement> committed = new HashSet<>(SEED);
@@ -146,6 +170,21 @@ class LmdbLexicalCheckpointTest {
 			LmdbSailStore backing = store.getBackingStore();
 			ValueStore values = backing.valueStore();
 			TripleStore triples = backing.getTripleStore();
+			if (startup == null) {
+				// A new store qualifies its RDF term domains after init(), in one statement-free commit of the triple
+				// environment. It has to precede the baseline, or it is counted as a commit of the writer below.
+				LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			} else {
+				// Every opened store also cleans up its triple-term indexes, in one dictionary commit of a worker that
+				// the post-ready maintenance starts just before the qualification. A qualification that sees the
+				// dictionary advance after its own commit rightly starts again, with a second commit.
+				values.startIndexRebuildAfterStoreInitialization();
+				assertTrue(values.awaitIndexRebuild(30, TimeUnit.SECONDS), values.indexRebuildStatus());
+			}
+			assertEquals(startup != null, triples.hasDeferredRdfTermDomainStartup());
+			List<String> committers = new CopyOnWriteArrayList<>();
+			triples.durableCommitBarrierForTesting = () -> committers.add(Thread.currentThread().getName());
+			long revisionBefore = triples.getDataRevision();
 			long tripleBefore = triples.getNativeCommitGeneration();
 			long replaysBefore = backing.growthMetricsSnapshot().statementReplays();
 			long originalValues = values.mapSizeBytes();
@@ -194,6 +233,9 @@ class LmdbLexicalCheckpointTest {
 				IllegalStateException injected = new IllegalStateException("injected " + cut);
 				store.beforeFinalDictionary = () -> {
 					store.reachedFinal = true;
+					if (startup != null) {
+						startup.countDown();
+					}
 					if (term || lateTerm || remove || cut == Cut.BEFORE_FINAL_DICTIONARY) {
 						throw injected;
 					}
@@ -223,7 +265,10 @@ class LmdbLexicalCheckpointTest {
 
 				assertTrue(values.mapSizeBytes() > originalValues);
 				assertEquals(originalTriples, triples.mapSizeBytes());
-				assertEquals(publish ? 1 : 0, triples.getNativeCommitGeneration() - tripleBefore);
+				assertEquals(publish ? 1 : 0, triples.getDataRevision() - revisionBefore);
+				if (startup == null) {
+					assertEquals(publish ? 1 : 0, triples.getNativeCommitGeneration() - tripleBefore);
+				}
 				long replays = backing.growthMetricsSnapshot().statementReplays() - replaysBefore;
 				if (cut == Cut.CHECKPOINT_MAP_FULL) {
 					assertTrue(store.failedCheckpoint, "the native checkpoint must consume the injected failure");
@@ -263,6 +308,16 @@ class LmdbLexicalCheckpointTest {
 						() -> pinned.getTriples(null, null, null));
 				assertEquals(LmdbSailStore.MapResizeKind.VALUE_STORE, conflict.kind());
 			}
+			if (startup != null) {
+				LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+				assertFalse(triples.hasDeferredRdfTermDomainStartup(), "the term domains must be qualified");
+				assertEquals(publish ? 1 : 0, triples.getDataRevision() - revisionBefore);
+				assertEquals(publish ? 2 : 1, triples.getNativeCommitGeneration() - tripleBefore,
+						() -> "native commits by " + committers);
+				assertEquals(publish ? 2 : 1, committers.size());
+				assertEquals(committers.size() - 1, committers.indexOf(POST_READY),
+						"only the last commit may come from the startup maintenance");
+			}
 			if (publish) {
 				for (int i = firstRow; i < ROWS; i++) {
 					committed.add(row(i));
@@ -273,7 +328,8 @@ class LmdbLexicalCheckpointTest {
 			repository.shutDown();
 		}
 
-		LmdbStore recovery = cleanup == null ? new LmdbStore(dir, settings) : new Probe(dir, settings, interruptDrain);
+		LmdbStore recovery = cleanup == null ? new LmdbStore(dir, settings)
+				: new Probe(dir, settings, interruptDrain, null);
 		SailRepository reopened = new SailRepository(recovery);
 		reopened.init();
 		try {
@@ -339,16 +395,18 @@ class LmdbLexicalCheckpointTest {
 		private volatile int termAttempts;
 
 		private final AtomicBoolean interruptDrain;
+		private final CountDownLatch startup;
 
-		private Probe(File dir, LmdbStoreConfig config, AtomicBoolean interruptDrain) {
+		private Probe(File dir, LmdbStoreConfig config, AtomicBoolean interruptDrain, CountDownLatch startup) {
 			super(dir, config);
 			this.interruptDrain = interruptDrain;
+			this.startup = startup;
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchEnabled) throws IOException {
-			return new LmdbSailStore(dir, properties, config, sketchEnabled,
+		LmdbSailStore createBackingStore(File dir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(dir, properties, config,
 					(d, props, cfg) -> new ValueStore(d, props, cfg) {
 						@Override
 						void storeValues(Value[] values, long[] ids, int count) throws IOException {
@@ -392,7 +450,21 @@ class LmdbLexicalCheckpointTest {
 							}
 							super.commitIfChanged();
 						}
-					}, TripleStore::new) {
+					}, (d, props, cfg, values) -> new TripleStore(d, props, cfg, values) {
+						@Override
+						void startBackgroundIndexRebuild() {
+							// The first step of the post-ready maintenance, before it opens a reader or a writer.
+							if (startup != null && Thread.currentThread().getName().equals(POST_READY)) {
+								try {
+									startup.await();
+								} catch (InterruptedException interrupted) {
+									Thread.currentThread().interrupt();
+									throw new IllegalStateException("startup maintenance was interrupted", interrupted);
+								}
+							}
+							super.startBackgroundIndexRebuild();
+						}
+					}) {
 				@Override
 				void beforeAsyncValueCleanupCommitForTest() {
 					if (interruptDrain.compareAndSet(true, false)) {

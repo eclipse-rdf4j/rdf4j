@@ -21,6 +21,7 @@ import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -806,7 +807,21 @@ class SailSourceBranch implements RootBranch {
 			throws SailException {
 		// The caller owns the base until the entire reader graph has been constructed successfully.
 		AtomicBoolean adoptedBase = new AtomicBoolean();
-		SailDataset derivedFrom = new StatementPreservingSailDataset(base) {
+		final class AdoptedDataset extends StatementPreservingSailDataset
+				implements SailDatasetReadComposition.Transparent {
+			AdoptedDataset() {
+				super(base);
+			}
+
+			@Override
+			public <T> Optional<T> resolveReadComposition(Class<T> leafCapability,
+					BiFunction<T, T, Optional<T>> unionCombiner) {
+				if (!adoptedBase.get()) {
+					throw new IllegalStateException("The dataset has not been adopted");
+				}
+				return SailDatasetReadComposition.resolveDataset(base, leafCapability, unionCombiner);
+			}
+
 			@Override
 			public void close() {
 				if (adoptedBase.get() && lease == null) {
@@ -820,9 +835,12 @@ class SailSourceBranch implements RootBranch {
 					super.abandonUnobserved();
 				}
 			}
-		};
-		class SnapshotObserver extends StatementPreservingSailDataset implements ObservingReader {
+		}
+		SailDataset derivedFrom = new AdoptedDataset();
+		final class SnapshotObserver extends StatementPreservingSailDataset
+				implements SailDatasetReadComposition.Transparent, ObservingReader {
 			private boolean borrowed;
+			private final SailDataset compositionDelegate;
 			private ReaderObservations observations;
 
 			@Override
@@ -834,6 +852,27 @@ class SailSourceBranch implements RootBranch {
 
 			SnapshotObserver(SailDataset derivedFrom) {
 				super(derivedFrom);
+				compositionDelegate = derivedFrom;
+			}
+
+			@Override
+			public <T> Optional<T> resolveReadComposition(Class<T> leafCapability,
+					BiFunction<T, T, Optional<T>> unionCombiner) {
+				SailDataset delegate;
+				semaphore.lock();
+				try {
+					// A lean branch keeps its borrowed leases in a list; this observer's own flag records its hold.
+					if (closed.get() || lease != null && (!borrowed || lease.borrowers <= 0 || lease.closed)) {
+						throw new IllegalStateException("The dataset observer is closed");
+					}
+					// Retirement alone does not invalidate a generation still held by this live borrower.
+					delegate = compositionDelegate;
+				} finally {
+					semaphore.unlock();
+				}
+				// RetainedSailDataset holds the observer alive; no arbitrary/native callback runs under the branch
+				// lock.
+				return SailDatasetReadComposition.resolveDataset(delegate, leafCapability, unionCombiner);
 			}
 
 			void register() {
@@ -1865,47 +1904,54 @@ class SailSourceBranch implements RootBranch {
 	 * @return whether at least one generation was merged
 	 */
 	private boolean foldMergeableSuffix() {
-		Changeset[] chain = changes.toArray(new Changeset[0]);
-		int start = chain.length - 1;
-		while (start > 0 && canMergeInto(chain[start - 1], chain[start])) {
-			start--;
-		}
-		if (start >= chain.length - 1) {
+		if (changes.size() < 2) {
 			return false;
 		}
-		for (int i = chain.length - 1; i > start; i--) {
-			changes.removeLast();
+
+		// Find the same eligible suffix as reverse pairwise compaction, but keep its oldest model as
+		// the accumulator. Retired models cannot be disposed until the enclosing guards are released.
+		// Repeatedly copying a growing suffix into a new predecessor would retain quadratic payload.
+		List<Changeset> suffix = new ArrayList<>();
+		Iterator<Changeset> descending = changes.descendingIterator();
+		Changeset accumulator = descending.next();
+		suffix.add(accumulator);
+		while (descending.hasNext()) {
+			Changeset preceding = descending.next();
+			if (!canCompressInto(accumulator, preceding)) {
+				break;
+			}
+			suffix.add(preceding);
+			accumulator = preceding;
 		}
-		Changeset target = chain[start];
+		if (suffix.size() < 2) {
+			return false;
+		}
+		// An accumulator may also alias a non-adjacent generation. Detect that before any write,
+		// rather than discovering the alias after an earlier fold has already changed its contents.
+		for (Changeset other : changes) {
+			if (other != accumulator && accumulator.sharesModelWith(other)) {
+				return false;
+			}
+		}
 		boolean merged = false;
-		for (int i = start + 1; i < chain.length; i++) {
-			Changeset next = chain[i];
-			if (next.sharesModelWith(target)) {
-				restore(chain, i);
+		for (int index = suffix.size() - 2; index >= 0; index--) {
+			Changeset source = suffix.get(index);
+			if (!canCompressInto(source, accumulator)) {
 				return merged;
 			}
-			try {
-				prepare(next, target);
-				flush(next, target);
-			} catch (RuntimeException | Error failure) {
-				restore(chain, i);
-				throw failure;
-			}
-			next.close();
+			prepare(source, accumulator);
+			flush(source, accumulator);
+			// Keep the source and untouched tail in order if preparation or application fails.
+			changes.remove(source);
+			source.close();
 			merged = true;
 		}
 		return merged;
 	}
 
-	private static boolean canMergeInto(Changeset older, Changeset newer) {
-		return !newer.isFrozen() && !older.isFrozen() && !older.isRetained() && !newer.sharesModelWith(older);
-	}
-
-	/** Puts the not yet merged generations back in their original order. */
-	private void restore(Changeset[] chain, int from) {
-		for (int i = from; i < chain.length; i++) {
-			changes.addLast(chain[i]);
-		}
+	private static boolean canCompressInto(Changeset source, Changeset destination) {
+		return !source.isFrozen() && !destination.isFrozen() && !destination.isRetained()
+				&& !source.sharesModelWith(destination);
 	}
 
 	void autoFlush() throws SailException {

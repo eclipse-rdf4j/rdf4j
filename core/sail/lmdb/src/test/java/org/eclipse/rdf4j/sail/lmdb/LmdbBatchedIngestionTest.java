@@ -208,9 +208,9 @@ class LmdbBatchedIngestionTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchEnabled) throws IOException {
-			return new LmdbSailStore(directory, properties, config, sketchEnabled,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config,
 					(valueDir, storeProperties, settings) -> {
 						values = new FailingBatchValueStore(valueDir, storeProperties, settings, capacityFailure);
 						return values;

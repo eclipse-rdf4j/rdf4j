@@ -12,12 +12,25 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation.codegen;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.junit.jupiter.api.Test;
 
 /** Tests for the public date/inline primitives the fragment tier compiles against (fragment-fusion M0). */
 class KernelRuntimeDateTest {
+
+	/** The first id of a term of the query itself. The ids go up by one, so their type bits are a counter. */
+	private static final long FIRST_QUERY_TERM = Long.MIN_VALUE + 1024L;
+	/** An id of the query with the type bits of an inline date without a time zone. */
+	private static final long QUERY_TERM_LIKE_A_DATE = FIRST_QUERY_TERM + 42L;
+	/** An id of the query with the type bits of an ordered integer. */
+	private static final long QUERY_TERM_LIKE_AN_INTEGER = FIRST_QUERY_TERM + 72L;
 
 	private static long datePayload(int year, int month, int day, int tzField) {
 		return (long) year | (long) month << 13 | (long) day << 17 | (long) tzField << 49;
@@ -81,5 +94,47 @@ class KernelRuntimeDateTest {
 		// the historical dateKey layout: year<<9 | month<<5 | day
 		long payload = datePayload(1999, 12, 31, 0);
 		assertThat(KernelRuntime.datePackedKey(payload)).isEqualTo(1999 << 9 | 12 << 5 | 31);
+	}
+
+	/** The value decides about a term of the query, whatever the bits of its id look like. */
+	@Test
+	void termOfTheQueryIsNoDate() {
+		assertThat(ValueIds.getIdType(QUERY_TERM_LIKE_A_DATE)).isEqualTo(ValueIds.T_DATE);
+		long constant = dateId(2023, 5, 14, 0);
+		for (int op = 0; op < 6; op++) {
+			for (boolean constantOnLeft : new boolean[] { true, false }) {
+				for (boolean accepted : new boolean[] { true, false }) {
+					KernelHooks hooks = mock(KernelHooks.class);
+					when(hooks.testFilter(3, QUERY_TERM_LIKE_A_DATE, -1L, -1L)).thenReturn(accepted);
+					assertThat(KernelRuntime.testDateCompare(QUERY_TERM_LIKE_A_DATE, constant, op, constantOnLeft,
+							true, hooks, 3)).isEqualTo(accepted);
+					verify(hooks).testFilter(3, QUERY_TERM_LIKE_A_DATE, -1L, -1L);
+					verify(hooks, never()).recordFilterDecision(anyInt(), anyBoolean());
+				}
+			}
+		}
+	}
+
+	@Test
+	void termOfTheQueryHasNoDateSortKey() {
+		assertThat(KernelRuntime.dateSortKey(QUERY_TERM_LIKE_A_DATE)).isEqualTo(KernelRuntime.SORT_KEY_ESCAPE);
+	}
+
+	@Test
+	void termOfTheQueryIsNoOrderedInteger() {
+		assertThat(ValueIds.isOrderedInteger(QUERY_TERM_LIKE_AN_INTEGER)).isTrue();
+		long constant = ValueIds.createId(ValueIds.T_ORD_INTEGER, 12 + ValueIds.ORDERED_BIAS);
+		for (int op = 0; op < 6; op++) {
+			for (boolean constantOnLeft : new boolean[] { true, false }) {
+				for (boolean accepted : new boolean[] { true, false }) {
+					KernelHooks hooks = mock(KernelHooks.class);
+					when(hooks.testFilter(3, QUERY_TERM_LIKE_AN_INTEGER, -1L, -1L)).thenReturn(accepted);
+					assertThat(KernelRuntime.testOrderedCompare(QUERY_TERM_LIKE_AN_INTEGER, constant, op,
+							constantOnLeft, hooks, 3)).isEqualTo(accepted);
+					verify(hooks).testFilter(3, QUERY_TERM_LIKE_AN_INTEGER, -1L, -1L);
+					verify(hooks, never()).recordFilterDecision(anyInt(), anyBoolean());
+				}
+			}
+		}
 	}
 }

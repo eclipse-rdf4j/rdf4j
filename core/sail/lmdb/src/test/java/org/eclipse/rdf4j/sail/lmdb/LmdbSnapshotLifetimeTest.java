@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Namespace;
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -469,7 +470,7 @@ class LmdbSnapshotLifetimeTest {
 			assertThatThrownBy(() -> held.getStatements(null, null, null)).isInstanceOf(SailException.class);
 			assertThatThrownBy(held::getNamespaces).isInstanceOf(SailException.class);
 			try (var fresh = snapshot()) {
-				assertThat(fresh.getStatementCount(null, PREDICATE, null, CONTEXT)).isEqualTo(inserted + 1);
+				assertThat(fresh.getStatementCount((Resource) null, PREDICATE, null, CONTEXT)).isEqualTo(inserted + 1);
 			}
 		}
 	}
@@ -516,8 +517,10 @@ class LmdbSnapshotLifetimeTest {
 		try (var snapshot = snapshot()) {
 			remove(doomed);
 			assertBoundStatements(snapshot, doomedStatements());
+			// Shut down while the snapshot still pins. Releasing the last pinning reader of an open store wakes the
+			// durable retirement drain, which races the shutdown and may reclaim the record asserted below.
+			store.shutDown();
 		}
-		store.shutDown();
 		assertThat(LmdbCompatibilityFixtures.nativeGet(directory, "retired_ids",
 				LmdbCompatibilityFixtures.unsigned(subjectId))).isNotNull();
 		assertThat(LmdbCompatibilityFixtures.nativeGet(directory, "gc_meta", new byte[] { 3 }))

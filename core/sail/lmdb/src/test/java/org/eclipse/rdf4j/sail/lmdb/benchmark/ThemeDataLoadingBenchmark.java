@@ -36,8 +36,8 @@ import org.openjdk.jmh.annotations.TearDown;
 import org.openjdk.jmh.annotations.Warmup;
 
 /**
- * Measures loading every theme dataset into a fresh four-index LMDB store with sketches disabled. Store creation and
- * deletion are invocation fixtures; the timed operation matches {@link ThemeQueryBenchmark}'s bulk-load transaction.
+ * Measures loading every theme dataset into a fresh four-index LMDB store. Store creation and deletion are invocation
+ * fixtures; the timed operation matches {@link ThemeQueryBenchmark}'s bulk-load transaction.
  */
 @State(Scope.Thread)
 @BenchmarkMode(Mode.SingleShotTime)
@@ -60,7 +60,7 @@ public class ThemeDataLoadingBenchmark {
 
 			LmdbStoreConfig config = ConfigUtil.createConfig();
 			config.setIterationCacheSyncThreshold(0);
-			config.setSketchEstimatorEnabled(false);
+
 			repository = new SailRepository(new LmdbStore(storeDirectory, config));
 
 		} catch (Exception | Error failure) {

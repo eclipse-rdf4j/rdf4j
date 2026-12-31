@@ -1,0 +1,100 @@
+Per-row costs of ORDER BY + LIMIT over a BIND (m02), 2026-11-21
+================================================================
+Routine B (behaviour-neutral). Two production edits:
+  1. NativeCancellationToken.isCancellationRequested: a loop over the ancestors plus one read of each thread's
+     interrupt flag answers "nothing pending"; the recursive, attributing walk runs only when something is pending.
+     Profile before: recursion 5 deep on this branch (3 on main), 2,413 samples vs 1,410.
+  2. LmdbNativeExpressionOps.compute: integer +, -, * on operands of at most 18 digits and scale 0 in 64 bits
+     (multiplyHigh overflow check), else the BigInteger path as before. Profile before: 1,761 samples in
+     BigDecimal.toBigInteger/setScale per 150 executions.
+
+Hit proof: profile frames NativeCancellationToken.isCancellationRequested <- RowState.advance /
+NativeExpressionDomain.checkReader / BatchRowCursor.next, and LmdbNativeExpressionOps.compute <-
+LmdbNativeScalarExpressionCompiler.lambda$compileNumeric$0, in prof_pm02now (m02-order-limit-bind).
+
+Pre-change green (selection agents/sel_perrow.txt without the new test, 26 classes):
+[INFO] Tests run: 610, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 0, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+
+New test LmdbNativeIntegerArithmeticTest on the unchanged code:
+[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 0, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+
+Post-change, same selection plus the new test (27 classes); cmpcases against the pre-change run:
+[INFO] Tests run: 613, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 0, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+classes 27 cases 613 red now 0 red base(same cases) 0
+green->red 0
+red->green 0
+new red (not in base) 0
+
+New tests after the survivors were covered (NativeCancellationTokenChainTest 5, LmdbNativeIntegerArithmeticTest 3):
+[INFO] Tests run: 8, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 0, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+
+Mutations, first pass (agents/mutate-perrow.sh): 5 of 7 caught
+MUTATION a product that leaves 64 bits is kept: Tests run: 3, Failures: 2, Errors: 0, Skipped: 0, Time elapsed: 0.068 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeIntegerArith
+[ERROR]   LmdbNativeIntegerArithmeticTest.operandsAroundTheSixtyFourBitLimitsGiveTheExactInteger:56->assertExact:119 [1000 MULTIPLY 999999999999999999] 
+[ERROR]   LmdbNativeIntegerArithmeticTest.randomOperandsOfEveryIntegerDatatypeGiveTheExactInteger:84->assertExact:119 [-1098478956 MULTIPLY -119164275805331] 
+MUTATION 19-digit operands are added in 64 bits: Tests run: 3, Failures: 2, Errors: 0, Skipped: 0, Time elapsed: 0.111 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeIntegerArit
+[ERROR]   LmdbNativeIntegerArithmeticTest.operandsAroundTheSixtyFourBitLimitsGiveTheExactInteger:56->assertExact:119 [0 MINUS -9223372036854775808] 
+[ERROR]   LmdbNativeIntegerArithmeticTest.randomOperandsOfEveryIntegerDatatypeGiveTheExactInteger:84->assertExact:119 [9223372036854775807 PLUS 9223372036854775807] 
+MUTATION an operand with a scale is read as its unscaled value: Tests run: 3, Failures: 0, Errors: 0, Skipped: 0
+MUTATION subtraction adds: Tests run: 3, Failures: 2, Errors: 0, Skipped: 0, Time elapsed: 0.078 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeIntegerArithmeticTest
+[ERROR]   LmdbNativeIntegerArithmeticTest.operandsAroundTheSixtyFourBitLimitsGiveTheExactInteger:56->assertExact:119 [0 MINUS 1] 
+[ERROR]   LmdbNativeIntegerArithmeticTest.randomOperandsOfEveryIntegerDatatypeGiveTheExactInteger:84->assertExact:119 [-296 MINUS -269] 
+MUTATION a cancelled ancestor is not seen: Tests run: 60, Failures: 0, Errors: 2, Skipped: 0, Time elapsed: 0.773 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeRowStepIteration
+[ERROR]   LmdbNativeOwnedWorkerCancellationRegressionTest.childTokenCreatedOnWorkerInheritsRootEvaluationOwnerCancellation:311 
+[ERROR]   LmdbNativeRowStepIterationTest.streamingOwnersRetainOccurrenceCancellationWithRealCloseFailure:756 IllegalState streaming owner filter cleanup failed
+[ERROR]   LmdbNativeRowStepIterationTest.streamingOwnersRetainOccurrenceCancellationWithRealCloseFailure:756 IllegalState streaming owner filter cleanup failed
+MUTATION an interrupt of the evaluation thread is not seen: Tests run: 383, Failures: 0, Errors: 0, Skipped: 0
+MUTATION an interrupt of the polling thread is not seen: Tests run: 17, Failures: 3, Errors: 0, Skipped: 0, Time elapsed: 0.232 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeOw
+[ERROR]   LmdbNativeOwnedWorkerCancellationRegressionTest.preExistingWorkerInterruptWithoutShutdownRemainsAWorkerFailure:190 
+[ERROR]   LmdbNativeOwnedWorkerCancellationRegressionTest.unrelatedWorkerInterruptDoesNotCancelParentOrSiblingToken:342 
+[ERROR]   LmdbNativeOwnedWorkerCancellationRegressionTest.workerOnlyInterruptDuringRowAdvanceTerminatesConsumerAsUnownedFailure:416 
+
+Mutations, second pass after adding tests for the two survivors (agents/mutate-perrow2.sh),
+plus the two equivalence runs: the new tests pass with each fast path switched off, i.e. on the old behaviour.
+MUTATION an operand with a scale is read as its unscaled value: Tests run: 3, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.090 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNa
+[ERROR]   LmdbNativeIntegerArithmeticTest.anIntegerWrittenWithAScaleIsStillComputedAsItsIntegerValue:70->assertExact:120 [5.0 PLUS 1E+30] 
+MUTATION a cancelled ancestor is not seen: Tests run: 5, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.051 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeCancellationTokenChai
+[ERROR]   NativeCancellationTokenChainTest.aRequestOnAnyAncestorReachesTheLeafWithThatAncestorAsOrigin:64 [request at level 0] 
+MUTATION an interrupt of the evaluation thread is not seen: Tests run: 5, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.048 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeCanc
+[ERROR]   NativeCancellationTokenChainTest.anInterruptOfTheEvaluationThreadIsSeenFromAnotherThreadAsTheRoots:114 
+MUTATION an interrupt of the polling thread is not seen: Tests run: 5, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.049 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeCancell
+[ERROR]   NativeCancellationTokenChainTest.anInterruptOfAPollingWorkerStopsThatWorkersTokenOnly:140 
+MUTATION EQUIVALENCE (must stay green): the recursive walk alone, as before the change: Tests run: 5, Failures: 0, Errors: 0, Skipped: 0
+MUTATION EQUIVALENCE (must stay green): arbitrary precision alone, as before the change: Tests run: 3, Failures: 0, Errors: 0, Skipped: 0
+
+
+Third edit, same day: NativeExpressionDomain.uncached updated three explain counters per row through
+LmdbNativeExplain.addRuntimeMetric, each resolving the logical origin (a metadata map lookup through an interface
+call). New LmdbNativeExplain.addRuntimeMetrics resolves it once. Profile after edits 1 and 2: 666 of 9,647 samples in
+addRuntimeMetric under uncached (main: 39 self).
+
+Pre-change (LmdbNativeTermDomainTest, LmdbNativeOrderedDistinctTest; both reds are in the W6 baseline of 2026-11-19):
+[ERROR] Tests run: 28, Failures: 2, Errors: 0, Skipped: 0
+[ERROR]   LmdbNativeOrderedDistinctTest.orderedUnionCanBeClosedAfterFirstRow:442 
+[ERROR]   LmdbNativeTermDomainTest.ordinaryFiltersAndComputedProjectionsRetainRowsAcrossAutomaticPhysicalChoices:115 [actual scalar work for variant 1] 
+
+Post-change, same selection:
+[ERROR] Tests run: 28, Failures: 2, Errors: 0, Skipped: 0
+classes 2 cases 28 red now 2 red base(same cases) 2
+green->red 0
+red->green 0
+new red (not in base) 0
+
+Mutations (agents/mutate-perrow3.sh); the catching test is LmdbNativeOrderedDistinctTest.orderedUnionArmsRetainExpressionTelemetry:
+MUTATION the three counters are not added: caught (orderedUnionArmsRetainExpressionTelemetry:344)
+MUTATION only the first counter is added: caught (orderedUnionArmsRetainExpressionTelemetry:345)
+
+Final tree after the formatter (agents/sel_perrow_final.txt, 33 classes), compared with the pre-change runs and W6:
+[ERROR] Tests run: 903, Failures: 2, Errors: 0, Skipped: 0
+classes 33 cases 903 red now 2 red base(same cases) 2
+green->red 0
+red->green 0
+new red (not in base) 0

@@ -43,6 +43,11 @@ class FragmentPrimitivesTest {
 		return ValueIds.createId(ValueIds.T_ORD_INTEGER, value + ValueIds.ORDERED_BIAS);
 	}
 
+	/** An id for a term that the query makes itself; its low bits only look like a type. */
+	private static long queryTerm(int typeBits) {
+		return Long.MIN_VALUE + 1024L + typeBits;
+	}
+
 	private static long[] idMatrix() {
 		List<Long> ids = new ArrayList<>();
 		ids.add(UNBOUND);
@@ -65,6 +70,10 @@ class FragmentPrimitivesTest {
 		ids.add(ValueIds.createCoreLiteralReferenceId(7, CoreDatatype.XSD.STRING));
 		ids.add(ValueIds.createCoreLiteralReferenceId(7, CoreDatatype.XSD.FLOAT));
 		ids.add(ValueIds.createId(ValueIds.T_DATE, 2023L | 5L << 13 | 14L << 17));
+		ids.add(ValueIds.createId(ValueIds.T_FLOAT, 5));
+		for (int typeBits : new int[] { 0, 1, 2, 4, 6, 8, 72 }) {
+			ids.add(queryTerm(typeBits));
+		}
 		long[] result = new long[ids.size()];
 		for (int i = 0; i < result.length; i++) {
 			result[i] = ids.get(i);

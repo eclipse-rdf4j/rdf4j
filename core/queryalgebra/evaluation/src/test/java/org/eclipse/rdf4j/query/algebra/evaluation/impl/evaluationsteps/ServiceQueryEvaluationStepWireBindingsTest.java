@@ -107,7 +107,9 @@ class ServiceQueryEvaluationStepWireBindingsTest {
 		MapBindingSet input = new MapBindingSet();
 		input.addBinding("x", FIRST);
 		assertIndependentSourceRows(valuesUnion(), input, row("x", FIRST, "o", VF.createLiteral("first")));
-		assertWireMatchesSource(valuesUnion(), input, Set.of(FIRST, SECOND));
+		// The caller's value wins over a VALUES column that conflicts with it (QueryAlgebraBindingAnalysis
+		// assignmentFacts), so both arms read the API value; the VALUES row of the second arm cannot overwrite it.
+		assertWireMatchesSource(valuesUnion(), input, Set.of(FIRST));
 	}
 
 	@Test

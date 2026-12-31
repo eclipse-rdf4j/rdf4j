@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -29,6 +30,7 @@ import org.eclipse.rdf4j.model.vocabulary.SKOS;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.sail.SailQuery;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -45,6 +47,7 @@ import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * A bound-subject chain nested under OPTIONALs ({@code ex:X ex:B133 ?a . ?a ex:B137 ?v . OPTIONAL {...} OPTIONAL
@@ -179,7 +182,7 @@ class LmdbNativeBoundOptionalChainHashAdmissionTest {
 	void quotedWorkMatchesMeasuredWork(boolean adjacency, String strategy, String name, String query)
 			throws Exception {
 		Observation observation = observe(open(adjacency, LARGE), query, strategy);
-		String executedPath = metric(observation.telemetry(), "nativeExecutionPath");
+		String executedPath = rowQueryPath(observation.telemetry());
 		Map<String, Double> quotes = quotedWork(observation.telemetry());
 		assertThat(quotes).as("quoted features by strategy\n%s", observation.telemetry()).containsKey(executedPath);
 		double quoted = quotes.get(executedPath);
@@ -190,6 +193,46 @@ class LmdbNativeBoundOptionalChainHashAdmissionTest {
 						+ "the quote must be within one order of magnitude of what the plan actually does",
 						measured, quoted, executedPath, adjacency, strategy, observation.hashJoinLowerings())
 				.isBetween(0.1, 10.0);
+	}
+
+	/**
+	 * Every left row binds the subject of both optional chains, so a packed arm must start there and read one edge and
+	 * one label. Starting at the label would read all labels again for every left row.
+	 */
+	@ParameterizedTest(name = "adjacency={0}")
+	@ValueSource(booleans = { false, true })
+	void packedOptionalArmsStartAtTheBoundSubject(boolean adjacency) throws Exception {
+		Observation observation = observe(open(adjacency, SMALL), Q2, "packedFtree(serial)");
+		String telemetry = observation.telemetry();
+		assertThat(observation.rows()).hasSize(ALIASES);
+		assertThat(rowQueryPath(telemetry)).isEqualTo("packedFtree(serial)");
+		// The aliases are one run. Each alias then needs its value and one node and one label for either arm.
+		long statements = 6L * ALIASES;
+		long lookups = 1L + 5L * ALIASES;
+		assertThat(count(telemetry, "nativePackedAdjacencyLookupsActual")).as("adjacency lookups\n%s", telemetry)
+				.isEqualTo(adjacency ? lookups : 0L);
+		// An index scan can read one more row to find the end of its range.
+		assertThat(scannedRows(telemetry)).as("scanned rows\n%s", telemetry)
+				.isBetween(adjacency ? 0L : statements, adjacency ? 0L : statements + lookups);
+	}
+
+	/** Every strategy hands on the same rows, one binding set each, so one row estimate has to price them all. */
+	@ParameterizedTest(name = "adjacency={0}")
+	@ValueSource(booleans = { false, true })
+	void everyStrategyIsChargedForTheSameResultRows(boolean adjacency) throws Exception {
+		SailRepository repository = open(adjacency, LARGE);
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			GenericPlanNode plan = connection.prepareTupleQuery(Q2)
+					.explain(Explanation.Level.Telemetry)
+					.toGenericPlanNode();
+			Map<String, Map<String, Double>> quotes = NativeProposalFeatures.offering(plan, "packedFtree(serial)");
+			assertThat(quotes).containsKeys("packedFtree(serial)", "irKernel", "nestedLoop");
+			Map<String, Double> resultRows = new HashMap<>();
+			quotes.forEach((strategy, counts) -> resultRows.put(strategy,
+					counts.getOrDefault("OUTPUT_MATERIALIZATION", 0D)));
+			assertThat(Set.copyOf(resultRows.values())).as("result rows by strategy: %s, prices %s", resultRows,
+					NativeProposalFeatures.costs(plan, "packedFtree(serial)")).hasSize(1);
+		}
 	}
 
 	@ParameterizedTest(name = "adjacency={0} {1}")
@@ -249,8 +292,9 @@ class LmdbNativeBoundOptionalChainHashAdmissionTest {
 				Math.max(scannedRows(telemetry), count(telemetry, "nativeIrRootsVisitedActual")),
 				Math.max(Math.max(count(telemetry, "nativeIrNeighborValuesCopiedActual"),
 						rowsLine(telemetry, "candidateRows")), rowsLine(telemetry, "domainDrivenRows")));
-		// Keyed adjacency plans report no scan counters: their work is the optional-arm lookups and the produced rows.
-		return scanning + count(telemetry, "nativeIrOptionalArmOpensActual") + count(telemetry, "outputRowsActual");
+		// Keyed adjacency plans report no scan counters: their work is the lookups and the produced rows.
+		return scanning + count(telemetry, "nativeIrOptionalArmOpensActual")
+				+ count(telemetry, "nativePackedAdjacencyLookupsActual") + count(telemetry, "outputRowsActual");
 	}
 
 	private static long count(String telemetry, String metric) {
@@ -277,9 +321,20 @@ class LmdbNativeBoundOptionalChainHashAdmissionTest {
 		return total;
 	}
 
-	private static String metric(String telemetry, String name) {
-		Matcher matcher = Pattern.compile(name + "=([^,\\s]+)").matcher(telemetry);
-		return matcher.find() ? matcher.group(1) : null;
+	/**
+	 * The strategy of the row query. The root projection runs as an ordinary operator over the rows of that query and
+	 * reports a path of its own first.
+	 */
+	private static String rowQueryPath(String telemetry) {
+		Matcher matcher = Pattern.compile("nativeExecutionPath=([^,\\s]+)").matcher(telemetry);
+		List<String> paths = new ArrayList<>();
+		while (matcher.find()) {
+			paths.add(matcher.group(1));
+		}
+		assertThat(paths).as("execution paths\n%s", telemetry)
+				.hasSize(2)
+				.startsWith("nativeProjectionBoundary");
+		return paths.get(1);
 	}
 
 	/** Sum of the quoted feature counts of every strategy the selector priced for this dispatch. */

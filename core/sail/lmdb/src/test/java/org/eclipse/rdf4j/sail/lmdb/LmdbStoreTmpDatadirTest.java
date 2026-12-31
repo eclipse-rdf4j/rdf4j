@@ -36,8 +36,8 @@ public class LmdbStoreTmpDatadirTest {
 			private File attempted;
 
 			@Override
-			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-					boolean sketchBasedJoinEstimatorEnabled) throws IOException {
+			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException {
 				attempted = directory;
 				Files.writeString(directory.toPath().resolve("partial"), "data");
 				throw failure;

@@ -57,6 +57,8 @@ class NoFilterPlanningTest {
 		assertDoesNotThrow(() -> AdaptiveFilterEvaluationStep.recordPrepared(context, null, step));
 		assertNull(AdaptiveFilterEvaluationStep.prepare(null, null, context, null, () -> {
 			throw new AssertionError("unreachable");
+		}, () -> {
+			throw new AssertionError("unreachable");
 		}));
 		assertSame(step, AdaptiveFilterEvaluationStep.scope(step, context));
 	}

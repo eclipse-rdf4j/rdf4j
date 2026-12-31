@@ -13,12 +13,31 @@ package org.eclipse.rdf4j.query.algebra.evaluation.function.aggregate.ext;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.vocabulary.AGGF;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.support.ValueOrderAware;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
+import org.eclipse.rdf4j.query.parser.sparql.aggregate.AggregateNAryFunctionFactory;
 
 /**
  * agg:argMax(value, key): the {@code value} of the row with the largest {@code key} (SPARQL ordering).
  */
 @Experimental
-public class ArgMaxAggregateFactory extends AbstractNAryAggregateFactory {
+public class ArgMaxAggregateFactory extends AbstractNAryAggregateFactory
+		implements ValueOrderAware<AggregateNAryFunctionFactory> {
+
+	private final ValueComparator order;
+
+	public ArgMaxAggregateFactory() {
+		this(new ValueComparator());
+	}
+
+	private ArgMaxAggregateFactory(ValueComparator order) {
+		this.order = order;
+	}
+
+	@Override
+	public ArgMaxAggregateFactory withValueOrder(ValueComparator order) {
+		return new ArgMaxAggregateFactory(order);
+	}
 
 	@Override
 	public String getIri() {
@@ -27,6 +46,6 @@ public class ArgMaxAggregateFactory extends AbstractNAryAggregateFactory {
 
 	@Override
 	public ExtensionCollector getCollector() {
-		return new ArgExtremumCollector(false);
+		return new ArgExtremumCollector(false, order);
 	}
 }

@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
+import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -279,11 +280,16 @@ final class LmdbNativeRunCountHistogram implements NativeAggregateAlternative {
 	}
 
 	private boolean adjacencyEligible() {
-		int[] fields = plan.prefixFields();
 		return subj == LmdbNativeAggregateCompiler.UNKNOWN && pred == LmdbNativeAggregateCompiler.UNKNOWN
-				&& obj == LmdbNativeAggregateCompiler.UNKNOWN && fields.length == 1
-				&& fields[0] == org.eclipse.rdf4j.sail.lmdb.TripleIndex.SUBJ_IDX && !plan.hasKeyRange()
-				&& plan.acceptedContexts() == null && !plan.namedContextsOnly();
+				&& obj == LmdbNativeAggregateCompiler.UNKNOWN && hasUnrestrictedSubjectRuns(plan);
+	}
+
+	static boolean hasUnrestrictedSubjectRuns(LmdbPrefixRunPlan plan) {
+		if (plan == null || plan.hasKeyRange() || plan.acceptedContexts() != null || plan.namedContextsOnly()) {
+			return false;
+		}
+		int[] fields = plan.prefixFields();
+		return fields.length == 1 && fields[0] == TripleIndex.SUBJ_IDX;
 	}
 
 	private static void collect(LmdbPrefixRunCursor cursor, LongHistogram histogram) throws IOException {
@@ -520,17 +526,23 @@ final class LmdbNativeRunCountHistogram implements NativeAggregateAlternative {
 		}
 	}
 
+	/**
+	 * Counts one range by the root domains of the adjacency, or by the runs of the ordinary index when a writer has
+	 * become dirty since the plan was made. Both read the snapshot of the worker and see a run as a whole.
+	 *
+	 * @return the number of roots read from the adjacency
+	 */
 	private long collectAdjacencyRange(NativeLmdbQuerySource workerSource, long[] lo, long[] hi,
 			LongHistogram histogram, CursorCancellation cursorCancellation) throws IOException {
 		try (LmdbAdjacencyRootDomainCursor cursor = LmdbAdjacencyRootDomainCursor.open(workerSource, true, lo != null,
 				lo == null ? 0L : lo[0], hi != null, hi == null ? 0L : hi[0], histogram.cancellation,
 				cursorCancellation)) {
-			if (cursor == null) {
-				throw new QueryEvaluationException(
-						"parallel run-count histogram worker could not open its adjacency root domain");
+			if (cursor != null) {
+				return collect(cursor, histogram);
 			}
-			return collect(cursor, histogram);
 		}
+		collectRange(workerSource, lo, hi, histogram, cursorCancellation);
+		return 0L;
 	}
 
 	private void collectRange(NativeLmdbQuerySource workerSource, long[] lo, long[] hi, LongHistogram histogram,

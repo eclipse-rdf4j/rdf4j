@@ -100,8 +100,7 @@ class LmdbValueGcOwnershipTest {
 
 	@Test
 	void interruptedPublicationDrainReportsFailureAfterClosingNativeReaders() throws Exception {
-		LmdbSailStore store = new LmdbSailStore(directory.toFile(), new StoreProperties(directory.toFile()), config(),
-				false);
+		LmdbSailStore store = new LmdbSailStore(directory.toFile(), new StoreProperties(directory.toFile()), config());
 		AtomicReference<SailClosable> publication = new AtomicReference<>(
 				store.getExplicitSailSource().beginPublication());
 		AtomicReference<Throwable> closeFailure = new AtomicReference<>();
@@ -159,8 +158,7 @@ class LmdbValueGcOwnershipTest {
 		SailException rollbackFailure = new SailException("injected idle writer rollback failure");
 		AtomicBoolean failRollback = new AtomicBoolean();
 		LmdbStoreConfig options = config().setBulkOperationSize(0);
-		LmdbSailStore store = new LmdbSailStore(directory.toFile(), new StoreProperties(directory.toFile()), options,
-				false) {
+		LmdbSailStore store = new LmdbSailStore(directory.toFile(), new StoreProperties(directory.toFile()), options) {
 			@Override
 			void rollback() {
 				super.rollback();
@@ -532,7 +530,7 @@ class LmdbValueGcOwnershipTest {
 		Literal component = vf.createLiteral("shared canonical triple-term component");
 		TripleTerm removed = vf.createTripleTerm(vf.createIRI("urn:ownership:inner"), predicate, component);
 		LmdbSailStore store = new LmdbSailStore(directory.toFile(), properties,
-				config().setValueEvictionInterval(60_000L), false);
+				config().setValueEvictionInterval(60_000L));
 		try {
 			try (SailSink sink = store.getExplicitSailSource().sink(IsolationLevels.READ_COMMITTED)) {
 				sink.approve(oldSubject, predicate, removed, null);
@@ -567,42 +565,85 @@ class LmdbValueGcOwnershipTest {
 
 	@ParameterizedTest
 	@ValueSource(strings = { "gc_meta", "ref_counts" })
-	void unknownGcSchemaRejectsWhileUnknownCountCertificateDefersWithoutWriting(String database) throws Exception {
+	void unknownGcOrCountSchemaRejectsWithoutWriting(String database) throws Exception {
 		writeLegacyProperties();
 		LmdbStore store = new LmdbStore(directory.toFile(), config());
 		store.init();
 		store.shutDown();
 		writeFutureSchema(database);
 		byte[] before = Files.readAllBytes(directory.resolve("values/data.mdb"));
+		byte[] certificate = database.equals("ref_counts")
+				? LmdbCompatibilityFixtures.nativeGet(directory, "ref_counts", new byte[] { 0 })
+				: null;
+		assertThatThrownBy(new LmdbStore(directory.toFile(), config())::init).isInstanceOf(SailException.class);
+		assertThat(Files.readAllBytes(directory.resolve("values/data.mdb"))).isEqualTo(before);
 		if (database.equals("ref_counts")) {
-			byte[] certificate = LmdbCompatibilityFixtures.nativeGet(directory, "ref_counts", new byte[] { 0 });
-			LmdbStore conservative = new LmdbStore(directory.toFile(), config());
-			try {
-				conservative.init();
-				assertThat(conservative.getStartupStatus().exactReferenceCounts()).isFalse();
-				assertThat(conservative.getStartupStatus().referenceCountVerificationPending()).isTrue();
-			} finally {
-				conservative.shutDown();
-			}
 			assertThat(LmdbCompatibilityFixtures.nativeGet(directory, "ref_counts", new byte[] { 0 }))
-					.as("ordinary open and close preserve the unrecognized count-certificate payload")
+					.as("unsupported count-certificate payload must be preserved by refusal")
 					.isEqualTo(certificate);
-		} else {
-			assertThatThrownBy(new LmdbStore(directory.toFile(), config())::init).isInstanceOf(SailException.class);
-			assertThat(Files.readAllBytes(directory.resolve("values/data.mdb"))).isEqualTo(before);
-		}
-		if (database.equals("ref_counts")) {
-			before = Files.readAllBytes(directory.resolve("values/data.mdb"));
 			LmdbStore.verifyStoreOffline(directory.toFile(), config());
 			assertThat(Files.readAllBytes(directory.resolve("values/data.mdb"))).isEqualTo(before);
-			LmdbStore.reconstructReferenceCountsOffline(directory.toFile(), config());
-			LmdbStore verified = new LmdbStore(directory.toFile(), config());
-			try {
-				verified.init();
-				assertThat(verified.getStartupStatus().exactReferenceCounts()).isTrue();
-			} finally {
-				verified.shutDown();
-			}
+			assertThatThrownBy(() -> LmdbStore.reconstructReferenceCountsOffline(directory.toFile(), config()))
+					.isInstanceOf(SailException.class);
+			assertThat(Files.readAllBytes(directory.resolve("values/data.mdb"))).isEqualTo(before);
+		}
+	}
+
+	@Test
+	void recognizedUnknownCountsKeepRetirementsUntilOfflineReconstruction() throws Exception {
+		writeLegacyProperties();
+		LmdbStoreConfig settings = config().setInlineLiterals(false);
+		SimpleValueFactory values = SimpleValueFactory.getInstance();
+		IRI subject = values.createIRI("urn:unknown-repair:subject");
+		IRI predicate = values.createIRI("urn:unknown-repair:predicate");
+		IRI object = values.createIRI("urn:unknown-repair:object");
+		LmdbStore seed = new LmdbStore(directory.toFile(), settings);
+		seed.init();
+		try (NotifyingSailConnection connection = seed.getConnection()) {
+			connection.begin();
+			connection.addStatement(subject, predicate, object);
+			connection.commit();
+		} finally {
+			seed.shutDown();
+		}
+		LmdbCompatibilityFixtures.nativePut(directory, "ref_counts", new byte[] { 0 }, null);
+		LmdbCompatibilityFixtures.nativePut(directory, "gc_meta", ReferenceCountProof.KEY, null);
+		LmdbStore conservative = new LmdbStore(directory.toFile(), settings);
+		conservative.init();
+		try (NotifyingSailConnection connection = conservative.getConnection()) {
+			ValueStore dictionary = (ValueStore) conservative.getValueFactory();
+			assertThat(conservative.getStartupStatus().exactReferenceCounts()).isFalse();
+			assertThat(conservative.getStartupStatus().referenceCountVerificationPending()).isTrue();
+			assertThat(dictionary.isValueReclamationEnabled()).isFalse();
+			connection.begin();
+			connection.removeStatements(subject, predicate, object);
+			connection.commit();
+			assertThat(dictionary.getId(subject)).as("UNKNOWN counts cannot reclaim the retired subject")
+					.isNotEqualTo(LmdbValue.UNKNOWN_ID);
+		} finally {
+			conservative.shutDown();
+		}
+		LmdbStore unknownReopen = new LmdbStore(directory.toFile(), settings);
+		unknownReopen.init();
+		try {
+			ValueStore dictionary = (ValueStore) unknownReopen.getValueFactory();
+			assertThat(unknownReopen.getStartupStatus().exactReferenceCounts()).isFalse();
+			assertThat(dictionary.isValueReclamationEnabled()).isFalse();
+			assertThat(dictionary.getId(subject)).isNotEqualTo(LmdbValue.UNKNOWN_ID);
+		} finally {
+			unknownReopen.shutDown();
+		}
+		byte[] beforeVerify = Files.readAllBytes(directory.resolve("values/data.mdb"));
+		LmdbStore.verifyStoreOffline(directory.toFile(), settings);
+		assertThat(Files.readAllBytes(directory.resolve("values/data.mdb"))).isEqualTo(beforeVerify);
+		LmdbStore.reconstructReferenceCountsOffline(directory.toFile(), settings);
+		LmdbStore repaired = new LmdbStore(directory.toFile(), settings);
+		repaired.init();
+		try (NotifyingSailConnection connection = repaired.getConnection()) {
+			assertThat(repaired.getStartupStatus().exactReferenceCounts()).isTrue();
+			assertThat(connection.hasStatement(subject, predicate, object, false)).isFalse();
+		} finally {
+			repaired.shutDown();
 		}
 	}
 
@@ -736,9 +777,9 @@ class LmdbValueGcOwnershipTest {
 		LmdbStore reopened = new LmdbStore(directory.toFile(),
 				config().setAsyncValueCleanup(false).setValueDBSize(capacityBeforeCleanup)) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig options,
-					boolean sketches) throws IOException {
-				return new LmdbSailStore(dataDir, properties, options, sketches) {
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig options)
+					throws IOException {
+				return new LmdbSailStore(dataDir, properties, options) {
 					@Override
 					void startBackgroundMaintenanceAfterInitialization() {
 						startMaintenance.set(super::startBackgroundMaintenanceAfterInitialization);
@@ -823,9 +864,9 @@ class LmdbValueGcOwnershipTest {
 		CountDownLatch rebuildPaused = new CountDownLatch(1);
 		LmdbStore verified = new LmdbStore(directory.toFile(), options) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-					boolean sketches) throws IOException {
-				return new LmdbSailStore(dataDir, properties, config, sketches,
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException {
+				return new LmdbSailStore(dataDir, properties, config,
 						(LmdbSailStore.ValueStoreFactory) null,
 						(tripleDir, tripleProperties, tripleConfig, values) -> new TripleStore(tripleDir,
 								tripleProperties, tripleConfig, values) {
@@ -885,8 +926,7 @@ class LmdbValueGcOwnershipTest {
 		assertThat(properties.load()).isTrue();
 		SimpleValueFactory vf = SimpleValueFactory.getInstance();
 		IRI predicate = vf.createIRI("urn:ownership:predicate");
-		LmdbSailStore store = new LmdbSailStore(directory.toFile(), properties, config().setBulkOperationSize(0),
-				false);
+		LmdbSailStore store = new LmdbSailStore(directory.toFile(), properties, config().setBulkOperationSize(0));
 		store.enableMultiThreading = false;
 		SailSink owner = store.getExplicitSailSource().sink(IsolationLevels.NONE);
 		owner.approve(vf.createIRI("urn:ownership:owner"), predicate, vf.createLiteral("uncommitted"), null);
@@ -930,7 +970,7 @@ class LmdbValueGcOwnershipTest {
 		AtomicBoolean interruptRollback = new AtomicBoolean();
 		SailException rollbackFailure = new SailException("idle rollback cleanup failure");
 		LmdbSailStore store = new LmdbSailStore(directory.toFile(), new StoreProperties(directory.toFile()),
-				config().setBulkOperationSize(0), false) {
+				config().setBulkOperationSize(0)) {
 			@Override
 			void rollback() {
 				super.rollback();
@@ -988,8 +1028,7 @@ class LmdbValueGcOwnershipTest {
 		StoreProperties properties = new StoreProperties(directory.toFile());
 		assertThat(properties.load()).isTrue();
 		SimpleValueFactory vf = SimpleValueFactory.getInstance();
-		LmdbSailStore store = new LmdbSailStore(directory.toFile(), properties, config().setBulkOperationSize(0),
-				false);
+		LmdbSailStore store = new LmdbSailStore(directory.toFile(), properties, config().setBulkOperationSize(0));
 		store.enableMultiThreading = true;
 		CountDownLatch workerEntered = new CountDownLatch(1);
 		CountDownLatch releaseWorker = new CountDownLatch(1);

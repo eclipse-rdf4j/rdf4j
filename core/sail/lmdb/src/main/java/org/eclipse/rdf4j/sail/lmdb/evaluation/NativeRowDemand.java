@@ -12,18 +12,28 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 /** Planning target for one cursor open. The consumer, rather than the producer, enforces its semantic window. */
-record NativeRowDemand(long rows, boolean allowGroupPrefixTrial) {
+record NativeRowDemand(long rows, boolean allowGroupPrefixTrial, boolean distinctRows) {
 	static final NativeRowDemand ALL = new NativeRowDemand(-1L);
 	static final NativeRowDemand NONE = new NativeRowDemand(0L);
 	static final NativeRowDemand FIRST = new NativeRowDemand(1L);
 
 	NativeRowDemand(long rows) {
-		this(rows, true);
+		this(rows, true, false);
 	}
 
 	/** Keep the planning window when a filter cannot report acceptance to the grouping producer. */
 	NativeRowDemand withoutGroupPrefixTrial() {
-		return allowGroupPrefixTrial ? new NativeRowDemand(rows, false) : this;
+		return allowGroupPrefixTrial ? new NativeRowDemand(rows, false, distinctRows) : this;
+	}
+
+	/** The same window for a consumer that drops duplicates. Its first row is always new; any later one can repeat. */
+	NativeRowDemand ofDistinctRows() {
+		return rows > 1L && !distinctRows ? new NativeRowDemand(rows, allowGroupPrefixTrial, true) : this;
+	}
+
+	/** Whether the consumer is done after this many rows, whichever rows they are. */
+	boolean countsEveryRow() {
+		return allowGroupPrefixTrial && !distinctRows;
 	}
 
 	boolean bounded() {
@@ -42,6 +52,7 @@ record NativeRowDemand(long rows, boolean allowGroupPrefixTrial) {
 		if (take < 0L) {
 			return allowGroupPrefixTrial ? ALL : ALL.withoutGroupPrefixTrial();
 		}
-		return new NativeRowDemand(NativeSliceMath.saturatingAdd(Math.max(0L, offset), take), allowGroupPrefixTrial);
+		return new NativeRowDemand(NativeSliceMath.saturatingAdd(Math.max(0L, offset), take), allowGroupPrefixTrial,
+				distinctRows);
 	}
 }

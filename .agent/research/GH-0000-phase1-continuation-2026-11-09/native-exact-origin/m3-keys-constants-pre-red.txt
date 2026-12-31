@@ -1,0 +1,184 @@
+-------------------------------------------------------------------------------
+Test set: org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedShapeMatrixTest
+-------------------------------------------------------------------------------
+Tests run: 87, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 67.33 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedShapeMatrixTest
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedShapeMatrixTest.everyShapeKeepsItsPinnedAdmission -- Time elapsed: 1.600 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: 
+sealed admission differs from lmdb-native/sealed-shape-matrix.tsv; re-run with -Drdf4j.lmdb.sealedShapeMatrix.update=true to rewrite the fixture, then review the diff ==> expected: <shape	route	reason
+optional	sealed	
+optional with condition	sealed	
+union	native	
+computed bind on the spine	sealed	
+nested optional	sealed	
+select star over optional	sealed	
+alias projection over optional	sealed	
+filter: constant compare beside optional	sealed	
+filter: null-rejecting on the optional variable	native	
+filter: not bound	sealed	
+filter: not bound or compare	sealed	
+filter: inside a union arm	native	
+filter: over a union	native	
+filter: two variables	native	
+filter: two variables beside optional	sealed	
+filter: regex beside optional	sealed	
+filter: IN beside optional	sealed	
+filter: term kind beside optional	sealed	
+filter: language beside optional	sealed	
+filter: function call over a pattern join beside optional	sealed	
+filter: function call over a pattern join	native	
+filter: nested group scope	refused	SCOPE_CHANGE:Filter
+filter: in optional group over two patterns	sealed	
+exists	refused	EXPRESSION_CLASS:Exists
+not exists	refused	EXPRESSION_CLASS:Exists
+exists with an inner filter	refused	EXPRESSION_CLASS:Exists
+not exists beside optional	refused	EXPRESSION_CLASS:Exists
+exists in an optional condition	refused	EXPRESSION_CLASS:Exists
+bind: function call	refused	EXPRESSION_CLASS:FunctionCall
+bind: IF	refused	EXPRESSION_CLASS:If
+bind: string function that can fail	refused	EXPRESSION_CLASS:FunctionCall
+bind: inside an optional	refused	EXTENSION_OFF_SPINE
+bind: inside an optional, can fail	refused	EXTENSION_OFF_SPINE
+bind: inside a union arm	refused	EXTENSION_OFF_SPINE
+bind: inside a union arm, can fail	refused	EXTENSION_OFF_SPINE
+bind: constant	native	
+bind: constant only	native	
+bind: volatile function	refused	EXPRESSION_CLASS:FunctionCall
+bind: then filter on the target	refused	EXTENSION_OFF_SPINE
+bind: below an expression order key	refused	NODE_CLASS:Order
+projection expression over optional	sealed	
+projection expression reading the optional variable	sealed	
+values: joined with a pattern	native	
+values: beside optional	refused	NODE_CLASS:BindingSetAssignment
+values: with UNDEF	native	
+values: literal values after the pattern	refused	NODE_CLASS:EmptySet
+values: inside an optional	refused	NODE_CLASS:BindingSetAssignment
+values: only	native	
+graph: constant	refused	SCOPE_CHANGE:StatementPattern
+graph: variable	refused	NODE_CLASS:Graph
+graph: constant beside optional	refused	SCOPE_CHANGE:StatementPattern
+graph: variable around optional	refused	NODE_CLASS:Graph
+graph: variable inside optional	refused	NODE_CLASS:Graph
+graph: one variable over two groups	refused	NODE_CLASS:Graph
+dataset: FROM	sealed	
+dataset: FROM NAMED	refused	FOREIGN_ORIGIN
+subselect: plain	refused	SCOPE_CHANGE:Projection
+subselect: distinct	refused	SCOPE_CHANGE:Distinct
+subselect: ordered slice	refused	SCOPE_CHANGE:Slice
+subselect: aggregate	refused	SCOPE_CHANGE:Projection
+minus	refused	NODE_CLASS:Difference
+minus beside optional	refused	NODE_CLASS:Difference
+distinct over optional with condition	refused	PLAN_RECIPE
+ordered slice over optional	sealed	
+ordered offset over union	native	
+path: one or more	sealed	
+path: zero or more, variable endpoints	refused	PATH_SHAPE
+path: zero or one, variable endpoints	refused	NODE_CLASS:Distinct
+path: zero or more from a constant	sealed	
+path: sequence	native	
+path: alternative	native	
+path: inverse	native	
+path: closure of a sequence	refused	PATH_SHAPE
+path: closure of mixed directions	refused	PATH_SHAPE
+path: negated property set	native	
+path: closure beside optional	sealed	
+key: object-only optional key	sealed	
+key: object-only key over a union	native	
+key: literal constant beside optional	sealed	
+key: one variable twice in a pattern	sealed	
+aggregate: count over optional	native	
+aggregate: count star over filter	native	
+aggregate: ordered sum	native	
+combination: union, optional, filter and bind	sealed	
+combination: optional over two patterns and a string filter	sealed	
+combination: exists, bind and optional	refused	EXPRESSION_CLASS:Exists
+> but was: <shape	route	reason
+optional	sealed	
+optional with condition	sealed	
+union	native	
+computed bind on the spine	sealed	
+nested optional	sealed	
+select star over optional	sealed	
+alias projection over optional	sealed	
+filter: constant compare beside optional	sealed	
+filter: null-rejecting on the optional variable	native	
+filter: not bound	sealed	
+filter: not bound or compare	sealed	
+filter: inside a union arm	native	
+filter: over a union	native	
+filter: two variables	native	
+filter: two variables beside optional	sealed	
+filter: regex beside optional	sealed	
+filter: IN beside optional	sealed	
+filter: term kind beside optional	sealed	
+filter: language beside optional	sealed	
+filter: function call over a pattern join beside optional	sealed	
+filter: function call over a pattern join	native	
+filter: nested group scope	refused	SCOPE_CHANGE:Filter
+filter: in optional group over two patterns	sealed	
+exists	refused	EXPRESSION_CLASS:Exists
+not exists	refused	EXPRESSION_CLASS:Exists
+exists with an inner filter	refused	EXPRESSION_CLASS:Exists
+not exists beside optional	refused	EXPRESSION_CLASS:Exists
+exists in an optional condition	refused	EXPRESSION_CLASS:Exists
+bind: function call	refused	EXPRESSION_CLASS:FunctionCall
+bind: IF	refused	EXPRESSION_CLASS:If
+bind: string function that can fail	refused	EXPRESSION_CLASS:FunctionCall
+bind: inside an optional	refused	EXTENSION_OFF_SPINE
+bind: inside an optional, can fail	refused	EXTENSION_OFF_SPINE
+bind: inside a union arm	refused	EXTENSION_OFF_SPINE
+bind: inside a union arm, can fail	refused	EXTENSION_OFF_SPINE
+bind: constant	native	
+bind: constant only	native	
+bind: volatile function	refused	EXPRESSION_CLASS:FunctionCall
+bind: then filter on the target	refused	EXTENSION_OFF_SPINE
+bind: below an expression order key	refused	NODE_CLASS:Order
+projection expression over optional	sealed	
+projection expression reading the optional variable	sealed	
+values: joined with a pattern	native	
+values: beside optional	refused	NODE_CLASS:BindingSetAssignment
+values: with UNDEF	native	
+values: literal values after the pattern	refused	NODE_CLASS:EmptySet
+values: inside an optional	refused	NODE_CLASS:BindingSetAssignment
+values: only	native	
+graph: constant	refused	SCOPE_CHANGE:StatementPattern
+graph: variable	refused	NODE_CLASS:Graph
+graph: constant beside optional	refused	SCOPE_CHANGE:StatementPattern
+graph: variable around optional	refused	NODE_CLASS:Graph
+graph: variable inside optional	refused	NODE_CLASS:Graph
+graph: one variable over two groups	refused	NODE_CLASS:Graph
+dataset: FROM	sealed	
+dataset: FROM NAMED	refused	FOREIGN_ORIGIN
+subselect: plain	refused	SCOPE_CHANGE:Projection
+subselect: distinct	refused	SCOPE_CHANGE:Distinct
+subselect: ordered slice	refused	SCOPE_CHANGE:Slice
+subselect: aggregate	refused	SCOPE_CHANGE:Projection
+minus	refused	NODE_CLASS:Difference
+minus beside optional	refused	NODE_CLASS:Difference
+distinct over optional with condition	refused	PLAN_RECIPE
+ordered slice over optional	sealed	
+ordered offset over union	native	
+path: one or more	sealed	
+path: zero or more, variable endpoints	refused	PATH_SHAPE
+path: zero or one, variable endpoints	refused	NODE_CLASS:Distinct
+path: zero or more from a constant	sealed	
+path: sequence	native	
+path: alternative	native	
+path: inverse	native	
+path: closure of a sequence	refused	PATH_SHAPE
+path: closure of mixed directions	refused	PATH_SHAPE
+path: negated property set	native	
+path: closure beside optional	sealed	
+key: object-only optional key	refused	OBJECT_ONLY_JOIN_KEY
+key: object-only key over a union	native	
+key: literal constant beside optional	refused	NON_IRI_CONSTANT
+key: one variable twice in a pattern	sealed	
+aggregate: count over optional	native	
+aggregate: count star over filter	native	
+aggregate: ordered sum	native	
+combination: union, optional, filter and bind	sealed	
+combination: optional over two patterns and a string filter	refused	OBJECT_ONLY_JOIN_KEY
+combination: exists, bind and optional	refused	EXPRESSION_CLASS:Exists
+>
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1210)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedShapeMatrixTest.everyShapeKeepsItsPinnedAdmission(NativeSealedShapeMatrixTest.java:293)
+

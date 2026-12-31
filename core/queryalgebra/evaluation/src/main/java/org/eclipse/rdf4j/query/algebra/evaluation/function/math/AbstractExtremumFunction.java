@@ -16,6 +16,8 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.support.ValueOrderAware;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 
 /**
@@ -24,9 +26,13 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
  * arguments are evaluation errors, as for every SPARQL function).
  */
 @InternalUseOnly
-abstract class AbstractExtremumFunction extends MathFunction {
+abstract class AbstractExtremumFunction extends MathFunction implements ValueOrderAware<Function> {
 
-	private static final ValueComparator COMPARATOR = new ValueComparator();
+	private final ValueComparator order;
+
+	AbstractExtremumFunction(ValueComparator order) {
+		this.order = order;
+	}
 
 	@Override
 	public Value evaluate(ValueFactory valueFactory, Value... args) throws ValueExprEvaluationException {
@@ -42,7 +48,7 @@ abstract class AbstractExtremumFunction extends MathFunction {
 			if (candidate == null) {
 				throw new ValueExprEvaluationException("Unbound argument for " + getURI());
 			}
-			int cmp = COMPARATOR.compare(candidate, best);
+			int cmp = order.compare(candidate, best);
 			if (isBetter(cmp)) {
 				best = candidate;
 			}

@@ -60,9 +60,8 @@ test.describe('repository creation contracts', () => {
 			'Triple',
 			'Value',
 			'Namespace',
-			'Sketch estimator',
-			'Sketch estimator context',
-			'Sketch estimator throttle',
+			'Predicate guarantee',
+			'Frontier',
 			'Optimizer sampling',
 			'Optimizer sampling max',
 			'Background raw sampling',
@@ -124,7 +123,7 @@ test.describe('repository creation contracts', () => {
 			await memoryAdvanced.locator(':scope > .workbench-disclosure__toggle').press('Enter');
 			const memoryNames = (await memoryAdvanced.locator('.workbench-advanced__group > legend').allTextContents())
 				.map(name => name.trim());
-			expect(memoryNames).not.toContain('Sketch estimator');
+			expect(memoryNames).not.toContain('Predicate guarantee');
 			for (const group of await memoryAdvanced.locator('.workbench-advanced__group').all()) {
 				expect(await group.locator('.workbench-advanced__field').count(),
 					'memory groups must not be empty or single-setting wrappers').toBeGreaterThanOrEqual(2);
@@ -236,9 +235,21 @@ test.describe('repository creation contracts', () => {
                 await expect(form.locator('#create')).toBeDisabled();
             }
             if (type === 'lmdb') {
-                await expect(form.locator('input[id^="lmdb_sketchEstimatorEnabled-"]')).toHaveCount(3);
-                await expect(form.locator('input[id^="lmdb_sketchEstimatorEnabled-"]:checked'))
-                    .toHaveValue('__workbench_unset__');
+                const valueHashCacheOptions = form.locator('input[id^="lmdb_valueHashCacheEnabled-"]');
+                await expect(valueHashCacheOptions).toHaveCount(2);
+                const valueHashCacheValues = await valueHashCacheOptions.evaluateAll(inputs =>
+                    inputs.map(input => input.value).sort());
+                expect(valueHashCacheValues, 'LMDB exposes the configured boolean choices').toEqual(['false', 'true']);
+                await expect(form.locator('input[id^="lmdb_valueHashCacheEnabled-"]:checked'))
+                    .toHaveValue('false');
+
+                const submittedValueHashCacheValue = () => form.evaluate(element =>
+                    new FormData(element).get('Value hash cache enabled'));
+                await expect.poll(submittedValueHashCacheValue).toBe('false');
+                await form.locator('input[id^="lmdb_valueHashCacheEnabled-"][value="true"]').check();
+                await expect.poll(submittedValueHashCacheValue).toBe('true');
+                await form.locator('input[id^="lmdb_valueHashCacheEnabled-"][value="false"]').check();
+                await expect.poll(submittedValueHashCacheValue).toBe('false');
             }
         }
     });

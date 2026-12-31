@@ -29,7 +29,7 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 	private final RowState row;
 	private final PatternPlan pattern;
 	private final boolean bySubject;
-	private final NativeBooleanFilter filter;
+	private NativeBooleanFilter filter;
 	private final LmdbQueryMemoryManager.Reservation memory;
 	private LmdbNativePageProgram program;
 	private NativeProbe probe;
@@ -106,6 +106,7 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 								LmdbNativeAggregateCompiler.UNKNOWN, pattern.p.constant,
 								LmdbNativeAggregateCompiler.UNKNOWN, LmdbNativeAggregateCompiler.UNKNOWN);
 			}
+			cursor.filter = filter.open(row);
 			opened = true;
 			return cursor;
 		} catch (IOException | RuntimeException | Error failure) {
@@ -156,6 +157,9 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 					continue;
 				}
 				if (!pages.advance()) {
+					if (!row.cancellation.isCancellationRequested()) {
+						filter.inputExhausted();
+					}
 					return false;
 				}
 				int decision = program.decision(ordinal++, pages);
@@ -245,6 +249,9 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 			restore();
 			batchEntrySlots = null;
 			Throwable failure = release(null);
+			if (failure != null) {
+				failure = KernelRuntime.closeResource(filter::incompleteInput, failure);
+			}
 			KernelRuntime.rethrowCloseFailure(KernelRuntime.closeResource(filter::close, failure));
 		}
 	}

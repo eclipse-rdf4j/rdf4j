@@ -1,0 +1,8 @@
+hiddenLateralInputIsRenamedAcrossValuesBindNestedProjectionA   {'E2b/Lateral': 2}
+pathIdentityDomainBelongsToTheEnclosingSelector                {'E2b/ArbitraryLengthPath': 12}
+pathStepScopeGraphAndAlternativesRetainTheirOwnDomains         {'E2b/ArbitraryLengthPath': 216}
+freeProjectionParameterDoesNotRequireABindProducer             {'E3b/StatementPattern': 2}
+nativeAssociationsKeepTheirFullBagAndQualifiedPhysicalCore     {'E2b/Join': 8}
+nativeDirectionsKeepTheirFullBagAndQualifiedPhysicalCore       {'E2b/Join': 6}
+independentNativeBoundaryHoistPreservesDuplicateUndefAndNest   {'E2b/Join': 2}
+authority classes total {'E3b/LeftJoin': 168, 'E3b/Order': 22, 'E2b/LeftJoin': 126, 'E2b/Union': 23, 'FALSE/LeftJoin': 10, 'E3a/LeftJoin': 4, 'E2b/ArbitraryLengthPath': 22, 'E2b/Graph': 6, 'E2b/Filter': 2, 'E2b/Extension': 1, 'E3b/Union': 22, 'E2b/TupleFunctionCall': 15, 'E3a/Order': 4, 'E3a/Union': 4, 'E2b/Order': 2}

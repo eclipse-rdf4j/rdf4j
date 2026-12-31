@@ -112,7 +112,7 @@ final class NativeStructuralCounts implements AutoCloseable {
 		this.integerKeys = integerKeys;
 		LmdbQueryMemoryManager.QueryLedger ledger = owner.memoryLedger();
 		memory = KernelRuntime.AggregateMemory.forLedger(ledger);
-		int count = Math.toIntExact((channels + (long) CHANNELS_PER_STORE - 1L) / CHANNELS_PER_STORE);
+		int count = storesForChannels(channels);
 		try {
 			memory.reserve(Math.addExact(1024L, Math.multiplyExact(128L, channels)));
 			stores = new NativeCountGroupStore[count];
@@ -132,6 +132,11 @@ final class NativeStructuralCounts implements AutoCloseable {
 
 	LmdbQueryMemoryManager.QueryLedger ledger() {
 		return owner.memoryLedger();
+	}
+
+	/** Every channel chunk also records one group marker for a contribution. */
+	static int storesForChannels(int channels) {
+		return Math.toIntExact((channels + (long) CHANNELS_PER_STORE - 1L) / CHANNELS_PER_STORE);
 	}
 
 	NativeExecutionContext executionContext() {

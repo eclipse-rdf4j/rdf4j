@@ -1,0 +1,694 @@
+diff --git a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbAdjacencyAggregatePlan.java b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbAdjacencyAggregatePlan.java
+index 78bfa521c0..ca49ce6819 100644
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbAdjacencyAggregatePlan.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbAdjacencyAggregatePlan.java
+@@ -53,10 +53,21 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
+ 	private final long object;
+ 	private final long[] acceptedContexts;
+ 	private final boolean namedContextsOnly;
++	/** Identity VALUES guards that were looked through; the plan only applies while none of them is supplied. */
++	private final NativeValuesFoldPlan[] identityGuards;
++	/**
++	 * A finite exact-value domain on one endpoint ({@code SUBJ_IDX} or {@code OBJ_IDX}); the plan then sums its
++	 * fixed-endpoint answer over the distinct ids. Null for an unrestricted endpoint.
++	 */
++	private final long[] domainIds;
++	private final int domainField;
+ 
+ 	private LmdbAdjacencyAggregatePlan(PatternPlan pattern, int groupSlot, int groupField, long groupConstant,
+ 			CountChannel[] channels, long predicate, long subject, long object, long[] acceptedContexts,
+-			boolean namedContextsOnly) {
++			boolean namedContextsOnly, NativeValuesFoldPlan[] identityGuards, long[] domainIds, int domainField) {
++		this.identityGuards = identityGuards;
++		this.domainIds = domainIds;
++		this.domainField = domainField;
+ 		this.pattern = pattern;
+ 		this.groupSlot = groupSlot;
+ 		this.groupField = groupField;
+@@ -126,6 +137,27 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
+ 		if (predicate == NULL_CONTEXT_ID) {
+ 			return null;
+ 		}
++		long[] domainIds = null;
++		int domainField = -1;
++		if (input.domain != null) {
++			domainField = input.pattern.quadPositionOfSlot(input.domain.constrainedSlot);
++			boolean endpoint = domainField == TripleIndex.SUBJ_IDX || domainField == TripleIndex.OBJ_IDX;
++			int otherEndpoint = domainField == TripleIndex.SUBJ_IDX ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
++			// Ungrouped, or grouped by the other endpoint (each group then collects one run per domain value).
++			boolean additive = endpoint && predicate != UNKNOWN
++					&& (groupSlots.length == 0 || groupSlots.length == 1 && group.field == otherEndpoint)
++					&& input.pattern.range == null;
++			for (CountChannel channel : channels) {
++				// COUNT(DISTINCT x) of the other endpoint is not additive over the domain's disjoint fibers unless
++				// that endpoint is the group key.
++				additive &= !channel.distinct || channel.field != otherEndpoint || group.field == otherEndpoint;
++			}
++			if (!additive) {
++				debug("value domain is not additive for this shape");
++				return null;
++			}
++			domainIds = input.domain.constants.clone();
++		}
+ 		long subject = input.pattern.s.isConstant() ? input.pattern.s.constant : UNKNOWN;
+ 		long object = input.pattern.o.isConstant() ? input.pattern.o.constant : UNKNOWN;
+ 		long[] acceptedContexts = input.pattern.contexts.isFixed() ? input.pattern.contexts.ids : null;
+@@ -139,7 +171,7 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
+ 		}
+ 		return new LmdbAdjacencyAggregatePlan(input.pattern, groupSlots.length == 0 ? -1 : groupSlots[0],
+ 				group.field, group.constant, channels, predicate, subject, object, acceptedContexts,
+-				input.pattern.namedContextScope);
++				input.pattern.namedContextScope, input.guards, domainIds, domainField);
+ 	}
+ 
+ 	private static void debug(String reason) {
+@@ -148,7 +180,18 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
+ 		}
+ 	}
+ 
++	/** Whether the plan answers by summing per-value fibers of an exact endpoint domain. */
++	boolean sumsValueDomain() {
++		return domainIds != null;
++	}
++
+ 	boolean handles(RowState row) {
++		for (NativeValuesFoldPlan guard : identityGuards) {
++			// A request that supplies the VALUES name turns the identity operand into a real filter.
++			if (guard.select(row) != guard.folded) {
++				return false;
++			}
++		}
+ 		return enabled()
+ 				&& (subject != UNKNOWN ? pattern.s.lookup(row.slots) == subject
+ 						: pattern.s.lookup(row.slots) == UNKNOWN)
+@@ -190,7 +233,7 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
+ 				throw new QueryEvaluationException(e);
+ 			}
+ 		}
+-		if (subject != UNKNOWN || object != UNKNOWN
++		if (subject != UNKNOWN || object != UNKNOWN || domainIds != null
+ 				|| acceptedContexts != null || namedContextsOnly || pattern.range != null) {
+ 			return LmdbNativeWork.UNKNOWN;
+ 		}
+@@ -248,8 +291,8 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
+ 	@Override
+ 	public NativeAggregatePhysicalPlan.Work quote(RowState row) {
+ 		row.cancellation.check();
+-		if (!handles(row) || subject != UNKNOWN || object != UNKNOWN || acceptedContexts != null
+-				|| namedContextsOnly || pattern.range != null) {
++		if (!handles(row) || subject != UNKNOWN || object != UNKNOWN || domainIds != null
++				|| acceptedContexts != null || namedContextsOnly || pattern.range != null) {
+ 			return null;
+ 		}
+ 		if (!LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
+@@ -385,8 +428,8 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
+ 	 */
+ 	boolean reducesCompleteVisiblePlaneFromMetadata(RowState row, long fixedPredicate) {
+ 		if (!handles(row) || predicate != fixedPredicate || predicate == UNKNOWN || groupSlot >= 0
+-				|| subject != UNKNOWN || object != UNKNOWN || acceptedContexts != null || namedContextsOnly
+-				|| pattern.range != null) {
++				|| subject != UNKNOWN || object != UNKNOWN || domainIds != null || acceptedContexts != null
++				|| namedContextsOnly || pattern.range != null) {
+ 			return false;
+ 		}
+ 		if (!LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
+@@ -455,6 +498,9 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
+ 
+ 	private List<BindingSet> evaluateFixedPredicate(NativeGroupIteration owner, long fixedPredicate)
+ 			throws IOException {
++		if (domainIds != null) {
++			return domainCounts(owner, fixedPredicate);
++		}
+ 		if (subject != UNKNOWN || object != UNKNOWN) {
+ 			return fixedEndpointCounts(owner, fixedPredicate);
+ 		}
+@@ -472,6 +518,105 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
+ 		return List.of(binding(owner, groupId, counts));
+ 	}
+ 
++	/** Ungrouped counts over an exact endpoint domain: the sum of each value's fixed-endpoint fiber. */
++	private List<BindingSet> domainCounts(NativeGroupIteration owner, long fixedPredicate) throws IOException {
++		if (groupSlot >= 0) {
++			return domainGroups(owner, fixedPredicate);
++		}
++		long rows = 0L, subjects = 0L, objects = 0L;
++		for (long id : domainIds) {
++			owner.cancellation.check();
++			Counts counts = fixedEndpointTotals(owner, fixedPredicate, domainField == TripleIndex.SUBJ_IDX ? id : UNKNOWN,
++					domainField == TripleIndex.OBJ_IDX ? id : UNKNOWN);
++			if (counts == null) {
++				return null;
++			}
++			rows = Math.addExact(rows, counts.rows);
++			subjects = Math.addExact(subjects, counts.subjects);
++			objects = Math.addExact(objects, counts.objects);
++		}
++		return List.of(binding(owner, UNKNOWN, new Counts(rows, subjects, rows > 0L ? 1L : 0L, objects)));
++	}
++
++	/** Grouped by the other endpoint: each group sums its rows and one run per domain value that reaches it. */
++	private List<BindingSet> domainGroups(NativeGroupIteration owner, long fixedPredicate) throws IOException {
++		int rootField = domainField;
++		int neighborField = domainField == TripleIndex.SUBJ_IDX ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
++		LmdbPrefixRunPlan runPlan = contextual(owner.source.prefixRunPlan(new int[] { rootField, neighborField },
++				UNKNOWN, fixedPredicate, UNKNOWN, UNKNOWN));
++		if (runPlan == null || !runPlan.usesAdjacency()) {
++			return null;
++		}
++		java.util.TreeMap<Long, long[]> groups = new java.util.TreeMap<>();
++		for (long id : domainIds) {
++			owner.cancellation.check();
++			try (LmdbPrefixRunCursor cursor = owner.source.prefixRuns(runPlan, UNKNOWN, fixedPredicate, UNKNOWN,
++					UNKNOWN, true)) {
++				if (cursor == null) {
++					return null;
++				}
++				if (!cursor.seekTo(new long[] { id })) {
++					continue;
++				}
++				while (cursor.next() && cursor.prefixValue(rootField) == id) {
++					long[] group = groups.computeIfAbsent(cursor.prefixValue(neighborField), key -> new long[2]);
++					group[0] = Math.addExact(group[0], cursor.runRowCount());
++					group[1]++;
++				}
++			}
++		}
++		try (NativeReplayBindingList.Builder results = owner.collectResults()) {
++			for (java.util.Map.Entry<Long, long[]> group : groups.entrySet()) {
++				long rows = group.getValue()[0];
++				long values = group.getValue()[1];
++				results.add(binding(owner, group.getKey(),
++						domainField == TripleIndex.SUBJ_IDX ? new Counts(rows, values, 1L, 1L)
++								: new Counts(rows, 1L, 1L, values)));
++			}
++			return results.finish();
++		}
++	}
++
++	private Counts fixedEndpointTotals(NativeGroupIteration owner, long fixedPredicate, long fixedSubject,
++			long fixedObject) throws IOException {
++		boolean outgoing = fixedSubject != UNKNOWN;
++		long fixedRoot = outgoing ? fixedSubject : fixedObject;
++		long fixedNeighbor = outgoing ? fixedObject : fixedSubject;
++		int rootField = outgoing ? TripleIndex.SUBJ_IDX : TripleIndex.OBJ_IDX;
++		int neighborField = outgoing ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
++		// The neighbor level is opened only when a constant neighbor must be sought; the root run alone carries the
++		// row count of the fiber, so no neighbor value is decoded.
++		int[] prefixFields = fixedNeighbor == UNKNOWN ? new int[] { rootField } : new int[] { rootField, neighborField };
++		LmdbPrefixRunPlan runPlan = contextual(owner.source.prefixRunPlan(prefixFields, UNKNOWN, fixedPredicate,
++				UNKNOWN, UNKNOWN));
++		if (runPlan == null || !runPlan.usesAdjacency()) {
++			return null;
++		}
++		long rows = 0L;
++		long distinctNeighbors = 0L;
++		try (LmdbPrefixRunCursor cursor = owner.source.prefixRuns(runPlan, UNKNOWN, fixedPredicate, UNKNOWN, UNKNOWN,
++				true)) {
++			if (cursor == null) {
++				return null;
++			}
++			long[] seek = fixedNeighbor == UNKNOWN ? new long[] { fixedRoot } : new long[] { fixedRoot, fixedNeighbor };
++			if (cursor.seekTo(seek)) {
++				while (cursor.next()) {
++					long root = cursor.prefixValue(rootField);
++					if (root != fixedRoot
++							|| fixedNeighbor != UNKNOWN && cursor.prefixValue(neighborField) != fixedNeighbor) {
++						break;
++					}
++					rows = Math.addExact(rows, cursor.runRowCount());
++					distinctNeighbors++;
++				}
++			}
++		}
++		// distinctNeighbors counts root runs when the neighbor level was not opened; the domain plan never reads it.
++		return outgoing ? new Counts(rows, rows > 0L ? 1L : 0L, rows > 0L ? 1L : 0L, distinctNeighbors)
++				: new Counts(rows, distinctNeighbors, rows > 0L ? 1L : 0L, rows > 0L ? 1L : 0L);
++	}
++
+ 	private List<BindingSet> fixedEndpointCounts(NativeGroupIteration owner, long fixedPredicate) throws IOException {
+ 		boolean outgoing = subject != UNKNOWN;
+ 		long fixedRoot = outgoing ? subject : object;
+@@ -1063,27 +1208,55 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
+ 	private static final class ResolvedInput {
+ 		final PatternPlan pattern;
+ 		final CopyBinding[] copies;
++		final NativeValuesFoldPlan[] guards;
++		final MultiValuePatternPlan domain;
+ 
+-		private ResolvedInput(PatternPlan pattern, CopyBinding[] copies) {
++		private ResolvedInput(PatternPlan pattern, CopyBinding[] copies, NativeValuesFoldPlan[] guards,
++				MultiValuePatternPlan domain) {
+ 			this.pattern = pattern;
+ 			this.copies = copies;
++			this.guards = guards;
++			this.domain = domain;
++		}
++
++		private static boolean isIdentityGuard(SlotPlan plan) {
++			return plan instanceof NativeValuesFoldPlan guard && guard.folded == SingletonPlan.INSTANCE;
+ 		}
+ 
+ 		static ResolvedInput tryCreate(SlotPlan arg) {
+ 			ArrayList<CopyBinding> copies = new ArrayList<>();
++			ArrayList<NativeValuesFoldPlan> guards = new ArrayList<>();
+ 			SlotPlan current = arg;
+-			while (current instanceof ExtensionPlan extension) {
+-				for (CopyBinding copy : extension.copies) {
+-					if (copy.computed != null || copy.computedValue != null || copy.semanticValue != null
+-							|| copy.termChecked) {
+-						return null;
++			while (true) {
++				if (current instanceof ExtensionPlan extension) {
++					for (CopyBinding copy : extension.copies) {
++						if (copy.computed != null || copy.computedValue != null || copy.semanticValue != null
++								|| copy.termChecked) {
++							return null;
++						}
++						copies.add(copy);
+ 					}
+-					copies.add(copy);
++					current = extension.arg;
++				} else if (current instanceof JoinPlan join && isIdentityGuard(join.left)) {
++					// A guard whose folded form is the singleton identity is a no-op unless the request supplies it.
++					guards.add((NativeValuesFoldPlan) join.left);
++					current = join.right;
++				} else if (current instanceof JoinPlan join && isIdentityGuard(join.right)) {
++					guards.add((NativeValuesFoldPlan) join.right);
++					current = join.left;
++				} else {
++					break;
+ 				}
+-				current = extension.arg;
+ 			}
+ 			if (current instanceof PatternPlan pattern) {
+-				return new ResolvedInput(pattern, copies.toArray(CopyBinding[]::new));
++				return new ResolvedInput(pattern, copies.toArray(CopyBinding[]::new),
++						guards.toArray(NativeValuesFoldPlan[]::new), null);
++			}
++			if (current instanceof MultiValuePatternPlan domain && domain.fallback != null
++					&& domain.constrainedSlot >= 0 && domain.constants.length > 0) {
++				// The unrestricted pattern with the value set on one endpoint; evaluation sums per-value answers.
++				return new ResolvedInput(domain.fallback, copies.toArray(CopyBinding[]::new),
++						guards.toArray(NativeValuesFoldPlan[]::new), domain);
+ 			}
+ 			return null;
+ 		}
+diff --git a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregatePatternCompiler.java b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregatePatternCompiler.java
+index 1b43336030..209fc07025 100644
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregatePatternCompiler.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregatePatternCompiler.java
+@@ -493,7 +493,8 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
+ 
+ 	SlotPlan compileMultiValueStatementPattern(StatementPattern pattern, String variable, long[] ids, Value[] values,
+ 			boolean keepBinding, boolean allowPartial, boolean exactFilterRewrite, int exactProbeCount) {
+-		if (values != null ? !allValueProbeSafeIds(ids, values) : !allSafeExactIds(ids)) {
++		if (!exactFilterRewrite
++				&& (values != null ? !allValueProbeSafeIds(ids, values) : !allSafeExactIds(ids))) {
+ 			return null;
+ 		}
+ 		ArrayList<PatternPlan> alternatives = new ArrayList<>(ids.length);
+diff --git a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregatePlanner.java b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregatePlanner.java
+index ed2efba810..92944d661c 100644
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregatePlanner.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregatePlanner.java
+@@ -39,6 +39,7 @@ import org.eclipse.rdf4j.query.BindingSet;
+ import org.eclipse.rdf4j.query.QueryEvaluationException;
+ import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
+ import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
++import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
+ import org.eclipse.rdf4j.query.algebra.Compare;
+ import org.eclipse.rdf4j.query.algebra.Count;
+ import org.eclipse.rdf4j.query.algebra.Datatype;
+@@ -2310,6 +2311,13 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
+ 					}
+ 				}
+ 			}
++			if (filter.getArg() instanceof StatementPattern constantPattern
++					&& sameTermHoldsByConstant(filter.getCondition(), constantPattern)
++					&& !sharedWithOuterScope(filter, constantPattern)) {
++				// The planner substitutes a proven constant into the pattern and may keep the original sameTerm
++				// test; the pattern alone is then the exact relation.
++				return compileTupleOrIsland(constantPattern, duplicateInsensitive);
++			}
+ 			if (!FilterBindingScope.allowsAllConditionBindings(filter)) {
+ 				Set<String> previousRequired = requiredAggregateNames;
+ 				requiredAggregateNames = withRequired(previousRequired, filterConditionInputNames(filter));
+@@ -3048,4 +3056,55 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
+ 		return new RowDistinctPlan(arg, projSlots);
+ 	}
+ 
++	/**
++	 * Whether a variable of the pattern that the filter tests is also visible from outside the filter: bound by a
++	 * sibling operand of an enclosing join, or supplied by the enclosing frame. Then the substituted pattern constant
++	 * is not the only source of its value and the filter is a real correlation test.
++	 */
++	private boolean sharedWithOuterScope(Filter filter, StatementPattern pattern) {
++		java.util.Set<String> names = new java.util.HashSet<>();
++		for (Var var : pattern.getVarList()) {
++			if (var.hasValue() && !var.isAnonymous()) {
++				names.add(var.getName());
++			}
++		}
++		if (!java.util.Collections.disjoint(names, inheritedFrameInputNames)
++				|| !java.util.Collections.disjoint(names, inheritedLateralFrameInputNames)) {
++			return true;
++		}
++		QueryModelNode child = filter;
++		for (QueryModelNode parent = filter.getParentNode(); parent != null; child = parent, parent = parent
++				.getParentNode()) {
++			if (parent instanceof BinaryTupleOperator binary && !(parent instanceof Union)) {
++				TupleExpr sibling = binary.getLeftArg() == child ? binary.getRightArg() : binary.getLeftArg();
++				if (!java.util.Collections.disjoint(names, sibling.getBindingNames())) {
++					return true;
++				}
++			}
++		}
++		return false;
++	}
++
++	/**
++	 * Whether {@code sameTerm(?v, c)} is true on every row of the pattern because the pattern already carries the
++	 * constant {@code c} as the value of variable {@code ?v}.
++	 */
++	private static boolean sameTermHoldsByConstant(ValueExpr condition, StatementPattern pattern) {
++		if (!(condition instanceof org.eclipse.rdf4j.query.algebra.SameTerm sameTerm)) {
++			return false;
++		}
++		ValueExpr left = sameTerm.getLeftArg();
++		ValueExpr right = sameTerm.getRightArg();
++		Var variable = left instanceof Var v ? v : right instanceof Var v ? v : null;
++		ValueExpr other = variable == left ? right : left;
++		if (variable == null || variable.hasValue() || !(other instanceof ValueConstant constant)) {
++			return false;
++		}
++		for (Var var : pattern.getVarList()) {
++			if (var.hasValue() && !var.isAnonymous() && variable.getName().equals(var.getName())) {
++				return var.getValue().equals(constant.getValue());
++			}
++		}
++		return false;
++	}
+ }
+diff --git a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregateValuesCompiler.java b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregateValuesCompiler.java
+index 0de4c68af1..ff9625c166 100644
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregateValuesCompiler.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregateValuesCompiler.java
+@@ -12,10 +12,10 @@
+ // Some portions generated by Claude Code
+ package org.eclipse.rdf4j.sail.lmdb.evaluation;
+ 
++import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.FILTER_INTO_PATTERN_PUSHDOWNS;
+ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
+ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.allSafeExactIds;
+ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.allValueProbeSafeIds;
+-import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.valueProbeSafeId;
+ 
+ import java.util.ArrayDeque;
+ import java.util.ArrayList;
+@@ -26,6 +26,7 @@ import java.util.Set;
+ 
+ import org.eclipse.rdf4j.common.annotation.Experimental;
+ import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
++import org.eclipse.rdf4j.model.Literal;
+ import org.eclipse.rdf4j.model.Value;
+ import org.eclipse.rdf4j.query.Binding;
+ import org.eclipse.rdf4j.query.BindingSet;
+@@ -243,7 +244,15 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
+ 
+ 		DomainDrivenPlan compiled = compileJoinTreeWithoutExactValues(join, exactValues, domain,
+ 				optimizerDomain.logicalProbeCount, duplicateInsensitive);
+-		return compiled == null || !compiled.driven ? null : compiled.plan;
++		if (compiled == null || !compiled.driven) {
++			return null;
++		}
++		if (allValueProbeSafeIds(domain.ids, domain.values)) {
++			// The fold of a string-family equality domain is the filter-into-pattern pushdown the counter records;
++			// numeric and temporal domains fold on the planner's proof and are not counted as filter pushdowns.
++			FILTER_INTO_PATTERN_PUSHDOWNS.incrementAndGet();
++		}
++		return compiled.plan;
+ 	}
+ 
+ 	/**
+@@ -423,7 +432,8 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
+ 				// equivalent to the optimizer-produced VALUES join and keeps mixed present/missing domains useful.
+ 				continue;
+ 			}
+-			if (!valueProbeSafeId(id, value)) {
++			if (value instanceof Literal literal && literal.getLanguage().isPresent()) {
++				// tag case is observable in the produced binding while the store mints one id per spelling
+ 				return null;
+ 			}
+ 			ids.add(id);
+@@ -926,7 +936,9 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
+ 		if (!expr.getBindingNames().contains(variable)) {
+ 			return null;
+ 		}
+-		if (values != null ? !allValueProbeSafeIds(ids, values) : !allSafeExactIds(ids)) {
++		// The planner-made exact domain is a join by term identity over stored representations, so the filter
++		// value-equality hazard that restricts FILTER pushdown to string-family ids does not apply to it.
++		if (!exactFilterRewrite && (values != null ? !allValueProbeSafeIds(ids, values) : !allSafeExactIds(ids))) {
+ 			return null;
+ 		}
+ 		if (expr instanceof StatementPattern) {
+diff --git a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeFactorAlgebra.java b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeFactorAlgebra.java
+index cb2c1c297f..7b4cc5f3bf 100644
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeFactorAlgebra.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeFactorAlgebra.java
+@@ -102,7 +102,20 @@ final class LmdbNativeFactorAlgebra {
+ 	private record NativeRegion(PatternPlan pattern, NativeLmdbQuerySource source, Object idSpace) {
+ 	}
+ 
++	/** A finite value domain on a pattern variable is that pattern restricted by the domain's membership filter. */
++	private static SlotPlan domainAsRestriction(SlotPlan plan) {
++		if (plan instanceof MultiValuePatternPlan domain && domain.fallback != null && domain.fallbackFilter != null
++				&& domain.constrainedSlot >= 0) {
++			return new FilterPlan(domain.fallback, domain.fallbackFilter, 1L << domain.constrainedSlot);
++		}
++		return plan;
++	}
++
+ 	private static NativeRegion nativeRegion(SlotPlan plan, RowState row, long earlierWrites) {
++		plan = domainAsRestriction(plan);
++		if (plan instanceof MultiJoinPlan domains) {
++			plan = domains.withValueDomainsAsFilters();
++		}
+ 		if (plan instanceof PatternPlan pattern) {
+ 			// Earlier operands may bind an endpoint. Qualification requires another genuinely free endpoint;
+ 			// the existing source, specialization, planner and runtime checks still decide each actual open.
+@@ -303,6 +316,10 @@ final class LmdbNativeFactorAlgebra {
+ 	}
+ 
+ 	private static LmdbNativeFactorCursor open(SlotPlan plan, RowState row, OnePass onePass) throws IOException {
++		plan = domainAsRestriction(plan);
++		if (plan instanceof MultiJoinPlan domains) {
++			plan = domains.withValueDomainsAsFilters();
++		}
+ 		if (plan instanceof NativeValuesFoldPlan guard) {
+ 			return open(guard.select(row), row, onePass);
+ 		}
+diff --git a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeGroupStep.java b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeGroupStep.java
+index b66c8c5a0e..7c81b17f00 100644
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeGroupStep.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeGroupStep.java
+@@ -1385,14 +1385,32 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
+ 		}
+ 	}
+ 
++	private NativeAggregateDistinctPlan orderedDistinctPlan(RowState row) {
++		SlotPlan lexicalArg = LmdbNativeInteriorPlans.lexical(arg);
++		NativeAggregateDistinctPlan ordered = LmdbNativeOrderPlanner.aggregateAtEntry(lexicalArg, groupSlots,
++				aggregates, row);
++		if (ordered.specialized()) {
++			return ordered;
++		}
++		// An exact finite value domain is the same relation as its pattern with a membership filter; the order
++		// search only reorders patterns, so it gets the pattern form as an independent ordered alternative.
++		SlotPlan patternForm = LmdbNativeOrderPlanner.valueDomainsAsFilters(lexicalArg);
++		if (patternForm != lexicalArg) {
++			NativeAggregateDistinctPlan alternative = LmdbNativeOrderPlanner.aggregateAtEntry(patternForm, groupSlots,
++					aggregates, row);
++			if (alternative.specialized()) {
++				return alternative;
++			}
++		}
++		return ordered;
++	}
++
+ 	void offerCandidates(RowState row, LmdbNativeAttemptMetrics metrics, SlotPlan originalArg,
+ 			LmdbNativeCandidateOffers<List<BindingSet>> arbiter) throws IOException {
+ 		boolean singleAuthority = requiresSerialDispatch();
+ 		boolean replaySafe = !singleAuthority && SlotPlan.encounterOrderReplaySafe(arg);
+ 		boolean opaque = requiresOpaqueEncounterOrder();
+-		NativeAggregateDistinctPlan orderedDistinct = replaySafe && !opaque
+-				? LmdbNativeOrderPlanner.aggregate(LmdbNativeInteriorPlans.lexical(arg), groupSlots, aggregates, row)
+-				: null;
++		NativeAggregateDistinctPlan orderedDistinct = replaySafe && !opaque ? orderedDistinctPlan(row) : null;
+ 		MultiJoinPlan directMultiJoin = replaySafe && arg instanceof MultiJoinPlan
+ 				&& ((MultiJoinPlan) arg).children.length >= 2 ? (MultiJoinPlan) arg : null;
+ 		if (replaySafe && directMultiJoin == null && arg instanceof LeftJoinPlan) {
+@@ -1518,9 +1536,12 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
+ 					// the metadata summaries answer without walking index keys or decoding rows; measured faster
+ 					// than prefix runs on every shape where both were admitted (3000 people, 2026-11-02: 251 vs 572,
+ 					// 287 vs 314, 315 vs 1237, 1694 vs 2342 µs)
+-					.withDominates(Set.of(LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS,
+-							LmdbNativeAttemptMetrics.PATH_NESTED_LOOP,
+-							LmdbNativeAttemptMetrics.PATH_ORDERED_SINGLE_PATTERN_GROUPS)));
++					// (a value-domain input seeks once per value and answers no metadata summary, so it dominates
++					// nothing and competes on its quote)
++					.withDominates(adjacencyAggregate.sumsValueDomain() ? Set.of()
++							: Set.of(LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS,
++									LmdbNativeAttemptMetrics.PATH_NESTED_LOOP,
++									LmdbNativeAttemptMetrics.PATH_ORDERED_SINGLE_PATTERN_GROUPS)));
+ 		}
+ 		if (typeMatrix != null && base.isEmpty()) {
+ 			arbiter.offer(() -> estimatedProposal(this::evaluateTypeMatrixFallback,
+diff --git a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeJoinPlans.java b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeJoinPlans.java
+index 120336f01e..c7347d4009 100644
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeJoinPlans.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeJoinPlans.java
+@@ -58,6 +58,29 @@ final class MultiJoinPlan implements SlotPlan {
+ 		this.factorizedOrderCache = OrderCache.EMPTY;
+ 	}
+ 
++	/**
++	 * A finite value domain over one pattern variable ({@link MultiValuePatternPlan}) is the same relation as that
++	 * pattern with a membership filter on the variable. Strategies that own patterns and filters (the packed algebra,
++	 * ordered aggregation) see the domain as the unrestricted pattern plus the domain's own value-set filter.
++	 */
++	MultiJoinPlan withValueDomainsAsFilters() {
++		SlotPlan[] replaced = null;
++		java.util.ArrayList<MaskedFilter> merged = null;
++		for (int i = 0; i < children.length; i++) {
++			if (children[i] instanceof MultiValuePatternPlan domain && domain.fallback != null
++					&& domain.fallbackFilter != null && domain.constrainedSlot >= 0) {
++				if (replaced == null) {
++					replaced = children.clone();
++					merged = new java.util.ArrayList<>(Arrays.asList(filters));
++				}
++				replaced[i] = domain.fallback;
++				merged.add(compiledFilter(domain.fallbackFilter, 1L << domain.constrainedSlot,
++						MaskedFilter.UNPLANNED_DEPTH));
++			}
++		}
++		return replaced == null ? this : new MultiJoinPlan(replaced, merged.toArray(MaskedFilter[]::new));
++	}
++
+ 	MultiJoinPlan withFilter(NativeBooleanFilter filter, long mask) {
+ 		MaskedFilter[] newFilters = Arrays.copyOf(filters, filters.length + 1);
+ 		newFilters[filters.length] = compiledFilter(filter, mask, children.length - 1);
+diff --git a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativePackedFtree.java b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativePackedFtree.java
+index bea1c182bd..f1ecf60110 100644
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativePackedFtree.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativePackedFtree.java
+@@ -1991,6 +1991,7 @@ final class LmdbNativePackedFtree {
+ 		}
+ 
+ 		static Plan plan(MultiJoinPlan multiJoin, RowState row, int[] demandedSlots) {
++			multiJoin = multiJoin.withValueDomainsAsFilters();
+ 			if (multiJoin.children.length == 0 || row.layout.slotNames().length > Long.SIZE) {
+ 				return null;
+ 			}
+@@ -2177,6 +2178,7 @@ final class LmdbNativePackedFtree {
+ 			if (parent == null || workerPlan == null) {
+ 				return null;
+ 			}
++			workerPlan = workerPlan.withValueDomainsAsFilters();
+ 			NodePlan[] nodes = new NodePlan[parent.nodes.length];
+ 			for (NodePlan original : parent.nodes) {
+ 				nodes[original.ordinal] = new NodePlan(original.ordinal, original.slot);
+diff --git a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeSlotOrder.java b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeSlotOrder.java
+index 884c996cb9..41c5b59e9e 100644
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeSlotOrder.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeSlotOrder.java
+@@ -363,15 +363,56 @@ final class LmdbNativeOrderPlanner {
+ 				without(keySlots, bestPrefix, best.order.fixedMask));
+ 	}
+ 
++	/**
++	 * The same relation with every finite value domain on the join spine expressed as its unrestricted pattern plus a
++	 * membership filter, which is the shape the order search can promote and reorder. Returns {@code plan} itself when
++	 * there is no such domain.
++	 */
++	static SlotPlan valueDomainsAsFilters(SlotPlan plan) {
++		if (plan instanceof MultiJoinPlan multi) {
++			return multi.withValueDomainsAsFilters();
++		}
++		if (plan instanceof LeftJoinPlan join) {
++			SlotPlan left = valueDomainsAsFilters(join.left);
++			return left == join.left ? plan : join.withChildren(left, join.right);
++		}
++		if (plan instanceof JoinPlan join) {
++			SlotPlan left = valueDomainsAsFilters(join.left);
++			SlotPlan right = valueDomainsAsFilters(join.right);
++			return left == join.left && right == join.right ? plan : new JoinPlan(left, right);
++		}
++		if (plan instanceof ExtensionPlan extension) {
++			SlotPlan input = valueDomainsAsFilters(extension.arg);
++			return input == extension.arg ? plan : new ExtensionPlan(input, extension.copies);
++		}
++		return plan;
++	}
++
+ 	static NativeAggregateDistinctPlan aggregate(SlotPlan arg, int[] groupSlots, AggregateSpec[] specs,
+ 			RowState row) {
++		return aggregate(arg, arg, groupSlots, specs, row);
++	}
++
++	/**
++	 * Orders the operands that {@code row} actually opens: input guards resolve to the branch selected by the
++	 * invocation's entry bindings. Only valid for the invocation that owns {@code row}; a plan that is not specialized
++	 * keeps the declared tree (its guards and alternatives intact).
++	 */
++	static NativeAggregateDistinctPlan aggregateAtEntry(SlotPlan declared, int[] groupSlots, AggregateSpec[] specs,
++			RowState row) {
++		return aggregate(declared, NativeValuesFoldPlan.atRow(declared, row), groupSlots, specs, row);
++	}
++
++	private static NativeAggregateDistinctPlan aggregate(SlotPlan declared, SlotPlan arg, int[] groupSlots,
++			AggregateSpec[] specs, RowState row) {
+ 		AggregateDistinctChannels base = AggregateDistinctChannels.sequential(specs);
+ 		if (!SlotPlan.encounterOrderReplaySafe(arg)) {
+-			return new NativeAggregateDistinctPlan(arg, NativeSlotOrder.NONE, base, new int[0], 0);
++			return new NativeAggregateDistinctPlan(declared, NativeSlotOrder.NONE, base, new int[0], 0);
+ 		}
+-		NativeAggregateDistinctPlan fallback = assess(new NativeOrderedPlan(arg, NativeSlotOrder.NONE), groupSlots,
++		NativeAggregateDistinctPlan bestPlan = assess(new NativeOrderedPlan(arg, NativeSlotOrder.NONE), groupSlots,
+ 				base, row);
+-		NativeAggregateDistinctPlan bestPlan = fallback;
++		NativeAggregateDistinctPlan fallback = declared == arg ? bestPlan
++				: assess(new NativeOrderedPlan(declared, NativeSlotOrder.NONE), groupSlots, base, row);
+ 		for (int[] groupOrder : permutations(unique(groupSlots))) {
+ 			for (int prefixLength = 0; prefixLength <= groupOrder.length; prefixLength++) {
+ 				int[] groupPrefix = Arrays.copyOf(groupOrder, prefixLength);
+diff --git a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeValuesFoldPlan.java b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeValuesFoldPlan.java
+index b1bdaaa146..4c21b4a0e8 100644
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeValuesFoldPlan.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeValuesFoldPlan.java
+@@ -84,6 +84,26 @@ final class NativeValuesFoldPlan implements SlotPlan {
+ 		return plan;
+ 	}
+ 
++	/**
++	 * Resolves every guard reachable through joins and BIND arguments to the operand that {@code row} would open, so
++	 * order and shape analysis sees the plan that runs for this invocation.
++	 */
++	static SlotPlan atRow(SlotPlan plan, RowState row) {
++		if (plan instanceof NativeValuesFoldPlan guard) {
++			return atRow(guard.select(row), row);
++		}
++		if (plan instanceof JoinPlan join) {
++			SlotPlan left = atRow(join.left, row);
++			SlotPlan right = atRow(join.right, row);
++			return left == join.left && right == join.right ? plan : new JoinPlan(left, right);
++		}
++		if (plan instanceof ExtensionPlan extension) {
++			SlotPlan input = atRow(extension.arg, row);
++			return input == extension.arg ? plan : new ExtensionPlan(input, extension.copies);
++		}
++		return plan;
++	}
++
+ 	@Override
+ 	public RowCursor open(RowState row) throws IOException {
+ 		return select(row).open(row);

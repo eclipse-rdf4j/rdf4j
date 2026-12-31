@@ -74,6 +74,11 @@ final class NativeBatch {
 		return rowsForDemand(row.remainingDemand(), row.properties().nativeBatchRows());
 	}
 
+	/** The rows of one batch for a demand that is not what the row still has to deliver. */
+	static int rowsForDemand(NativeRowDemand demand) {
+		return rowsForDemand(demand, configuredRows());
+	}
+
 	private static int rowsForDemand(NativeRowDemand demand, int capacity) {
 		return demand.bounded() ? (int) Math.max(1L, Math.min(capacity, demand.rows())) : capacity;
 	}
@@ -181,11 +186,19 @@ final class NativeBatch {
 interface BatchCursor extends AutoCloseable {
 	int fill(NativeBatch batch) throws IOException;
 
+	/** A lazy proposal can execute a different implementation after it opens. */
+	default boolean usedFallback() {
+		return false;
+	}
+
 	@Override
 	void close();
 }
 
-/** A batch row may represent several identical logical solution rows. */
+/**
+ * A batch row may represent several identical logical solution rows. The openers of weighted batches do that. The rows
+ * of {@link SlotPlan#openBatch} have weight 1.
+ */
 @Experimental
 interface WeightedBatchCursor extends BatchCursor {
 	long weight(int physicalRow);
@@ -206,13 +219,18 @@ final class EmptyBatchCursor implements BatchCursor {
 	}
 }
 
-/** Materializing row-to-batch adapter which restores the last active row before a refill or close. */
+/**
+ * Materializing row-to-batch adapter which restores the last active row before a refill or close. This batch has no
+ * weights, so a row that stands for several solutions takes as many rows of it.
+ */
 @Experimental
 final class RowBatchCursor implements BatchCursor {
 	final RowCursor delegate;
 	final RowState row;
 	NativeBatch activeBatch;
 	int activeRow = -1;
+	/** Solutions of the active row that are not in a batch yet. */
+	private long copies;
 	boolean closed;
 
 	RowBatchCursor(RowCursor delegate, RowState row) {
@@ -228,8 +246,9 @@ final class RowBatchCursor implements BatchCursor {
 			return 0;
 		}
 		int count = 0;
-		while (count < batch.capacity && delegate.next()) {
+		while (count < batch.capacity && (copies > 0L || nextRow())) {
 			batch.copyFromRow(row.slots, count++);
+			copies--;
 		}
 		batch.finishRows(count);
 		if (count > 0) {
@@ -237,6 +256,14 @@ final class RowBatchCursor implements BatchCursor {
 			activeRow = count - 1;
 		}
 		return count;
+	}
+
+	private boolean nextRow() throws IOException {
+		if (!delegate.next()) {
+			return false;
+		}
+		copies = JoinWeightDelivery.claim(delegate);
+		return true;
 	}
 
 	void restoreActive() {
@@ -326,8 +353,21 @@ final class PatternBatchCursor implements BatchCursor {
 	}
 
 	boolean bindTerm(Term term, long id, NativeBatch batch, int row) {
+		if (term.readOnly) {
+			return true;
+		}
 		if (term.isConstant()) {
-			return term.constant == id && (!term.bindConstant || bindSlot(term.slot, id, batch, row));
+			if (term.constant != id) {
+				return false;
+			}
+			if (!term.bindConstant) {
+				return true;
+			}
+			long current = batch.get(term.slot, row);
+			if (term.preserveExisting && current != UNKNOWN) {
+				return current != 0L;
+			}
+			return bindSlot(term.slot, id, batch, row);
 		}
 		return term.slot < 0 || bindSlot(term.slot, id, batch, row);
 	}
@@ -440,7 +480,7 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 
 	FilterBatchCursor(BatchCursor arg, NativeBooleanFilter filter, RowState row, long readMask) {
 		this.arg = arg;
-		this.filter = filter;
+		this.filter = NativeFilterLease.openInput(filter, row, arg);
 		this.row = row;
 		this.entrySlots = Arrays.copyOf(row.slots, row.slots.length);
 		this.readMask = readMask;
@@ -454,6 +494,11 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 	}
 
 	@Override
+	public boolean usedFallback() {
+		return arg.usedFallback();
+	}
+
+	@Override
 	public int fill(NativeBatch batch) throws IOException {
 		if (closed) {
 			return 0;
@@ -463,11 +508,22 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 			// per batch (a batch amortizes hundreds of rows, so the unmasked check is cheap here)
 			LmdbNativeProbeDeadline.poll(0);
 			observedRows += batch.selectedCount;
+			if (arg instanceof WeightedBatchCursor weighted) {
+				for (int i = 0; i < batch.selectedCount; i++) {
+					if (weighted.weight(batch.selection[i]) != 1L) {
+						filter.incompleteInput();
+						break;
+					}
+				}
+			}
 			int accepted = LmdbNativeSpecialization.applyFilter(batch, row, filter, observedRows, readMask, threshold);
 			NativeBatch.FILTER_BATCHES.incrementAndGet();
 			if (accepted > 0) {
 				return accepted;
 			}
+		}
+		if (!row.cancellation.isCancellationRequested()) {
+			filter.inputExhausted();
 		}
 		close();
 		return 0;
@@ -489,6 +545,7 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 			arg.close();
 		} catch (RuntimeException | Error problem) {
 			failure = problem;
+			filter.incompleteInput();
 		}
 		try {
 			filter.close();

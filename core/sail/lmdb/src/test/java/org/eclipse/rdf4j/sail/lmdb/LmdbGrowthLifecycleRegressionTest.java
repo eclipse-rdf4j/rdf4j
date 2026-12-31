@@ -153,9 +153,9 @@ class LmdbGrowthLifecycleRegressionTest {
 		CountDownLatch releaseCleanup = new CountDownLatch(1);
 		LmdbStore store = new LmdbStore(dataDir.toFile(), new LmdbStoreConfig("spoc,posc")) {
 			@Override
-			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-					boolean sketches) throws IOException {
-				return new LmdbSailStore(directory, properties, config, sketches, null, TripleStore::new) {
+			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException {
+				return new LmdbSailStore(directory, properties, config, null, TripleStore::new) {
 					@Override
 					void beforeWriterAuthorityRelease(Object owner) {
 						if (Thread.currentThread().getName().equals("LmdbValueCleanup")
@@ -213,9 +213,9 @@ class LmdbGrowthLifecycleRegressionTest {
 		LmdbStore store = new LmdbStore(dataDir.toFile(), new LmdbStoreConfig("spoc,posc")
 				.setAsyncValueCleanup(false)) {
 			@Override
-			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-					boolean sketches) throws IOException {
-				return new LmdbSailStore(directory, properties, config, sketches,
+			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException {
+				return new LmdbSailStore(directory, properties, config,
 						(valueDirectory, valueProperties, valueConfig) -> new ValueStore(valueDirectory,
 								valueProperties, valueConfig, false, null,
 								LmdbStoreFormat.resolveDictionary(valueDirectory, valueProperties, valueConfig), true) {
@@ -455,8 +455,8 @@ class LmdbGrowthLifecycleRegressionTest {
 				.setValueDBSize(1024L * 1024)
 				.setMapGrowthReadDrainTimeoutMillis(0)
 				.setAutoGrow(true);
-		LmdbSailStore backing = new LmdbSailStore(dataDir.toFile(), new StoreProperties(dataDir.toFile()), config,
-				false, (dir, properties, cfg) -> {
+		LmdbSailStore backing = new LmdbSailStore(dataDir.toFile(),
+				LmdbOwningTestStoreMetadata.open(dataDir.toFile(), config), config, (dir, properties, cfg) -> {
 					ValueStore valueStore = new ValueStore(dir, properties, cfg);
 					dictionary.set(valueStore);
 					return valueStore;
@@ -545,8 +545,8 @@ class LmdbGrowthLifecycleRegressionTest {
 				.setValueDBSize(1024L * 1024)
 				.setMapGrowthReadDrainTimeoutMillis(0)
 				.setAutoGrow(true);
-		LmdbSailStore backing = new LmdbSailStore(dataDir.toFile(), new StoreProperties(dataDir.toFile()), config,
-				false, (dir, properties, cfg) -> {
+		LmdbSailStore backing = new LmdbSailStore(dataDir.toFile(),
+				LmdbOwningTestStoreMetadata.open(dataDir.toFile(), config), config, (dir, properties, cfg) -> {
 					ValueStore valueStore = new ValueStore(dir, properties, cfg);
 					dictionary.set(valueStore);
 					return valueStore;
@@ -681,8 +681,8 @@ class LmdbGrowthLifecycleRegressionTest {
 		AtomicInteger valueStoreCalls = new AtomicInteger();
 		AtomicBoolean blockFirstValue = new AtomicBoolean(true);
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setBulkOperationSize(0);
-		LmdbSailStore backing = new LmdbSailStore(dataDir.toFile(), new StoreProperties(dataDir.toFile()), config,
-				false,
+		LmdbSailStore backing = new LmdbSailStore(dataDir.toFile(),
+				LmdbOwningTestStoreMetadata.open(dataDir.toFile(), config), config,
 				(dir, properties, cfg) -> new BlockingValueStore(dir, properties, cfg, mutationEntered, releaseMutation,
 						closeEnvironmentEntered, valueStoreCalls, blockFirstValue),
 				TripleStore::new);
@@ -695,8 +695,8 @@ class LmdbGrowthLifecycleRegressionTest {
 		Future<?> mutation = null;
 		Future<?> shutdown = null;
 		try {
-			// Protect the native call that is already active. Once approve returns, shutdown may retire
-			// this idle direct transaction; a later flush is a separate admission and may correctly fail.
+			// Protect the native call that is already active. Once approve returns, shutdown rolls this idle direct
+			// transaction back. The later flush must report that, because its row is not stored.
 			mutation = executor.submit(() -> sink.approve(subject, predicate, object, null));
 			assertTrue(mutationEntered.await(3, TimeUnit.SECONDS), "the direct sink must enter its native value write");
 			CountDownLatch shutdownStarted = new CountDownLatch(1);
@@ -713,8 +713,9 @@ class LmdbGrowthLifecycleRegressionTest {
 			mutation.get(3, TimeUnit.SECONDS);
 			shutdown.get(3, TimeUnit.SECONDS);
 			int callsAfterClose = valueStoreCalls.get();
-			assertDoesNotThrow(sink::flush,
-					"a fully retired direct transaction has no remaining work to publish");
+			SailException lostRow = assertThrows(SailException.class, sink::flush,
+					"the shutdown rolled the row back, so its flush must not return as if it had stored it");
+			assertEquals("LMDB store is closed or shutting down", lostRow.getMessage());
 			assertEquals(callsAfterClose, valueStoreCalls.get(),
 					"flushing the retired direct sink must not reenter the closed native ValueStore");
 			assertThrows(SailException.class,

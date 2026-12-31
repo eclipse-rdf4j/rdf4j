@@ -1,0 +1,31 @@
+red cases 168 without any refusal 106
+   9 NODE_CLASS:ZeroLengthPath                {'LmdbNativeZeroLengthNodeIdsTest': 5, 'LmdbNativeZeroLengthNodeIdsReadinessTest': 3, 'LmdbNativeGeneralPathTest': 1}
+   9 PATH_SHAPE                               {'LmdbNativeGeneralPathTest': 7, 'LmdbNativePropertyPathTest': 2}
+   8 EVALUATION_SCOPED                        {'LmdbNativeAliasJoinEncounterOrderTest': 2, 'LmdbNativeGeneratedQueryCoverageTest': 2, 'LmdbNativeRootPipelineTest': 2, 'LmdbNativeIslandPostureTest': 1, 'LmdbNativePackedAlgebraTest': 1}
+   7 SCOPE_CHANGE:Difference                  {'LmdbNativeInteriorIslandTest': 2, 'LmdbNativeInnerJoinSweepTest': 2, 'LmdbNativeGeneratedQueryCoverageTest': 2, 'LmdbNativeHashJoinBatchTest': 1}
+   6 PLAN_NODE_CLASS:Carrier                  {'LmdbNativeInteriorIslandTest': 6}
+   6 PATTERN_SHAPE:Var                        {'LmdbNativeInteriorIslandTest': 2, 'LmdbNativeAliasJoinWorkTest': 2, 'LmdbNativeLeftJoinCursorTest': 1, 'LmdbNativeWildcardPredicateBatchTest': 1}
+   6 NO_BRANCH_WITNESS                        {'LmdbNativeGeneratedQueryCoverageTest': 3, 'LmdbNativeAliasJoinWorkTest': 2, 'LmdbNativePackedAlgebraTest': 1}
+   5 EXTENSION_SHAPE                          {'LmdbNativeInteriorIslandTest': 2, 'LmdbNativeAliasJoinWorkTest': 2, 'LmdbKeyedSubqueryJoinTest': 1}
+   5 PLAN_NOT_ROWS                            {'LmdbNativeInteriorIslandTest': 3, 'LmdbNativeGeneratedQueryCoverageTest': 2}
+   4 TOO_MANY_SLOTS                           {'LmdbNativeWideQueryTest': 4}
+   4 PLAN_OPTIONAL                            {'LmdbNativeKernelDeclineCensusTest': 2, 'LmdbNativeQueryExplanationTest': 1, 'LmdbNativeGeneratedQueryCoverageTest': 1}
+   4 CONDITION_NAME                           {'LmdbNativeGeneratedQueryCoverageTest': 2, 'LmdbNativeTermDomainTest': 1, 'LmdbNativeExpressionSemanticsDivergenceTest': 1}
+   3 NODE_CLASS:Graph                         {'LmdbNativeZeroLengthNodeIdsTest': 1, 'LmdbNativePropertyPathTest': 1, 'LmdbNativeGeneratedQueryCoverageTest': 1}
+   3 PLAN_OUTPUT                              {'LmdbNativeAggregateDemandTest': 1, 'LmdbNativeGeneratedQueryCoverageTest': 1, 'LmdbNativeWildcardPredicateBatchTest': 1}
+   2 PLAN_NODE_CLASS:NativeAliasJoinPlan      {'LmdbNativeAliasJoinWorkTest': 2}
+   2 FOREIGN_ORIGIN:Slice                     {'LmdbNativeAliasJoinWorkTest': 2}
+   2 SCOPE_CHANGE:Lateral                     {'LmdbNativeLateralDifferentialTest': 2}
+   2 PLAN_NODE_CLASS:NativeSubqueryPlan       {'LmdbNativeQueryExplanationTest': 1, 'LmdbNativeGeneratedQueryCoverageTest': 1}
+   2 SCOPE_CHANGE:Graph                       {'LmdbNativeGeneratedQueryCoverageTest': 2}
+   2 PLAN_RECIPE                              {'LmdbNativeGeneratedQueryCoverageTest': 2}
+   1 NODE_CLASS:Distinct                      {'LmdbNativeZeroLengthNodeIdsTest': 1}
+   1 NODE_CLASS:Order                         {'LmdbNativeKernelDeclineCensusTest': 1}
+   1 FOREIGN_ORIGIN:Distinct                  {'LmdbNativeKernelDeclineCensusTest': 1}
+   1 SCOPE_CHANGE:ArbitraryLengthPath         {'LmdbNativeQueryExplanationTest': 1}
+   1 PLAN_NODE_CLASS:MultiValuePatternPlan    {'LmdbNativeQueryExplanationTest': 1}
+   1 NOT_ROOT                                 {'LmdbNativeGeneratedQueryCoverageTest': 1}
+   1 ACTIVE_GRAPH                             {'LmdbNativeGeneratedQueryCoverageTest': 1}
+   1 SUBSTITUTION_BINDINGS                    {'LmdbNativeGeneratedQueryCoverageTest': 1}
+   1 INPUT_SEMANTICS                          {'LmdbNativeWildcardPredicateBatchTest': 1}
+classes with reds but no refusal: {'LmdbEstimatorPublicationAdmissionTest': 8, 'LmdbNativeScanBackedHashBuildParityTest': 6, 'LmdbNativeSampledCardinalityQuoteBoundTest': 5, 'LmdbEvaluationStatisticsMemoizationTest': 5, 'LmdbNativeAliasJoinWorkTest': 4, 'LmdbQueryResultCacheTest': 4, 'LmdbNativeIrAggregateCompletenessTest': 4, 'LmdbNativeChunkPipelineTest': 4, 'LmdbOptimizerPipelineTest': 4, 'LmdbNativePackedSortTest': 3, 'GeneratedValueKeysIntegrationTest': 3, 'LmdbFilterSimplifierOptimizerTest': 3, 'LmdbNativeWildcardPredicateBatchTest': 3, 'LmdbNoneStreamingIngestionTest': 2, 'LmdbFrozenSpillReplayTest': 2, 'LmdbStoreConnectionValueMaterializationTest': 2, 'LmdbNativeDomainRootHashQuoteTest': 2, 'NativeScalarCostsTest': 2, 'LmdbZeroFractionDateTimeTest': 2, 'LmdbNativeAliasJoinEncounterOrderTest': 2, 'LmdbNativeLegacyScalarExpressionTest': 2, 'LmdbNativeGroupedOptionalStabilityTest': 2, 'LmdbNativeOrderedFactorizedTest': 2, 'LmdbValueResolutionScopeTest': 2, 'LmdbAdjacencyStartupConcurrencyTest': 1, 'LmdbNativeGoldenDecisionsTest': 1, 'LmdbNativeZeroLengthNodeIdsTest': 1, 'LmdbWorkbenchAccessCensusTest': 1, 'LmdbMaintenanceCleanupFailureIsolationTest': 1, 'LmdbNativePackedAlgebraTest': 1, 'LmdbStartupNamespaceGrowthTest': 1, 'LmdbNativeLeftJoinFilterRewriteTest': 1, 'LmdbNativeMedicalQ0SemanticTest': 1, 'LmdbNativeIrKernelParallelTest': 1, 'ExactFilterPipelineBenchmarkTest': 1, 'LmdbNativeScopeAndValuesRegressionTest': 1, 'ValueStoreCompressedOverlayTest': 1, 'LmdbNativeZeroLengthBindingMembershipTest': 1, 'LmdbStatsLoggingTest': 1, 'LmdbNativeQueryExplanationTest': 1}

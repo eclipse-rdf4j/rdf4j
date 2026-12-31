@@ -2027,6 +2027,8 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 	public Object visit(ASTMinusGraphPattern node, Object data) throws VisitorException {
 		GraphPattern parentGP = graphPattern;
 
+		// The group keeps its filters and its active graph: a FILTER applies to the whole group, also when it is
+		// written before the MINUS, and in an OPTIONAL it is the condition of the left join.
 		TupleExpr leftArg = parentGP.buildOptionalTE(parentGP.buildJoinFromRequiredTEs());
 
 		graphPattern = new GraphPattern(parentGP);

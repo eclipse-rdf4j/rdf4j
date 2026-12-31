@@ -57,6 +57,8 @@ public class Modify extends AbstractQueryModelNode implements UpdateExpr {
 			setDeleteExpr((TupleExpr) replacement);
 		} else if (insertExpr == current) {
 			setInsertExpr((TupleExpr) replacement);
+		} else if (whereExpr == current) {
+			setWhereExpr((TupleExpr) replacement);
 		}
 	}
 
@@ -98,6 +100,9 @@ public class Modify extends AbstractQueryModelNode implements UpdateExpr {
 	 * @param deleteExpr The deleteExpr to set.
 	 */
 	public void setDeleteExpr(TupleExpr deleteExpr) {
+		if (deleteExpr != null) {
+			deleteExpr.setParentNode(this);
+		}
 		this.deleteExpr = deleteExpr;
 	}
 
@@ -112,6 +117,9 @@ public class Modify extends AbstractQueryModelNode implements UpdateExpr {
 	 * @param insertExpr The insertExpr to set.
 	 */
 	public void setInsertExpr(TupleExpr insertExpr) {
+		if (insertExpr != null) {
+			insertExpr.setParentNode(this);
+		}
 		this.insertExpr = insertExpr;
 	}
 
@@ -126,6 +134,9 @@ public class Modify extends AbstractQueryModelNode implements UpdateExpr {
 	 * @param whereExpr The whereExpr to set.
 	 */
 	public void setWhereExpr(TupleExpr whereExpr) {
+		if (whereExpr != null) {
+			whereExpr.setParentNode(this);
+		}
 		this.whereExpr = whereExpr;
 	}
 

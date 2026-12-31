@@ -1,0 +1,6 @@
+classes P0 151 P1 151 common 151
+cases P0 2038 P1 2038
+green->red 1 red->green 2 other (missing/skip) 0
+G2R LmdbNativeKernelDeclineCensusTest#noThemeQueryDeclinesTheKernel | [theme queries that failed to execute]  Expecting empty but was: ["SOCIAL_MEDIA q12: org.eclipse.rdf4j.sail.SailException: java.io.IOException: Interrupted while capturing dictionary identity",     "L
+R2G LmdbNoneStreamingIngestionTest#publicNoneCapacityRecoveryFailureRejectsContinuationAndPreservesPrefix(Path)
+R2G LmdbNativeKernelDeclineCensusTest#pharmaQ11RetainsTheRequiredSemanticNestedLoopFallback

@@ -1,0 +1,790 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://maven.apache.org/surefire/maven-surefire-plugin/xsd/surefire-test-report.xsd" version="3.0.2" name="org.eclipse.rdf4j.sail.lmdb.LmdbLiteralJoinKeyRouteDifferentialTest" time="2.793" tests="2" errors="0" skipped="0" failures="1" flakes="0">
+  <properties>
+    <property name="maven.compiler.showWarnings" value="false"/>
+    <property name="java.specification.version" value="27"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.predicateBucketCount" value="64"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.subjectBucketCount" value="4096"/>
+    <property name="sun.jnu.encoding" value="UTF-8"/>
+    <property name="formatter.skip" value="true"/>
+    <property name="java.class.path" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/datasketches/datasketches-java/9.0.0/datasketches-java-9.0.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-base/6.2.0-SNAPSHOT/rdf4j-sail-base-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-api/6.2.0-SNAPSHOT/rdf4j-sail-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-transaction/6.2.0-SNAPSHOT/rdf4j-common-transaction-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-order/6.2.0-SNAPSHOT/rdf4j-common-order-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-evaluation/6.2.0-SNAPSHOT/rdf4j-queryalgebra-evaluation-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-sparql/6.2.0-SNAPSHOT/rdf4j-repository-sparql-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-sparqlxml/6.2.0-SNAPSHOT/rdf4j-queryresultio-sparqlxml-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-iterator/6.2.0-SNAPSHOT/rdf4j-common-iterator-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client/6.2.0-SNAPSHOT/rdf4j-http-client-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-api/6.2.0-SNAPSHOT/rdf4j-http-client-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-jdk/6.2.0-SNAPSHOT/rdf4j-http-client-jdk-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-apache5/6.2.0-SNAPSHOT/rdf4j-http-client-apache5-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/client5/httpclient5/5.6.5/httpclient5-5.6.5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5/5.4.4/httpcore5-5.4.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5-h2/5.4.4/httpcore5-h2-5.4.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-binary/6.2.0-SNAPSHOT/rdf4j-queryresultio-binary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-collection-factory-api/6.2.0-SNAPSHOT/rdf4j-collection-factory-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-math3/3.6.1/commons-math3-3.6.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-model/6.2.0-SNAPSHOT/rdf4j-queryalgebra-model-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-query/6.2.0-SNAPSHOT/rdf4j-query-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-api/6.2.0-SNAPSHOT/rdf4j-rio-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-xml/6.2.0-SNAPSHOT/rdf4j-common-xml-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-codec/commons-codec/1.22.1/commons-codec-1.22.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/no/hasmac/hasmac-json-ld/0.10.2/hasmac-json-ld-0.10.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/github/jsonld-java/jsonld-java/0.13.6/jsonld-java-0.13.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-annotations/2.22/jackson-annotations-2.22.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-core/3.2.4/jackson-core-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-databind/3.2.4/jackson-databind-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-text/1.15.0/commons-text-1.15.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-lang3/3.21.0/commons-lang3-3.21.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model/6.2.0-SNAPSHOT/rdf4j-model-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-api/6.2.0-SNAPSHOT/rdf4j-model-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-annotation/6.2.0-SNAPSHOT/rdf4j-common-annotation-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-vocabulary/6.2.0-SNAPSHOT/rdf4j-model-vocabulary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-exception/6.2.0-SNAPSHOT/rdf4j-common-exception-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-text/6.2.0-SNAPSHOT/rdf4j-common-text-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-io/6.2.0-SNAPSHOT/rdf4j-common-io-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-collection-factory-mapdb3/6.2.0-SNAPSHOT/rdf4j-collection-factory-mapdb3-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/mapdb/3.1.0/mapdb-3.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/kotlin/kotlin-stdlib/1.9.25/kotlin-stdlib-1.9.25.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-api/10.4.0/eclipse-collections-api-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections/10.4.0/eclipse-collections-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-forkjoin/10.4.0/eclipse-collections-forkjoin-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/elsa/3.0.0-M5/elsa-3.0.0-M5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/janino/3.1.12/janino-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/commons-compiler/3.1.12/commons-compiler-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/slf4j/slf4j-api/2.0.20/slf4j-api-2.0.20.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/guava/33.7.2-jre/guava-33.7.2-jre.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/failureaccess/1.0.3/failureaccess-1.0.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jspecify/jspecify/1.0.1/jspecify-1.0.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/at/yawk/lz4/lz4-java/1.11.4/lz4-java-1.11.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/it/unimi/dsi/fastutil/8.5.18/fastutil-8.5.18.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-testsuite/6.2.0-SNAPSHOT/rdf4j-sail-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-api/6.2.0-SNAPSHOT/rdf4j-repository-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryparser-api/6.2.0-SNAPSHOT/rdf4j-queryparser-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-ntriples/6.2.0-SNAPSHOT/rdf4j-rio-ntriples-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-api/6.1.3/junit-jupiter-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/opentest4j/opentest4j/1.3.0/opentest4j-1.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-commons/6.1.3/junit-platform-commons-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-memory/6.2.0-SNAPSHOT/rdf4j-sail-memory-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-testsuite/6.2.0-SNAPSHOT/rdf4j-repository-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-api/6.2.0-SNAPSHOT/rdf4j-queryresultio-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-engine/6.1.3/junit-platform-suite-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-api/6.1.3/junit-platform-suite-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/vintage/junit-vintage-engine/6.1.3/junit-vintage-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/junit/junit/4.13.2/junit-4.13.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest-core/3.0/hamcrest-core-3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-sail/6.2.0-SNAPSHOT/rdf4j-repository-sail-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-turtle/6.2.0-SNAPSHOT/rdf4j-rio-turtle-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-manager/6.2.0-SNAPSHOT/rdf4j-repository-manager-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-event/6.2.0-SNAPSHOT/rdf4j-repository-event-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-http/6.2.0-SNAPSHOT/rdf4j-repository-http-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-binary/6.2.0-SNAPSHOT/rdf4j-rio-binary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-protocol/6.2.0-SNAPSHOT/rdf4j-http-protocol-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-nquads/6.2.0-SNAPSHOT/rdf4j-rio-nquads-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-datatypes/6.2.0-SNAPSHOT/rdf4j-rio-datatypes-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-languages/6.2.0-SNAPSHOT/rdf4j-rio-languages-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-io/commons-io/2.22.0/commons-io-2.22.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-testsuite/6.2.0-SNAPSHOT/rdf4j-model-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-benchmark-common/6.2.0-SNAPSHOT/rdf4j-benchmark-common-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-databind/2.22.4/jackson-databind-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-core/2.22.4/jackson-core-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-core/1.37/jmh-core-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/sf/jopt-simple/jopt-simple/5.0.4/jopt-simple-5.0.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-generator-annprocess/1.37/jmh-generator-annprocess-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-params/6.1.3/junit-jupiter-params-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apiguardian/apiguardian-api/1.1.2/apiguardian-api-1.1.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/awaitility/awaitility/4.3.0/awaitility-4.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest/3.0/hamcrest-3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-launcher/6.1.3/junit-platform-launcher-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-engine/6.1.3/junit-platform-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit-pioneer/junit-pioneer/2.3.0/junit-pioneer-2.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT-tests.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/code/gson/gson/2.14.0/gson-2.14.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/errorprone/error_prone_annotations/2.48.0/error_prone_annotations-2.48.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryparser-sparql/6.2.0-SNAPSHOT/rdf4j-queryparser-sparql-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-trig/6.2.0-SNAPSHOT/rdf4j-rio-trig-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/annotations/26.1.0/annotations-26.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-engine/6.1.3/junit-jupiter-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/assertj/assertj-core/3.27.7/assertj-core-3.27.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy/1.18.3/byte-buddy-1.18.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-core/5.24.0/mockito-core-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy-agent/1.17.7/byte-buddy-agent-1.17.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/objenesis/objenesis/3.3/objenesis-3.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-junit-jupiter/5.24.0/mockito-junit-jupiter-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-classic/1.6.6/logback-classic-1.6.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-core/1.6.6/logback-core-1.6.6.jar"/>
+    <property name="skipFrontend" value="true"/>
+    <property name="java.vm.vendor" value="Azul Systems, Inc."/>
+    <property name="sun.arch.data.model" value="64"/>
+    <property name="maven.test.redirectTestOutputToFile" value="true"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.contextBucketCount" value="16"/>
+    <property name="rdf4j.lmdb.test.forkCount" value="2"/>
+    <property name="java.vendor.url" value="http://www.azul.com/"/>
+    <property name="user.timezone" value="Europe/Oslo"/>
+    <property name="java.vm.specification.version" value="27"/>
+    <property name="os.name" value="Mac OS X"/>
+    <property name="sun.java.launcher" value="SUN_STANDARD"/>
+    <property name="user.country" value="US"/>
+    <property name="sun.boot.library.path" value="/Users/havardottestad/.sdkman/candidates/java/27.0.1.0+9-zulu/lib"/>
+    <property name="sun.java.command" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire/surefirebooter-20261118054520086_6.jar /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire 2026-11-18T05-45-17_772-jvmRun2 surefire-20261118054520086_1tmp surefire_1-20261118054520086_4tmp"/>
+    <property name="http.nonProxyHosts" value="local|*.local|169.254/16|*.169.254/16"/>
+    <property name="jdk.debug" value="release"/>
+    <property name="test" value="LmdbLegacyCalendarCodecTest,LmdbLegacyCalendarNativeCodecTest,LmdbLegacyColdSynopsisFreshnessTest,LmdbLegacyDatatypeGcControlTest,LmdbLegacyEstimatorV2CompatibilityTest,LmdbLegacyFeedbackCommitRaceTest,LmdbLegacyFeedbackFailureRecoveryTest,LmdbLegacyFeedbackReentrantCommitTest,LmdbLegacyFileLifecycleTest,LmdbLegacyFilterReentrantCommitTest,LmdbLegacyFrontierOldWriterTest,LmdbLegacyIndexDiscoveryTest,LmdbLegacyIngestionComplexityTest,LmdbLegacyLanguageTagStoreTest,LmdbLegacyLogicalIdentityTest,LmdbLegacyMalformedOwnerReclamationRegressionTest,LmdbLegacyNoOpMarkerRegressionTest,LmdbLegacyNoneImportCollisionTest,LmdbLegacyPersistedFilterFreshnessTest,LmdbLegacyPersistedOperatorFreshnessTest,LmdbLegacyPolicyStabilityTest,LmdbLegacyPredicateDomainFreshnessTest,LmdbLegacyPreparedBulkCompatibilityTest,LmdbLegacyReferenceCountRepairTest,LmdbLegacyRetirementQueueBootstrapTest,LmdbLegacySemanticStoreTest,LmdbLegacySemiAntiReentrantCommitTest,LmdbLegacySynopsisOldWriterTest,LmdbLegacyUnmarkedDomainLifecycleTest,LmdbLegacyV4EarlyFenceTest,LmdbLeoRolloutProfileFailClosedTest,LmdbLeoSurfaceStatsTest,LmdbLibraryLoanCountRegressionTest,LmdbLibraryQ9CatalogExpectationTest,LmdbLiteralEqualsTest,LmdbLiteralInlinedCoreDatatypeTest,LmdbLiteralJoinKeyRouteDifferentialTest,LmdbLongLiteralContainsFilterTest,LmdbLoweredGraphInputAuthorityTest,LmdbMainDatabaseOpenContractTest,LmdbMaintenanceCleanupFailureIsolationTest,LmdbMaintenanceGrowthTest,LmdbMapGrowthCoordinatorTest,LmdbMapGrowthMetricsTest,LmdbMapGrowthReplayLifecycleTest,LmdbMappedOperatorLearningContextTest,LmdbMappedPlanningPublicationRaceTest,LmdbMappedSemanticKindLearningTest,LmdbMappedStatisticalLineageTest,LmdbMappedWholeOperatorSurfaceTest,LmdbMappingAnchorTest,LmdbMarkerWritersPublicTest,LmdbMedicalValuesUnionFilterCountTest,LmdbMemoizedPriceClosureTest,LmdbMemoryOverflowMigrationTest,LmdbMergeJoinLeapfrogTest,LmdbMinusAntiJoinSemanticsTest,LmdbMinusReferencedVariablesTest,LmdbMixedPlaneSnapshotTest,LmdbMutationStampRegressionTest,LmdbNativeAccessFactsTest,LmdbNativeAccumulateJoinTest,LmdbNativeAdaptiveFilterPlacementTest,LmdbNativeAdaptiveHashJoinTest,LmdbNativeAdjacencyBatchContractTest,LmdbNativeAdjacencySemijoinAdmissionTest,LmdbNativeAdmissionDeadlineTest,LmdbNativeAdvisoryLearnerTest,LmdbNativeAggregateDemandTest,LmdbNativeAggregateExplanationRouteTest,LmdbNativeAggregateExpressionTest,LmdbNativeAggregateFilterSemanticsTest,LmdbNativeAggregateOverOptionalCoalesceTest,LmdbNativeAggregateParallelWarmupTest,LmdbNativeAggregateRangeOrderFirstRedTest,LmdbNativeAggregateValuesCompilerTest,LmdbNativeAgmBoundTest,LmdbNativeAlgebraCensusTest,LmdbNativeAliasJoinEncounterOrderTest,LmdbNativeAliasJoinWorkTest,LmdbNativeAndUnknownBindingContractTest,LmdbNativeApiParameterParityTest,LmdbNativeBNodeExpressionTest,LmdbNativeBatchDistinctSampledBoundTest,LmdbNativeBatchExecutionTest,LmdbNativeBatchedProbeTest,LmdbNativeBoundaryFirstAssociationTest,LmdbNativeCardinalityCoverageTest,LmdbNativeCensusAggregateTest,LmdbNativeCensusCancellationTest,LmdbNativeCensusGraphDatasetTest,LmdbNativeChunkHashBuildTest,LmdbNativeChunkPipelineSetupFailureTest,LmdbNativeChunkPipelineTest,LmdbNativeChunkPrefixRowStateTest,LmdbNativeComparisonCompilerTest,LmdbNativeCompatibilityRegressionTest,LmdbNativeCompositeOptionalDifferentialTest,LmdbNativeCompoundExistsPlacementTest,LmdbNativeCompoundExistsSemanticsTest"/>
+    <property name="surefire.test.class.path" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/datasketches/datasketches-java/9.0.0/datasketches-java-9.0.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-base/6.2.0-SNAPSHOT/rdf4j-sail-base-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-api/6.2.0-SNAPSHOT/rdf4j-sail-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-transaction/6.2.0-SNAPSHOT/rdf4j-common-transaction-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-order/6.2.0-SNAPSHOT/rdf4j-common-order-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-evaluation/6.2.0-SNAPSHOT/rdf4j-queryalgebra-evaluation-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-sparql/6.2.0-SNAPSHOT/rdf4j-repository-sparql-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-sparqlxml/6.2.0-SNAPSHOT/rdf4j-queryresultio-sparqlxml-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-iterator/6.2.0-SNAPSHOT/rdf4j-common-iterator-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client/6.2.0-SNAPSHOT/rdf4j-http-client-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-api/6.2.0-SNAPSHOT/rdf4j-http-client-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-jdk/6.2.0-SNAPSHOT/rdf4j-http-client-jdk-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-apache5/6.2.0-SNAPSHOT/rdf4j-http-client-apache5-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/client5/httpclient5/5.6.5/httpclient5-5.6.5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5/5.4.4/httpcore5-5.4.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5-h2/5.4.4/httpcore5-h2-5.4.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-binary/6.2.0-SNAPSHOT/rdf4j-queryresultio-binary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-collection-factory-api/6.2.0-SNAPSHOT/rdf4j-collection-factory-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-math3/3.6.1/commons-math3-3.6.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-model/6.2.0-SNAPSHOT/rdf4j-queryalgebra-model-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-query/6.2.0-SNAPSHOT/rdf4j-query-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-api/6.2.0-SNAPSHOT/rdf4j-rio-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-xml/6.2.0-SNAPSHOT/rdf4j-common-xml-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-codec/commons-codec/1.22.1/commons-codec-1.22.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/no/hasmac/hasmac-json-ld/0.10.2/hasmac-json-ld-0.10.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/github/jsonld-java/jsonld-java/0.13.6/jsonld-java-0.13.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-annotations/2.22/jackson-annotations-2.22.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-core/3.2.4/jackson-core-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-databind/3.2.4/jackson-databind-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-text/1.15.0/commons-text-1.15.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-lang3/3.21.0/commons-lang3-3.21.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model/6.2.0-SNAPSHOT/rdf4j-model-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-api/6.2.0-SNAPSHOT/rdf4j-model-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-annotation/6.2.0-SNAPSHOT/rdf4j-common-annotation-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-vocabulary/6.2.0-SNAPSHOT/rdf4j-model-vocabulary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-exception/6.2.0-SNAPSHOT/rdf4j-common-exception-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-text/6.2.0-SNAPSHOT/rdf4j-common-text-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-io/6.2.0-SNAPSHOT/rdf4j-common-io-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-collection-factory-mapdb3/6.2.0-SNAPSHOT/rdf4j-collection-factory-mapdb3-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/mapdb/3.1.0/mapdb-3.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/kotlin/kotlin-stdlib/1.9.25/kotlin-stdlib-1.9.25.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-api/10.4.0/eclipse-collections-api-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections/10.4.0/eclipse-collections-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-forkjoin/10.4.0/eclipse-collections-forkjoin-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/elsa/3.0.0-M5/elsa-3.0.0-M5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/janino/3.1.12/janino-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/commons-compiler/3.1.12/commons-compiler-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/slf4j/slf4j-api/2.0.20/slf4j-api-2.0.20.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/guava/33.7.2-jre/guava-33.7.2-jre.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/failureaccess/1.0.3/failureaccess-1.0.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jspecify/jspecify/1.0.1/jspecify-1.0.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/at/yawk/lz4/lz4-java/1.11.4/lz4-java-1.11.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/it/unimi/dsi/fastutil/8.5.18/fastutil-8.5.18.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-testsuite/6.2.0-SNAPSHOT/rdf4j-sail-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-api/6.2.0-SNAPSHOT/rdf4j-repository-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryparser-api/6.2.0-SNAPSHOT/rdf4j-queryparser-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-ntriples/6.2.0-SNAPSHOT/rdf4j-rio-ntriples-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-api/6.1.3/junit-jupiter-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/opentest4j/opentest4j/1.3.0/opentest4j-1.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-commons/6.1.3/junit-platform-commons-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-memory/6.2.0-SNAPSHOT/rdf4j-sail-memory-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-testsuite/6.2.0-SNAPSHOT/rdf4j-repository-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-api/6.2.0-SNAPSHOT/rdf4j-queryresultio-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-engine/6.1.3/junit-platform-suite-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-api/6.1.3/junit-platform-suite-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/vintage/junit-vintage-engine/6.1.3/junit-vintage-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/junit/junit/4.13.2/junit-4.13.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest-core/3.0/hamcrest-core-3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-sail/6.2.0-SNAPSHOT/rdf4j-repository-sail-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-turtle/6.2.0-SNAPSHOT/rdf4j-rio-turtle-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-manager/6.2.0-SNAPSHOT/rdf4j-repository-manager-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-event/6.2.0-SNAPSHOT/rdf4j-repository-event-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-http/6.2.0-SNAPSHOT/rdf4j-repository-http-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-binary/6.2.0-SNAPSHOT/rdf4j-rio-binary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-protocol/6.2.0-SNAPSHOT/rdf4j-http-protocol-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-nquads/6.2.0-SNAPSHOT/rdf4j-rio-nquads-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-datatypes/6.2.0-SNAPSHOT/rdf4j-rio-datatypes-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-languages/6.2.0-SNAPSHOT/rdf4j-rio-languages-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-io/commons-io/2.22.0/commons-io-2.22.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-testsuite/6.2.0-SNAPSHOT/rdf4j-model-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-benchmark-common/6.2.0-SNAPSHOT/rdf4j-benchmark-common-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-databind/2.22.4/jackson-databind-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-core/2.22.4/jackson-core-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-core/1.37/jmh-core-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/sf/jopt-simple/jopt-simple/5.0.4/jopt-simple-5.0.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-generator-annprocess/1.37/jmh-generator-annprocess-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-params/6.1.3/junit-jupiter-params-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apiguardian/apiguardian-api/1.1.2/apiguardian-api-1.1.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/awaitility/awaitility/4.3.0/awaitility-4.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest/3.0/hamcrest-3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-launcher/6.1.3/junit-platform-launcher-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-engine/6.1.3/junit-platform-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit-pioneer/junit-pioneer/2.3.0/junit-pioneer-2.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT-tests.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/code/gson/gson/2.14.0/gson-2.14.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/errorprone/error_prone_annotations/2.48.0/error_prone_annotations-2.48.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryparser-sparql/6.2.0-SNAPSHOT/rdf4j-queryparser-sparql-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-trig/6.2.0-SNAPSHOT/rdf4j-rio-trig-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/annotations/26.1.0/annotations-26.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-engine/6.1.3/junit-jupiter-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/assertj/assertj-core/3.27.7/assertj-core-3.27.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy/1.18.3/byte-buddy-1.18.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-core/5.24.0/mockito-core-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy-agent/1.17.7/byte-buddy-agent-1.17.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/objenesis/objenesis/3.3/objenesis-3.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-junit-jupiter/5.24.0/mockito-junit-jupiter-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-classic/1.6.6/logback-classic-1.6.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-core/1.6.6/logback-core-1.6.6.jar"/>
+    <property name="sun.cpu.endian" value="little"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.nominalEntries" value="64"/>
+    <property name="user.home" value="/Users/havardottestad"/>
+    <property name="user.language" value="en"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.objectBucketCount" value="4096"/>
+    <property name="java.specification.vendor" value="Oracle Corporation"/>
+    <property name="rdf4j.build.root" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build"/>
+    <property name="java.version.date" value="2026-10-20"/>
+    <property name="java.home" value="/Users/havardottestad/.sdkman/candidates/java/27.0.1.0+9-zulu"/>
+    <property name="file.separator" value="/"/>
+    <property name="basedir" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb"/>
+    <property name="java.vm.compressedOopsMode" value="Zero based"/>
+    <property name="line.separator" value="&#10;"/>
+    <property name="java.vm.specification.vendor" value="Oracle Corporation"/>
+    <property name="java.specification.name" value="Java Platform API Specification"/>
+    <property name="rdf4j.test.tmpDirectory" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.contextPairSketchesEnabled" value="false"/>
+    <property name="rdf4j.test.tmpRoot" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05"/>
+    <property name="skipITs" value="true"/>
+    <property name="java.awt.headless" value="true"/>
+    <property name="rdf4j.test.outputDirectory" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT"/>
+    <property name="apple.awt.application.name" value="ForkedBooter"/>
+    <property name="surefire.real.class.path" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire/surefirebooter-20261118054520086_6.jar"/>
+    <property name="rdf4j.lmdb.test.forkTmpDirectory" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2"/>
+    <property name="sun.management.compiler" value="HotSpot 64-Bit Tiered Compilers"/>
+    <property name="ftp.nonProxyHosts" value="local|*.local|169.254/16|*.169.254/16"/>
+    <property name="java.runtime.version" value="27.0.1+9"/>
+    <property name="user.name" value="havardottestad"/>
+    <property name="stdout.encoding" value="UTF-8"/>
+    <property name="path.separator" value=":"/>
+    <property name="junit.jupiter.execution.timeout.mode.default" value="enabled"/>
+    <property name="os.version" value="26.7.2"/>
+    <property name="java.runtime.name" value="OpenJDK Runtime Environment"/>
+    <property name="org.lwjgl.librarypath" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2/lwjgl_havardottestad/3.4.2+13/arm64"/>
+    <property name="file.encoding" value="UTF-8"/>
+    <property name="rdf4j.lmdb.test.forkNumber" value="2"/>
+    <property name="rdf4j.lmdb.test.surefire" value="true"/>
+    <property name="surefire.failIfNoSpecifiedTests" value="false"/>
+    <property name="java.vm.name" value="OpenJDK 64-Bit Server VM"/>
+    <property name="java.vendor.version" value="Zulu27.30+107-CA"/>
+    <property name="localRepository" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository"/>
+    <property name="java.vendor.url.bug" value="http://www.azul.com/support/"/>
+    <property name="java.io.tmpdir" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_05/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-2"/>
+    <property name="java.version" value="27.0.1"/>
+    <property name="user.dir" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb"/>
+    <property name="junit.jupiter.execution.timeout.default" value="10 m"/>
+    <property name="os.arch" value="aarch64"/>
+    <property name="java.vm.specification.name" value="Java Virtual Machine Specification"/>
+    <property name="native.encoding" value="UTF-8"/>
+    <property name="java.library.path" value="/Users/havardottestad/Library/Java/Extensions:/Library/Java/Extensions:/Network/Library/Java/Extensions:/System/Library/Java/Extensions:/usr/lib/java:."/>
+    <property name="java.vm.info" value="mixed mode, sharing"/>
+    <property name="stderr.encoding" value="UTF-8"/>
+    <property name="java.vendor" value="Azul Systems, Inc."/>
+    <property name="java.vm.version" value="27.0.1+9"/>
+    <property name="stdin.encoding" value="UTF-8"/>
+    <property name="japicmp.skip" value="true"/>
+    <property name="impsort.skip" value="true"/>
+    <property name="sun.io.unicode.encoding" value="UnicodeBig"/>
+    <property name="maven.repo.local" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo"/>
+    <property name="socksNonProxyHosts" value="local|*.local|169.254/16|*.169.254/16"/>
+    <property name="java.class.version" value="71.0"/>
+    <property name="maven.repo.local.head" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository"/>
+  </properties>
+  <testcase name="storedIriPredicateJoinPreservesOptionalRowsThroughClosingProjection" classname="org.eclipse.rdf4j.sail.lmdb.LmdbLiteralJoinKeyRouteDifferentialTest" time="1.191">
+    <system-out><![CDATA[IRI_OPTIONAL_CLOSING_PROJECTION_ROUTE_CONTROL
+  memory ordinary factory=MemoryStore default evaluator
+  memory ordinary plan=Projection (resultSizeActual=9)
+╠══ ProjectionElemList
+║     ProjectionElem "left"
+║     ProjectionElem "right"
+║     ProjectionElem "predicate"
+║     ProjectionElem "note"
+╚══ LeftJoin (LeftJoinIterator) (resultSizeActual=9)
+   ├── Join (JoinIterator) (resultSizeActual=9) [left]
+   │  ╠══ StatementPattern (costEstimate=5.00, resultSizeEstimate=5.00, resultSizeActual=5) [left]
+   │  ║     s: Var (name=left) (bindingState=unbound)
+   │  ║     p: Var (name=predicate) (bindingState=unbound)
+   │  ║     o: Var (name=leftValue) (bindingState=unbound)
+   │  ╚══ StatementPattern (costEstimate=4.64, resultSizeEstimate=5.00, resultSizeActual=9) [right]
+   │        s: Var (name=right) (bindingState=unbound)
+   │        p: Var (name=predicate) (bindingState=bound)
+   │        o: Var (name=rightValue) (bindingState=unbound)
+   └── StatementPattern (resultSizeEstimate=1.00, resultSizeActual=3) [right]
+         s: Var (name=left) (bindingState=bound)
+         p: Var (name=_const_0, value=urn:iri-key:detail, anonymous)
+         o: Var (name=note) (bindingState=unbound)
+
+  memory bag={left=<urn:iri-key:right:2>;predicate=<urn:iri-key:p:2>;right=<urn:iri-key:left:2>=1, left=<urn:iri-key:right:1>;predicate=<urn:iri-key:p:1>;right=<urn:iri-key:left:1>=1, left=<urn:iri-key:left:1>;note="memo";predicate=<urn:iri-key:detail>;right=<urn:iri-key:left:1>=1, left=<urn:iri-key:right:2>;predicate=<urn:iri-key:p:2>;right=<urn:iri-key:right:2>=1, left=<urn:iri-key:left:2>;predicate=<urn:iri-key:p:2>;right=<urn:iri-key:right:2>=1, left=<urn:iri-key:left:1>;note="memo";predicate=<urn:iri-key:p:1>;right=<urn:iri-key:right:1>=1, left=<urn:iri-key:left:1>;note="memo";predicate=<urn:iri-key:p:1>;right=<urn:iri-key:left:1>=1, left=<urn:iri-key:left:2>;predicate=<urn:iri-key:p:2>;right=<urn:iri-key:left:2>=1, left=<urn:iri-key:right:1>;predicate=<urn:iri-key:p:1>;right=<urn:iri-key:right:1>=1}
+  generic LMDB factory=org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategyFactory
+  generic LMDB plan=Projection (resultSizeActual=9)
+╠══ ProjectionElemList
+║     ProjectionElem "left"
+║     ProjectionElem "right"
+║     ProjectionElem "predicate"
+║     ProjectionElem "note"
+╚══ LeftJoin (LeftJoinIterator) (resultSizeActual=9)
+   ├── Join (InnerMergeJoinIterator) (resultSizeActual=9) [left]
+   │  ╠══ StatementPattern [statementOrder: P]  (costEstimate=3.00, resultSizeEstimate=1.00, resultSizeActual=5) [left]
+   │  ║     s: Var (name=left) (bindingState=unbound)
+   │  ║     p: Var (name=predicate) (bindingState=unbound)
+   │  ║     o: Var (name=leftValue) (bindingState=unbound)
+   │  ╚══ StatementPattern [statementOrder: P]  (costEstimate=3.30, resultSizeEstimate=1.00, resultSizeActual=5) [right]
+   │        s: Var (name=right) (bindingState=unbound)
+   │        p: Var (name=predicate) (bindingState=unbound)
+   │        o: Var (name=rightValue) (bindingState=unbound)
+   └── StatementPattern (resultSizeEstimate=1.00, resultSizeActual=3) [right]
+         s: Var (name=left) (bindingState=bound)
+         p: Var (name=_const_0, value=urn:iri-key:detail, anonymous)
+         o: Var (name=note) (bindingState=unbound)
+
+  generic LMDB bag={left=<urn:iri-key:right:2>;predicate=<urn:iri-key:p:2>;right=<urn:iri-key:left:2>=1, left=<urn:iri-key:right:1>;predicate=<urn:iri-key:p:1>;right=<urn:iri-key:left:1>=1, left=<urn:iri-key:left:1>;note="memo";predicate=<urn:iri-key:detail>;right=<urn:iri-key:left:1>=1, left=<urn:iri-key:right:2>;predicate=<urn:iri-key:p:2>;right=<urn:iri-key:right:2>=1, left=<urn:iri-key:left:2>;predicate=<urn:iri-key:p:2>;right=<urn:iri-key:right:2>=1, left=<urn:iri-key:left:1>;note="memo";predicate=<urn:iri-key:p:1>;right=<urn:iri-key:right:1>=1, left=<urn:iri-key:left:1>;note="memo";predicate=<urn:iri-key:p:1>;right=<urn:iri-key:left:1>=1, left=<urn:iri-key:left:2>;predicate=<urn:iri-key:p:2>;right=<urn:iri-key:left:2>=1, left=<urn:iri-key:right:1>;predicate=<urn:iri-key:p:1>;right=<urn:iri-key:right:1>=1}
+  native default factory=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategyFactory
+  native default plan=LMDB native physical plan (executed)
+  invocation[0]:
+    status: COMPLETED
+    opens: 1
+    strategy: nestedLoop
+    initialBoundMask: 0x0
+    actualOrder:
+      0: LeftJoin(left=MultiJoin(order=[Pattern(s=?right#0, p=?predicate#1, o=?rightValue#2, c=*, contexts=any) -> Pattern(s=?left#3, p=?predicate#1, o=?leftValue#4, c=*, contexts=any)]), right=Pattern(s=?left#3, p=const(1666), o=?note#5, c=*, contexts=any))
+    janino:
+      used: false
+      reason: NOT_ATTEMPTED[no Janino activation point reached]
+    adjacencyAccess:
+      used: true
+      attempts:
+        0:
+          source: IN_MEMORY_ADJACENCY
+          outcome: CANDIDATE
+          reason: CANDIDATE_ADJACENCY[variant=4,cost=6.0..10.0]
+          where: Pattern(s=?right#0, p=?predicate#1, o=?rightValue#2, c=*, contexts=any)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: UNBOUND
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+        1:
+          source: LMDB
+          outcome: CANDIDATE
+          reason: CANDIDATE_LMDB[variant=2567,cost=9.75..16.25]
+          where: Pattern(s=?right#0, p=?predicate#1, o=?rightValue#2, c=*, contexts=any)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: UNBOUND
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+        2:
+          source: LMDB
+          outcome: OUTRANKED
+          reason: OUTRANKED_LMDB[winner=ADJACENCY]
+          where: Pattern(s=?right#0, p=?predicate#1, o=?rightValue#2, c=*, contexts=any)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: UNBOUND
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+        3:
+          source: IN_MEMORY_ADJACENCY
+          outcome: SELECTED
+          reason: SELECTED_ADJACENCY[variant=4]
+          where: Pattern(s=?right#0, p=?predicate#1, o=?rightValue#2, c=*, contexts=any)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: UNBOUND
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+      measurements:
+        IN_MEMORY_ADJACENCY:
+          completed: 1
+          censored: 0
+          rowsScannedActual: 5
+          rowsMatchedActual: 5
+          rowsFilteredActual: 0
+    adjacencySIP:
+      used: false
+      scope: planner/interpreted
+      state: NOT_CONSIDERED
+      reason: NOT_ATTEMPTED[no adjacency SIP activation point reached]
+    adaptiveFilterPlacement:
+      used: false
+      scope: planner/interpreted
+      reason: UNSUPPORTED_PLAN[type=LeftJoinPlan]
+      epochs: []
+      finalDepth: <not applicable>
+    runtimeSIP:
+      used: false
+      scope: generated/factorized
+      reason: NOT_ATTEMPTED[no generated/runtime SIP domain installed]
+      activeDomains: 0
+      installedDomains: 0
+      membershipTests: 0
+      domainDrivenRows: 0
+      rowsRejectedBeforeProbe: 0
+      bypassedTests: 0
+      rejectionRatio: 0.0000
+      retainedBytes: 0
+      memoryRefusals: 0
+      domains:
+        <none>
+    factorization:
+      used: false
+      scope: native/generated
+      modes: []
+      rootRows: 0
+      parentRows: 0
+      candidateRows: 0
+      storedLanes: 0
+      flatEquivalentRows: 0
+      rowsRejectedBeforeMaterialization: 0
+      optionalNullLanes: 0
+      multiplicityExtra: 0
+      materializationBoundaries: 0
+      flattenedRows: 0
+      compressionRatio: 1.0000
+      admissionRefusals: 0
+    runtimeFilterPlacement:
+      used: false
+      scope: generated/factorized
+      reason: NOT_ATTEMPTED[no generated/factorized filter placement observed]
+      filtersRelocated: 0
+      tests: 0
+      filters:
+        <none>
+
+Query explanation
+Projection (costEstimate=90, resultSizeEstimate=9.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedUncertaintyRows=0, optimizer.cascadesMaterializationNanos=4.0M, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=90, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=16, optimizer.cascadesLogicalExpressions=8.00, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedCostUncertaintyRows=0, optimizer.cascadesPartitionProbes=0, optimizer.cascadesWorkUnits=12, plannedCostRowQErrorMax=1.00, plannedWorkRows=90, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, optimizer.cascadesEncodeNanos=0, optimizer.cascadesPhysicalExpressions=10, optimizer.cascadesFrontierHighWaterMark=10, optimizer.costEventSequentialRows=90, optimizer.cascadesWinners=16, plannedObjectiveScore=99, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, optimizer.cascadesCacheNanos=1.1M, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, optimizer.cascadesExtractionNanos=386.8K, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, optimizer.cascadesCandidateEvaluations=12, plannedCardinalityConfidence=1.00, optimizer.cascadesGroups=7.00, optimizer.costEventPeakMemoryRows=0, optimizer.cascadesSearchNanos=8.8M, optimizer.costEventHashBuildRows=0, optimizer.cascadesRetainedCandidates=16, plannedCostExpressionEvaluations=0, plannedCardinalityRows=9.00, plannedCardinalityQError=1.00, plannedCostWorkQErrorMax=1.00, optimizer.cascadesRuleWork=0, optimizer.cascadesRootRows=9.00, plannedCascadesEvidenceCount=0, optimizer.cascadesRootCostWorkRows=99, optimizer.cascadesPredicateProbes=0, optimizer.costEventObjective=90, plannedCostHashBuildRows=0, optimizer.costEventRows=9.00, optimizer.costEventIteratorOpens=0, optimizer.cascadesRetainedCandidateHighWaterMark=16, optimizer.cascadesDphypPairProbes=0, plannedCostWorkRows=90, plannedCostFinalRows=9.00, plannedCostSequentialRows=90, plannedEstimateUsage=alternative_ranking, plannedEstimateDecisionId=packed-selected-plan:g0:e0, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesRule=packed-selected-plan, optimizer.connectedEnumeration=connected-prefix-only, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.cascadesQueryTemplateCacheHit=false, optimizer.costEventPhase=operator, optimizer.pipelinePlanCacheHit=false, optimizer.cascadesPriceAvailability=AVAILABLE, optimizer.frontierSessionFallbackReason=no_generation, optimizer.cascadesCompleteness=COMPLETE, optimizer.cascadesPlanCacheHit=false, plannedEstimateSource=cascades, nativePhysicalPlan=SealedProjection(NativeRows(arg=LeftJoin(left=MultiJoin(order=[Pattern(s=?right#0, p=?predicate#1, o=?rightValue#2, c=*, contexts=any) -> Pattern(s=?left#3, p=?predicate#1, o=?leftValue#4, c=*, contexts=any)]), right=Pattern(s=?left#3, p=const(1666), o=?note#5, c=*, contexts=any)), sourceSlots=[?left#3, ?right#0, ?predicate#1, ?note#5], distinct=false, orderSlots=[], offset=0, limit=-1)), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.planAssumptions=none, optimizer.cascadesCostComparisonCompleteness=COMPLETE, optimizer.costEventContextFingerprint=5f2f7b6fb8b538d6, optimizer.cascadesApplied=true, optimizer.cascadesSkipSketchJoinOrder=false, optimizer.cascadesMode=auto, optimizer.costEventCostScope=local, optimizer.cascadesApproximate=false, optimizer.costEventDigest=cee51408b15c12f153f99409b4bf6360, optimizer.leoPlanFeedbackRecordedActual=1, nativeExecutionPath=nativeProjectionBoundary)
+╠══ ProjectionElemList
+║     ProjectionElem "left"
+║     ProjectionElem "right"
+║     ProjectionElem "predicate"
+║     ProjectionElem "note"
+╚══ LeftJoin (LeftJoinIterator) (costEstimate=28, resultSizeEstimate=9.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.hashJoinProbeInputRows=9.00, optimizer.hashJoinBuildRows=1.00, plannedCostIteratorOpens=0, optimizer.costEventResultRows=9.00, optimizer.costEventWorkRows=28, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=14, optimizer.costEventPeakMemoryRows=1.00, optimizer.costEventHashBuildRows=1.00, optimizer.costEventHashProbeRows=18, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=9.00, plannedCostResultRows=9.00, plannedRepeatedInvocations=1.00, plannedWorkRows=28, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=28, optimizer.hashJoinPeakMemoryRows=1.00, plannedCostHashBuildRows=1.00, plannedCostHashProbeRows=18, optimizer.costEventRows=9.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=0, optimizer.hashJoinExecutionPartitions=1.00, optimizer.costEventSequentialRows=0, plannedCostPeakMemoryRows=1.00, plannedCostCartesianWorkRows=0, plannedCostWorkRows=28, plannedCostFinalRows=9.00, plannedCostSequentialRows=0, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, optimizer.hashJoinCandidateRows=9.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.physicalJoinImplementation=independent-hash, optimizer.cascadesRule=packed-selected-plan, optimizer.hashJoinBuildSide=right, optimizer.joinAlgorithmHint=hash, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=physical-join, optimizer.frontierSessionFallbackReason=no_generation, optimizer.hashJoinRequiredBuildSide=right, optimizer.hashJoinCandidateEstimateSource=product-missing-evidence, plannedEstimateSource=cascades, nativePhysicalPlan=SealedProjection(NativeRows(arg=LeftJoin(left=MultiJoin(order=[Pattern(s=?right#0, p=?predicate#1, o=?rightValue#2, c=*, contexts=any) -> Pattern(s=?left#3, p=?predicate#1, o=?leftValue#4, c=*, contexts=any)]), right=Pattern(s=?left#3, p=const(1666), o=?note#5, c=*, contexts=any)), sourceSlots=[?left#3, ?right#0, ?predicate#1, ?note#5], distinct=false, orderSlots=[], offset=0, limit=-1)), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=7140ebe4a28d902, optimizer.hashJoinCompatibilityBindings=left, optimizer.hashJoinLookupBindings=left, optimizer.costEventCostScope=local, optimizer.costEventDigest=4d5a55c6297b25e69b18a86725ca0170, nativeExecutionPath=nestedLoop)
+   ├── Join (costEstimate=9.00, resultSizeEstimate=9.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.dependentJoinCandidateCost=49, plannedCostIteratorOpens=0, optimizer.costEventResultRows=9.00, optimizer.contextualEvidenceCandidateStateId=0, optimizer.costEventWorkRows=9.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=7.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=9.00, plannedExactSurfaceScannedRows=14, plannedSurfaceExact=1.00, plannedCostResultRows=9.00, plannedRepeatedInvocations=1.00, optimizer.contextualEvidenceJoinRows=9.00, plannedWorkRows=9.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=9.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=9.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=0, optimizer.costEventSequentialRows=0, plannedSurfaceRows=9.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=9.00, plannedCostFinalRows=9.00, plannedCostSequentialRows=0, optimizer.costEventPrefixRows=5.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedSurfaceBranches=1.00, optimizer.contextualEvidenceCandidateRows=9.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.contextualEvidenceCandidateRowScope=contextual, optimizer.physicalJoinImplementation=dependent-iteration, optimizer.cascadesRule=packed-selected-plan, optimizer.connectedEnumeration=connected-prefix-only, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=physical-join, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateSource=lmdb-finite-connected-surface, optimizer.contextualEvidenceCandidateRetention=declined:no-state, plannedFrontierGuarantee=database_exact, nativePhysicalPlan=NativeRows(arg=MultiJoin(order=[Pattern(s=?right#0, p=?predicate#1, o=?rightValue#2, c=*, contexts=any) -> Pattern(s=?left#3, p=?predicate#1, o=?leftValue#4, c=*, contexts=any)]), sourceSlots=[?right#0, ?predicate#1, ?rightValue#2, ?left#3, ?leftValue#4], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=d4c8c32225fc1d55, optimizer.costEventCostScope=local, plannedEstimateFusion=exact_connected_join_surface, optimizer.costEventDigest=d0202151a46be60dcb5aef5c610f12eb) [left]
+   │  ╠══ StatementPattern (costEstimate=12, resultSizeEstimate=5.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=5.00, plannedAccessRows=5.00, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=5.00, optimizer.costEventWorkRows=12, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=2.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=5.00, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=5.00, plannedCostResultRows=5.00, plannedRepeatedInvocations=1.00, plannedWorkRows=12, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=12, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=5.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=5.00, plannedAccessWorkRows=5.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedNativeCandidateRowsPerInvocation=5.00, plannedCostWorkRows=12, plannedCostFinalRows=5.00, plannedCostSequentialRows=5.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=1.00, plannedCostRandomSeeks=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=spoc, plannedIndexAccessMode=fullScan, plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, optimizer.costEventDigest=8ef93e3a8d55fba2810a7ac3b06833fe) [left]
+   │  ║     s: Var (name=right) (bindingState=unbound)
+   │  ║     p: Var (name=predicate) (bindingState=unbound)
+   │  ║     o: Var (name=rightValue) (bindingState=unbound)
+   │  ╚══ StatementPattern (costEstimate=28, resultSizeEstimate=9.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=1.80, optimizer.costEventResultRows=9.00, optimizer.costEventWorkRows=28, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=5.00, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=1.80, optimizer.costEventExpressionEvaluations=0, plannedExactSurfaceScannedRows=0, plannedCostResultRows=9.00, plannedRepeatedInvocations=5.00, plannedWorkRows=28, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=5.00, optimizer.costEventSequentialRows=9.00, plannedAccessWorkRows=1.80, plannedContextGlobalRows=5.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedAccessPathCandidates=3.00, optimizer.costEventPrefixRows=5.00, optimizer.costEventRandomSeeks=5.00, plannedCostRandomSeeks=5.00, optimizer.costEventAccessRows=1.80, plannedCostIteratorOpens=5.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=9.00, plannedSurfaceExact=1.00, plannedPrefixSurfaceRows=5.00, optimizer.costEventObjective=28, plannedCostHashBuildRows=0, optimizer.costEventRows=9.00, optimizer.costEventIteratorOpens=5.00, plannedSurfaceRows=9.00, plannedContextPrefixRows=5.00, plannedNativeCandidateRowsPerInvocation=1.80, plannedCostWorkRows=28, plannedIndexPrefixLength=1.00, plannedMemoryRows=0, plannedCostFinalRows=9.00, plannedContextConditionedRows=5.00, plannedSeeks=5.00, plannedCostSequentialRows=9.00, plannedSurfaceBranches=5.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=lmdb-finite-derived-surface, plannedFrontierGuarantee=database_exact, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=e78c19e06a2244d9, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=prefix-extension, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateFusion=exact_connected_surface, optimizer.costEventDigest=eebbac3da57e2330def49836f06130ea) [right]
+   │        s: Var (name=left) (bindingState=unbound)
+   │        p: Var (name=predicate) (bindingState=bound)
+   │        o: Var (name=leftValue) (bindingState=unbound)
+   └── StatementPattern (costEstimate=4.00, resultSizeEstimate=1.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=1.00, plannedAccessRows=1.00, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=1.00, optimizer.costEventWorkRows=4.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=8.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=1.00, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=1.00, plannedCostResultRows=1.00, plannedRepeatedInvocations=1.00, plannedWorkRows=4.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=4.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=1.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=1.00, plannedAccessWorkRows=1.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedNativeCandidateRowsPerInvocation=1.00, plannedCostWorkRows=4.00, plannedIndexPrefixLength=1.00, plannedCostFinalRows=1.00, plannedCostSequentialRows=1.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=1.00, plannedCostRandomSeeks=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesRule=packed-selected-plan, optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING], optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateSource=lmdb-packed-cardinality, nativePhysicalPlan=NativeRows(arg=Pattern(s=?left#0, p=const(1666), o=?note#1, c=*, contexts=any), sourceSlots=[?left#0, ?_const_0#2, ?note#1], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuaranteePredicate=urn:iri-key:detail, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.costEventCostScope=local, optimizer.guaranteeCandidate=not-generated-no-finite-domain, optimizer.guaranteeOptions=generated=0, selected=original, optimizer.costEventDigest=8fd29a463f841d5dc98f060c3c4ad80d, optimizer.guaranteeOptionReason=no-finite-rewrite-domain) [right]
+         s: Var (name=left) (bindingState=bound)
+         p: Var (name=_const_0, value=urn:iri-key:detail, anonymous)
+         o: Var (name=note) (optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING], optimizer.objectGuaranteePredicate=urn:iri-key:detail, bindingState=unbound)
+
+  native default bag={left=<urn:iri-key:right:2>;predicate=<urn:iri-key:p:2>;right=<urn:iri-key:left:2>=1, left=<urn:iri-key:right:1>;predicate=<urn:iri-key:p:1>;right=<urn:iri-key:left:1>=1, left=<urn:iri-key:left:1>;note="memo";predicate=<urn:iri-key:detail>;right=<urn:iri-key:left:1>=1, left=<urn:iri-key:right:2>;predicate=<urn:iri-key:p:2>;right=<urn:iri-key:right:2>=1, left=<urn:iri-key:left:2>;predicate=<urn:iri-key:p:2>;right=<urn:iri-key:right:2>=1, left=<urn:iri-key:left:1>;note="memo";predicate=<urn:iri-key:p:1>;right=<urn:iri-key:right:1>=1, left=<urn:iri-key:left:1>;note="memo";predicate=<urn:iri-key:p:1>;right=<urn:iri-key:left:1>=1, left=<urn:iri-key:left:2>;predicate=<urn:iri-key:p:2>;right=<urn:iri-key:left:2>=1, left=<urn:iri-key:right:1>;predicate=<urn:iri-key:p:1>;right=<urn:iri-key:right:1>=1}
+]]></system-out>
+  </testcase>
+  <testcase name="persistedUnicodeLiteralKeysMatchIndependentOrdinaryAndNativeBags" classname="org.eclipse.rdf4j.sail.lmdb.LmdbLiteralJoinKeyRouteDifferentialTest" time="1.599">
+    <failure message="format-7 literal join key provenance and semantics (4 failures)&#10;	org.opentest4j.AssertionFailedError: [default generic LMDB preserves the ordinary bag] &#10;expected: {&quot;key=&quot;label&quot;@ſ&quot;=1L}&#10; but was: {}&#10;	org.opentest4j.AssertionFailedError: [experimental generic LMDB preserves the ordinary bag and representative] &#10;expected: {&quot;key=&quot;label&quot;@ſ&quot;=1L}&#10; but was: {}&#10;	org.opentest4j.AssertionFailedError: [default native LMDB preserves the ordinary bag] &#10;expected: {&quot;key=&quot;label&quot;@ſ&quot;=1L}&#10; but was: {}&#10;	org.opentest4j.AssertionFailedError: [experimental native LMDB preserves the ordinary bag and representative] &#10;expected: {&quot;key=&quot;label&quot;@ſ&quot;=1L}&#10; but was: {}" type="org.opentest4j.MultipleFailuresError"><![CDATA[org.opentest4j.MultipleFailuresError: 
+format-7 literal join key provenance and semantics (4 failures)
+	org.opentest4j.AssertionFailedError: [default generic LMDB preserves the ordinary bag] 
+expected: {"key="label"@ſ"=1L}
+ but was: {}
+	org.opentest4j.AssertionFailedError: [experimental generic LMDB preserves the ordinary bag and representative] 
+expected: {"key="label"@ſ"=1L}
+ but was: {}
+	org.opentest4j.AssertionFailedError: [default native LMDB preserves the ordinary bag] 
+expected: {"key="label"@ſ"=1L}
+ but was: {}
+	org.opentest4j.AssertionFailedError: [experimental native LMDB preserves the ordinary bag and representative] 
+expected: {"key="label"@ſ"=1L}
+ but was: {}
+	at org.junit.jupiter.api.AssertAll.assertAll(AssertAll.java:80)
+	at org.junit.jupiter.api.AssertAll.assertAll(AssertAll.java:44)
+	at org.junit.jupiter.api.Assertions.assertAll(Assertions.java:3065)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbLiteralJoinKeyRouteDifferentialTest.persistedUnicodeLiteralKeysMatchIndependentOrdinaryAndNativeBags(LmdbLiteralJoinKeyRouteDifferentialTest.java:114)
+	Suppressed: org.opentest4j.AssertionFailedError: [default generic LMDB preserves the ordinary bag] 
+expected: {"key="label"@ſ"=1L}
+ but was: {}
+		at org.eclipse.rdf4j.sail.lmdb.LmdbLiteralJoinKeyRouteDifferentialTest.lambda$persistedUnicodeLiteralKeysMatchIndependentOrdinaryAndNativeBags$8(LmdbLiteralJoinKeyRouteDifferentialTest.java:124)
+		at org.junit.jupiter.api.AssertAll.lambda$assertAll$0(AssertAll.java:68)
+		at java.base/java.util.stream.ReferencePipeline$3$1.accept(ReferencePipeline.java:214)
+		at java.base/java.util.Spliterators$ArraySpliterator.forEachRemaining(Spliterators.java:1024)
+		at java.base/java.util.stream.AbstractPipeline.copyInto(AbstractPipeline.java:570)
+		at java.base/java.util.stream.AbstractPipeline.wrapAndCopyInto(AbstractPipeline.java:560)
+		at java.base/java.util.stream.AbstractPipeline.evaluate(AbstractPipeline.java:635)
+		at java.base/java.util.stream.AbstractPipeline.evaluateToArrayNode(AbstractPipeline.java:291)
+		at java.base/java.util.stream.ReferencePipeline.toArray(ReferencePipeline.java:652)
+		at java.base/java.util.stream.ReferencePipeline.toArray(ReferencePipeline.java:658)
+		at java.base/java.util.stream.ReferencePipeline.toList(ReferencePipeline.java:663)
+		at org.junit.jupiter.api.AssertAll.assertAll(AssertAll.java:77)
+		... 3 more
+	Suppressed: org.opentest4j.AssertionFailedError: [experimental generic LMDB preserves the ordinary bag and representative] 
+expected: {"key="label"@ſ"=1L}
+ but was: {}
+		at org.eclipse.rdf4j.sail.lmdb.LmdbLiteralJoinKeyRouteDifferentialTest.lambda$persistedUnicodeLiteralKeysMatchIndependentOrdinaryAndNativeBags$9(LmdbLiteralJoinKeyRouteDifferentialTest.java:127)
+		at org.junit.jupiter.api.AssertAll.lambda$assertAll$0(AssertAll.java:68)
+		at java.base/java.util.stream.ReferencePipeline$3$1.accept(ReferencePipeline.java:214)
+		at java.base/java.util.Spliterators$ArraySpliterator.forEachRemaining(Spliterators.java:1024)
+		at java.base/java.util.stream.AbstractPipeline.copyInto(AbstractPipeline.java:570)
+		at java.base/java.util.stream.AbstractPipeline.wrapAndCopyInto(AbstractPipeline.java:560)
+		at java.base/java.util.stream.AbstractPipeline.evaluate(AbstractPipeline.java:635)
+		at java.base/java.util.stream.AbstractPipeline.evaluateToArrayNode(AbstractPipeline.java:291)
+		at java.base/java.util.stream.ReferencePipeline.toArray(ReferencePipeline.java:652)
+		at java.base/java.util.stream.ReferencePipeline.toArray(ReferencePipeline.java:658)
+		at java.base/java.util.stream.ReferencePipeline.toList(ReferencePipeline.java:663)
+		at org.junit.jupiter.api.AssertAll.assertAll(AssertAll.java:77)
+		... 3 more
+	Suppressed: org.opentest4j.AssertionFailedError: [default native LMDB preserves the ordinary bag] 
+expected: {"key="label"@ſ"=1L}
+ but was: {}
+		at org.eclipse.rdf4j.sail.lmdb.LmdbLiteralJoinKeyRouteDifferentialTest.lambda$persistedUnicodeLiteralKeysMatchIndependentOrdinaryAndNativeBags$10(LmdbLiteralJoinKeyRouteDifferentialTest.java:129)
+		at org.junit.jupiter.api.AssertAll.lambda$assertAll$0(AssertAll.java:68)
+		at java.base/java.util.stream.ReferencePipeline$3$1.accept(ReferencePipeline.java:214)
+		at java.base/java.util.Spliterators$ArraySpliterator.forEachRemaining(Spliterators.java:1024)
+		at java.base/java.util.stream.AbstractPipeline.copyInto(AbstractPipeline.java:570)
+		at java.base/java.util.stream.AbstractPipeline.wrapAndCopyInto(AbstractPipeline.java:560)
+		at java.base/java.util.stream.AbstractPipeline.evaluate(AbstractPipeline.java:635)
+		at java.base/java.util.stream.AbstractPipeline.evaluateToArrayNode(AbstractPipeline.java:291)
+		at java.base/java.util.stream.ReferencePipeline.toArray(ReferencePipeline.java:652)
+		at java.base/java.util.stream.ReferencePipeline.toArray(ReferencePipeline.java:658)
+		at java.base/java.util.stream.ReferencePipeline.toList(ReferencePipeline.java:663)
+		at org.junit.jupiter.api.AssertAll.assertAll(AssertAll.java:77)
+		... 3 more
+	Suppressed: org.opentest4j.AssertionFailedError: [experimental native LMDB preserves the ordinary bag and representative] 
+expected: {"key="label"@ſ"=1L}
+ but was: {}
+		at org.eclipse.rdf4j.sail.lmdb.LmdbLiteralJoinKeyRouteDifferentialTest.lambda$persistedUnicodeLiteralKeysMatchIndependentOrdinaryAndNativeBags$11(LmdbLiteralJoinKeyRouteDifferentialTest.java:132)
+		at org.junit.jupiter.api.AssertAll.lambda$assertAll$0(AssertAll.java:68)
+		at java.base/java.util.stream.ReferencePipeline$3$1.accept(ReferencePipeline.java:214)
+		at java.base/java.util.Spliterators$ArraySpliterator.forEachRemaining(Spliterators.java:1024)
+		at java.base/java.util.stream.AbstractPipeline.copyInto(AbstractPipeline.java:570)
+		at java.base/java.util.stream.AbstractPipeline.wrapAndCopyInto(AbstractPipeline.java:560)
+		at java.base/java.util.stream.AbstractPipeline.evaluate(AbstractPipeline.java:635)
+		at java.base/java.util.stream.AbstractPipeline.evaluateToArrayNode(AbstractPipeline.java:291)
+		at java.base/java.util.stream.ReferencePipeline.toArray(ReferencePipeline.java:652)
+		at java.base/java.util.stream.ReferencePipeline.toArray(ReferencePipeline.java:658)
+		at java.base/java.util.stream.ReferencePipeline.toList(ReferencePipeline.java:663)
+		at org.junit.jupiter.api.AssertAll.assertAll(AssertAll.java:77)
+		... 3 more
+]]></failure>
+    <system-out><![CDATA[UNICODE_LITERAL_KEY_ROUTE_DIFFERENTIAL
+  source model equal=true
+  persisted format=7
+  stored left=StoredLiteral[label=label, language=ſ, internalId=55818, value="label"@ſ]
+  stored right=StoredLiteral[label=label, language=s, internalId=80394, value="label"@s]
+  memory ordinary factory=MemoryStore default evaluator
+  memory ordinary plan=Projection (resultSizeActual=1)
+╠══ ProjectionElemList
+║     ProjectionElem "key"
+╚══ Join (JoinIterator) (resultSizeActual=1)
+   ├── StatementPattern (costEstimate=3.00, resultSizeEstimate=1.00, resultSizeActual=1) [left]
+   │     s: Var (name=left) (bindingState=unbound)
+   │     p: Var (name=_const_0, value=urn:literal-key:left-label, anonymous)
+   │     o: Var (name=key) (bindingState=unbound)
+   └── StatementPattern (costEstimate=2.45, resultSizeEstimate=1.00, resultSizeActual=1) [right]
+         s: Var (name=right) (bindingState=unbound)
+         p: Var (name=_const_1, value=urn:literal-key:right-label, anonymous)
+         o: Var (name=key) (bindingState=bound)
+
+  memory bag={key="label"@ſ=1}
+  generic LMDB default factory=org.eclipse.rdf4j.sail.lmdb.LmdbEvaluationStrategyFactory
+  generic LMDB default plan=Projection (costEstimate=7.00, resultSizeEstimate=0, resultSizeActual=0, totalTimeActual=1.03ms, selfTimeActual=0.019ms, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedUncertaintyRows=0, optimizer.cascadesMaterializationNanos=686.1K, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=7.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=9.00, optimizer.cascadesLogicalExpressions=5.00, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedCostUncertaintyRows=0, optimizer.cascadesPartitionProbes=0, optimizer.cascadesWorkUnits=7.00, plannedCostRowQErrorMax=1.00, plannedWorkRows=7.00, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, optimizer.cascadesEncodeNanos=0, optimizer.cascadesPhysicalExpressions=6.00, optimizer.cascadesFrontierHighWaterMark=6.00, optimizer.costEventSequentialRows=7.00, optimizer.cascadesWinners=7.00, plannedObjectiveScore=8.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, optimizer.cascadesCacheNanos=571.4K, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, optimizer.cascadesExtractionNanos=144.4K, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, optimizer.cascadesCandidateEvaluations=7.00, plannedCardinalityConfidence=1.00, optimizer.cascadesGroups=5.00, optimizer.costEventPeakMemoryRows=0, optimizer.cascadesSearchNanos=2.8M, optimizer.costEventHashBuildRows=0, optimizer.cascadesRetainedCandidates=7.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=0, plannedCardinalityQError=1.00, plannedCostWorkQErrorMax=1.00, optimizer.cascadesRuleWork=0, optimizer.cascadesRootRows=0, plannedCascadesEvidenceCount=0, optimizer.cascadesRootCostWorkRows=8.00, optimizer.cascadesPredicateProbes=0, optimizer.costEventObjective=7.00, plannedCostHashBuildRows=0, optimizer.costEventRows=0, optimizer.costEventIteratorOpens=0, optimizer.cascadesRetainedCandidateHighWaterMark=7.00, optimizer.cascadesDphypPairProbes=0, plannedCostWorkRows=7.00, plannedCostFinalRows=0, plannedCostSequentialRows=7.00, plannedEstimateUsage=alternative_ranking, plannedEstimateDecisionId=packed-selected-plan:g0:e0, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedCostScope=local, optimizer.cascadesRule=packed-selected-plan, optimizer.connectedEnumeration=connected-prefix-only, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.cascadesQueryTemplateCacheHit=false, optimizer.costEventPhase=operator, optimizer.pipelinePlanCacheHit=false, optimizer.cascadesPriceAvailability=AVAILABLE, optimizer.frontierSessionFallbackReason=no_generation, optimizer.cascadesCompleteness=COMPLETE, optimizer.cascadesPlanCacheHit=false, plannedEstimateSource=cascades, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.planAssumptions=none, optimizer.cascadesCostComparisonCompleteness=UNAVAILABLE_COST, optimizer.costEventContextFingerprint=ac80affd34a11b14, optimizer.cascadesApplied=true, optimizer.cascadesSkipSketchJoinOrder=false, optimizer.cascadesMode=auto, optimizer.costEventCostScope=local, optimizer.cascadesApproximate=false, optimizer.costEventDigest=863cbd197f838c766e70d08abd8bb799, optimizer.leoOperatorFeedbackRecordedActual=1, optimizer.leoPlanFeedbackRecordedActual=1)
+╠══ ProjectionElemList
+║     ProjectionElem "key"
+╚══ Join (JoinIterator) (costEstimate=0, resultSizeEstimate=0, resultSizeActual=0, totalTimeActual=1.01ms, selfTimeActual=0.746ms, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.dependentJoinCandidateCost=6.00, plannedCostIteratorOpens=0, optimizer.costEventResultRows=0, optimizer.contextualEvidenceCandidateStateId=0, optimizer.costEventWorkRows=0, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=7.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=0, plannedExactSurfaceScannedRows=1.00, plannedSurfaceExact=1.00, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, optimizer.contextualEvidenceJoinRows=0, plannedWorkRows=0, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=0, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=0, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=0, optimizer.costEventSequentialRows=0, plannedSurfaceRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=0, plannedCostFinalRows=0, plannedCostSequentialRows=0, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedSurfaceBranches=1.00, optimizer.contextualEvidenceCandidateRows=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=lmdb-finite-connected-surface, optimizer.contextualEvidenceCandidateRowScope=contextual, optimizer.contextualEvidenceCandidateRetention=declined:no-state, plannedFrontierGuarantee=database_exact, optimizer.physicalJoinImplementation=dependent-iteration, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.connectedEnumeration=connected-prefix-only, optimizer.costEventContextFingerprint=79e7846431b45e3b, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=physical-join, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateFusion=exact_connected_join_surface, optimizer.costEventDigest=a34b72e366e12f04c16df5d45613b169, optimizer.leoOperatorFeedbackRecordedActual=1)
+   ├── StatementPattern [index: posc]  (costEstimate=4.00, resultSizeEstimate=1.00, resultSizeActual=1, totalTimeActual=0.178ms, selfTimeActual=0.178ms, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=1.00, plannedAccessRows=1.00, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=1.00, optimizer.costEventWorkRows=4.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=1.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=1.00, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=1.00, plannedCostResultRows=1.00, plannedRepeatedInvocations=1.00, plannedWorkRows=4.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=4.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=1.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=1.00, plannedAccessWorkRows=1.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedNativeCandidateRowsPerInvocation=1.00, plannedCostWorkRows=4.00, plannedIndexPrefixLength=1.00, plannedCostFinalRows=1.00, plannedCostSequentialRows=1.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=1.00, plannedCostRandomSeeks=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITH_LANGUAGE], optimizer.objectGuaranteePredicate=urn:literal-key:left-label, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.costEventCostScope=local, optimizer.guaranteeCandidate=not-generated-no-finite-domain, optimizer.frontierSessionFallbackReason=no_generation, optimizer.guaranteeOptions=generated=0, selected=original, optimizer.costEventDigest=67e15e41686bb04ee0c1b81ae1d64c20, optimizer.guaranteeOptionReason=no-finite-rewrite-domain, optimizer.leoOperatorFeedbackRecordedActual=1, indexName=posc, optimizer.idFilterRuntime=none) [left]
+   │     s: Var (name=left) (bindingState=unbound)
+   │     p: Var (name=_const_0, value=urn:literal-key:left-label, anonymous)
+   │     o: Var (name=key) (optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITH_LANGUAGE], optimizer.objectGuaranteePredicate=urn:literal-key:left-label, bindingState=unbound)
+   └── StatementPattern [index: posc]  (costEstimate=2.00, resultSizeEstimate=0, resultSizeActual=0, totalTimeActual=0.085ms, selfTimeActual=0.085ms, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=0, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=2.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=5.00, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=0, optimizer.costEventExpressionEvaluations=0, plannedExactSurfaceScannedRows=0, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=2.00, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, optimizer.costEventSequentialRows=0, plannedAccessWorkRows=0, plannedContextGlobalRows=1.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedAccessPathCandidates=3.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=1.00, plannedCostRandomSeeks=1.00, optimizer.costEventAccessRows=0, plannedCostIteratorOpens=1.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=0, plannedSurfaceExact=1.00, plannedPrefixSurfaceRows=1.00, optimizer.costEventObjective=2.00, plannedCostHashBuildRows=0, optimizer.costEventRows=0, optimizer.costEventIteratorOpens=1.00, plannedSurfaceRows=0, plannedContextPrefixRows=1.00, plannedNativeCandidateRowsPerInvocation=0, plannedCostWorkRows=2.00, plannedIndexPrefixLength=2.00, plannedMemoryRows=0, plannedCostFinalRows=0, plannedContextConditionedRows=1.00, plannedSeeks=1.00, plannedCostSequentialRows=0, plannedSurfaceBranches=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P, O], plannerId=lmdb-packed-cascades, plannedCostScope=local, optimizer.cascadesRule=packed-selected-plan, optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITH_LANGUAGE], optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=prefix-extension, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateSource=lmdb-finite-derived-surface, plannedFrontierGuarantee=database_exact, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuaranteePredicate=urn:literal-key:right-label, optimizer.costEventContextFingerprint=3f33d3daddc3d138, optimizer.costEventCostScope=local, optimizer.guaranteeCandidate=not-generated-no-finite-domain, optimizer.guaranteeOptions=generated=0, selected=original, plannedEstimateFusion=exact_connected_surface, optimizer.costEventDigest=7f1f2f3356e25d821b39fbd5f43c675d, optimizer.guaranteeOptionReason=no-finite-rewrite-domain, optimizer.leoOperatorFeedbackRecordedActual=1, indexName=posc, optimizer.idFilterRuntime=none) [right]
+         s: Var (name=right) (bindingState=unbound)
+         p: Var (name=_const_1, value=urn:literal-key:right-label, anonymous)
+         o: Var (name=key) (optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITH_LANGUAGE], optimizer.objectGuaranteePredicate=urn:literal-key:right-label, bindingState=bound)
+
+  generic LMDB default bag={}
+  generic LMDB experimental plan=Projection (costEstimate=7.00, resultSizeEstimate=0, resultSizeActual=0, totalTimeActual=0.402ms, selfTimeActual=0.062ms, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedUncertaintyRows=0, optimizer.cascadesMaterializationNanos=1.8M, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=7.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=9.00, optimizer.cascadesLogicalExpressions=5.00, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedCostUncertaintyRows=0, optimizer.cascadesPartitionProbes=0, optimizer.cascadesWorkUnits=7.00, plannedCostRowQErrorMax=1.00, plannedWorkRows=7.00, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, optimizer.cascadesEncodeNanos=0, optimizer.cascadesPhysicalExpressions=6.00, optimizer.cascadesFrontierHighWaterMark=6.00, optimizer.costEventSequentialRows=7.00, optimizer.cascadesWinners=7.00, plannedObjectiveScore=8.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, optimizer.cascadesCacheNanos=989.3K, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, optimizer.cascadesExtractionNanos=247.5K, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, optimizer.cascadesCandidateEvaluations=7.00, plannedCardinalityConfidence=1.00, optimizer.cascadesGroups=5.00, optimizer.costEventPeakMemoryRows=0, optimizer.cascadesSearchNanos=5.4M, optimizer.costEventHashBuildRows=0, optimizer.cascadesRetainedCandidates=7.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=0, plannedCardinalityQError=1.00, plannedCostWorkQErrorMax=1.00, optimizer.cascadesRuleWork=0, optimizer.cascadesRootRows=0, plannedCascadesEvidenceCount=0, optimizer.cascadesRootCostWorkRows=8.00, optimizer.cascadesPredicateProbes=0, optimizer.costEventObjective=7.00, plannedCostHashBuildRows=0, optimizer.costEventRows=0, optimizer.costEventIteratorOpens=0, optimizer.cascadesRetainedCandidateHighWaterMark=7.00, optimizer.cascadesDphypPairProbes=0, plannedCostWorkRows=7.00, plannedCostFinalRows=0, plannedCostSequentialRows=7.00, plannedEstimateUsage=alternative_ranking, plannedEstimateDecisionId=packed-selected-plan:g0:e0, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedCostScope=local, optimizer.cascadesRule=packed-selected-plan, optimizer.connectedEnumeration=connected-prefix-only, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.cascadesQueryTemplateCacheHit=false, optimizer.costEventPhase=operator, optimizer.pipelinePlanCacheHit=false, optimizer.cascadesPriceAvailability=AVAILABLE, optimizer.frontierSessionFallbackReason=no_generation, optimizer.cascadesCompleteness=COMPLETE, optimizer.cascadesPlanCacheHit=false, plannedEstimateSource=cascades, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.planAssumptions=none, optimizer.cascadesCostComparisonCompleteness=UNAVAILABLE_COST, optimizer.costEventContextFingerprint=ac80affd34a11b14, optimizer.cascadesApplied=true, optimizer.cascadesSkipSketchJoinOrder=false, optimizer.cascadesMode=auto, optimizer.costEventCostScope=local, optimizer.cascadesApproximate=false, optimizer.costEventDigest=863cbd197f838c766e70d08abd8bb799, optimizer.leoOperatorFeedbackRecordedActual=1, optimizer.leoPlanFeedbackRecordedActual=1)
+╠══ ProjectionElemList
+║     ProjectionElem "key"
+╚══ Join (JoinIterator) (costEstimate=0, resultSizeEstimate=0, resultSizeActual=0, totalTimeActual=0.341ms, selfTimeActual=0.065ms, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.dependentJoinCandidateCost=6.00, plannedCostIteratorOpens=0, optimizer.costEventResultRows=0, optimizer.contextualEvidenceCandidateStateId=0, optimizer.costEventWorkRows=0, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=7.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=0, plannedExactSurfaceScannedRows=1.00, plannedSurfaceExact=1.00, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, optimizer.contextualEvidenceJoinRows=0, plannedWorkRows=0, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=0, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=0, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=0, optimizer.costEventSequentialRows=0, plannedSurfaceRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=0, plannedCostFinalRows=0, plannedCostSequentialRows=0, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedSurfaceBranches=1.00, optimizer.contextualEvidenceCandidateRows=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=lmdb-finite-connected-surface, optimizer.contextualEvidenceCandidateRowScope=contextual, optimizer.contextualEvidenceCandidateRetention=declined:no-state, plannedFrontierGuarantee=database_exact, optimizer.physicalJoinImplementation=dependent-iteration, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.connectedEnumeration=connected-prefix-only, optimizer.costEventContextFingerprint=79e7846431b45e3b, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=physical-join, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateFusion=exact_connected_join_surface, optimizer.costEventDigest=a34b72e366e12f04c16df5d45613b169, optimizer.leoOperatorFeedbackRecordedActual=1)
+   ├── StatementPattern [index: posc]  (costEstimate=4.00, resultSizeEstimate=1.00, resultSizeActual=1, totalTimeActual=0.183ms, selfTimeActual=0.183ms, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=1.00, plannedAccessRows=1.00, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=1.00, optimizer.costEventWorkRows=4.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=1.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=1.00, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=1.00, plannedCostResultRows=1.00, plannedRepeatedInvocations=1.00, plannedWorkRows=4.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=4.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=1.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=1.00, plannedAccessWorkRows=1.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedNativeCandidateRowsPerInvocation=1.00, plannedCostWorkRows=4.00, plannedIndexPrefixLength=1.00, plannedCostFinalRows=1.00, plannedCostSequentialRows=1.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=1.00, plannedCostRandomSeeks=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITH_LANGUAGE], optimizer.objectGuaranteePredicate=urn:literal-key:left-label, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.costEventCostScope=local, optimizer.guaranteeCandidate=not-generated-no-finite-domain, optimizer.frontierSessionFallbackReason=no_generation, optimizer.guaranteeOptions=generated=0, selected=original, optimizer.costEventDigest=67e15e41686bb04ee0c1b81ae1d64c20, optimizer.guaranteeOptionReason=no-finite-rewrite-domain, optimizer.leoOperatorFeedbackRecordedActual=1, indexName=posc, optimizer.idFilterRuntime=none) [left]
+   │     s: Var (name=left) (bindingState=unbound)
+   │     p: Var (name=_const_0, value=urn:literal-key:left-label, anonymous)
+   │     o: Var (name=key) (optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITH_LANGUAGE], optimizer.objectGuaranteePredicate=urn:literal-key:left-label, bindingState=unbound)
+   └── StatementPattern [index: posc]  (costEstimate=2.00, resultSizeEstimate=0, resultSizeActual=0, totalTimeActual=0.092ms, selfTimeActual=0.092ms, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=0, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=2.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=5.00, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=0, optimizer.costEventExpressionEvaluations=0, plannedExactSurfaceScannedRows=0, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=2.00, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, optimizer.costEventSequentialRows=0, plannedAccessWorkRows=0, plannedContextGlobalRows=1.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedAccessPathCandidates=3.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=1.00, plannedCostRandomSeeks=1.00, optimizer.costEventAccessRows=0, plannedCostIteratorOpens=1.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=0, plannedSurfaceExact=1.00, plannedPrefixSurfaceRows=1.00, optimizer.costEventObjective=2.00, plannedCostHashBuildRows=0, optimizer.costEventRows=0, optimizer.costEventIteratorOpens=1.00, plannedSurfaceRows=0, plannedContextPrefixRows=1.00, plannedNativeCandidateRowsPerInvocation=0, plannedCostWorkRows=2.00, plannedIndexPrefixLength=2.00, plannedMemoryRows=0, plannedCostFinalRows=0, plannedContextConditionedRows=1.00, plannedSeeks=1.00, plannedCostSequentialRows=0, plannedSurfaceBranches=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P, O], plannerId=lmdb-packed-cascades, plannedCostScope=local, optimizer.cascadesRule=packed-selected-plan, optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITH_LANGUAGE], optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=prefix-extension, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateSource=lmdb-finite-derived-surface, plannedFrontierGuarantee=database_exact, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuaranteePredicate=urn:literal-key:right-label, optimizer.costEventContextFingerprint=3f33d3daddc3d138, optimizer.costEventCostScope=local, optimizer.guaranteeCandidate=not-generated-no-finite-domain, optimizer.guaranteeOptions=generated=0, selected=original, plannedEstimateFusion=exact_connected_surface, optimizer.costEventDigest=7f1f2f3356e25d821b39fbd5f43c675d, optimizer.guaranteeOptionReason=no-finite-rewrite-domain, optimizer.leoOperatorFeedbackRecordedActual=1, indexName=posc, optimizer.idFilterRuntime=none) [right]
+         s: Var (name=right) (bindingState=unbound)
+         p: Var (name=_const_1, value=urn:literal-key:right-label, anonymous)
+         o: Var (name=key) (optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITH_LANGUAGE], optimizer.objectGuaranteePredicate=urn:literal-key:right-label, bindingState=bound)
+
+  generic LMDB experimental bag={}
+  native default factory=org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategyFactory
+  native default plan=LMDB native physical plan (executed)
+  invocation[0]:
+    status: COMPLETED
+    opens: 1
+    strategy: nestedLoop
+    initialBoundMask: 0x0
+    actualOrder:
+      0: Pattern(s=?left#0, p=const(386), o=?key#1, c=*, contexts=any)
+      1: Pattern(s=?right#2, p=const(1026), o=?key#1, c=*, contexts=any)
+    janino:
+      used: false
+      reason: NOT_ATTEMPTED[no Janino activation point reached]
+    adjacencyAccess:
+      used: true
+      attempts:
+        0:
+          source: IN_MEMORY_ADJACENCY
+          outcome: CANDIDATE
+          reason: CANDIDATE_ADJACENCY[variant=322,cost=0.75..1.25]
+          where: Pattern(s=?left#0, p=const(386), o=?key#1, c=*, contexts=any)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[386]
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+        1:
+          source: LMDB
+          outcome: CANDIDATE
+          reason: CANDIDATE_LMDB[variant=2887,cost=6.75..11.25]
+          where: Pattern(s=?left#0, p=const(386), o=?key#1, c=*, contexts=any)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[386]
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+        2:
+          source: LMDB
+          outcome: OUTRANKED
+          reason: OUTRANKED_LMDB[winner=ADJACENCY]
+          where: Pattern(s=?left#0, p=const(386), o=?key#1, c=*, contexts=any)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[386]
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+        3:
+          source: IN_MEMORY_ADJACENCY
+          outcome: SELECTED
+          reason: SELECTED_ADJACENCY[variant=322]
+          where: Pattern(s=?left#0, p=const(386), o=?key#1, c=*, contexts=any)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[386]
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+        4:
+          source: IN_MEMORY_ADJACENCY
+          outcome: CANDIDATE
+          reason: CANDIDATE_ADJACENCY[variant=961,cost=0.0..0.0]
+          where: Pattern(s=?right#2, p=const(1026), o=?key#1, c=*, contexts=any)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[1026]
+          object: BOUND[55818]
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+        5:
+          source: LMDB
+          outcome: CANDIDATE
+          reason: CANDIDATE_LMDB[variant=3527,cost=6.0..10.0]
+          where: Pattern(s=?right#2, p=const(1026), o=?key#1, c=*, contexts=any)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[1026]
+          object: BOUND[55818]
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+        6:
+          source: LMDB
+          outcome: OUTRANKED
+          reason: OUTRANKED_LMDB[winner=ADJACENCY]
+          where: Pattern(s=?right#2, p=const(1026), o=?key#1, c=*, contexts=any)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[1026]
+          object: BOUND[55818]
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+        7:
+          source: IN_MEMORY_ADJACENCY
+          outcome: SELECTED
+          reason: SELECTED_ADJACENCY[variant=961]
+          where: Pattern(s=?right#2, p=const(1026), o=?key#1, c=*, contexts=any)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[1026]
+          object: BOUND[55818]
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+      measurements:
+        IN_MEMORY_ADJACENCY:
+          completed: 2
+          censored: 0
+          rowsScannedActual: 1
+          rowsMatchedActual: 1
+          rowsFilteredActual: 0
+    adjacencySIP:
+      used: false
+      scope: planner/interpreted
+      state: NOT_CONSIDERED
+      reason: NOT_ATTEMPTED[no adjacency SIP activation point reached]
+    adaptiveFilterPlacement:
+      used: false
+      scope: planner/interpreted
+      reason: NO_ELIGIBLE_FILTER[filterCount=0]
+      epochs: []
+      finalDepth: <not applicable>
+    runtimeSIP:
+      used: false
+      scope: generated/factorized
+      reason: NOT_ATTEMPTED[no generated/runtime SIP domain installed]
+      activeDomains: 0
+      installedDomains: 0
+      membershipTests: 0
+      domainDrivenRows: 0
+      rowsRejectedBeforeProbe: 0
+      bypassedTests: 0
+      rejectionRatio: 0.0000
+      retainedBytes: 0
+      memoryRefusals: 0
+      domains:
+        <none>
+    factorization:
+      used: false
+      scope: native/generated
+      modes: []
+      rootRows: 0
+      parentRows: 0
+      candidateRows: 0
+      storedLanes: 0
+      flatEquivalentRows: 0
+      rowsRejectedBeforeMaterialization: 0
+      optionalNullLanes: 0
+      multiplicityExtra: 0
+      materializationBoundaries: 0
+      flattenedRows: 0
+      compressionRatio: 1.0000
+      admissionRefusals: 0
+    runtimeFilterPlacement:
+      used: false
+      scope: generated/factorized
+      reason: NOT_ATTEMPTED[no generated/factorized filter placement observed]
+      filtersRelocated: 0
+      tests: 0
+      filters:
+        <none>
+
+Query explanation
+Projection (costEstimate=7.00, resultSizeEstimate=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedUncertaintyRows=0, optimizer.cascadesMaterializationNanos=464.0K, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=7.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=9.00, optimizer.cascadesLogicalExpressions=5.00, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedCostUncertaintyRows=0, optimizer.cascadesPartitionProbes=0, optimizer.cascadesWorkUnits=7.00, plannedCostRowQErrorMax=1.00, plannedWorkRows=7.00, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, optimizer.cascadesEncodeNanos=0, optimizer.cascadesPhysicalExpressions=6.00, optimizer.cascadesFrontierHighWaterMark=6.00, optimizer.costEventSequentialRows=7.00, optimizer.cascadesWinners=7.00, plannedObjectiveScore=8.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, optimizer.cascadesCacheNanos=378.0K, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, optimizer.cascadesExtractionNanos=122.5K, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, optimizer.cascadesCandidateEvaluations=7.00, plannedCardinalityConfidence=1.00, optimizer.cascadesGroups=5.00, optimizer.costEventPeakMemoryRows=0, optimizer.cascadesSearchNanos=1.9M, optimizer.costEventHashBuildRows=0, optimizer.cascadesRetainedCandidates=7.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=0, plannedCardinalityQError=1.00, plannedCostWorkQErrorMax=1.00, optimizer.cascadesRuleWork=0, optimizer.cascadesRootRows=0, plannedCascadesEvidenceCount=0, optimizer.cascadesRootCostWorkRows=8.00, optimizer.cascadesPredicateProbes=0, optimizer.costEventObjective=7.00, plannedCostHashBuildRows=0, optimizer.costEventRows=0, optimizer.costEventIteratorOpens=0, optimizer.cascadesRetainedCandidateHighWaterMark=7.00, optimizer.cascadesDphypPairProbes=0, plannedCostWorkRows=7.00, plannedCostFinalRows=0, plannedCostSequentialRows=7.00, plannedEstimateUsage=alternative_ranking, plannedEstimateDecisionId=packed-selected-plan:g0:e0, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesRule=packed-selected-plan, optimizer.connectedEnumeration=connected-prefix-only, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.cascadesQueryTemplateCacheHit=false, optimizer.costEventPhase=operator, optimizer.pipelinePlanCacheHit=false, optimizer.cascadesPriceAvailability=AVAILABLE, optimizer.frontierSessionFallbackReason=no_generation, optimizer.cascadesCompleteness=COMPLETE, optimizer.cascadesPlanCacheHit=false, plannedEstimateSource=cascades, nativePhysicalPlan=NativeRows(arg=MultiJoin(order=[Pattern(s=?left#0, p=const(386), o=?key#1, c=*, contexts=any) -> Pattern(s=?right#2, p=const(1026), o=?key#1, c=*, contexts=any)]), sourceSlots=[?key#1], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.planAssumptions=none, optimizer.cascadesCostComparisonCompleteness=UNAVAILABLE_COST, optimizer.costEventContextFingerprint=ac80affd34a11b14, optimizer.cascadesApplied=true, optimizer.cascadesSkipSketchJoinOrder=false, optimizer.cascadesMode=auto, optimizer.costEventCostScope=local, optimizer.cascadesApproximate=false, optimizer.costEventDigest=863cbd197f838c766e70d08abd8bb799, optimizer.leoPlanFeedbackRecordedActual=1, nativeExecutionPath=nestedLoop)
+╠══ ProjectionElemList
+║     ProjectionElem "key"
+╚══ Join (costEstimate=0, resultSizeEstimate=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.dependentJoinCandidateCost=6.00, plannedCostIteratorOpens=0, optimizer.costEventResultRows=0, optimizer.contextualEvidenceCandidateStateId=0, optimizer.costEventWorkRows=0, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=7.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=0, plannedExactSurfaceScannedRows=1.00, plannedSurfaceExact=1.00, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, optimizer.contextualEvidenceJoinRows=0, plannedWorkRows=0, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=0, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=0, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=0, optimizer.costEventSequentialRows=0, plannedSurfaceRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=0, plannedCostFinalRows=0, plannedCostSequentialRows=0, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedSurfaceBranches=1.00, optimizer.contextualEvidenceCandidateRows=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=lmdb-finite-connected-surface, optimizer.contextualEvidenceCandidateRowScope=contextual, optimizer.contextualEvidenceCandidateRetention=declined:no-state, plannedFrontierGuarantee=database_exact, optimizer.physicalJoinImplementation=dependent-iteration, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.connectedEnumeration=connected-prefix-only, optimizer.costEventContextFingerprint=79e7846431b45e3b, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=physical-join, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateFusion=exact_connected_join_surface, optimizer.costEventDigest=a34b72e366e12f04c16df5d45613b169)
+   ├── StatementPattern (costEstimate=4.00, resultSizeEstimate=1.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=1.00, plannedAccessRows=1.00, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=1.00, optimizer.costEventWorkRows=4.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=1.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=1.00, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=1.00, plannedCostResultRows=1.00, plannedRepeatedInvocations=1.00, plannedWorkRows=4.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=4.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=1.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=1.00, plannedAccessWorkRows=1.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedNativeCandidateRowsPerInvocation=1.00, plannedCostWorkRows=4.00, plannedIndexPrefixLength=1.00, plannedCostFinalRows=1.00, plannedCostSequentialRows=1.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=1.00, plannedCostRandomSeeks=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITH_LANGUAGE], optimizer.objectGuaranteePredicate=urn:literal-key:left-label, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.costEventCostScope=local, optimizer.guaranteeCandidate=not-generated-no-finite-domain, optimizer.frontierSessionFallbackReason=no_generation, optimizer.guaranteeOptions=generated=0, selected=original, optimizer.costEventDigest=67e15e41686bb04ee0c1b81ae1d64c20, optimizer.guaranteeOptionReason=no-finite-rewrite-domain) [left]
+   │     s: Var (name=left) (bindingState=unbound)
+   │     p: Var (name=_const_0, value=urn:literal-key:left-label, anonymous)
+   │     o: Var (name=key) (optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITH_LANGUAGE], optimizer.objectGuaranteePredicate=urn:literal-key:left-label, bindingState=unbound)
+   └── StatementPattern (costEstimate=2.00, resultSizeEstimate=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=0, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=2.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=5.00, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=0, optimizer.costEventExpressionEvaluations=0, plannedExactSurfaceScannedRows=0, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=2.00, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, optimizer.costEventSequentialRows=0, plannedAccessWorkRows=0, plannedContextGlobalRows=1.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedAccessPathCandidates=3.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=1.00, plannedCostRandomSeeks=1.00, optimizer.costEventAccessRows=0, plannedCostIteratorOpens=1.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=0, plannedSurfaceExact=1.00, plannedPrefixSurfaceRows=1.00, optimizer.costEventObjective=2.00, plannedCostHashBuildRows=0, optimizer.costEventRows=0, optimizer.costEventIteratorOpens=1.00, plannedSurfaceRows=0, plannedContextPrefixRows=1.00, plannedNativeCandidateRowsPerInvocation=0, plannedCostWorkRows=2.00, plannedIndexPrefixLength=2.00, plannedMemoryRows=0, plannedCostFinalRows=0, plannedContextConditionedRows=1.00, plannedSeeks=1.00, plannedCostSequentialRows=0, plannedSurfaceBranches=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P, O], plannerId=lmdb-packed-cascades, plannedCostScope=local, optimizer.cascadesRule=packed-selected-plan, optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITH_LANGUAGE], optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=prefix-extension, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateSource=lmdb-finite-derived-surface, plannedFrontierGuarantee=database_exact, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuaranteePredicate=urn:literal-key:right-label, optimizer.costEventContextFingerprint=3f33d3daddc3d138, optimizer.costEventCostScope=local, optimizer.guaranteeCandidate=not-generated-no-finite-domain, optimizer.guaranteeOptions=generated=0, selected=original, plannedEstimateFusion=exact_connected_surface, optimizer.costEventDigest=7f1f2f3356e25d821b39fbd5f43c675d, optimizer.guaranteeOptionReason=no-finite-rewrite-domain) [right]
+         s: Var (name=right) (bindingState=unbound)
+         p: Var (name=_const_1, value=urn:literal-key:right-label, anonymous)
+         o: Var (name=key) (optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITH_LANGUAGE], optimizer.objectGuaranteePredicate=urn:literal-key:right-label, bindingState=bound)
+
+  native default bag={}
+  native experimental plan=LMDB native physical plan (executed)
+  invocation[0]:
+    status: COMPLETED
+    opens: 1
+    strategy: nestedLoop
+    initialBoundMask: 0x0
+    actualOrder:
+      0: Pattern(s=?left#0, p=const(386), o=?key#1, c=*, contexts=any)
+      1: Pattern(s=?right#2, p=const(1026), o=?key#1, c=*, contexts=any)
+    janino:
+      used: false
+      reason: NOT_ATTEMPTED[no Janino activation point reached]
+    adjacencyAccess:
+      used: true
+      attempts:
+        0:
+          source: IN_MEMORY_ADJACENCY
+          outcome: CANDIDATE
+          reason: CANDIDATE_ADJACENCY[variant=322,cost=0.75..1.25]
+          where: Pattern(s=?left#0, p=const(386), o=?key#1, c=*, contexts=any)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[386]
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+        1:
+          source: LMDB
+          outcome: CANDIDATE
+          reason: CANDIDATE_LMDB[variant=2887,cost=6.75..11.25]
+          where: Pattern(s=?left#0, p=const(386), o=?key#1, c=*, contexts=any)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[386]
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+        2:
+          source: LMDB
+          outcome: OUTRANKED
+          reason: OUTRANKED_LMDB[winner=ADJACENCY]
+          where: Pattern(s=?left#0, p=const(386), o=?key#1, c=*, contexts=any)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[386]
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+        3:
+          source: IN_MEMORY_ADJACENCY
+          outcome: SELECTED
+          reason: SELECTED_ADJACENCY[variant=322]
+          where: Pattern(s=?left#0, p=const(386), o=?key#1, c=*, contexts=any)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[386]
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+        4:
+          source: IN_MEMORY_ADJACENCY
+          outcome: CANDIDATE
+          reason: CANDIDATE_ADJACENCY[variant=961,cost=0.0..0.0]
+          where: Pattern(s=?right#2, p=const(1026), o=?key#1, c=*, contexts=any)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[1026]
+          object: BOUND[55818]
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+        5:
+          source: LMDB
+          outcome: CANDIDATE
+          reason: CANDIDATE_LMDB[variant=3527,cost=6.0..10.0]
+          where: Pattern(s=?right#2, p=const(1026), o=?key#1, c=*, contexts=any)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[1026]
+          object: BOUND[55818]
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+        6:
+          source: LMDB
+          outcome: OUTRANKED
+          reason: OUTRANKED_LMDB[winner=ADJACENCY]
+          where: Pattern(s=?right#2, p=const(1026), o=?key#1, c=*, contexts=any)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[1026]
+          object: BOUND[55818]
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+        7:
+          source: IN_MEMORY_ADJACENCY
+          outcome: SELECTED
+          reason: SELECTED_ADJACENCY[variant=961]
+          where: Pattern(s=?right#2, p=const(1026), o=?key#1, c=*, contexts=any)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[1026]
+          object: BOUND[55818]
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+      measurements:
+        IN_MEMORY_ADJACENCY:
+          completed: 2
+          censored: 0
+          rowsScannedActual: 1
+          rowsMatchedActual: 1
+          rowsFilteredActual: 0
+    adjacencySIP:
+      used: false
+      scope: planner/interpreted
+      state: NOT_CONSIDERED
+      reason: NOT_ATTEMPTED[no adjacency SIP activation point reached]
+    adaptiveFilterPlacement:
+      used: false
+      scope: planner/interpreted
+      reason: NO_ELIGIBLE_FILTER[filterCount=0]
+      epochs: []
+      finalDepth: <not applicable>
+    runtimeSIP:
+      used: false
+      scope: generated/factorized
+      reason: NOT_ATTEMPTED[no generated/runtime SIP domain installed]
+      activeDomains: 0
+      installedDomains: 0
+      membershipTests: 0
+      domainDrivenRows: 0
+      rowsRejectedBeforeProbe: 0
+      bypassedTests: 0
+      rejectionRatio: 0.0000
+      retainedBytes: 0
+      memoryRefusals: 0
+      domains:
+        <none>
+    factorization:
+      used: false
+      scope: native/generated
+      modes: []
+      rootRows: 0
+      parentRows: 0
+      candidateRows: 0
+      storedLanes: 0
+      flatEquivalentRows: 0
+      rowsRejectedBeforeMaterialization: 0
+      optionalNullLanes: 0
+      multiplicityExtra: 0
+      materializationBoundaries: 0
+      flattenedRows: 0
+      compressionRatio: 1.0000
+      admissionRefusals: 0
+    runtimeFilterPlacement:
+      used: false
+      scope: generated/factorized
+      reason: NOT_ATTEMPTED[no generated/factorized filter placement observed]
+      filtersRelocated: 0
+      tests: 0
+      filters:
+        <none>
+
+Query explanation
+Projection (costEstimate=7.00, resultSizeEstimate=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedUncertaintyRows=0, optimizer.cascadesMaterializationNanos=530.1K, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=7.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=9.00, optimizer.cascadesLogicalExpressions=5.00, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedCostUncertaintyRows=0, optimizer.cascadesPartitionProbes=0, optimizer.cascadesWorkUnits=7.00, plannedCostRowQErrorMax=1.00, plannedWorkRows=7.00, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, optimizer.cascadesEncodeNanos=0, optimizer.cascadesPhysicalExpressions=6.00, optimizer.cascadesFrontierHighWaterMark=6.00, optimizer.costEventSequentialRows=7.00, optimizer.cascadesWinners=7.00, plannedObjectiveScore=8.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, optimizer.cascadesCacheNanos=371.2K, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, optimizer.cascadesExtractionNanos=243.1K, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, optimizer.cascadesCandidateEvaluations=7.00, plannedCardinalityConfidence=1.00, optimizer.cascadesGroups=5.00, optimizer.costEventPeakMemoryRows=0, optimizer.cascadesSearchNanos=2.3M, optimizer.costEventHashBuildRows=0, optimizer.cascadesRetainedCandidates=7.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=0, plannedCardinalityQError=1.00, plannedCostWorkQErrorMax=1.00, optimizer.cascadesRuleWork=0, optimizer.cascadesRootRows=0, plannedCascadesEvidenceCount=0, optimizer.cascadesRootCostWorkRows=8.00, optimizer.cascadesPredicateProbes=0, optimizer.costEventObjective=7.00, plannedCostHashBuildRows=0, optimizer.costEventRows=0, optimizer.costEventIteratorOpens=0, optimizer.cascadesRetainedCandidateHighWaterMark=7.00, optimizer.cascadesDphypPairProbes=0, plannedCostWorkRows=7.00, plannedCostFinalRows=0, plannedCostSequentialRows=7.00, plannedEstimateUsage=alternative_ranking, plannedEstimateDecisionId=packed-selected-plan:g0:e0, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesRule=packed-selected-plan, optimizer.connectedEnumeration=connected-prefix-only, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.cascadesQueryTemplateCacheHit=false, optimizer.costEventPhase=operator, optimizer.pipelinePlanCacheHit=false, optimizer.cascadesPriceAvailability=AVAILABLE, optimizer.frontierSessionFallbackReason=no_generation, optimizer.cascadesCompleteness=COMPLETE, optimizer.cascadesPlanCacheHit=false, plannedEstimateSource=cascades, nativePhysicalPlan=NativeRows(arg=MultiJoin(order=[Pattern(s=?left#0, p=const(386), o=?key#1, c=*, contexts=any) -> Pattern(s=?right#2, p=const(1026), o=?key#1, c=*, contexts=any)]), sourceSlots=[?key#1], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.planAssumptions=none, optimizer.cascadesCostComparisonCompleteness=UNAVAILABLE_COST, optimizer.costEventContextFingerprint=ac80affd34a11b14, optimizer.cascadesApplied=true, optimizer.cascadesSkipSketchJoinOrder=false, optimizer.cascadesMode=auto, optimizer.costEventCostScope=local, optimizer.cascadesApproximate=false, optimizer.costEventDigest=863cbd197f838c766e70d08abd8bb799, optimizer.leoPlanFeedbackRecordedActual=1, nativeExecutionPath=nestedLoop)
+╠══ ProjectionElemList
+║     ProjectionElem "key"
+╚══ Join (costEstimate=0, resultSizeEstimate=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.dependentJoinCandidateCost=6.00, plannedCostIteratorOpens=0, optimizer.costEventResultRows=0, optimizer.contextualEvidenceCandidateStateId=0, optimizer.costEventWorkRows=0, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=7.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=0, plannedExactSurfaceScannedRows=1.00, plannedSurfaceExact=1.00, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, optimizer.contextualEvidenceJoinRows=0, plannedWorkRows=0, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=0, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=0, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=0, optimizer.costEventSequentialRows=0, plannedSurfaceRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=0, plannedCostFinalRows=0, plannedCostSequentialRows=0, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedSurfaceBranches=1.00, optimizer.contextualEvidenceCandidateRows=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=lmdb-finite-connected-surface, optimizer.contextualEvidenceCandidateRowScope=contextual, optimizer.contextualEvidenceCandidateRetention=declined:no-state, plannedFrontierGuarantee=database_exact, optimizer.physicalJoinImplementation=dependent-iteration, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.connectedEnumeration=connected-prefix-only, optimizer.costEventContextFingerprint=79e7846431b45e3b, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=physical-join, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateFusion=exact_connected_join_surface, optimizer.costEventDigest=a34b72e366e12f04c16df5d45613b169)
+   ├── StatementPattern (costEstimate=4.00, resultSizeEstimate=1.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=1.00, plannedAccessRows=1.00, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=1.00, optimizer.costEventWorkRows=4.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=1.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=1.00, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=1.00, plannedCostResultRows=1.00, plannedRepeatedInvocations=1.00, plannedWorkRows=4.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=4.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=1.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=1.00, plannedAccessWorkRows=1.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedNativeCandidateRowsPerInvocation=1.00, plannedCostWorkRows=4.00, plannedIndexPrefixLength=1.00, plannedCostFinalRows=1.00, plannedCostSequentialRows=1.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=1.00, plannedCostRandomSeeks=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITH_LANGUAGE], optimizer.objectGuaranteePredicate=urn:literal-key:left-label, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.costEventCostScope=local, optimizer.guaranteeCandidate=not-generated-no-finite-domain, optimizer.frontierSessionFallbackReason=no_generation, optimizer.guaranteeOptions=generated=0, selected=original, optimizer.costEventDigest=67e15e41686bb04ee0c1b81ae1d64c20, optimizer.guaranteeOptionReason=no-finite-rewrite-domain) [left]
+   │     s: Var (name=left) (bindingState=unbound)
+   │     p: Var (name=_const_0, value=urn:literal-key:left-label, anonymous)
+   │     o: Var (name=key) (optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITH_LANGUAGE], optimizer.objectGuaranteePredicate=urn:literal-key:left-label, bindingState=unbound)
+   └── StatementPattern (costEstimate=2.00, resultSizeEstimate=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=0, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=2.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=5.00, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=0, optimizer.costEventExpressionEvaluations=0, plannedExactSurfaceScannedRows=0, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=2.00, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, optimizer.costEventSequentialRows=0, plannedAccessWorkRows=0, plannedContextGlobalRows=1.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedAccessPathCandidates=3.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=1.00, plannedCostRandomSeeks=1.00, optimizer.costEventAccessRows=0, plannedCostIteratorOpens=1.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=0, plannedSurfaceExact=1.00, plannedPrefixSurfaceRows=1.00, optimizer.costEventObjective=2.00, plannedCostHashBuildRows=0, optimizer.costEventRows=0, optimizer.costEventIteratorOpens=1.00, plannedSurfaceRows=0, plannedContextPrefixRows=1.00, plannedNativeCandidateRowsPerInvocation=0, plannedCostWorkRows=2.00, plannedIndexPrefixLength=2.00, plannedMemoryRows=0, plannedCostFinalRows=0, plannedContextConditionedRows=1.00, plannedSeeks=1.00, plannedCostSequentialRows=0, plannedSurfaceBranches=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P, O], plannerId=lmdb-packed-cascades, plannedCostScope=local, optimizer.cascadesRule=packed-selected-plan, optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITH_LANGUAGE], optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=prefix-extension, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateSource=lmdb-finite-derived-surface, plannedFrontierGuarantee=database_exact, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuaranteePredicate=urn:literal-key:right-label, optimizer.costEventContextFingerprint=3f33d3daddc3d138, optimizer.costEventCostScope=local, optimizer.guaranteeCandidate=not-generated-no-finite-domain, optimizer.guaranteeOptions=generated=0, selected=original, plannedEstimateFusion=exact_connected_surface, optimizer.costEventDigest=7f1f2f3356e25d821b39fbd5f43c675d, optimizer.guaranteeOptionReason=no-finite-rewrite-domain) [right]
+         s: Var (name=right) (bindingState=unbound)
+         p: Var (name=_const_1, value=urn:literal-key:right-label, anonymous)
+         o: Var (name=key) (optimizer.objectGuarantee=RdfTermDomain[LITERAL, LITERAL_WITH_LANGUAGE], optimizer.objectGuaranteePredicate=urn:literal-key:right-label, bindingState=bound)
+
+  native experimental bag={}
+]]></system-out>
+  </testcase>
+</testsuite>

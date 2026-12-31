@@ -17,6 +17,9 @@ import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -93,7 +96,8 @@ final class ParallelStager {
 				return false;
 			}
 		}
-		return commitMemoryBytes(loader, blockBytes(loader)) <= loader.memoryBudgetBytes();
+		return commitMemoryBytes(loader, blockBytes(loader), formats.stream().distinct().count()) <= loader
+				.memoryBudgetBytes();
 	}
 
 	// Share at most one eighth of the load budget between the two output buffers per partition.
@@ -111,13 +115,17 @@ final class ParallelStager {
 		return loader.memoryBudgetBytes() / 4 / loader.workers();
 	}
 
-	private static long commitMemoryBytes(LmdbBulkLoader loader, int blockBytes) {
+	private static long commitMemoryBytes(LmdbBulkLoader loader, int blockBytes, long formats) {
+		// Every worker keeps one parser, with its vocabulary caches, per input format.
+		long parserCacheBytes = Math.multiplyExact(formats, FastNTriplesParser.TERM_CACHE_MEMORY_BYTES);
 		long frontCacheBytes = Math.multiplyExact((long) frontCacheCapacity(loader), FRONT_CACHE_ENTRY_BYTES);
 		long heldBlocks = BulkTaskScheduler.maximumOutstandingTaskCount(loader.workers()) + 1L;
 		return Math.addExact(
 				Math.addExact(Math.multiplyExact(2L * loader.partitionCount(), outputBufferBytes(loader)),
 						Math.multiplyExact(heldBlocks, blockBytes)),
-				Math.multiplyExact((long) loader.workers(), frontCacheBytes + retainedBufferBytesPerWorker(loader)));
+				Math.multiplyExact((long) loader.workers(),
+						Math.addExact(Math.addExact(frontCacheBytes, parserCacheBytes),
+								retainedBufferBytesPerWorker(loader))));
 	}
 
 	static CanonicalStagedInput stage(LmdbBulkLoader loader, BulkLoadWorkspace workspace,
@@ -134,7 +142,8 @@ final class ParallelStager {
 		int frontCacheCapacity = frontCacheCapacity(loader);
 		int bufferBytes = outputBufferBytes(loader);
 		int outputHandles = Math.min(2 * partitionCount, loader.maxOpenFiles() - RESERVED_HANDLES);
-		long commitMemoryBytes = commitMemoryBytes(loader, blockBytes);
+		long commitMemoryBytes = commitMemoryBytes(loader, blockBytes,
+				inputs.stream().map(Input::format).distinct().count());
 		ConcurrentLinkedQueue<Shard> shards = new ConcurrentLinkedQueue<>();
 		ThreadLocal<Shard> shard = ThreadLocal.withInitial(() -> {
 			Shard created = new Shard(loader, frontCacheCapacity);
@@ -170,11 +179,16 @@ final class ParallelStager {
 		return (int) Math.max(MIN_BLOCK_BYTES, Math.min(MAX_BLOCK_BYTES, share));
 	}
 
-	private record Block(long sequence, Input input, byte[] bytes, int length, long firstLine) {
+	private record Block(long sequence, Input input, byte[] bytes, int length, boolean firstInDocument,
+			IOException framingFailure) {
 	}
 
-	private record BlockResult(long sequence, long statements, long inputBytes, byte[][] componentFrames,
-			long[] componentRecords, byte[][] valueFrames) {
+	private record BlockResult(long sequence, boolean firstInDocument, long lines, long statements, long inputBytes,
+			byte[][] componentFrames, long[] componentRecords, byte[][] valueFrames, Exception failure) {
+
+		private static BlockResult failed(Block block, Exception failure) {
+			return new BlockResult(block.sequence(), block.firstInDocument(), 0L, 0L, 0L, null, null, null, failure);
+		}
 	}
 
 	/** Reads line-aligned blocks on the coordinator and hands each one to a worker. */
@@ -189,8 +203,10 @@ final class ParallelStager {
 		private int inputIndex;
 		private InputStream current;
 		private Input currentInput;
-		private byte[] carry = new byte[0];
-		private long nextLine;
+		private byte[] carry;
+		private int carryOffset;
+		private int carryLength;
+		private boolean firstInDocument;
 		private long nextSequence;
 
 		private BlockSource(List<Input> inputs, int blockBytes, LmdbBulkLoader loader, Committer committer,
@@ -250,16 +266,22 @@ final class ParallelStager {
 					}
 					currentInput = inputs.get(inputIndex);
 					current = FastNTriplesParser.decompressingInput(currentInput.opener().open());
-					carry = new byte[0];
-					nextLine = 1L;
+					carry = null;
+					carryLength = 0;
+					firstInDocument = true;
 				}
-				byte[] buffer = new byte[Math.max(blockBytes, carry.length + 1)];
-				System.arraycopy(carry, 0, buffer, 0, carry.length);
-				int filled = carry.length;
-				carry = new byte[0];
+				byte[] buffer = new byte[Math.max(blockBytes, carryLength + 1)];
+				if (carryLength != 0) {
+					System.arraycopy(carry, carryOffset, buffer, 0, carryLength);
+				}
+				int filled = carryLength;
+				carry = null;
+				carryLength = 0;
 				boolean eof = false;
+				IOException framingFailure = null;
 				while (true) {
 					while (filled < buffer.length) {
+						checkCancelled(loader.cancellationSignal());
 						int read = current.read(buffer, filled, buffer.length - filled);
 						if (read < 0) {
 							eof = true;
@@ -273,13 +295,35 @@ final class ParallelStager {
 					int cut = lastLineBreak(buffer, filled);
 					if (cut >= 0) {
 						int end = cut + 1;
-						carry = Arrays.copyOfRange(buffer, end, filled);
+						carryLength = filled - end;
+						if (carryLength != 0) {
+							// Workers only read their blocks. Copy the tail directly on the next poll instead
+							// of allocating and copying an intermediate array for every partial last line.
+							if (buffer.length == blockBytes) {
+								carry = buffer;
+								carryOffset = end;
+							} else {
+								// Do not retain an oversized block after its task releases the memory lease.
+								carry = Arrays.copyOfRange(buffer, end, filled);
+								carryOffset = 0;
+							}
+						}
 						filled = end;
 						break;
 					}
 					if (buffer.length >= MAX_LINE_BYTES + blockBytes) {
-						throw new IOException("Line too long in " + currentInput.description() + " at line "
-								+ nextLine);
+						// Report the framing failure in block order, when preceding workers have supplied
+						// their line counts. Release the large buffer and never accept a later fragment.
+						framingFailure = new IOException("Line too long in " + currentInput.description());
+						buffer = new byte[0];
+						filled = 0;
+						try {
+							closeCurrent();
+						} catch (IOException closeFailure) {
+							framingFailure.addSuppressed(closeFailure);
+						}
+						inputIndex = inputs.size();
+						break;
 					}
 					buffer = Arrays.copyOf(buffer,
 							(int) Math.min((long) buffer.length * 2L, (long) MAX_LINE_BYTES + blockBytes));
@@ -289,14 +333,14 @@ final class ParallelStager {
 					closeCurrent();
 					inputIndex++;
 				}
-				if (filled == 0) {
+				if (filled == 0 && framingFailure == null) {
 					continue;
 				}
 				if (nextSequence > MAX_BLOCK_SEQUENCE) {
 					throw new IOException("Input has more blocks than parallel staging can number");
 				}
-				Block block = new Block(nextSequence++, blockInput, buffer, filled, nextLine);
-				nextLine += FastNTriplesParser.countLines(buffer, 0, filled);
+				Block block = new Block(nextSequence++, blockInput, buffer, filled, firstInDocument, framingFailure);
+				firstInDocument = false;
 				return block;
 			}
 		}
@@ -363,15 +407,32 @@ final class ParallelStager {
 		}
 
 		private BlockResult stage(Block block, BulkCodec componentCodec, BulkCodec valueCodec) throws IOException {
+			if (block.framingFailure() != null) {
+				return BlockResult.failed(block, block.framingFailure());
+			}
 			Arrays.fill(componentRecords, 0L);
 			Arrays.fill(lastKeyLengths, -1);
 			FastNTriplesParser parser = parsers.computeIfAbsent(block.input().format(), loader::fastParser);
 			parser.blankNodeScope(block.input().blankNodeScope());
 			long ordinalBase = block.sequence() << 32;
 			long[] index = { 0L };
-			long statements = parser.parseBlock(block.bytes(), 0, block.length(), block.firstLine(),
-					(subject, predicate, object, context) -> stageStatement(ordinalBase | index[0]++, subject,
-							predicate, object, context));
+			// Only the first block may consume a UTF-8 BOM. The coordinator rebases diagnostics once the
+			// preceding blocks are committed, so it no longer scans every input byte just to count lines.
+			long firstLine = block.firstInDocument() ? 1L : 2L;
+			long statements;
+			try {
+				statements = parser.parseBlock(block.bytes(), 0, block.length(), firstLine,
+						(subject, predicate, object, context) -> stageStatement(ordinalBase | index[0]++, subject,
+								predicate, object, context));
+			} catch (RDFParseException failure) {
+				// The coordinator reports the failure in block order. Leave no records of this block in the shard.
+				for (int partition = 0; partition < partitionCount; partition++) {
+					components[partition].reset(0L);
+					values[partition].reset(0L);
+				}
+				return BlockResult.failed(block, failure);
+			}
+			long lines = parser.lineNumber() - firstLine + 1L;
 			byte[][] componentFrames = new byte[partitionCount][];
 			byte[][] valueFrames = new byte[partitionCount][];
 			long remaining = retainedBufferBytesPerWorker(loader);
@@ -388,8 +449,8 @@ final class ParallelStager {
 				}
 				remaining -= valueBuffer.reset(remaining);
 			}
-			return new BlockResult(block.sequence(), statements, block.length(), componentFrames,
-					componentRecords.clone(), valueFrames);
+			return new BlockResult(block.sequence(), block.firstInDocument(), lines, statements, block.length(),
+					componentFrames, componentRecords.clone(), valueFrames, null);
 		}
 
 		private void stageStatement(long ordinal, byte[] subject, byte[] predicate, byte[] object, byte[] context)
@@ -420,21 +481,14 @@ final class ParallelStager {
 			lastKeyLengths[component] = key.length;
 			int newRoles = frontCache.remember(hash, key, role);
 			if (newRoles != 0) {
-				RecordBuffer valueBuffer = values[partition];
-				valueBuffer.writeLong(hash);
-				valueBuffer.writeByte(newRoles);
-				valueBuffer.writeInt(key.length);
-				valueBuffer.write(key);
+				values[partition].writeRecord(hash, newRoles, key);
 			}
 		}
 
 		private int writeComponent(long ordinal, int component, byte[] key, int partition) {
 			RecordBuffer buffer = components[partition];
-			buffer.writeLong(ordinal);
-			buffer.writeByte(component);
-			buffer.writeInt(key.length);
-			int offset = buffer.length;
-			buffer.write(key);
+			int offset = buffer.length + StagedComponentBuckets.RECORD_HEADER_BYTES;
+			buffer.writeRecord(ordinal, component, key);
 			componentRecords[partition]++;
 			return offset;
 		}
@@ -442,6 +496,10 @@ final class ParallelStager {
 
 	/** Growable big-endian record buffer, reused across blocks. */
 	private static final class RecordBuffer {
+		private static final VarHandle LONGS = MethodHandles.byteArrayViewVarHandle(long[].class,
+				ByteOrder.BIG_ENDIAN);
+		private static final VarHandle INTS = MethodHandles.byteArrayViewVarHandle(int[].class,
+				ByteOrder.BIG_ENDIAN);
 		private static final byte[] EMPTY = new byte[0];
 		private byte[] bytes = EMPTY;
 		private int length;
@@ -455,36 +513,16 @@ final class ParallelStager {
 			return bytes.length;
 		}
 
-		private void ensure(int additional) {
-			int required = Math.addExact(length, additional);
+		private void writeRecord(long ordinalOrHash, int componentOrRoles, byte[] key) {
+			int required = Math.addExact(length, Math.addExact(StagedComponentBuckets.RECORD_HEADER_BYTES, key.length));
 			if (required > bytes.length) {
 				bytes = Arrays.copyOf(bytes, Math.max(required, Math.max(256, bytes.length * 2)));
 			}
-		}
-
-		private void writeLong(long value) {
-			ensure(Long.BYTES);
-			for (int shift = 56; shift >= 0; shift -= 8) {
-				bytes[length++] = (byte) (value >>> shift);
-			}
-		}
-
-		private void writeInt(int value) {
-			ensure(Integer.BYTES);
-			for (int shift = 24; shift >= 0; shift -= 8) {
-				bytes[length++] = (byte) (value >>> shift);
-			}
-		}
-
-		private void writeByte(int value) {
-			ensure(1);
-			bytes[length++] = (byte) value;
-		}
-
-		private void write(byte[] value) {
-			ensure(value.length);
-			System.arraycopy(value, 0, bytes, length, value.length);
-			length += value.length;
+			LONGS.set(bytes, length, ordinalOrHash);
+			bytes[length + Long.BYTES] = (byte) componentOrRoles;
+			INTS.set(bytes, length + Long.BYTES + 1, key.length);
+			System.arraycopy(key, 0, bytes, length + StagedComponentBuckets.RECORD_HEADER_BYTES, key.length);
+			length = required;
 		}
 	}
 
@@ -505,6 +543,7 @@ final class ParallelStager {
 		private final long[] componentRecords;
 		private final TreeMap<Long, BlockResult> pending = new TreeMap<>();
 		private long nextSequence;
+		private long nextLine = 1L;
 		private long statements;
 		private boolean closed;
 
@@ -542,6 +581,16 @@ final class ParallelStager {
 		}
 
 		private void commit(BlockResult result) throws IOException {
+			if (result.firstInDocument()) {
+				nextLine = 1L;
+			}
+			if (result.failure() instanceof RDFParseException parseFailure) {
+				long firstLine = result.firstInDocument() ? 1L : 2L;
+				throw rebase(parseFailure, nextLine - firstLine);
+			}
+			if (result.failure() != null) {
+				throw new IOException(result.failure().getMessage() + " at line " + nextLine, result.failure());
+			}
 			for (int partition = 0; partition < partitionCount; partition++) {
 				byte[] componentFrame = result.componentFrames()[partition];
 				if (componentFrame != null) {
@@ -556,8 +605,22 @@ final class ParallelStager {
 							.write(valueFrame);
 				}
 			}
+			nextLine = Math.addExact(nextLine, result.lines());
 			statements = Math.addExact(statements, result.statements());
 			workspace.progress(result.statements(), result.inputBytes());
+		}
+
+		private static RDFParseException rebase(RDFParseException failure, long lineOffset) {
+			if (lineOffset == 0L || failure.getLineNumber() < 0L) {
+				return failure;
+			}
+			String message = failure.getMessage();
+			String location = RDFParseException.getLocationString(failure.getLineNumber(), failure.getColumnNumber());
+			if (message != null && message.endsWith(location)) {
+				message = message.substring(0, message.length() - location.length());
+			}
+			return new RDFParseException(message, failure, Math.addExact(failure.getLineNumber(), lineOffset),
+					failure.getColumnNumber());
 		}
 
 		private OutputStream output(OutputStream[] outputs, int partition, Path path) throws IOException {

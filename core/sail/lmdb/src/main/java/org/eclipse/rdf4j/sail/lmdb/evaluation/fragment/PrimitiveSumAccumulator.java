@@ -49,7 +49,7 @@ public final class PrimitiveSumAccumulator implements FragmentBinding.ForkableFr
 	/** Adds one value id to a group's sum, degrading the group to the exact tier when necessary. */
 	public void accumulate(int group, long valueId) {
 		ensure(group);
-		if (!exactMode[group] && valueId != -1L && ValueIds.isOrderedInteger(valueId)) {
+		if (!exactMode[group] && IdCapability.ORDERED_INTEGER.test(valueId)) {
 			long value = ValueIds.orderedIntegerValue(valueId);
 			long sum = sums[group] + value;
 			// Hacker's Delight overflow test: sign of both operands differs from the sign of the result

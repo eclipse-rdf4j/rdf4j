@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFilteredRowMultiplicityTest.WeightedRows;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -543,6 +544,43 @@ class NativeLexicalLeftJoinReplayTest {
 			assertThat(rightCounts.opens).hasValue(1);
 			assertThat(rightCounts.closes).hasValue(1);
 			assertThat(leftCounts.closes).hasValue(1);
+		}
+	}
+
+	/** A left row can stand for several solutions. The condition must not use up their number by looking at it. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void theConditionKeepsTheSolutionsThatALeftRowStandsFor(boolean conditional) throws IOException {
+		try (Fixture fixture = new Fixture("key", "right", "left")) {
+			var vf = SimpleValueFactory.getInstance();
+			long matched = fixture.term(vf.createIRI("urn:lexical-left:matched"));
+			long rejected = fixture.term(vf.createIRI("urn:lexical-left:rejected"));
+			long absent = fixture.term(vf.createIRI("urn:lexical-left:absent"));
+			long first = fixture.term(vf.createLiteral("first"));
+			long second = fixture.term(vf.createLiteral("second"));
+			long third = fixture.term(vf.createLiteral("third"));
+			SlotPlan left = new WeightedRows(KEY, 3L, matched, rejected, absent);
+			SlotPlan right = SlotPlan.values(new ValuesRow[] {
+					new ValuesRow(new int[] { KEY, RIGHT }, new long[] { matched, first }),
+					new ValuesRow(new int[] { KEY, RIGHT }, new long[] { matched, second }),
+					new ValuesRow(new int[] { KEY, RIGHT }, new long[] { rejected, third }) });
+			NativeBooleanFilter condition = conditional ? row -> row.id(RIGHT) != third : null;
+			List<Output> actual = new ArrayList<>();
+			try (LexicalLeftJoinCursor cursor = new LexicalLeftJoinCursor(left, right, new int[] { KEY }, condition,
+					fixture.row)) {
+				while (cursor.next()) {
+					actual.add(new Output(fixture.row.id(KEY), fixture.row.id(RIGHT), fixture.row.id(LEFT)));
+				}
+			}
+			List<Output> expected = new ArrayList<>();
+			for (int copy = 0; copy < 3; copy++) {
+				expected.add(new Output(matched, first, UNKNOWN));
+				expected.add(new Output(matched, second, UNKNOWN));
+				expected.add(new Output(rejected, conditional ? UNKNOWN : third, UNKNOWN));
+				expected.add(new Output(absent, UNKNOWN, UNKNOWN));
+			}
+			assertThat(actual).containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(fixture.row.boundMask()).isZero();
 		}
 	}
 

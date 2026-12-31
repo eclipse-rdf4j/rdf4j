@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFanOutFactsTest.StatsSource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePlanExecutionProfile.Mode;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -55,12 +56,15 @@ class LmdbNativePathWorkCostTest {
 		assertThat(work.high()).isGreaterThan(work.low());
 	}
 
+	/** The search ends at its target. Without one it expands every node, which is what the quote has to allow for. */
 	@ParameterizedTest
-	@EnumSource(Mode.class)
-	void aBoundExistenceResultStillPricesEveryPossibleFrontierExpansion(Mode mode) throws IOException {
+	@CsvSource({ "SEQUENTIAL, 14, 1, 3", "SEQUENTIAL, 15, 0, 4", "BATCH, 14, 1, 3", "BATCH, 15, 0, 4",
+			"KERNEL, 14, 1, 3", "KERNEL, 15, 0, 4" })
+	void aBoundExistenceResultStillPricesEveryPossibleFrontierExpansion(Mode mode, long target, int expectedResults,
+			int expectedOpens) throws IOException {
 		RowState row = row(3D);
 		row.slots[2] = 11L;
-		row.slots[3] = 14L;
+		row.slots[3] = target;
 		row.recomputeBoundMask();
 		CountingStep step = new CountingStep();
 		GeneralPathPlan plan = path(step);
@@ -72,8 +76,8 @@ class LmdbNativePathWorkCostTest {
 					results++;
 				}
 			}
-			assertThat(results).isEqualTo(1);
-			assertThat(step.opens).isEqualTo(4);
+			assertThat(results).isEqualTo(expectedResults);
+			assertThat(step.opens).isEqualTo(expectedOpens);
 			assertThat(quote.high(Feature.SCANNED_ROW)).isGreaterThanOrEqualTo(400D);
 			assertThat(quote.expected(Feature.SCANNED_ROW)).isGreaterThanOrEqualTo(100D);
 		} finally {

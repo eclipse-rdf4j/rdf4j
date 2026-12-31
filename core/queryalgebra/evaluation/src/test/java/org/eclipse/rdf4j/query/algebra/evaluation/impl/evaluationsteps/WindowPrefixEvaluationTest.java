@@ -16,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -24,11 +25,13 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.LimitIteration;
 import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.WINF;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.OrderElem;
@@ -68,7 +71,7 @@ class WindowPrefixEvaluationTest {
 	void unorderedRanksReadOnlyTheRequestedEncounterPrefix() {
 		var vf = SimpleValueFactory.getInstance();
 		var context = new QueryEvaluationContext.Minimal(null);
-		var strategy = mock(EvaluationStrategy.class);
+		var strategy = mockStrategy();
 		var partition = Var.of("p");
 		QueryValueEvaluationStep partitionValue = row -> row.getValue("p");
 		when(strategy.precompile(partition, context)).thenReturn(partitionValue);
@@ -96,11 +99,15 @@ class WindowPrefixEvaluationTest {
 		assertThat(closed).isTrue();
 	}
 
-	@Test
-	void compatibleOrderLetsWindowComputeOnlyTheFirstPartition() {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void compatibleOrderLetsWindowComputeOnlyTheFirstPartition(boolean storeHasScanOrder) {
 		var vf = SimpleValueFactory.getInstance();
-		var context = new QueryEvaluationContext.Minimal(null);
-		var strategy = mock(EvaluationStrategy.class);
+		Comparator<Value> scanOrder = storeHasScanOrder ? (left, right) -> {
+			throw new IllegalStateException("The order of the store's scans says nothing about these rows");
+		} : null;
+		var context = new QueryEvaluationContext.Minimal(null, scanOrder);
+		var strategy = mockStrategy();
 		var partition = Var.of("p");
 		QueryValueEvaluationStep partitionValue = row -> row.getValue("p");
 		when(strategy.precompile(partition, context)).thenReturn(partitionValue);
@@ -181,7 +188,7 @@ class WindowPrefixEvaluationTest {
 		};
 		var window = new Window(new SingletonSet());
 		window.addElement(new WindowElem("n", new WindowFunctionCall(WINF.NAMESPACE + "rowNumber")));
-		var operator = new WindowQueryEvaluationStep(window, ignored -> input, mock(EvaluationStrategy.class),
+		var operator = new WindowQueryEvaluationStep(window, ignored -> input, mockStrategy(),
 				new QueryEvaluationContext.Minimal(null), SimpleValueFactory.getInstance());
 
 		var thrown = assertThrows(QueryEvaluationException.class,
@@ -202,7 +209,7 @@ class WindowPrefixEvaluationTest {
 	void leadReadsOnlyItsRequiredFollowingRows() {
 		var vf = SimpleValueFactory.getInstance();
 		var context = new QueryEvaluationContext.Minimal(null);
-		var strategy = mock(EvaluationStrategy.class);
+		var strategy = mockStrategy();
 		var value = Var.of("p");
 		QueryValueEvaluationStep valueStep = row -> row.getValue("p");
 		when(strategy.precompile(value, context)).thenReturn(valueStep);
@@ -232,6 +239,13 @@ class WindowPrefixEvaluationTest {
 			assertThat(all.get(3).getValue("previous")).isEqualTo(vf.createLiteral("z"));
 			assertThat(all.get(3).hasBinding("following")).isFalse();
 		}
+	}
+
+	private static EvaluationStrategy mockStrategy() {
+		var strategy = mock(EvaluationStrategy.class);
+		when(strategy.getQueryExecutionPolicy()).thenReturn(QueryExecutionPolicy.DEFAULT);
+		when(strategy.getQueryEvaluationMode()).thenReturn(QueryEvaluationMode.STRICT);
+		return strategy;
 	}
 
 	private static QueryEvaluationStep countedRows(List<String> keys, AtomicInteger reads, AtomicBoolean closed) {

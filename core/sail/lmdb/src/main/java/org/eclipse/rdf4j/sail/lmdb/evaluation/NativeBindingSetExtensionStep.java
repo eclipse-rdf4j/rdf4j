@@ -16,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.function.UnaryOperator;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -38,6 +39,8 @@ import org.eclipse.rdf4j.query.algebra.MathExpr;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
@@ -107,6 +110,20 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 		}
 		QueryEvaluationStep input = rewrite.apply(arg);
 		return input == null ? null : new NativeBindingSetExtensionStep(input, assignments);
+	}
+
+	/** The row this extension hands to an ORDER BY above it; its assignments here are variables and constants. */
+	BindingSet orderInputRow(BindingSet source) {
+		var result = new QueryBindingSet(source);
+		for (Assignment assignment : assignments) {
+			NativeValueOutcome outcome = assignment.evaluator().evaluate(result);
+			if (outcome.isBound()) {
+				result.setBinding(assignment.name(), outcome.value());
+			} else {
+				result.removeBinding(assignment.name());
+			}
+		}
+		return result;
 	}
 
 	@Override
@@ -190,7 +207,8 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 	private static NativePhysicalOutputEvidence.Column outputColumn(ValueExpr expression,
 			Map<String, NativePhysicalOutputEvidence.Column> columns, Object definition) {
 		if (expression instanceof Var variable && !variable.hasValue()) {
-			return columns.get(variable.getName());
+			NativePhysicalOutputEvidence.Column column = columns.get(variable.getName());
+			return column == null ? null : column.expressionValue();
 		}
 		if (expression instanceof Var || expression instanceof ValueConstant) {
 			return new NativePhysicalOutputEvidence.Column(definition, NativeResultCell.Kind.RDF_TERM,
@@ -212,8 +230,7 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 							: new NativePhysicalOutputEvidence.Column(definition, NativeResultCell.Kind.RDF_TERM,
 									NativePhysicalOutputEvidence.Domain.RDF_TERM,
 									NativeAggregateResultDemand.FULL_VALUE,
-									List.of(NativeResultCell.State.BOUND, NativeResultCell.State.UNBOUND,
-											NativeResultCell.State.ERROR));
+									NativePhysicalOutputEvidence.EXPRESSION_STATES);
 		}
 		return null;
 	}
@@ -276,12 +293,15 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 			for (int index = 0; index < cells.length; index++) {
 				cells[index] = source.cell(schema.name(index));
 			}
-			NativeResultRow current = new NativeResultRow(schema, cells);
+			NativeRowProvenance provenance = source.provenance();
+			NativeResultRow current = new NativeResultRow(schema, cells, provenance);
 			for (Assignment assignment : assignments) {
 				cells[indices.get(assignment.name())] = assignment.physical()
 						.evaluate(current,
 								delegate.executionContext());
-				current = new NativeResultRow(schema, cells);
+				provenance = new NativeRowProvenance(provenance.origin.producing(Set.of(assignment.name())),
+						provenance.graphs.without(assignment.name()));
+				current = new NativeResultRow(schema, cells, provenance);
 			}
 			return current;
 		});
@@ -317,7 +337,7 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 			QueryEvaluationContext context) {
 		if (expression instanceof Var variable) {
 			return variable.hasValue() ? (row, execution) -> NativeResultCell.term(variable.getValue())
-					: (row, execution) -> row.cell(variable.getName());
+					: (row, execution) -> row.cell(variable.getName()).expressionValue();
 		}
 		if (expression instanceof ValueConstant constant) {
 			return (row, execution) -> NativeResultCell.term(constant.getValue());
@@ -395,10 +415,16 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 			try {
 				boolean result = delegate.hasNext();
 				if (!result) {
+					if (lease != null) {
+						lease.exhausted();
+					}
 					close();
 				}
 				return result;
 			} catch (RuntimeException | Error e) {
+				if (lease != null) {
+					lease.failed();
+				}
 				try {
 					close();
 				} catch (RuntimeException | Error cleanup) {
@@ -417,10 +443,8 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 			}
 			try {
 				BindingSet source = delegate.next();
-				MapBindingSet result = new MapBindingSet(source.size() + assignments.length);
-				for (Binding binding : source) {
-					result.setBinding(binding);
-				}
+				QueryBindingSet result = new QueryBindingSet(
+						source);
 				for (Assignment assignment : assignments) {
 					NativeValueOutcome outcome = assignment.evaluator().evaluate(result, executionContext);
 					if (outcome.isBound()) {
@@ -428,9 +452,15 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 					} else {
 						result.removeBinding(assignment.name());
 					}
+					BindingSetOrigin.set(result,
+							BindingSetOrigin.of(result)
+									.producing(Set.of(assignment.name())));
 				}
 				return result;
 			} catch (RuntimeException | Error e) {
+				if (lease != null) {
+					lease.failed();
+				}
 				try {
 					close();
 				} catch (RuntimeException | Error cleanup) {

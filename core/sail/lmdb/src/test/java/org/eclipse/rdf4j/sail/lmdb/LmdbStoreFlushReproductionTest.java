@@ -24,6 +24,7 @@ import static org.lwjgl.util.lmdb.LMDB.mdb_env_info;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.management.ManagementFactory;
 import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -78,6 +79,11 @@ import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.extension.ExtensionContext;
+import org.junit.jupiter.api.extension.PreInterruptCallback;
+import org.junit.jupiter.api.extension.PreInterruptContext;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -87,6 +93,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.util.lmdb.MDBEnvInfo;
 
+import com.sun.management.HotSpotDiagnosticMXBean;
+
+@ExtendWith(LmdbStoreFlushReproductionTest.AllThreadsDumpOnTimeout.class)
 class LmdbStoreFlushReproductionTest {
 
 	private static final int COMMIT_COUNT = 8;
@@ -537,8 +546,11 @@ class LmdbStoreFlushReproductionTest {
 		int notificationsBeforeFollowup = -1;
 		ExecutorService executor = Executors.newFixedThreadPool(2);
 		SailRepository repository = new SailRepository(store);
+		Throwable firstFailure = null;
 		try {
 			repository.init();
+			// The start-up worker publishes native commits of its own after init(); the test counts commits.
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			store.addSailChangedListener(event -> notifications.incrementAndGet());
 			try (RepositoryConnection seedWriter = repository.getConnection()) {
 				seedWriter.begin(IsolationLevels.SNAPSHOT);
@@ -643,13 +655,16 @@ class LmdbStoreFlushReproductionTest {
 				assertEquals(notificationsBeforeFollowup + 1, notifications.get(),
 						"the same connection must publish one fresh follow-up notification after rollback");
 			}
-		} finally {
+		} catch (Throwable failure) {
+			firstFailure = failure;
+		}
+		runCleanupAndRethrowFirst(firstFailure, () -> {
 			releaseReplacementFork.countDown();
 			executor.shutdown();
 			assertTrue(executor.awaitTermination(15, TimeUnit.SECONDS),
 					"both read and prepare workers must finish during cleanup");
 			repository.shutDown();
-		}
+		});
 
 		Set<Statement> expected = new HashSet<>(growthRows);
 		expected.add(seed);
@@ -855,6 +870,7 @@ class LmdbStoreFlushReproductionTest {
 		store.init();
 		SailConnection observer = store.getConnection();
 		ExecutorService executor = Executors.newSingleThreadExecutor();
+		Throwable firstFailure = null;
 		try {
 			observer.begin(IsolationLevels.SERIALIZABLE);
 			try (CloseableIteration<? extends Statement> statements = observer.getStatements(null, PREDICATE, null,
@@ -874,18 +890,16 @@ class LmdbStoreFlushReproductionTest {
 			});
 			writerCommit.get(5, TimeUnit.SECONDS);
 			assertTrue(observer.isActive(), "the read-only SERIALIZABLE transaction remains open during the commit");
-		} finally {
+		} catch (Throwable failure) {
+			firstFailure = failure;
+		}
+		runCleanupAndRethrowFirst(firstFailure, () -> {
 			executor.shutdownNow();
 			if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
 				observer.rollback();
 				executor.awaitTermination(5, TimeUnit.SECONDS);
 			}
-			try {
-				observer.close();
-			} finally {
-				store.shutDown();
-			}
-		}
+		}, observer::close, store::shutDown);
 	}
 
 	@Test
@@ -899,6 +913,7 @@ class LmdbStoreFlushReproductionTest {
 		ExecutorService executor = Executors.newSingleThreadExecutor();
 		CountDownLatch competingReservationStarted = new CountDownLatch(1);
 		Future<SailClosable> competingReservation = null;
+		Throwable firstFailure = null;
 		try {
 			pending.approve(SimpleValueFactory.getInstance().createIRI("urn:issue:6070:prepared-owner"), PREDICATE,
 					SimpleValueFactory.getInstance().createLiteral("prepared"), null);
@@ -913,29 +928,23 @@ class LmdbStoreFlushReproductionTest {
 			assertThrows(TimeoutException.class,
 					() -> reservation.get(200, TimeUnit.MILLISECONDS),
 					"another owner must wait while a changed SERIALIZABLE sink is prepared");
-		} finally {
-			try {
-				pending.close();
-			} finally {
-				try {
-					if (competingReservation != null) {
-						try (SailClosable acquired = competingReservation.get(5, TimeUnit.SECONDS)) {
-							assertTrue(acquired != null);
-						}
-					}
-				} finally {
-					try {
-						branch.close();
-					} finally {
-						executor.shutdownNow();
-						if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
-							throw new AssertionError("the prepared-writer waiter did not terminate");
-						}
-						store.shutDown();
-					}
+		} catch (Throwable failure) {
+			firstFailure = failure;
+		}
+		Future<SailClosable> startedReservation = competingReservation;
+		runCleanupAndRethrowFirst(firstFailure, pending::close, () -> {
+			if (startedReservation != null) {
+				try (SailClosable acquired = startedReservation.get(5, TimeUnit.SECONDS)) {
+					assertTrue(acquired != null);
 				}
 			}
-		}
+		}, branch::close, () -> {
+			executor.shutdownNow();
+			if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
+				throw new AssertionError("the prepared-writer waiter did not terminate");
+			}
+			store.shutDown();
+		});
 	}
 
 	@Test
@@ -951,6 +960,7 @@ class LmdbStoreFlushReproductionTest {
 		CountDownLatch closeStarted = new CountDownLatch(1);
 		Future<?> closeReader = null;
 		boolean closedWhileWriterPrepared = false;
+		Throwable firstFailure = null;
 		try {
 			SailSink queued = source.sink(IsolationLevels.NONE);
 			queued.approve(SimpleValueFactory.getInstance().createIRI("urn:issue:6070:queued-before-prepared-reader"),
@@ -976,34 +986,28 @@ class LmdbStoreFlushReproductionTest {
 				closeReader.get(5, TimeUnit.SECONDS);
 				closedWhileWriterPrepared = true;
 			} catch (TimeoutException expectedIfCloseBlocks) {
-				// Release the writer in finally, then fail below if observer close waited for it.
+				// Release the writer in the cleanup, then fail below if observer close waited for it.
 			}
-		} finally {
-			try {
-				preparedWriter.close();
-			} finally {
-				try {
-					preparedBranch.close();
-				} finally {
-					try {
-						if (closeReader == null) {
-							reader.close();
-						} else {
-							closeReader.get(5, TimeUnit.SECONDS);
-						}
-						source.flush();
-						assertEquals(1, countBackingStore(store),
-								"the skipped auto-flush remains available to a later explicit flush");
-					} finally {
-						executor.shutdownNow();
-						if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
-							throw new AssertionError("the read-only connection close did not terminate");
-						}
-						store.shutDown();
-					}
-				}
-			}
+		} catch (Throwable failure) {
+			firstFailure = failure;
 		}
+		Future<?> startedClose = closeReader;
+		runCleanupAndRethrowFirst(firstFailure, preparedWriter::close, preparedBranch::close, () -> {
+			if (startedClose == null) {
+				reader.close();
+			} else {
+				startedClose.get(5, TimeUnit.SECONDS);
+			}
+			source.flush();
+			assertEquals(1, countBackingStore(store),
+					"the skipped auto-flush remains available to a later explicit flush");
+		}, () -> {
+			executor.shutdownNow();
+			if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
+				throw new AssertionError("the read-only connection close did not terminate");
+			}
+			store.shutDown();
+		});
 		assertTrue(closedWhileWriterPrepared,
 				"read-only observer close must not wait for another owner's prepared writer lease");
 	}
@@ -1022,6 +1026,7 @@ class LmdbStoreFlushReproductionTest {
 		CountDownLatch closeStarted = new CountDownLatch(1);
 		Future<?> closeBranch = null;
 		boolean closedWhileWriterPrepared = false;
+		Throwable firstFailure = null;
 		try {
 			preparedWriter.approve(
 					SimpleValueFactory.getInstance().createIRI("urn:issue:6070:branch-close-prepared-writer"),
@@ -1037,32 +1042,26 @@ class LmdbStoreFlushReproductionTest {
 				closeBranch.get(5, TimeUnit.SECONDS);
 				closedWhileWriterPrepared = true;
 			} catch (TimeoutException expectedIfCloseBlocks) {
-				// Release the unrelated prepared writer in finally, then fail below if branch close waited for it.
+				// Release the unrelated prepared writer in the cleanup, then fail below if branch close waited.
 			}
-		} finally {
-			try {
-				preparedWriter.close();
-			} finally {
-				try {
-					preparedBranch.close();
-				} finally {
-					try {
-						reader.close();
-						if (closeBranch == null) {
-							closingBranch.close();
-						} else {
-							closeBranch.get(5, TimeUnit.SECONDS);
-						}
-					} finally {
-						executor.shutdownNow();
-						if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
-							throw new AssertionError("the branch-close worker did not terminate");
-						}
-						store.shutDown();
-					}
-				}
-			}
+		} catch (Throwable failure) {
+			firstFailure = failure;
 		}
+		Future<?> startedClose = closeBranch;
+		runCleanupAndRethrowFirst(firstFailure, preparedWriter::close, preparedBranch::close, () -> {
+			reader.close();
+			if (startedClose == null) {
+				closingBranch.close();
+			} else {
+				startedClose.get(5, TimeUnit.SECONDS);
+			}
+		}, () -> {
+			executor.shutdownNow();
+			if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
+				throw new AssertionError("the branch-close worker did not terminate");
+			}
+			store.shutDown();
+		});
 		assertTrue(closedWhileWriterPrepared,
 				"branch close must not wait for another owner's prepared writer lease");
 	}
@@ -1073,6 +1072,7 @@ class LmdbStoreFlushReproductionTest {
 		store.init();
 		SailConnection connection = store.getConnection();
 		ExecutorService executor = Executors.newSingleThreadExecutor();
+		Throwable firstFailure = null;
 		try {
 			connection.begin(IsolationLevels.SERIALIZABLE);
 			try (CloseableIteration<? extends Statement> statements = connection.getStatements(null, PREDICATE, null,
@@ -1092,18 +1092,16 @@ class LmdbStoreFlushReproductionTest {
 			});
 			commit.get(5, TimeUnit.SECONDS);
 			assertFalse(connection.isActive());
-		} finally {
+		} catch (Throwable failure) {
+			firstFailure = failure;
+		}
+		runCleanupAndRethrowFirst(firstFailure, () -> {
 			executor.shutdownNow();
 			if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
 				connection.rollback();
 				executor.awaitTermination(5, TimeUnit.SECONDS);
 			}
-			try {
-				connection.close();
-			} finally {
-				store.shutDown();
-			}
-		}
+		}, connection::close, store::shutDown);
 	}
 
 	@Test
@@ -1113,6 +1111,7 @@ class LmdbStoreFlushReproductionTest {
 		SailDataset before = store.getBackingStore()
 				.getExplicitSailSource()
 				.dataset(IsolationLevels.READ_COMMITTED);
+		Throwable firstFailure = null;
 		try {
 			assertNull(before.getNamespace("published"));
 			try (SailConnection writer = store.getConnection()) {
@@ -1131,13 +1130,10 @@ class LmdbStoreFlushReproductionTest {
 				assertEquals("urn:issue:6070:namespace:", after.getNamespace("published"),
 						"the next READ_COMMITTED view observes the namespace-only commit");
 			}
-		} finally {
-			try {
-				before.close();
-			} finally {
-				store.shutDown();
-			}
+		} catch (Throwable failure) {
+			firstFailure = failure;
 		}
+		runCleanupAndRethrowFirst(firstFailure, before::close, store::shutDown);
 	}
 
 	@Test
@@ -1235,6 +1231,7 @@ class LmdbStoreFlushReproductionTest {
 		Future<Throwable> staleMutation = null;
 		IRI staleSubject = SimpleValueFactory.getInstance().createIRI("urn:issue:6070:generation:stale-none");
 		IRI snapshotSubject = SimpleValueFactory.getInstance().createIRI("urn:issue:6070:generation:snapshot");
+		Throwable firstFailure = null;
 		try (SailConnection connection = store.getConnection()) {
 			connection.begin(IsolationLevels.NONE);
 			finishedNoneSink = store.getBackingStore().getExplicitSailSource(connection).sink(IsolationLevels.NONE);
@@ -1284,20 +1281,26 @@ class LmdbStoreFlushReproductionTest {
 						"only the active SNAPSHOT sink's row must be published");
 				assertFalse(statements.hasNext(), "the stale NONE row must not contaminate the stronger attempt");
 			}
-		} finally {
-			if (staleMutation != null) {
-				staleMutation.cancel(true);
+		} catch (Throwable failure) {
+			firstFailure = failure;
+		}
+		Future<Throwable> startedMutation = staleMutation;
+		SailSink openSnapshotSink = currentSnapshotSink;
+		SailSink openNoneSink = finishedNoneSink;
+		runCleanupAndRethrowFirst(firstFailure, () -> {
+			if (startedMutation != null) {
+				startedMutation.cancel(true);
 			}
-			if (currentSnapshotSink != null) {
-				currentSnapshotSink.close();
+			if (openSnapshotSink != null) {
+				openSnapshotSink.close();
 			}
-			if (finishedNoneSink != null) {
-				finishedNoneSink.close();
+			if (openNoneSink != null) {
+				openNoneSink.close();
 			}
 			executor.shutdownNow();
 			executor.awaitTermination(5, TimeUnit.SECONDS);
 			store.shutDown();
-		}
+		});
 	}
 
 	@Test
@@ -1671,6 +1674,7 @@ class LmdbStoreFlushReproductionTest {
 		// Keep this fixture on the legacy atomic checkpoint path; NONE chunk/overlay recovery is covered by the
 		// dedicated NONE streaming integration tests.
 		SailSink sink = source.sink(IsolationLevels.SNAPSHOT);
+		Throwable firstFailure = null;
 		try {
 			try (SailClosable owner = store.getBackingStore().enterWriterOwner(connectionOwner)) {
 				sink.approve(subject, PREDICATE, term, null);
@@ -1711,25 +1715,19 @@ class LmdbStoreFlushReproductionTest {
 			List<TripleTerm> result = admittedTerms.get(5, TimeUnit.SECONDS);
 			assertEquals(List.of(term), result,
 					"after publication, the admitted view sees the matching statement and quoted term");
-		} finally {
-			try {
-				sink.close();
-			} finally {
-				try {
-					if (admittedTerms != null) {
-						admittedTerms.get(5, TimeUnit.SECONDS);
-					}
-				} finally {
-					executor.shutdownNow();
-					try {
-						assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS),
-								"the competing read admission must terminate after owner cleanup");
-					} finally {
-						store.shutDown();
-					}
-				}
-			}
+		} catch (Throwable failure) {
+			firstFailure = failure;
 		}
+		Future<List<TripleTerm>> startedAdmission = admittedTerms;
+		runCleanupAndRethrowFirst(firstFailure, sink::close, () -> {
+			if (startedAdmission != null) {
+				startedAdmission.get(5, TimeUnit.SECONDS);
+			}
+		}, () -> {
+			executor.shutdownNow();
+			assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS),
+					"the competing read admission must terminate after owner cleanup");
+		}, store::shutDown);
 	}
 
 	@Test
@@ -1759,6 +1757,7 @@ class LmdbStoreFlushReproductionTest {
 		AtomicReference<Thread> admissionThread = new AtomicReference<>();
 		Future<Boolean> admittedStatement = null;
 		SailSink sink = source.sink(IsolationLevels.NONE);
+		Throwable firstFailure = null;
 		try {
 			sink.approve(earlierSubject, PREDICATE, earlierTerm, null);
 			sink.approve(subject, PREDICATE, term, null);
@@ -1789,25 +1788,19 @@ class LmdbStoreFlushReproductionTest {
 				assertEquals(earlierTerm, terms.next());
 				assertFalse(terms.hasNext());
 			}
-		} finally {
-			try {
-				sink.close();
-			} finally {
-				try {
-					if (admittedStatement != null) {
-						admittedStatement.get(5, TimeUnit.SECONDS);
-					}
-				} finally {
-					executor.shutdownNow();
-					try {
-						assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS),
-								"the competing read admission must terminate after rollback");
-					} finally {
-						store.shutDown();
-					}
-				}
-			}
+		} catch (Throwable failure) {
+			firstFailure = failure;
 		}
+		Future<Boolean> startedAdmission = admittedStatement;
+		runCleanupAndRethrowFirst(firstFailure, sink::close, () -> {
+			if (startedAdmission != null) {
+				startedAdmission.get(5, TimeUnit.SECONDS);
+			}
+		}, () -> {
+			executor.shutdownNow();
+			assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS),
+					"the competing read admission must terminate after rollback");
+		}, store::shutDown);
 	}
 
 	@Test
@@ -1829,6 +1822,7 @@ class LmdbStoreFlushReproductionTest {
 		CountDownLatch competingReadStarted = new CountDownLatch(1);
 		AtomicReference<Thread> competingReadThread = new AtomicReference<>();
 		Future<String[]> competingRead = null;
+		Throwable firstFailure = null;
 		try {
 			try (SailConnection connection = store.getConnection()) {
 				connection.begin(IsolationLevels.NONE);
@@ -1881,21 +1875,19 @@ class LmdbStoreFlushReproductionTest {
 					assertEquals("urn:issue:6070:checkpoint:previous:", otherNamespaces[1]);
 				}
 			}
-		} finally {
-			try {
-				if (competingRead != null) {
-					competingRead.get(5, TimeUnit.SECONDS);
-				}
-			} finally {
-				executor.shutdownNow();
-				try {
-					assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS),
-							"the competing namespace read must finish after rollback");
-				} finally {
-					store.shutDown();
-				}
-			}
+		} catch (Throwable failure) {
+			firstFailure = failure;
 		}
+		Future<String[]> startedRead = competingRead;
+		runCleanupAndRethrowFirst(firstFailure, () -> {
+			if (startedRead != null) {
+				startedRead.get(5, TimeUnit.SECONDS);
+			}
+		}, () -> {
+			executor.shutdownNow();
+			assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS),
+					"the competing namespace read must finish after rollback");
+		}, store::shutDown);
 	}
 
 	@Test
@@ -1999,6 +1991,58 @@ class LmdbStoreFlushReproductionTest {
 					"none of the rolled-back namespace operations may survive reopening");
 		} finally {
 			reopened.shutDown();
+		}
+	}
+
+	/**
+	 * Runs every cleanup step, also after an earlier one failed, and then throws the first failure of the test with the
+	 * later ones attached. A cleanup step in a finally block would replace the failure of the test body: after a time
+	 * limit that is the exception that names the wait.
+	 */
+	private static void runCleanupAndRethrowFirst(Throwable bodyFailure, Executable... cleanupSteps) throws Exception {
+		Throwable first = bodyFailure;
+		for (Executable step : cleanupSteps) {
+			try {
+				step.execute();
+			} catch (Throwable failure) {
+				if (first == null) {
+					first = failure;
+				} else if (first != failure) {
+					first.addSuppressed(failure);
+				}
+			}
+		}
+		if (first instanceof Error error) {
+			throw error;
+		}
+		if (first != null) {
+			throw (Exception) first;
+		}
+	}
+
+	/**
+	 * Prints the stacks of all threads when a time limit strikes, before the test thread is interrupted. The dump that
+	 * JUnit prints itself (junit-platform.properties) lists platform threads only, and the store grows its maps and
+	 * retires replayed readers on virtual threads.
+	 */
+	static final class AllThreadsDumpOnTimeout implements PreInterruptCallback {
+
+		@Override
+		public void beforeThreadInterrupt(PreInterruptContext context, ExtensionContext extensionContext)
+				throws IOException {
+			Path directory = Files.createTempDirectory("lmdb-timeout-thread-dump");
+			Path dump = directory.resolve("threads.txt").toAbsolutePath();
+			try {
+				ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean.class)
+						.dumpThreads(dump.toString(), HotSpotDiagnosticMXBean.ThreadDumpFormat.TEXT_PLAIN);
+				System.out.println("Platform and virtual threads at the time limit of "
+						+ extensionContext.getDisplayName() + ", waiting thread: "
+						+ context.getThreadToInterrupt().getName() + System.lineSeparator()
+						+ Files.readString(dump));
+			} finally {
+				Files.deleteIfExists(dump);
+				Files.deleteIfExists(directory);
+			}
 		}
 	}
 
@@ -2304,9 +2348,9 @@ class LmdbStoreFlushReproductionTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-			return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, ValueStore::new,
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(dataDir, properties, config, ValueStore::new,
 					(tripleDirectory, storeProperties, storeConfig, valueStore) -> {
 						GenerationRecordingTripleStore tripleStore = new GenerationRecordingTripleStore(tripleDirectory,
 								storeProperties, storeConfig, valueStore);
@@ -2329,9 +2373,9 @@ class LmdbStoreFlushReproductionTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-			return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, ValueStore::new,
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(dataDir, properties, config, ValueStore::new,
 					(tripleDirectory, storeProperties, storeConfig, valueStore) -> {
 						GenerationRecordingTripleStore tripleStore = new GenerationRecordingTripleStore(tripleDirectory,
 								storeProperties, storeConfig, valueStore);

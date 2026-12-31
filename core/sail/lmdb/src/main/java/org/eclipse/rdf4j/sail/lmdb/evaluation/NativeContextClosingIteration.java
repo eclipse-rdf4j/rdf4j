@@ -22,6 +22,8 @@ import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
+import org.eclipse.rdf4j.sail.lmdb.NativeExecutionObservation;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 
 /**
  * Ties a {@link NativeExecutionContext}'s lifetime to the result iteration it served (M-A0 gate 5): the context closes
@@ -38,7 +40,13 @@ final class NativeContextClosingIteration
 	private final boolean closeContext;
 	private final NativeLmdbQuerySource evaluationSource;
 	private final LmdbRuntimeProperties properties;
+	private volatile NativeExecutionObservation.RowRegion observedRow;
 	private volatile boolean closed;
+	private int activeCancellations;
+	private boolean cleanupStarted;
+	private boolean cleanupCompleted;
+	private Thread cleanupThread;
+	private Throwable cleanupFailure;
 
 	NativeContextClosingIteration(CloseableIteration<BindingSet> delegate, NativeExecutionContext context) {
 		this(delegate, context, true);
@@ -73,6 +81,11 @@ final class NativeContextClosingIteration
 		}
 	}
 
+	/** Installed before this fresh carrier is returned to its caller. */
+	void observeRow(NativeExecutionObservation.RowRegion region) {
+		observedRow = region;
+	}
+
 	@Override
 	public IntSupplier bufferedRowsSource() {
 		return BufferedIteration.bufferedRowsSource(delegate);
@@ -94,6 +107,8 @@ final class NativeContextClosingIteration
 						: SyntheticValueSource.attachEvaluation(evaluationSource)) {
 			hasNext = delegate.hasNext();
 		} catch (Throwable failure) {
+			observeFailure(failure);
+			filterFailure();
 			Throwable cleanupFailure = closeResources();
 			if (cleanupFailure != null && cleanupFailure != failure) {
 				failure.addSuppressed(cleanupFailure);
@@ -102,6 +117,9 @@ final class NativeContextClosingIteration
 			return false;
 		}
 		if (!hasNext) {
+			if (closeContext) {
+				context.filterRootExhausted();
+			}
 			close();
 		}
 		return hasNext;
@@ -114,6 +132,8 @@ final class NativeContextClosingIteration
 						: SyntheticValueSource.attachEvaluation(evaluationSource)) {
 			return delegate.next();
 		} catch (Throwable failure) {
+			observeFailure(failure);
+			filterFailure();
 			Throwable cleanupFailure = closeResources();
 			if (cleanupFailure != null && cleanupFailure != failure) {
 				failure.addSuppressed(cleanupFailure);
@@ -139,13 +159,54 @@ final class NativeContextClosingIteration
 	 */
 	@Override
 	public boolean requestCancellation() {
-		if (closed) {
+		if (closed || !closeContext && !(delegate instanceof CooperativeCancellation)) {
 			return false;
 		}
-		if (closeContext) {
-			context.cancellation().requestCancellation();
+		// Acquire context owners without the carrier monitor: a context's cleanup can call back into this carrier.
+		NativeExecutionContext.CancellationLease lease = context == null ? null : context.tryRetainCancellation();
+		if (lease == null && context != null) {
+			return false;
 		}
-		return CooperativeCancellation.forward(delegate) || closeContext;
+		boolean admitted;
+		synchronized (this) {
+			admitted = !closed;
+			if (admitted) {
+				activeCancellations++;
+			}
+		}
+		if (!admitted) {
+			if (lease != null) {
+				lease.close();
+			}
+			return false;
+		}
+		Throwable failure = null;
+		try {
+			if (closeContext) {
+				context.cancellation().requestCancellation();
+			}
+			boolean requested = CooperativeCancellation.forward(delegate) || closeContext;
+			if (requested) {
+				filterFailure();
+				if (observedRow != null) {
+					observedRow.cancellation();
+				}
+			}
+			return requested;
+		} catch (RuntimeException | Error problem) {
+			failure = problem;
+			observeFailure(problem);
+			throw problem;
+		} finally {
+			Throwable cleanup = finishCancellation(lease);
+			if (cleanup != null) {
+				if (failure == null) {
+					throwFailure(cleanup);
+				} else if (cleanup != failure) {
+					failure.addSuppressed(cleanup);
+				}
+			}
+		}
 	}
 
 	@Override
@@ -161,17 +222,123 @@ final class NativeContextClosingIteration
 		}
 	}
 
-	private synchronized Throwable closeResources() {
-		if (closed) {
+	private Throwable closeResources() {
+		boolean interrupted = false;
+		try {
+			synchronized (this) {
+				if (closed) {
+					// An admitted callback owns deferred cleanup. It must be allowed to re-enter close without
+					// waiting for itself. Once cleanup has started, unrelated concurrent closers observe its end.
+					if (!cleanupStarted || cleanupThread == Thread.currentThread()
+							|| !cleanupCompleted && context != null
+									&& context.cancellationOwnerClosingOnCurrentThread()) {
+						return null;
+					}
+					boolean observeFailure = !cleanupCompleted;
+					while (!cleanupCompleted) {
+						try {
+							wait();
+						} catch (InterruptedException interruption) {
+							interrupted = true;
+						}
+					}
+					return observeFailure ? cleanupFailure : null;
+				}
+				closed = true;
+				if (activeCancellations != 0) {
+					return null;
+				}
+				cleanupStarted = true;
+				cleanupThread = Thread.currentThread();
+			}
+			return closeWithCompletion(null);
+		} finally {
+			if (interrupted) {
+				Thread.currentThread().interrupt();
+			}
+		}
+	}
+
+	private Throwable finishCancellation(NativeExecutionContext.CancellationLease lease) {
+		boolean cleanup;
+		synchronized (this) {
+			activeCancellations--;
+			cleanup = closed && activeCancellations == 0 && !cleanupStarted;
+			if (cleanup) {
+				cleanupStarted = true;
+				cleanupThread = Thread.currentThread();
+			}
+		}
+		if (cleanup) {
+			return closeWithCompletion(lease);
+		}
+		if (lease == null) {
 			return null;
 		}
-		closed = true;
+		try {
+			lease.close();
+			return null;
+		} catch (Throwable failure) {
+			return failure;
+		}
+	}
+
+	private Throwable closeWithCompletion(NativeExecutionContext.CancellationLease lease) {
+		Throwable failure;
+		try {
+			failure = closeOwnedResources();
+		} catch (Throwable unexpected) {
+			failure = unexpected;
+		}
+		if (lease != null) {
+			try {
+				lease.close();
+			} catch (Throwable releaseFailure) {
+				if (failure == null) {
+					failure = releaseFailure;
+				} else if (failure != releaseFailure) {
+					failure.addSuppressed(releaseFailure);
+				}
+			}
+		}
+		synchronized (this) {
+			cleanupFailure = failure;
+			cleanupCompleted = true;
+			cleanupThread = null;
+			notifyAll();
+		}
+		if (observedRow != null) {
+			observedRow.carrierFinished(failure != null);
+		}
+		return failure;
+	}
+
+	/** A generic input that the native engine does not evaluate has no context. */
+	private void filterFailure() {
+		if (context != null) {
+			context.filterFailure();
+		}
+	}
+
+	private void observeFailure(Throwable failure) {
+		if (observedRow != null) {
+			if (failure instanceof KernelQueryCancelledException) {
+				observedRow.cancellation();
+			} else {
+				observedRow.failure();
+			}
+		}
+	}
+
+	/** Never invoke source or context callbacks while holding the admission monitor. */
+	private Throwable closeOwnedResources() {
 		Throwable failure = null;
 		try (var settings = attachSettings();
 				SyntheticValueSource.EvaluationScope ignored = evaluationSource == null ? null
 						: SyntheticValueSource.attachEvaluation(evaluationSource)) {
 			delegate.close();
 		} catch (Throwable cleanup) {
+			filterFailure();
 			failure = cleanup;
 		}
 		if (closeContext) {
@@ -255,6 +422,9 @@ interface NativeExecutionContextCarrier {
 			failure = cleanup;
 		}
 		if (lease != null) {
+			if (failure != null) {
+				lease.failed();
+			}
 			try {
 				lease.close();
 			} catch (Throwable cleanup) {

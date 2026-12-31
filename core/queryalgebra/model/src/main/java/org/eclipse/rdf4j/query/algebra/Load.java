@@ -45,9 +45,9 @@ public class Load extends AbstractQueryModelNode implements UpdateExpr {
 	@Override
 	public void replaceChildNode(QueryModelNode current, QueryModelNode replacement) {
 		if (source == current) {
-			setSource((ValueConstant) current);
+			setSource((ValueConstant) replacement);
 		} else if (graph == current) {
-			setGraph((ValueConstant) current);
+			setGraph((ValueConstant) replacement);
 		}
 	}
 
@@ -74,7 +74,7 @@ public class Load extends AbstractQueryModelNode implements UpdateExpr {
 
 	@Override
 	public Load clone() {
-		Load clone = new Load(source.clone());
+		Load clone = new Load(source != null ? source.clone() : null);
 		clone.setSilent(isSilent());
 		if (getGraph() != null) {
 			clone.setGraph(getGraph().clone());
@@ -86,6 +86,9 @@ public class Load extends AbstractQueryModelNode implements UpdateExpr {
 	 * @param graph The graph to set.
 	 */
 	public void setGraph(ValueConstant graph) {
+		if (graph != null) {
+			graph.setParentNode(this);
+		}
 		this.graph = graph;
 	}
 
@@ -100,6 +103,9 @@ public class Load extends AbstractQueryModelNode implements UpdateExpr {
 	 * @param source The source to set.
 	 */
 	public void setSource(ValueConstant source) {
+		if (source != null) {
+			source.setParentNode(this);
+		}
 		this.source = source;
 	}
 

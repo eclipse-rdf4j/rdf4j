@@ -339,15 +339,22 @@ public class LmdbNativeRootPipelineTest {
 			var shorterText = orderRow(1, 1, 1, "y", "shorterText");
 			var secondTie = orderRow(1, 1, 1, "cd", "secondTie");
 			var unboundTail = orderRow(1, 1, null, "long", "unboundTail");
-			BindingSet[] input = { laterGroup, firstTie, highestRank, shorterText, secondTie, firstTie, unboundTail };
+			var firstTieAgain = orderRow(1, 1, 1, "ab", "firstTie");
+			BindingSet[] input = { laterGroup, firstTie, highestRank, shorterText, secondTie, firstTieAgain,
+					unboundTail };
 			var order = new Order(new SingletonSet(), new OrderElem(Var.of("group"), true),
 					new OrderElem(new FunctionCall(volatileRank.getURI(), Var.of("rank"), Var.of("id")), false),
 					new OrderElem(Var.of("tail"), true),
 					new OrderElem(new FunctionCall(FN.STRING_LENGTH.stringValue(), Var.of("text")), true));
 			var sort = prepareFullSort(dataset, order, input);
 
-			assertThat(QueryResults.asList(sort.evaluate(EmptyBindingSet.getInstance())))
-					.containsExactly(highestRank, unboundTail, shorterText, firstTie, secondTie, firstTie, laterGroup);
+			var result = QueryResults.asList(sort.evaluate(EmptyBindingSet.getInstance()));
+			// Rows that tie on every key follow their visible contents, as in ordinary ORDER. Equal rows keep the
+			// order they arrived in.
+			assertThat(result).containsExactly(highestRank, unboundTail, shorterText, firstTie, firstTieAgain,
+					secondTie, laterGroup);
+			assertThat(result.get(3)).isSameAs(firstTie);
+			assertThat(result.get(4)).isSameAs(firstTieAgain);
 			assertThat(calls)
 					.containsExactly(Arrays.stream(input).map(row -> row.getValue("id")).toArray(Value[]::new));
 		} finally {
@@ -375,10 +382,12 @@ public class LmdbNativeRootPipelineTest {
 		try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
 			var sort = prepareFullSort(dataset, order, input);
 			var result = QueryResults.asList(sort.evaluate(EmptyBindingSet.getInstance()));
-			assertThat(readOrder).containsExactly("key", "key", "key", "key");
+			// Two reads capture the key of each custom occurrence: 1 and 2. The first one ties with the literal 1,
+			// and the comparison of the two rows' contents reads the row a fifth time, which returns 3.
+			assertThat(readOrder).containsExactly("key", "key", "key", "key", "key");
 			assertThat(result).hasSize(4);
-			assertThat(result.get(0)).isSameAs(custom);
-			assertThat(result.get(1)).isSameAs(last);
+			assertThat(result.get(0)).isSameAs(last);
+			assertThat(result.get(1)).isSameAs(custom);
 			assertThat(result.get(2)).isSameAs(custom);
 			assertThat(result.get(3)).isSameAs(first);
 		}
@@ -413,7 +422,10 @@ public class LmdbNativeRootPipelineTest {
 		try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
 			var sort = prepareFullSort(dataset, order, new BindingSet[] { third, first, second, third });
 			var result = QueryResults.asList(sort.evaluate(EmptyBindingSet.getInstance()));
-			assertThat(reads).containsExactly("c", "c", "a", "a", "b", "b", "c", "c");
+			// Every occurrence is captured once, in encounter order. Only the two rows that tie on the key are read
+			// again, twice each, when their contents are compared.
+			assertThat(reads.subList(0, 8)).containsExactly("c", "c", "a", "a", "b", "b", "c", "c");
+			assertThat(reads.subList(8, reads.size())).containsExactly("c", "c", "c", "c");
 			assertThat(result).containsExactly(first, second, third, third);
 		}
 	}

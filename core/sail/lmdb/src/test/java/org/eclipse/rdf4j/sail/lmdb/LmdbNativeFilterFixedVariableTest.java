@@ -500,25 +500,44 @@ class LmdbNativeFilterFixedVariableTest {
 
 	/** :m5 has no department, so only its solution leaves ?d unbound and joins with every outer row. */
 	@Test
-	void minusInANestedGroupHidesAVariableOfTheOuterGroup() {
+	void minusInANestedGroupHidesAVariableOfTheOuterGroup() throws Exception {
 		String outer = "SELECT * { ?q :dept ?d . { ?p :role ?r . OPTIONAL { ?p :dept ?d } ";
 		String shared = outer + "MINUS { ?d :head ?l } } }";
 		assertRows(shared, "d=e1 p=m1 q=m1 r=boss", "d=e1 p=m5 q=m1 r=clerk", "d=e2 p=m5 q=m4 r=clerk");
 		String both = outer + "MINUS { ?p :friend ?f ; :dept ?d } } }";
 		assertRows(both, "d=e1 p=m5 q=m1 r=clerk", "d=e2 p=m5 q=m4 r=clerk");
-		REPOSITORIES.forEach((name, repository) -> {
-			try (var connection = repository.getConnection()) {
-				for (String query : List.of(shared, both)) {
-					// A subquery plan could not use the other values of the outer row to narrow the nested group.
-					softly.assertThat(connection.prepareTupleQuery(PREFIX + query)
-							.explain(Explanation.Level.Executed)
-							.toString())
-							.as(name + " " + query)
-							.contains("JoinedOperand(hidden=[?d")
-							.doesNotContain("NativeSubquery(");
-				}
+		for (boolean adjacency : new boolean[] { false, true }) {
+			assertNestedGroupIsAJoinedOperand(adjacency, shared, both);
+		}
+	}
+
+	/**
+	 * In a store with these few statements the nested group is the first operand of the join. As the second operand, a
+	 * MINUS that keeps its rows is left to the ordinary hash join, which runs it once.
+	 */
+	private void assertNestedGroupIsAJoinedOperand(boolean adjacency, String... queries) throws Exception {
+		LmdbStore store = new LmdbStore(directory.resolve("nested-group-" + adjacency).toFile(),
+				new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+						.setDirectAdjacencyEnabled(adjacency));
+		SailRepository repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			connection.prepareUpdate(PREFIX + "INSERT DATA { :m1 :role :boss ; :dept :e1 ; :friend :m2 . "
+					+ ":m4 :role :boss ; :dept :e2 ; :friend :m1 . :m5 :role :clerk . :e2 :head :m3 . }").execute();
+			if (adjacency) {
+				assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
 			}
-		});
+			for (String query : queries) {
+				// A subquery plan could not use the other values of the outer row to narrow the nested group.
+				softly.assertThat(connection.prepareTupleQuery(PREFIX + query)
+						.explain(Explanation.Level.Executed)
+						.toString())
+						.as("adjacency " + adjacency + " " + query)
+						.contains("JoinedOperand(hidden=[?d")
+						.doesNotContain("NativeSubquery(");
+			}
+		} finally {
+			repository.shutDown();
+		}
 	}
 
 	/**

@@ -347,11 +347,10 @@ class GraphExplorerNativeVariantsTest {
 			Explanation explanation = query.explain(Explanation.Level.Telemetry);
 			List<BindingSet> actual = evaluate(query);
 			JsonNode telemetry = JSON.readTree(explanation.toJson());
-			JsonNode metrics = telemetry.path("longMetricsActual");
 			long sourceRowsScanned = sourceRowsScanned(explanation.toString());
 			long sourceRowsMatched = sourceRowsMatched(explanation.toString());
-			long sourceInputs = metrics.path("nativeRowTermDomainInputRowsActual").asLong();
-			long filterEvaluations = metrics.path("nativeRowTermDomainEvaluationsActual").asLong();
+			long sourceInputs = sumLongMetric(telemetry, "nativeRowTermDomainInputRowsActual");
+			long filterEvaluations = sumLongMetric(telemetry, "nativeRowTermDomainEvaluationsActual");
 			long candidateRows = candidateRows(explanation.toString());
 			long statementRows = data().size();
 			long facetRows = data().filter(null, iri("urn:rating"), null).size();
@@ -1924,6 +1923,15 @@ class GraphExplorerNativeVariantsTest {
 						+ "small=%s, large=%s", metric, adjacency, shape, small, large)
 				.isPositive()
 				.isLessThanOrEqualTo(smaller * 3L);
+	}
+
+	/** An execution counts on the operator that did the work, which is not always the root of the explanation. */
+	private static long sumLongMetric(JsonNode node, String metric) {
+		long total = node.path("longMetricsActual").path(metric).asLong();
+		for (JsonNode child : node.path("plans")) {
+			total += sumLongMetric(child, metric);
+		}
+		return total;
 	}
 
 	private static long candidateRows(String telemetry) {

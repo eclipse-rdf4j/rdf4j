@@ -27,6 +27,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.MathExpr;
@@ -34,6 +35,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
@@ -154,7 +156,8 @@ enum AggKind {
 	/**
 	 * SAMPLE (M-F1): any value from the group's eligible inputs. Semantically nondeterministic — the native engine
 	 * keeps the first materialized value per group, which trivially satisfies the semantic predicate (value ∈ group
-	 * values; unbound on empty/error-only input). Serial-path only: parallel merging and kernel lowering decline.
+	 * values; unbound on empty/error-only input). The order and the multiplicity of the inputs do not matter, so a
+	 * marginal projection, a worker and a kernel may each keep a value, and a merge keeps either.
 	 */
 	SAMPLE,
 	/**
@@ -449,6 +452,9 @@ final class AggContext {
 	}
 
 	final NativeLmdbQuerySource source;
+	final BindingSet rowInput;
+	private NativeBGPOrigin.ProjectionFrame rowProjection;
+	private NativeRowProvenance rowProvenance;
 	final boolean lazyProjection = NativeProjectedBindingSet.enabled();
 	final NativeTermAuthority termAuthority;
 	final NativeCancellationToken cancellation;
@@ -486,17 +492,29 @@ final class AggContext {
 		this(source, strictCompare, encounterOrderChanging, deferDistinctValueAggregates, null);
 	}
 
+	AggContext(NativeLmdbQuerySource source, boolean strictCompare, BindingSet rowInput) {
+		this(source, strictCompare, false, false, null, NativeEntryBindings.snapshot(rowInput), false);
+	}
+
 	AggContext(NativeLmdbQuerySource source, boolean strictCompare, boolean encounterOrderChanging,
 			boolean deferDistinctValueAggregates, KernelRuntime.MemoryAccount memory) {
-		this(source, strictCompare, encounterOrderChanging, deferDistinctValueAggregates, memory, false);
+		this(source, strictCompare, encounterOrderChanging, deferDistinctValueAggregates, memory,
+				EmptyBindingSet.getInstance(), false);
 	}
 
 	static AggContext forOrdering(NativeLmdbQuerySource source, boolean strictCompare) {
-		return new AggContext(source, strictCompare, false, false, null, true);
+		return forOrdering(source, strictCompare, EmptyBindingSet.getInstance());
+	}
+
+	/** An ordering context also keeps the decoded calendar keys of the values it compares. */
+	static AggContext forOrdering(NativeLmdbQuerySource source, boolean strictCompare, BindingSet rowInput) {
+		return new AggContext(source, strictCompare, false, false, null, NativeEntryBindings.snapshot(rowInput), true);
 	}
 
 	private AggContext(NativeLmdbQuerySource source, boolean strictCompare, boolean encounterOrderChanging,
-			boolean deferDistinctValueAggregates, KernelRuntime.MemoryAccount memory, boolean cacheCalendarKeys) {
+			boolean deferDistinctValueAggregates, KernelRuntime.MemoryAccount memory, BindingSet rowInput,
+			boolean cacheCalendarKeys) {
+		this.rowInput = rowInput;
 		this.source = source;
 		this.cancellation = NativeCancellationToken.forSource(source);
 		this.comparator = new ValueComparator(source instanceof SyntheticValueSource synthetic
@@ -517,6 +535,18 @@ final class AggContext {
 				? Math.min(MAX_VALUE_CACHE_BYTES, account.regularBudgetBytes() / VALUE_CACHE_BUDGET_DIVISOR)
 				: MAX_VALUE_CACHE_BYTES;
 		this.comparator.setStrict(strictCompare);
+	}
+
+	/** This immutable proof and actual entry snapshot belong to one evaluation, never a compiled template. */
+	NativeRowProvenance projectedOrigin(NativeBGPOrigin.ProjectionFrame projection) {
+		if (projection == null) {
+			return NativeRowProvenance.EMPTY;
+		}
+		if (rowProjection != projection) {
+			rowProvenance = projection.frame(rowInput);
+			rowProjection = projection;
+		}
+		return rowProvenance;
 	}
 
 	private static boolean validatedInlineNumerics(ValueStore store) {
@@ -1161,8 +1191,7 @@ final class AggState {
 			prepareDistinctChannel(channel, row);
 		for (int i : indices) {
 			AggregateSpec spec = specs[i];
-			if (spec.rowSlots != null || spec.custom != null || spec.kind == AggKind.GROUP_CONCAT
-					|| spec.kind == AggKind.SAMPLE)
+			if (spec.rowSlots != null || spec.custom != null || spec.kind == AggKind.GROUP_CONCAT)
 				throw new IllegalArgumentException("Order-sensitive or full-row aggregate in a marginal projection");
 			if (!spec.hasInput(row))
 				continue;

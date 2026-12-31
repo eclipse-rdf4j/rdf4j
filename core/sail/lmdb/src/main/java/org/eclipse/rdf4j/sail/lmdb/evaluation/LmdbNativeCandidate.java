@@ -31,10 +31,12 @@ import java.util.function.DoubleSupplier;
  *                     admitted, the dominated one is eliminated regardless of price
  * @param physical     work or resource evidence carried from the same executable proposal
  * @param requirements the exact prestart capabilities required by the proposal
+ * @param proposal     owner of the executable attempt, or null for a candidate without one
  */
 record LmdbNativeCandidate<T>(String id, CandidatePrice price, Opener<T> opener, Runnable release,
 		boolean lastResort, Set<String> dominates, PhysicalEvidence physical, Completion completion,
-		Set<NativeAccessRequirement> requirements) {
+		Set<NativeAccessRequirement> requirements, LmdbNativeStrategyProposal<T> proposal)
+		implements LmdbNativePricedStrategy {
 
 	sealed interface CandidatePrice permits Priced, Partial {
 		LmdbNativeCostQuote work();
@@ -96,6 +98,52 @@ record LmdbNativeCandidate<T>(String id, CandidatePrice price, Opener<T> opener,
 			double lookahead = inputRows > 0D && Double.isFinite(outputs) ? Math.min(1D, outputs / inputRows) : 0D;
 			return new Completion(Boundary.GROUP_PREFIX, inputRows, outputs, unit, lookahead, rowWorkFraction);
 		}
+
+		/** The work {@code quote} needs to hand a consumer {@code rows} outputs under this completion boundary. */
+		LmdbNativeCostVector consumed(LmdbNativeCostQuote quote, double rows, boolean distinctConsumer) {
+			return consumed(quote, rows, distinctConsumer, true);
+		}
+
+		LmdbNativeCostVector consumed(LmdbNativeCostQuote quote, double rows, boolean distinctConsumer,
+				boolean inferMaterialization) {
+			double wanted = LmdbNativeSelector.consumableRows(quote, rows, distinctConsumer);
+			if (wanted <= 0D) {
+				return quote.forSlice(wanted, inferMaterialization);
+			}
+			return switch (boundary) {
+			case ROW -> quote.forSlice(wanted, inferMaterialization);
+			case FULL_INPUT -> fullInputWork(quote.forSlice(-1D, inferMaterialization));
+			case GROUP_PREFIX -> {
+				LmdbNativeCostQuote priced = Double.isFinite(outputs) ? quote.withOutputRows(outputs) : quote;
+				double units = Math.ceil(wanted / outputsPerRun);
+				double consumed = units * outputsPerRun + lookahead;
+				yield forGroupedPrefix(priced, consumed, inferMaterialization);
+			}
+			};
+		}
+
+		private LmdbNativeCostVector forGroupedPrefix(LmdbNativeCostQuote priced, double wanted,
+				boolean inferMaterialization) {
+			LmdbNativeCostVector normal = priced.forSlice(wanted, inferMaterialization);
+			if (rowWorkFraction == 1D) {
+				return normal;
+			}
+			LmdbNativeCostVector.Builder adjusted = LmdbNativeCostVector.builder();
+			for (var feature : LmdbNativeCostVector.Feature.values()) {
+				double expected = normal.expected(feature);
+				double startup = priced.startup().expected(feature);
+				switch (feature) {
+				case SCANNED_ROW, DECODED_ROW, INTERPRETED_ROW, GROUP_UPDATE, DISTINCT_UPDATE, OUTPUT_MATERIALIZATION:
+					expected = Math.max(normal.low(feature),
+							startup + Math.max(0D, expected - startup) * rowWorkFraction);
+					break;
+				default:
+					break;
+				}
+				adjusted.add(feature, normal.low(feature), expected, normal.high(feature));
+			}
+			return adjusted.build();
+		}
 	}
 
 	enum PhysicalEvidence {
@@ -119,8 +167,13 @@ record LmdbNativeCandidate<T>(String id, CandidatePrice price, Opener<T> opener,
 	}
 
 	OpenOutcome<T> bind() throws IOException {
+		return bind(opener);
+	}
+
+	/** Binds through {@code selected}, the opener that belongs to this candidate's executable attempt. */
+	OpenOutcome<T> bind(Opener<T> selected) throws IOException {
 		try {
-			T value = opener.open();
+			T value = selected.open();
 			return value == null ? new Declined<>(null) : new Opened<>(value);
 		} catch (NativeAccessRequirement.Refused refusal) {
 			if (refusal.getSuppressed().length != 0 || !requirements.contains(refusal.requirement())) {
@@ -141,98 +194,62 @@ record LmdbNativeCandidate<T>(String id, CandidatePrice price, Opener<T> opener,
 		requirements = Set.copyOf(requirements);
 	}
 
+	@Override
+	public double inputObjective() {
+		return proposal == null ? -1d : proposal.selectedInputObjective;
+	}
+
 	static <T> LmdbNativeCandidate<T> of(String id, LmdbNativeCostQuote quote, Opener<T> opener) {
 		return of(id, quote, opener, null);
 	}
 
 	static <T> LmdbNativeCandidate<T> of(String id, LmdbNativeCostQuote quote, Opener<T> opener, Runnable release) {
 		return new LmdbNativeCandidate<>(id, CandidatePrice.of(quote), opener, release, false, Set.of(),
-				PhysicalEvidence.PARTIAL, Completion.ROWS, Set.of());
+				PhysicalEvidence.PARTIAL, Completion.ROWS, Set.of(), null);
 	}
 
-	LmdbNativeCostQuote quote() {
+	/** Attaches the owner of the executable attempt, which the dispatch loop opens and closes. */
+	LmdbNativeCandidate<T> withProposal(LmdbNativeStrategyProposal<T> owner) {
+		return new LmdbNativeCandidate<>(id, price, opener, release, lastResort, dominates, physical, completion,
+				requirements, owner);
+	}
+
+	@Override
+	public LmdbNativeCostQuote quote() {
 		return price.work();
 	}
 
 	LmdbNativeCandidate<T> withInputSpread(LmdbNativeRowSpread spread) {
 		return new LmdbNativeCandidate<>(id, CandidatePrice.of(quote().withInputSpread(spread)), opener, release,
-				lastResort, dominates, physical, completion, requirements);
+				lastResort, dominates, physical, completion, requirements, proposal);
 	}
 
 	LmdbNativeCandidate<T> asLastResort() {
 		return new LmdbNativeCandidate<>(id, price, opener, release, true, dominates, physical, completion,
-				requirements);
+				requirements, proposal);
 	}
 
 	LmdbNativeCandidate<T> dominating(Set<String> ids) {
 		return new LmdbNativeCandidate<>(id, price, opener, release, lastResort, ids, physical, completion,
-				requirements);
+				requirements, proposal);
 	}
 
 	LmdbNativeCandidate<T> withPhysicalEvidence(PhysicalEvidence evidence) {
 		return new LmdbNativeCandidate<>(id, price, opener, release, lastResort, dominates, evidence, completion,
-				requirements);
+				requirements, proposal);
 	}
 
 	LmdbNativeCandidate<T> withCompletion(Completion selected) {
 		return new LmdbNativeCandidate<>(id, price, opener, release, lastResort, dominates, physical, selected,
-				requirements);
+				requirements, proposal);
 	}
 
 	LmdbNativeCandidate<T> requiring(Set<NativeAccessRequirement> selected) {
 		return selected.isEmpty() ? this
 				: new LmdbNativeCandidate<>(id, price, opener, release, lastResort, dominates, physical, completion,
-						selected);
+						selected, proposal);
 	}
 
-	LmdbNativeCostVector consumed(double rows, boolean distinctConsumer) {
-		return consumed(rows, distinctConsumer, true);
-	}
-
-	LmdbNativeCostVector consumed(double rows, boolean distinctConsumer, boolean inferMaterialization) {
-		LmdbNativeCostQuote quote = quote();
-		double wanted = LmdbNativeSelector.consumableRows(quote, rows, distinctConsumer);
-		if (wanted <= 0D) {
-			return quote.forSlice(wanted, inferMaterialization);
-		}
-		return switch (completion.boundary()) {
-		case ROW -> quote.forSlice(wanted, inferMaterialization);
-		case FULL_INPUT -> completion.fullInputWork(quote.forSlice(-1D, inferMaterialization));
-		case GROUP_PREFIX -> {
-			LmdbNativeCostQuote priced = Double.isFinite(completion.outputs())
-					? quote.withOutputRows(completion.outputs())
-					: quote;
-			double units = Math.ceil(wanted / completion.outputsPerRun());
-			double consumed = units * completion.outputsPerRun() + completion.lookahead();
-			yield forGroupedPrefix(priced, consumed, inferMaterialization);
-		}
-		};
-	}
-
-	private LmdbNativeCostVector forGroupedPrefix(LmdbNativeCostQuote priced, double wanted,
-			boolean inferMaterialization) {
-		LmdbNativeCostVector normal = priced.forSlice(wanted, inferMaterialization);
-		if (completion.rowWorkFraction() == 1D) {
-			return normal;
-		}
-		LmdbNativeCostVector.Builder adjusted = LmdbNativeCostVector.builder();
-		for (var feature : LmdbNativeCostVector.Feature.values()) {
-			double expected = normal.expected(feature);
-			double startup = priced.startup().expected(feature);
-			switch (feature) {
-			case SCANNED_ROW, DECODED_ROW, INTERPRETED_ROW, GROUP_UPDATE, DISTINCT_UPDATE, OUTPUT_MATERIALIZATION:
-				expected = Math.max(normal.low(feature),
-						startup + Math.max(0D, expected - startup) * completion.rowWorkFraction());
-				break;
-			default:
-				break;
-			}
-			adjusted.add(feature, normal.low(feature), expected, normal.high(feature));
-		}
-		return adjusted.build();
-	}
-
-	/** The id without a parenthesised variant suffix, which is what a forced strategy name refers to. */
 	/** Whether a strategy id names a multi-threaded strategy or variant (parallel kernels, pipelines, aggregation). */
 	static boolean isParallel(String id) {
 		String base = baseId(id);
@@ -241,6 +258,7 @@ record LmdbNativeCandidate<T>(String id, CandidatePrice price, Opener<T> opener,
 				|| base.equals(LmdbNativeAttemptMetrics.PATH_PARALLEL_AGGREGATION));
 	}
 
+	/** The id without a parenthesised variant suffix, which is what a forced strategy name refers to. */
 	static String baseId(String id) {
 		if (id == null) {
 			return null;

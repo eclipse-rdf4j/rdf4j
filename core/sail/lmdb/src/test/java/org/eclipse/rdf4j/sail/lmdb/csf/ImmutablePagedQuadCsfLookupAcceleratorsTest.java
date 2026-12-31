@@ -71,7 +71,8 @@ class ImmutablePagedQuadCsfLookupAcceleratorsTest {
 			assertFalse(lookup.neighborsDecoded());
 			lookup.observeQuery(9_000, 12L, direct);
 
-			assertTrue(lookup.neighborsDecoded());
+			assertTrue(lookup.neighborsDecoded(), () -> "accelerator=" + lookup.acceleratorKind() + ", refusals="
+					+ CsfAdaptiveMemory.refusals() + ", claimed bytes=" + CsfAdaptiveMemory.claimedBytes());
 			assertEquals("exact-slot-hash+decoded-neighbors", lookup.acceleratorKind());
 			ImmutablePagedQuadCsfIndex.SharedPartitionLookup.DecodedRunCursor cursor = new ImmutablePagedQuadCsfIndex.SharedPartitionLookup.DecodedRunCursor();
 			assertTrue(cursor.attach(lookup));
@@ -79,6 +80,60 @@ class ImmutablePagedQuadCsfLookupAcceleratorsTest {
 			assertEquals((1L << 48) | 1L, cursor.neighborAtInt(0));
 			assertEquals(((long) fanOut << 48) | 1L, cursor.neighborAtInt(fanOut - 1));
 		}
+	}
+
+	@Test
+	void anExactKeyTableRefusedForMemoryIsBuiltOnceMemoryIsAvailable() {
+		long[] rows = {
+				0x0000_0000_0000_0102L,
+				0x0000_0001_0000_0002L,
+				0x0001_0000_0000_0002L
+		};
+		try (ImmutablePagedQuadCsfIndex index = buildWithWideFirstRow(rows, 10_000)) {
+			ImmutablePagedQuadCsfIndex.SharedPartitionLookup lookup = index.sharedPartitionLookup(0, 0);
+			java.util.concurrent.Executor direct = Runnable::run;
+			lookup.observeQuery(9_000, 21L, direct);
+
+			long held = claimAllOptionalMemory();
+			try {
+				lookup.observeQuery(9_000, 22L, direct);
+				assertEquals("cold", lookup.acceleratorKind());
+			} finally {
+				CsfAdaptiveMemory.releaseClaim(held);
+			}
+			assertFalse(lookup.neighborsDecoded());
+
+			lookup.observeQuery(9_000, 23L, direct);
+			assertEquals("exact-slot-hash+decoded-neighbors", lookup.acceleratorKind());
+		}
+	}
+
+	@Test
+	void anOutdatedReadingOfAFullHeapDoesNotRefuseMemory() {
+		try {
+			CsfAdaptiveMemory.count = 1L;
+			CsfAdaptiveMemory.usedCache = CsfAdaptiveMemory.maxCache;
+			long claimed = CsfAdaptiveMemory.tryClaim(64L);
+			CsfAdaptiveMemory.releaseClaim(claimed);
+			assertEquals(64L, claimed);
+
+			CsfAdaptiveMemory.count = 1L;
+			CsfAdaptiveMemory.usedCache = CsfAdaptiveMemory.maxCache;
+			assertFalse(CsfAdaptiveMemory.underPressure());
+		} finally {
+			// The next call reads the heap again.
+			CsfAdaptiveMemory.count = 0L;
+		}
+	}
+
+	private static long claimAllOptionalMemory() {
+		long held = 0L;
+		for (long chunk = 1L << 30; chunk >= Long.BYTES; chunk >>>= 1) {
+			while (CsfAdaptiveMemory.tryClaim(chunk) != 0L) {
+				held += chunk;
+			}
+		}
+		return held;
 	}
 
 	@Test

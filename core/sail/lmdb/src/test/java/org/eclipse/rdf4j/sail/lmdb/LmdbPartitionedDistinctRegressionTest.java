@@ -15,6 +15,9 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.assertj.core.groups.Tuple.tuple;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -23,6 +26,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -37,6 +41,7 @@ import org.eclipse.rdf4j.collection.factory.api.CollectionFactory;
 import org.eclipse.rdf4j.collection.factory.impl.DefaultCollectionFactory;
 import org.eclipse.rdf4j.collection.factory.mapdb.MapDb3CollectionFactory;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
+import org.eclipse.rdf4j.common.iteration.IndexReportingIterator;
 import org.eclipse.rdf4j.common.iteration.Iterations;
 import org.eclipse.rdf4j.http.client.QueryCircuitBreaker;
 import org.eclipse.rdf4j.http.client.QueryCircuitBreakerHandle;
@@ -84,6 +89,8 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.AdaptiveFilterEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
@@ -698,14 +705,6 @@ class LmdbPartitionedDistinctRegressionTest {
 		return largest;
 	}
 
-	private static long largestScanUnderDistinct(GenericPlanNode plan) {
-		if (plan.getType().equals("Distinct")) {
-			return largestScan(plan);
-		}
-		return plan.getPlans() == null ? 0
-				: plan.getPlans().stream().mapToLong(child -> largestScanUnderDistinct(child)).max().orElse(0);
-	}
-
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void distinctInCorrelatedNotExistsKeepsPredicatePrefix(boolean nativeEvaluation) {
@@ -723,12 +722,14 @@ class LmdbPartitionedDistinctRegressionTest {
 			}
 			connection.commit();
 
-			var query = parse("""
+			String hiddenPredicate = """
 					SELECT ?outer WHERE {
 						?outer <urn:mark> ?p
 						FILTER NOT EXISTS { SELECT DISTINCT ?s WHERE { ?s ?p ?o } }
 					}
-					""");
+					""";
+			assertThat(evaluate(connection, parse(hiddenPredicate))).isEmpty();
+			var query = parse(hiddenPredicate.replace("DISTINCT ?s", "DISTINCT ?s ?p"));
 			assertThat(evaluate(connection, query)).extracting(row -> row.getValue("outer")).containsExactly(outer);
 			if (!nativeEvaluation) {
 				var plan = connection.explain(Explanation.Level.Telemetry, query, null,
@@ -762,22 +763,46 @@ class LmdbPartitionedDistinctRegressionTest {
 			}
 			connection.commit();
 
-			var query = parse("""
+			String hiddenPredicate = """
 					SELECT ?outer ?matches WHERE {
 						VALUES ?outer { <urn:hit> <urn:miss> <urn:unbound> }
 						OPTIONAL { ?outer <urn:mark> ?p }
 						BIND(EXISTS { SELECT DISTINCT (?s AS ?key) WHERE { ?s ?p ?o } } AS ?matches)
 					}
-					""");
-			assertThat(evaluate(connection, query))
-					.extracting(row -> row.getValue("outer"), row -> row.getValue("matches"))
-					.containsExactlyInAnyOrder(tuple(hit, VF.createLiteral(true)), tuple(miss, VF.createLiteral(false)),
+					""";
+			assertThat(evaluate(connection, parse(hiddenPredicate)))
+					.extracting(row -> tuple(row.getValue("outer"), row.getValue("matches")))
+					.containsExactlyInAnyOrder(tuple(hit, VF.createLiteral(true)), tuple(miss, VF.createLiteral(true)),
 							tuple(unbound, VF.createLiteral(true)));
-			var plan = connection.explain(Explanation.Level.Telemetry, query, null,
-					EmptyBindingSet.getInstance(), false, 10);
-			assertThat(largestScanUnderDistinct(plan.toGenericPlanNode()))
+			var query = parse(hiddenPredicate.replace("(?s AS ?key)", "(?s AS ?key) ?p"));
+			// The EXISTS evaluator compiles one substituted statement per input row. Observe the actual LMDB
+			// cursors, since those dynamic statements have no counters on the static sub-select tree.
+			List<IndexReportingIterator> probeScans = new ArrayList<>();
+			try (var sources = mockStatic(AdaptiveFilterEvaluationStep.class, invocation -> {
+				Object result = invocation.callRealMethod();
+				if (!(result instanceof TripleSource source)) {
+					return result;
+				}
+				return mock(TripleSource.class, read -> {
+					Object cursor = delegatesTo(source).answer(read);
+					if (cursor instanceof IndexReportingIterator scan
+							&& !Arrays.asList(read.getArguments()).contains(mark)) {
+						probeScans.add(scan);
+					}
+					return cursor;
+				});
+			})) {
+				assertThat(evaluate(connection, query))
+						.extracting(row -> tuple(row.getValue("outer"), row.getValue("matches")))
+						.containsExactlyInAnyOrder(tuple(hit, VF.createLiteral(true)),
+								tuple(miss, VF.createLiteral(false)),
+								tuple(unbound, VF.createLiteral(true)));
+			}
+			assertThat(probeScans.stream().mapToLong(IndexReportingIterator::getSourceRowsScannedActual).sum())
 					.as("one index key each for the hit and the unbound probe")
 					.isEqualTo(2L);
+			var plan = connection.explain(Explanation.Level.Telemetry, query, null,
+					EmptyBindingSet.getInstance(), false, 10);
 			assertThat(plan.toString().contains("statementOrder: S")).isEqualTo(subjectOrderPreservesPrefix);
 
 			var independent = parse("""

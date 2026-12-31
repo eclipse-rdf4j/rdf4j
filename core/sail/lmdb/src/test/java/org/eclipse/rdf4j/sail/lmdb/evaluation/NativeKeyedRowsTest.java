@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
@@ -183,6 +184,40 @@ class NativeKeyedRowsTest {
 		}
 
 		assertThat(runs).hasValueGreaterThan(1);
+	}
+
+	/**
+	 * The id of the default graph stands for the name rdf4j:nil if the entry mapping holds that name, and then no other
+	 * term is compatible with it. Without an entry value it is a binding without a term, which gives way to a term.
+	 */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void onlyANullWithoutAnEntryValueGivesWayToATerm(boolean entryValue) throws IOException {
+		var entry = new MapBindingSet();
+		if (entryValue) {
+			entry.addBinding("key", RDF4J.NIL);
+		}
+		row.closeDecodedInputs();
+		row = new RowState(source, row.layout, entry);
+		assertThat(NativeRowSeeder.seed(row.slots, row.layout, row.base, source)).isTrue();
+		row.slots[KEY] = LmdbNativeAggregateCompiler.NULL_CONTEXT_ID;
+		row.recomputeBoundMask();
+		SlotPlan left = SlotPlan
+				.values(new ValuesRow[] { new ValuesRow(new int[] { OTHER }, new long[] { other(1) }) });
+		SlotPlan right = SlotPlan.values(new ValuesRow[] { new ValuesRow(new int[] { KEY }, new long[] { key(1) }) });
+		for (boolean optional : new boolean[] { false, true }) {
+			List<Long> keys = new ArrayList<>();
+			try (RowCursor cursor = optional
+					? new LexicalFrameLeftJoinCursor(left, right, new int[] { KEY }, 1L << KEY, row)
+					: new JoinedOperandPlan(right, new int[] { KEY }, 0L).open(row)) {
+				while (cursor.next()) {
+					keys.add(row.id(KEY));
+				}
+			}
+			assertThat(keys).as("optional " + optional)
+					.isEqualTo(entryValue ? List.of() : List.of(key(1)));
+			assertThat(row.id(KEY)).isEqualTo(LmdbNativeAggregateCompiler.NULL_CONTEXT_ID);
+		}
 	}
 
 	private void assertJoinsWithEveryOuterRow(SlotPlan plan, List<long[]> solutions) throws IOException {

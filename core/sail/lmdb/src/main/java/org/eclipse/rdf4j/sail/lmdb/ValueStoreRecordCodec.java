@@ -124,11 +124,30 @@ public final class ValueStoreRecordCodec {
 				canonicalLanguageTags);
 	}
 
+	/**
+	 * The one spelling under which a store with canonical language tags keeps a tag. Two tags have the same canonical
+	 * spelling exactly when {@link String#equalsIgnoreCase} holds for them, which is how {@link Literal#equals}
+	 * compares tags: one RDF term must get one id. For an ASCII tag, the only kind BCP 47 allows, that is its lower
+	 * case. For any other tag the lower case of the string is not enough: it keeps the long s (U+017F) and s apart,
+	 * picks a sigma by its position, and maps U+0130 to two characters.
+	 */
+	public static String canonicalLanguageTag(String language) {
+		for (int i = 0; i < language.length(); i++) {
+			if (language.charAt(i) > 0x7F) {
+				return language.codePoints()
+						.map(codePoint -> Character.toLowerCase(Character.toUpperCase(codePoint)))
+						.collect(StringBuilder::new, StringBuilder::appendCodePoint, StringBuilder::append)
+						.toString();
+			}
+		}
+		return language.toLowerCase(Locale.ROOT);
+	}
+
 	static byte[] literalData(String labelValue, Optional<String> literalLanguage,
 			Literal.BaseDirection baseDirection, long datatypeId, boolean canonicalLanguageTags) {
 		Optional<String> language = literalLanguage;
 		if (canonicalLanguageTags && language.isPresent()) {
-			language = Optional.of(language.get().toLowerCase(Locale.ROOT));
+			language = Optional.of(canonicalLanguageTag(language.get()));
 		}
 		byte[] languageBytes = language.map(value -> value.getBytes(StandardCharsets.UTF_8)).orElse(null);
 		int languageLength = languageBytes == null ? 0 : languageBytes.length;
@@ -157,4 +176,62 @@ public final class ValueStoreRecordCodec {
 		buffer.put(label);
 		return data;
 	}
+
+	/** Canonicalizes only the ASCII language range; the owner payload is never normalized here. */
+	static byte[] canonicalLanguageKey(byte[] data) {
+		long range = languageTagRange(ByteBuffer.wrap(data));
+		if (range < 0) {
+			return data;
+		}
+		int start = (int) (range >>> 32);
+		int end = (int) range;
+		int i = start;
+		while (i < end && !isAsciiUpperCase(data[i])) {
+			i++;
+		}
+		if (i == end) {
+			return data;
+		}
+		byte[] key = data.clone();
+		for (; i < end; i++) {
+			if (isAsciiUpperCase(key[i])) {
+				key[i] = (byte) (key[i] + ('a' - 'A'));
+			}
+		}
+		return key;
+	}
+
+	static long languageTagRange(ByteBuffer data) {
+		int position = data.position();
+		int length = data.remaining();
+		if (length < 3 || data.get(position) != LITERAL_VALUE) {
+			return -1L;
+		}
+		int pos = 1 + Varint.firstToLength(data.get(position + 1));
+		if (pos >= length) {
+			return -1L;
+		}
+		int directionAndLangLength = data.get(position + pos) & 0xFF;
+		pos++;
+		int langLength;
+		if (directionAndLangLength >> 6 == 3) {
+			// extended header: a varint with the language tag length follows
+			if (pos >= length) {
+				return -1L;
+			}
+			langLength = (int) Varint.readUnsigned(data, position + pos);
+			pos += Varint.firstToLength(data.get(position + pos));
+		} else {
+			langLength = directionAndLangLength & 0x3F;
+		}
+		if (langLength <= 0 || pos + langLength > length) {
+			return -1L;
+		}
+		return ((long) pos << 32) | (pos + langLength);
+	}
+
+	private static boolean isAsciiUpperCase(byte b) {
+		return b >= 'A' && b <= 'Z';
+	}
+
 }

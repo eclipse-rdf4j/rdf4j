@@ -35,11 +35,17 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 @Experimental
 final class LmdbAdjacencyRootCounter implements AutoCloseable {
 
-	/** Opens a fresh cursor positioned before the first run: root grain, or (root, neighbour) grain. */
+	/**
+	 * Opens a fresh adjacency cursor positioned before the first run: root grain, or (root, neighbour) grain. Returns
+	 * null when the adjacency declines; a cursor over an LMDB index has other prefixes and must not be returned.
+	 */
 	@FunctionalInterface
 	interface CursorOpener {
 		LmdbPrefixRunCursor open(boolean neighborGrain) throws IOException;
 	}
+
+	/** The answer for a root whose cursor could not be opened, for example because a writer became dirty. */
+	static final long UNAVAILABLE = -1L;
 
 	private static final long NONE = -1L;
 
@@ -91,11 +97,14 @@ final class LmdbAdjacencyRootCounter implements AutoCloseable {
 		return count;
 	}
 
-	/** Distinct neighbours of {@code root}; zero when the root has no run. */
+	/**
+	 * Distinct neighbours of {@code root}; zero when the root has no run, and {@link #UNAVAILABLE} when the source
+	 * declined the cursor that this root needs. The caller must then count the root in another way.
+	 */
 	long distinctNeighbors(long root) throws IOException {
 		cancellation.run();
-		if (cursor == null || root < lastSought) {
-			reopen();
+		if ((cursor == null || root < lastSought) && !reopen()) {
+			return UNAVAILABLE;
 		}
 		lastSought = root;
 		if (exhausted) {
@@ -127,9 +136,12 @@ final class LmdbAdjacencyRootCounter implements AutoCloseable {
 
 	/** The metadata count is not provable here: count the root's (root, neighbour) runs at the finer grain. */
 	private long decode(long root) throws IOException {
-		decodeCounts++;
 		try (LmdbPrefixRunCursor fine = opener.open(true)) {
-			return fine == null ? 0L : decodeDistinctNeighbors(fine, rootField, root, cancellation);
+			if (fine == null) {
+				return UNAVAILABLE;
+			}
+			decodeCounts++;
+			return decodeDistinctNeighbors(fine, rootField, root, cancellation);
 		}
 	}
 
@@ -197,19 +209,18 @@ final class LmdbAdjacencyRootCounter implements AutoCloseable {
 		return expectedRows < 0L ? neighbors : -1L;
 	}
 
-	private void reopen() throws IOException {
+	/** Whether a new root cursor could be opened. */
+	private boolean reopen() throws IOException {
 		if (cursor != null) {
 			reopens++;
 			cursor.close();
 			cursor = null;
 		}
 		cursor = opener.open(false);
-		if (cursor == null) {
-			throw new IOException("adjacency root cursor is unavailable");
-		}
 		peekedRoot = NONE;
 		exhausted = false;
 		lastSought = NONE;
+		return cursor != null;
 	}
 
 	long metadataCounts() {

@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
@@ -65,10 +66,12 @@ public class ExtensionIterator extends ConvertingIteration<BindingSet, BindingSe
 		if (setter instanceof CompiledAssignments assignments) {
 			assign = trackClearedSiblingInputs ? assignments::acceptScoped : assignments::acceptOrdinary;
 		} else {
-			assign = trackClearedSiblingInputs ? row -> {
-				setter.accept(GraphFrameBindings.contextRow(row));
-				GraphFrameBindings.removeClearsForBoundNames(row);
-			} : setter;
+			assign = row -> {
+				setter.accept((MutableBindingSet) BindingSetOrigin.unwrap(GraphFrameBindings.contextRow(row)));
+				if (trackClearedSiblingInputs) {
+					GraphFrameBindings.removeClearsForBoundNames(row);
+				}
+			};
 		}
 		BlankNodeAllocationScope allocation = setter instanceof CompiledAssignments assignments ? assignments.allocation
 				: effects.usesSolutionOccurrence() ? context.getBlankNodeAllocationScope() : null;
@@ -99,6 +102,7 @@ public class ExtensionIterator extends ConvertingIteration<BindingSet, BindingSe
 		Set<String> bindingReads = selectGroupMemberFields ? new LinkedHashSet<>() : null;
 		for (ExtensionElem extElem : extension.getElements()) {
 			if (TupleExprs.isEvaluatedExtensionElement(extElem)) {
+				Set<String> producedNames = Set.of(extElem.getName());
 				QueryValueEvaluationStep preparedStep;
 				try {
 					preparedStep = strategy.precompile(extElem.getExpr(), context);
@@ -133,6 +137,10 @@ public class ExtensionIterator extends ConvertingIteration<BindingSet, BindingSe
 				};
 				BiConsumer<MutableBindingSet, BindingSet> scopedAssignment = (target, invocation) -> setValue(
 						scopedSetter, scopedRemover, scopedStep, target, invocation);
+				BiConsumer<MutableBindingSet, BindingSet> markProduced = (target, invocation) -> BindingSetOrigin.set(
+						target, BindingSetOrigin.of(target).producing(producedNames));
+				assignment = assignment.andThen(markProduced);
+				scopedAssignment = scopedAssignment.andThen(markProduced);
 				consumer = consumer == null ? assignment : consumer.andThen(assignment);
 				scopedConsumer = scopedConsumer == null ? scopedAssignment : scopedConsumer.andThen(scopedAssignment);
 			}

@@ -14,6 +14,8 @@ import java.util.LinkedHashSet;
 import java.util.Objects;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /**
  * The LeftJoin operator, as defined in <a href="http://www.w3.org/TR/rdf-sparql-query/#algLeftJoin">SPARQL Query
  * Language for RDF</a>.
@@ -27,6 +29,7 @@ public class LeftJoin extends BinaryTupleOperator {
 	 *-----------*/
 
 	private ValueExpr condition;
+	private boolean conditionRequiresMatch;
 
 	/*--------------*
 	 * Constructors *
@@ -61,6 +64,21 @@ public class LeftJoin extends BinaryTupleOperator {
 
 	public boolean hasCondition() {
 		return condition != null;
+	}
+
+	/**
+	 * Whether the condition may only be evaluated for a left row that has a compatible right row. A planner sets this
+	 * when the condition can fail the whole query, so that a left row without a match cannot cause that failure. The
+	 * result of a condition that does not fail is the same either way, so equality ignores this property.
+	 */
+	@InternalUseOnly
+	public boolean isConditionRequiresMatch() {
+		return conditionRequiresMatch;
+	}
+
+	@InternalUseOnly
+	public void setConditionRequiresMatch(boolean conditionRequiresMatch) {
+		this.conditionRequiresMatch = conditionRequiresMatch;
 	}
 
 	@Override

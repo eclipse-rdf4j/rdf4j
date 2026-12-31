@@ -55,6 +55,19 @@ final class LmdbNativeFactorizedReorder {
 		return LmdbRuntimeProperties.active().factorizedReorderEnabled();
 	}
 
+	/** All examined adjacent-move states, including duplicate discoveries before deduplication. */
+	static long maximumRowSearchStates(int children) {
+		if (!enabled() || children < 3) {
+			return 1L;
+		}
+		long choices = Math.min(children - 1, WINDOW_BEFORE + WINDOW_AFTER + 1);
+		long states = 1L;
+		for (int move = 0; move < MAX_MOVES; move++) {
+			states = 1L + choices * states;
+		}
+		return states;
+	}
+
 	private LmdbNativeFactorizedReorder() {
 	}
 
@@ -154,7 +167,8 @@ final class LmdbNativeFactorizedReorder {
 			List<SlotPlan[]> next = new ArrayList<>();
 			for (SlotPlan[] state : level) {
 				for (int k = lo; k <= hi; k++) {
-					if (!(state[k] instanceof PatternPlan) || !(state[k + 1] instanceof PatternPlan)) {
+					if (!(state[k] instanceof PatternPlan first) || !(state[k + 1] instanceof PatternPlan second)
+							|| !first.canCommuteWith(second) || !second.canCommuteWith(first)) {
 						continue;
 					}
 					if (k == 0 && (minimumFlatCount > 0

@@ -13,16 +13,37 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.Optional;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+import org.eclipse.rdf4j.common.concurrent.locks.StampedLongAdderLockManager;
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
+import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
+import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
+import org.eclipse.rdf4j.sail.base.SailClosable;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 
 public final class LmdbTestUtil {
 	private static final int DELETE_RETRY_ATTEMPTS = 5;
+	/** What the stores answer while their native identity cannot be read, see {@link #ownedIdentity}. */
+	private static final long UNREADABLE_NOW = -1L;
+	private static final long REFUSED = -2L;
 
 	private LmdbTestUtil() {
 	}
@@ -128,27 +149,56 @@ public final class LmdbTestUtil {
 		}
 	}
 
+	/** Seeds the same operator cell that a completed join observation uses, with a distinct fixture fingerprint. */
+	static void recordLearnedOperatorEvidence(LmdbOperatorFeedbackStats feedback, String fixture) {
+		Join observed = learnedJoin(fixture);
+		observed.setRuntimeTelemetryEnabled(true);
+		observed.setResultSizeEstimate(10.0d);
+		observed.setCostEstimate(20.0d);
+		observed.setDoubleMetricPlanned(TelemetryMetricNames.PLANNED_WORK_ROWS, 20.0d);
+		observed.setResultSizeActual(100L);
+		observed.setLongMetricActual(TelemetryMetricNames.OUTPUT_ROWS_ACTUAL, 100L);
+		observed.setLongMetricActual(TelemetryMetricNames.CLOSE_COUNT_ACTUAL, 1L);
+		observed.setLongMetricActual(TelemetryMetricNames.EXHAUSTED_CLOSE_COUNT_ACTUAL, 1L);
+		observed.setHasNextCallCountActual(101L);
+		observed.setHasNextTrueCountActual(100L);
+		observed.setJoinLeftBindingsConsumedActual(50L);
+		observed.setJoinRightBindingsConsumedActual(100L);
+		feedback.recordOperatorOutcome(observed);
+	}
+
+	static boolean hasLearnedOperatorEvidence(LmdbOperatorFeedbackStats feedback, String fixture) {
+		return feedback.estimate(learnedJoin(fixture), 200.0d, 100.0d, 10.0d, 20.0d) != null;
+	}
+
+	private static Join learnedJoin(String fixture) {
+		var values = SimpleValueFactory.getInstance();
+		String prefix = "urn:lmdb-test:operator-evidence:" + fixture + ":";
+		Join join = new Join(
+				new StatementPattern(Var.of("s"), Var.of("_p1", values.createIRI(prefix + "left"), true, true),
+						Var.of("x")),
+				new StatementPattern(Var.of("x"), Var.of("_p2", values.createIRI(prefix + "right"), true, true),
+						Var.of("o")));
+		PlanningGraphDomains.capture(join, PlanningGraphDomain.defaultGraph());
+		return join;
+	}
+
 	/** Waits for deferred owner initialization before tests explicitly replace or persist optional components. */
 	public static void awaitPostReadyInitialization(LmdbStore store, long timeout, TimeUnit unit)
 			throws IOException, InterruptedException {
 		LmdbSailStore backingStore = store.getBackingStore();
-		long started = System.nanoTime();
-		long budget = unit.toNanos(timeout);
-		while (true) {
-			String status = backingStore.postReadyMaintenanceStatus();
-			if (status.equals("READY")) {
-				return;
-			}
-			if (!status.equals("RUNNING") && !status.equals("NOT_STARTED")) {
-				throw new IOException("LMDB post-ready initialization did not complete: " + status);
-			}
-			if (Thread.interrupted()) {
-				throw new InterruptedException("Interrupted while waiting for LMDB post-ready initialization");
-			}
-			if (System.nanoTime() - started >= budget) {
-				throw new IOException("Timed out waiting for LMDB post-ready initialization: " + status);
-			}
-			Thread.yield();
+		try {
+			backingStore.awaitPostReadyInitialization(timeout, unit);
+		} catch (ExecutionException failure) {
+			throw new IOException("LMDB post-ready initialization did not complete: "
+					+ backingStore.postReadyMaintenanceStatus(), failure.getCause());
+		} catch (TimeoutException timeoutFailure) {
+			throw new IOException("Timed out waiting for LMDB post-ready initialization: "
+					+ backingStore.postReadyMaintenanceStatus(), timeoutFailure);
+		}
+		String status = backingStore.postReadyMaintenanceStatus();
+		if (!status.equals("READY")) {
+			throw new IOException("LMDB post-ready initialization did not complete: " + status);
 		}
 	}
 
@@ -179,6 +229,167 @@ public final class LmdbTestUtil {
 			}
 			Thread.yield();
 		}
+	}
+
+	/**
+	 * Waits for the index workers of a store that has completed its post-ready initialization, before an outcome of a
+	 * query is recorded. A worker ends with a native commit, and an outcome that meets the native barrier of a commit
+	 * is dropped by design: feedback never waits for a writer. A test that asserts what one recorded outcome has taught
+	 * needs a store whose own start-up commits are over.
+	 *
+	 * <p>
+	 * Returns at once while the post-ready initialization is not complete. The workers start with it, so a test that
+	 * holds it back has none, and waits for the start-up itself once it has let it go.
+	 * </p>
+	 */
+	static void awaitStartedIndexWorkers(LmdbStore store) {
+		if (!store.getBackingStore().postReadyMaintenanceStatus().equals("READY")) {
+			return;
+		}
+		try {
+			if (!store.awaitIndexRebuild(30, TimeUnit.SECONDS)) {
+				throw new AssertionError("The index workers did not finish: " + store.getStartupStatus());
+			}
+		} catch (IOException failure) {
+			throw new UncheckedIOException(failure);
+		} catch (InterruptedException interrupted) {
+			Thread.currentThread().interrupt();
+			throw new AssertionError("Interrupted while waiting for the index workers", interrupted);
+		}
+	}
+
+	/**
+	 * Observes native transaction ids, revisions or dictionary entries while nothing can commit. After {@code init()}
+	 * the post-ready worker and the index workers commit on their own threads, and the value cleanup worker may commit
+	 * at any later time, so two reads of such a counter are only comparable when the start-up work has completed and
+	 * the publication that every later maintenance commit needs is held by the observer.
+	 */
+	static <T> T observeAtRest(LmdbStore store, Callable<T> observation) throws Exception {
+		awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+		if (!store.awaitIndexRebuild(30, TimeUnit.SECONDS)) {
+			throw new IOException("Timed out waiting for LMDB index maintenance: " + store.getStartupStatus());
+		}
+		try (SailClosable publication = store.getBackingStore().getExplicitSailSource().beginPublication()) {
+			return observation.call();
+		}
+	}
+
+	/**
+	 * Lets a closed store say that its predicate domains are complete and of the given version, as a clean close of a
+	 * build with that version does. The domains stay as they are.
+	 */
+	static void setQualifiedRdfTermDomainsVersion(File directory, LmdbStoreConfig config, String version)
+			throws IOException {
+		StoreProperties properties = new StoreProperties(directory);
+		if (!properties.load()) {
+			throw new IOException("No store properties in " + directory);
+		}
+		PreparedBulkStore.Snapshot closed = PreparedBulkStore.captureDomainQualification(directory.toPath(),
+				properties, config);
+		properties.setRdfTermDomainsVersion(version);
+		properties.setRdfTermDomainQualification(new RdfTermDomainQualification.Witness(version,
+				closed.values().transactionId(), closed.triples().transactionId(), closed.values().generation())
+						.encode());
+		properties.save();
+	}
+
+	/** Reads a predicate guarantee once, as the planner of a query does; a writer at work must not hide it. */
+	static Optional<RdfTermDomain> knownRdfTermDomain(LmdbStore store, IRI predicate) {
+		LmdbSailStore backing = store.getBackingStore();
+		LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) backing.getEvaluationStatistics();
+		try {
+			return inPairedPlanningView(backing, () -> statistics.getKnownRdfTermDomain(predicate));
+		} catch (IOException failure) {
+			throw new UncheckedIOException(failure);
+		}
+	}
+
+	/** Runs a read under one new paired view whose snapshots are pinned, as the planner of a query does. */
+	static <T> T inPairedPlanningView(LmdbSailStore backing, EvidenceRead<T> read) throws IOException {
+		LmdbEstimatorRuntime runtime = ((LmdbEvaluationStatistics) backing.getEvaluationStatistics())
+				.estimatorRuntime();
+		try (LmdbSailStore.DatasetAdmission admission = backing.beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ,
+				null)) {
+			LmdbSailStore.ReadView view = admission.view();
+			view.requireDictionaryTermSnapshot();
+			try (TripleStore.PlanningReadPin ignored = runtime.pinPlanningReads(view.tripleTxn(),
+					view.valueSnapshot())) {
+				return read.read();
+			}
+		}
+	}
+
+	/** Runs a read while the native commit barrier of the triple store is held, as it is during every own commit. */
+	static <T> T duringNativeCommitBarrier(TripleStore triples, EvidenceRead<T> read) throws IOException {
+		return duringNativeCommitBarrier(triples.getTxnManager(), read);
+	}
+
+	/** As above, for the store that owns the transaction manager: the triple store or the dictionary. */
+	static <T> T duringNativeCommitBarrier(TxnManager transactions, EvidenceRead<T> read) throws IOException {
+		StampedLongAdderLockManager barrier = transactions.lockManager();
+		long stamp;
+		try {
+			stamp = barrier.writeLock();
+		} catch (InterruptedException interrupted) {
+			Thread.currentThread().interrupt();
+			throw new IOException("Interrupted while taking the native commit barrier", interrupted);
+		}
+		try {
+			return read.read();
+		} finally {
+			barrier.unlockWrite(stamp);
+		}
+	}
+
+	/** The version of the complete domain authority the store serves, or null when it has none to serve. */
+	static String completeRdfTermDomainVersion(LmdbStore store) throws IOException {
+		return servedRdfTermDomainEvidence(store,
+				store.getBackingStore().getTripleStore()::completeRdfTermDomainVersion);
+	}
+
+	/**
+	 * Reads evidence that depends on the published predicate domains; the read answers null when nothing is served.
+	 * While a dictionary writer or a journal writer is open, also one of the store's own maintenance, the native
+	 * identity is unreadable and a store with a published authority answers null as well. Such a null is read again
+	 * after that writer has finished. A null from a store that has published no authority, or whose native identity is
+	 * refused, is returned at once, and an authority that stays unreadable fails the read.
+	 */
+	static <T> T servedRdfTermDomainEvidence(LmdbStore store, EvidenceRead<T> read) throws IOException {
+		TripleStore triples = store.getBackingStore().getTripleStore();
+		ValueStore values = store.getBackingStore().valueStore();
+		long started = System.nanoTime();
+		while (true) {
+			T evidence = read.read();
+			if (evidence != null || !triples.mayQualifyRdfTermDomainsAfterClose()
+					|| ownedIdentity(triples::currentOwnedDomainTransaction) == REFUSED
+					|| ownedIdentity(values::currentOwnedDomainTransaction) == REFUSED) {
+				return evidence;
+			}
+			if (System.nanoTime() - started >= TimeUnit.SECONDS.toNanos(30)) {
+				throw new IOException("The published predicate domains did not become readable");
+			}
+			triples.awaitDomainIdentityReady();
+			values.awaitDomainIdentityReady();
+		}
+	}
+
+	@FunctionalInterface
+	interface EvidenceRead<T> {
+		T read() throws IOException;
+	}
+
+	/** A refused identity is an answer that waiting does not change, unlike one that is only unreadable now. */
+	private static long ownedIdentity(IdentityRead read) {
+		try {
+			return read.read();
+		} catch (IOException refused) {
+			return REFUSED;
+		}
+	}
+
+	@FunctionalInterface
+	private interface IdentityRead {
+		long read() throws IOException;
 	}
 
 	public static void deleteDir(File dataDir) {

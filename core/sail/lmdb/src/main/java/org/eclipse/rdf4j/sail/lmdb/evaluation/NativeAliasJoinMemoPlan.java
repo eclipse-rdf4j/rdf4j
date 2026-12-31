@@ -35,16 +35,23 @@ final class NativeAliasJoinMemoPlan implements SlotPlan {
 	final JoinPlan original;
 	private final int[] keySlots;
 	private final int[] replaySlots;
+	/** See {@link NativeAliasJoinPlan#firstMatchOnly}. */
+	final boolean firstMatchOnly;
 
 	NativeAliasJoinMemoPlan(JoinPlan original) {
+		this(original, false);
+	}
+
+	NativeAliasJoinMemoPlan(JoinPlan original, boolean firstMatchOnly) {
 		this.original = original;
+		this.firstMatchOnly = firstMatchOnly;
 		this.keySlots = slotsOf(memoReadMask(original.right) & original.left.producedMask());
 		this.replaySlots = slotsOf(original.right.producedMask());
 	}
 
 	@Override
 	public RowCursor open(RowState row) throws IOException {
-		Memo memo = new Memo(row, original.left, original.right, keySlots, replaySlots);
+		Memo memo = new Memo(row, original.left, original.right, keySlots, replaySlots, firstMatchOnly);
 		try {
 			RowCursor left = original.left.open(row);
 			return new Cursor(left, memo, row);
@@ -71,7 +78,8 @@ final class NativeAliasJoinMemoPlan implements SlotPlan {
 
 	@Override
 	public double estimateRows(RowState row, long boundMask) {
-		return original.estimateRows(row, boundMask);
+		double joined = original.estimateRows(row, boundMask);
+		return firstMatchOnly ? Math.min(joined, original.left.estimateRows(row, boundMask)) : joined;
 	}
 
 	private static final class Cursor implements FactorizedRowCursor {
@@ -112,7 +120,10 @@ final class NativeAliasJoinMemoPlan implements SlotPlan {
 					}
 					if (right != null) {
 						if (right.next()) {
-							remainingCopies = Math.multiplyExact(leftWeight, weight(right));
+							// Also for a first match: a row whose number nobody takes comes again.
+							long rightWeight = weight(right);
+							// The consumer of a first match removes duplicates and observes no copies of a left row.
+							remainingCopies = memo.firstMatchOnly ? 1L : Math.multiplyExact(leftWeight, rightWeight);
 							current = true;
 							return true;
 						}
@@ -172,13 +183,16 @@ final class NativeAliasJoinMemoPlan implements SlotPlan {
 		private final GroupKey probe;
 		private final boolean admitted;
 		private final RuntimeBuildAdmission buildAdmission;
+		private final boolean firstMatchOnly;
 		private final RowState sweepRow;
 		private NativeLmdbQuerySource.IndexAccessProfile sweepProfile;
 		private boolean profileChecked;
 		private boolean built;
 		private boolean closed;
 
-		private Memo(RowState row, SlotPlan left, SlotPlan right, int[] keySlots, int[] replaySlots) {
+		private Memo(RowState row, SlotPlan left, SlotPlan right, int[] keySlots, int[] replaySlots,
+				boolean firstMatchOnly) {
+			this.firstMatchOnly = firstMatchOnly;
 			this.row = row;
 			this.right = right;
 			this.keySlots = keySlots;
@@ -202,10 +216,10 @@ final class NativeAliasJoinMemoPlan implements SlotPlan {
 
 		private RowCursor open() throws IOException {
 			if (!admitted) {
-				return right.open(row);
+				return openUnretained();
 			}
 			if (buildAdmission != null && !usableKey(row, keySlots)) {
-				return right.open(row);
+				return openUnretained();
 			}
 			probe.refill(row.slots, keySlots);
 			Entry found = entries.get(probe);
@@ -221,7 +235,7 @@ final class NativeAliasJoinMemoPlan implements SlotPlan {
 			}
 			long bytes = ENTRY_BYTES + (long) keySlots.length * Long.BYTES;
 			if (!memory.tryReserve(bytes)) {
-				return right.open(row);
+				return openUnretained();
 			}
 			Entry pending = new Entry(probe.storedCopy(), bytes);
 			try {
@@ -238,6 +252,11 @@ final class NativeAliasJoinMemoPlan implements SlotPlan {
 				closeAfterFailure(() -> discard(pending), failure);
 				throw failure;
 			}
+		}
+
+		private RowCursor openUnretained() throws IOException {
+			RowCursor source = right.open(row);
+			return firstMatchOnly ? new FirstMatch(source) : source;
 		}
 
 		private boolean append(Entry entry, RowState input, long weight) {
@@ -337,6 +356,9 @@ final class NativeAliasJoinMemoPlan implements SlotPlan {
 						if (target == null) {
 							buildAdmission.refuse(RuntimeBuildAdmission.RefusalReason.BUDGET);
 							return false;
+						}
+						if (firstMatchOnly && target.rows != 0) {
+							continue;
 						}
 						if (!append(target, sweepRow, weight(source))) {
 							buildAdmission.refuse(RuntimeBuildAdmission.RefusalReason.BUDGET);
@@ -666,12 +688,37 @@ final class NativeAliasJoinMemoPlan implements SlotPlan {
 		}
 	}
 
+	/** The first row of a fragment whose further rows the consumer cannot tell apart. */
+	private static final class FirstMatch implements RowCursor {
+		private final RowCursor source;
+		private boolean read;
+
+		private FirstMatch(RowCursor source) {
+			this.source = source;
+		}
+
+		@Override
+		public boolean next() throws IOException {
+			if (read) {
+				return false;
+			}
+			read = true;
+			return source.next();
+		}
+
+		@Override
+		public void close() {
+			source.close();
+		}
+	}
+
 	private static final class Capture implements FactorizedRowCursor {
 		private final RowCursor source;
 		private final Memo memo;
 		private final ProbeMeasurement measurement;
+		private final JoinWeightDelivery solutions = new JoinWeightDelivery();
 		private Entry pending;
-		private long currentWeight;
+		private boolean matched;
 		private boolean closed;
 
 		private Capture(RowCursor source, Memo memo, Entry pending, ProbeMeasurement measurement) {
@@ -686,15 +733,20 @@ final class NativeAliasJoinMemoPlan implements SlotPlan {
 			if (closed) {
 				return false;
 			}
+			if (solutions.repeat(memo.row)) {
+				return true;
+			}
 			NativeLmdbQuerySource.AdjacencyAccessObserver previous = memo.row.probeWorkObserver;
 			memo.row.probeWorkObserver = PatternPlan.combineAccessObservers(previous, measurement);
 			try {
-				if (source.next()) {
-					currentWeight = weight(source);
+				if (advance()) {
+					matched = true;
+					long currentWeight = weight(source);
 					if (pending != null && !memo.append(pending, memo.row, currentWeight)) {
 						memo.discard(pending);
 						pending = null;
 					}
+					solutions.emit(currentWeight);
 					return true;
 				}
 				// Cancellation or a probe deadline is not a complete empty/partial result.
@@ -716,9 +768,25 @@ final class NativeAliasJoinMemoPlan implements SlotPlan {
 			}
 		}
 
+		/**
+		 * One match completes the entry of a first-match memo. The rest of the fragment is only read when the complete
+		 * probe pays for a later sweep.
+		 */
+		private boolean advance() throws IOException {
+			if (!matched || !memo.firstMatchOnly) {
+				return source.next();
+			}
+			int tick = 0;
+			while (memo.buildAdmission != null && source.next()) {
+				LmdbNativeProbeDeadline.poll(++tick);
+				memo.row.cancellation.poll(tick);
+			}
+			return false;
+		}
+
 		@Override
 		public long multiplicity() {
-			return currentWeight;
+			return solutions.multiplicity();
 		}
 
 		@Override
@@ -758,7 +826,7 @@ final class NativeAliasJoinMemoPlan implements SlotPlan {
 		private int next;
 		private int mark = -1;
 		private int tick;
-		private long weight;
+		private final JoinWeightDelivery solutions = new JoinWeightDelivery();
 
 		private Replay(RowState row, int[] slots, Entry entry) {
 			this.row = row;
@@ -768,6 +836,9 @@ final class NativeAliasJoinMemoPlan implements SlotPlan {
 
 		@Override
 		public boolean next() {
+			if (solutions.repeat(row)) {
+				return true;
+			}
 			release();
 			while (next < entry.rows) {
 				LmdbNativeProbeDeadline.poll(++tick);
@@ -785,7 +856,7 @@ final class NativeAliasJoinMemoPlan implements SlotPlan {
 				}
 				if (compatible) {
 					mark = candidate;
-					weight = data[offset + slots.length];
+					solutions.emit(data[offset + slots.length]);
 					return true;
 				}
 				row.rollback(candidate);
@@ -795,7 +866,7 @@ final class NativeAliasJoinMemoPlan implements SlotPlan {
 
 		@Override
 		public long multiplicity() {
-			return weight;
+			return solutions.multiplicity();
 		}
 
 		@Override

@@ -592,6 +592,9 @@ final class LmdbNativeNumericValue {
 @Experimental
 final class LmdbNativeExpressionOps {
 
+	/** Every integer of a smaller magnitude has its own double, and no other integer rounds to that double. */
+	private static final double EXACT_INTEGERS = 1L << 53;
+
 	private LmdbNativeExpressionOps() {
 	}
 
@@ -815,7 +818,7 @@ final class LmdbNativeExpressionOps {
 	private static Integer nativeCompare(LmdbNativeValueCodec.DecodedValue left,
 			LmdbNativeValueCodec.DecodedValue right) {
 		if (left.numeric() && right.numeric()) {
-			return compareNumeric(left, right);
+			return orderNumeric(left, right);
 		}
 		if (left.iri() && right.iri()) {
 			return left.stringValue().compareTo(right.stringValue());
@@ -837,16 +840,30 @@ final class LmdbNativeExpressionOps {
 		return left.coreDatatype() == right.coreDatatype();
 	}
 
-	private static int compareNumeric(LmdbNativeValueCodec.DecodedValue left,
+	/**
+	 * Orders numbers as {@code ValueComparator} does. The promotion of a FILTER comparison makes one floating point
+	 * number equal to exact numbers that differ from each other. The generic comparator orders such a tie, unless the
+	 * exact number is an integer that the double represents without rounding.
+	 */
+	private static Integer orderNumeric(LmdbNativeValueCodec.DecodedValue left,
 			LmdbNativeValueCodec.DecodedValue right) {
-		if (left.floatingValue() != null || right.floatingValue() != null) {
-			boolean wide = promotesToDouble(left, right);
-			double l = wide ? promoteToDouble(left) : promoteToFloat(left);
-			double r = wide ? promoteToDouble(right) : promoteToFloat(right);
-			// Signed zeros tie in RDF4J ordering. Keep the total order for NaN.
-			return l == r ? 0 : Double.compare(l, r);
+		boolean leftFloating = left.floatingValue() != null;
+		boolean rightFloating = right.floatingValue() != null;
+		if (!leftFloating && !rightFloating) {
+			return left.decimalValue().compareTo(right.decimalValue());
 		}
-		return left.decimalValue().compareTo(right.decimalValue());
+		double l = promoteToDouble(left);
+		double r = promoteToDouble(right);
+		if (l != r) {
+			// This is the total order of Double, with NaN as the greatest number.
+			return Double.compare(l, r);
+		}
+		if (leftFloating && rightFloating) {
+			return 0;
+		}
+		// A decimal of scale zero or less is an integer.
+		int scale = (leftFloating ? right : left).decimalValue().scale();
+		return scale <= 0 && Math.abs(l) < EXACT_INTEGERS ? 0 : null;
 	}
 
 	/** Applies SPARQL's numeric promotion before evaluating a FILTER comparison. */

@@ -236,17 +236,21 @@ class LmdbNativeHashJoinBatchTest {
 		};
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("s", 0, "left", 1, "right", 2), null);
 		layout.freeze(List.of("s", "left", "right"));
-		CountingJoinSource source = new CountingJoinSource();
+		// The planner expects a build that fits under the row limit and saves many lookups. The build input holds twice
+		// as many rows as it expects, so the limit is reached only while the table is filled.
+		int rows = 64;
+		int expectedBuildRows = rows / 2;
+		CountingJoinSource source = new CountingJoinSource(rows);
 		RowState row = new RowState(source, layout, EmptyBindingSet.getInstance());
 		assertThat(LmdbNativeAggregateCompiler.initializeRow(row, EmptyBindingSet.getInstance(), source, layout))
 				.isTrue();
 		PatternPlan left = new PatternPlan(Term.slot(0), Term.constant(7L), Term.slot(1), Term.unbound(),
-				ContextConstraint.UNRESTRICTED, false, 3);
+				ContextConstraint.UNRESTRICTED, false, rows);
 		PatternPlan right = new PatternPlan(Term.slot(0), Term.constant(8L), Term.slot(2), Term.unbound(),
-				ContextConstraint.UNRESTRICTED, false, 3);
+				ContextConstraint.UNRESTRICTED, false, expectedBuildRows);
 		MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[] { left, right },
 				new MaskedFilter[] { new MaskedFilter(countingFilter, 1L << 2) });
-		System.setProperty(LmdbNativeHashJoin.MAX_BUILD_ROWS_PROPERTY, "1");
+		System.setProperty(LmdbNativeHashJoin.MAX_BUILD_ROWS_PROPERTY, Integer.toString(expectedBuildRows));
 		resetCounters();
 
 		BatchCursor admitted = LmdbNativeHashJoin.tryOpen(plan, row, 2);
@@ -260,8 +264,8 @@ class LmdbNativeHashJoinBatchTest {
 			}
 		}
 
-		assertThat(emitted).isEqualTo(3);
-		assertThat(evaluations).hasValue(3);
+		assertThat(emitted).isEqualTo(rows);
+		assertThat(evaluations).hasValue(rows);
 		assertThat(closes).hasValue(1);
 		assertThat(LmdbNativeHashJoin.BUILDS.get()).isZero();
 		assertThat(LmdbNativeHashJoin.CAP_FALLBACKS.get()).isOne();
@@ -316,21 +320,29 @@ class LmdbNativeHashJoinBatchTest {
 	}
 
 	@Test
-	void bushyBuildDrainsMinusGroupOnceAndMatchesGeneric() {
-		// Join(Pattern, Minus(...)) — the one fragment shape the optimizers leave beside an inner join (M4
-		// survey). The MINUS group's sweep is input-independent (memoReadMask known, keys assured by its left
-		// arm), so the batch hash join must drain it ONCE into the primitive table instead of nested-looping
-		// the fragment per probe row.
+	void minusGroupDrivingTheJoinMatchesGenericWithoutAnyBuild() {
+		// The cost planner no longer leaves Join(Pattern, Minus(...)): it drives the join from the small MINUS group
+		// (30 rows after the anti-join) and probes the 200-row pattern by ?key, so the MINUS group is evaluated once
+		// as the left input and the 'batch' join, which would have to reverse that driver, declines. That plan
+		// reads far fewer rows than a build-and-probe over all 200 pattern rows, so the bushy build (still pinned at
+		// plan level by bushyAdmissionRejectsNullableUnionKeyBeforeCosting) is not reached from this query.
 		addMinusGroupData();
 		List<String> generic = genericRows(BUSHY_MINUS_QUERY);
 		resetCounters();
 
 		assertThat(rows(BUSHY_MINUS_QUERY)).isEqualTo(generic).hasSize(300);
-		assertThat(LmdbNativeHashJoin.BUILDS.get()).isOne();
-		assertThat(LmdbNativeHashJoin.BUSHY_BUILDS.get()).isOne();
+		assertThat(LmdbNativeHashJoin.BUILDS.get()).isZero();
+		assertThat(LmdbNativeHashJoin.BUSHY_BUILDS.get()).isZero();
 		assertThat(LmdbNativeHashJoin.BUSHY_ABORTS.get()).isZero();
-		assertThat(LmdbNativeHashJoin.PROBE_BATCHES.get()).isPositive();
-		assertThat(LmdbNativeHashJoin.CAP_FALLBACKS.get()).isZero();
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(BUSHY_MINUS_QUERY);
+			prepared.setForcedLmdbExecutionStrategy("batch,nestedLoop");
+			String plan = prepared.explain(Explanation.Level.Telemetry).toGenericPlanNode().toString();
+			assertThat(plan).contains("strategy: nestedLoop").contains("Join(left=Minus(");
+			// The decline names its reason: a batch join would reverse the driver (the pattern reads a name the MINUS
+			// group produces), which the generic "Declined for this plan shape" text did not say.
+			assertThat(plan).contains("batch:driver-reversal");
+		}
 	}
 
 	@Test
@@ -348,8 +360,7 @@ class LmdbNativeHashJoinBatchTest {
 	@Test
 	void bushyBuildKeepsNullableUnionOnTheNestedLoopPath() {
 		// One UNION branch never binds the join key ?key: such a build row would have to match EVERY probe
-		// key, which a bushy hash table cannot express. The root hash candidate therefore declines, while the
-		// ordinary two-pattern arm may still build its own table.
+		// key, which a bushy hash table cannot express. The root hash candidate therefore declines.
 		addMinusGroupData();
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			ValueFactory vf = connection.getValueFactory();
@@ -362,6 +373,8 @@ class LmdbNativeHashJoinBatchTest {
 		resetCounters();
 
 		assertThat(rows(unionQuery)).isEqualTo(generic);
+		// Whether the ordinary arm builds its own table is the planner's cost decision; the contract is that the
+		// nullable union never becomes a bushy build.
 		assertThat(LmdbNativeHashJoin.BUSHY_BUILDS.get()).as("the nullable UNION cannot build a keyed table")
 				.isZero();
 		assertThat(LmdbNativeHashJoin.BUSHY_ABORTS.get()).isZero();
@@ -460,13 +473,45 @@ class LmdbNativeHashJoinBatchTest {
 	}
 
 	@Test
+	void aRefusedHashBuildReportsTheProducerThatActuallyRan() {
+		List<String> generic = genericRows();
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			for (boolean refuse : new boolean[] { true, false }) {
+				resetCounters();
+				System.setProperty(NATIVE_FLAG, "true");
+				System.setProperty(LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, "true");
+				long bytes = refuse ? 1024L : 1L << 25;
+				LmdbNativeHashJoin.queryMemoryOverride = org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager
+						.createForTesting(bytes, bytes);
+				SailTupleQuery query = (SailTupleQuery) connection.prepareTupleQuery(QUERY);
+				query.setForcedLmdbExecutionStrategy(LmdbNativeAttemptMetrics.BATCH_HASH_JOIN);
+				String telemetry = query.explain(Explanation.Level.Telemetry).toString();
+				assertThat(LmdbNativeHashJoin.PREFLIGHT_REFUSALS.get()).isEqualTo(refuse ? 1L : 0L);
+				assertThat(LmdbNativeHashJoin.BUILDS.get()).isEqualTo(refuse ? 0L : 1L);
+				assertThat(rows()).isEqualTo(generic).hasSize(2000);
+				assertThat(telemetry).contains("nativeHashJoinBuildOutcome=" + (refuse ? "nestedLoop" : "hashTable"));
+			}
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = null;
+		}
+	}
+
+	@Test
 	void byteAdmissionLateRefusalAfterDeliberateUnderestimate() throws IOException {
-		// Use the direct cursor fixture to keep this lifecycle contract independent of the estimator. The build has
-		// forty rows but is deliberately admitted with a one-row estimate, so the first physical table growth takes
-		// the late-refusal path and the untouched fallback must still return the exact forty-row join.
+		assertBuildGrowthDeclines(40, LmdbNativeHashJoin.estimateBuildBytes(1, 1, 1) + 100);
+	}
+
+	@Test
+	void byteAdmissionCoversOldAndReplacementArraysDuringGrowth() throws IOException {
+		// The 25th key grows the buckets from 32 to 64. The final arrays fit, but both bucket sets coexist.
+		assertBuildGrowthDeclines(25, LmdbNativeHashJoin.estimateBuildBytes(25, 1, 1));
+	}
+
+	private static void assertBuildGrowthDeclines(int buildRows, long budget) throws IOException {
+		// The one-row estimate admits the build. The fallback still has to return the full join bag.
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("key", 0, "left", 1, "right", 2), null);
 		layout.freeze(List.of("key", "left", "right"));
-		CountingJoinSource source = new CountingJoinSource(40);
+		CountingJoinSource source = new CountingJoinSource(buildRows);
 		RowState row = new RowState(source, layout, EmptyBindingSet.getInstance());
 		assertThat(LmdbNativeAggregateCompiler.initializeRow(row, EmptyBindingSet.getInstance(), source, layout))
 				.isTrue();
@@ -476,13 +521,13 @@ class LmdbNativeHashJoinBatchTest {
 				ContextConstraint.UNRESTRICTED, false, 1);
 		MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[] { probe, build }, new MaskedFilter[0]);
 		resetCounters();
-		long preflightBytes = LmdbNativeHashJoin.estimateBuildBytes(1, 1, 1);
 		LmdbNativeHashJoin.queryMemoryOverride = org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager
-				.createForTesting(preflightBytes + 100, preflightBytes + 100);
+				.createForTesting(budget, budget);
 		System.setProperty(LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, "true");
 		try {
 			try (BatchCursor cursor = new HashJoinBatchCursor(plan, probe, build, row, new int[] { 0 }, 2, 32, 1D)) {
-				assertThat(directRows(cursor, row.slots.length)).containsExactlyInAnyOrderElementsOf(expectedRows(40));
+				assertThat(directRows(cursor, row.slots.length))
+						.containsExactlyInAnyOrderElementsOf(expectedRows(buildRows));
 			}
 			assertThat(LmdbNativeHashJoin.PREFLIGHT_REFUSALS.get()).as("preflight admitted").isZero();
 			assertThat(LmdbNativeHashJoin.LATE_REFUSALS.get()).as("growth refused mid-build").isOne();
@@ -525,16 +570,18 @@ class LmdbNativeHashJoinBatchTest {
 		// both because each fresh ledger starts at zero against the per-query cap.
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("s", 0, "left", 1, "right", 2), null);
 		layout.freeze(List.of("s", "left", "right"));
-		CountingJoinSource source = new CountingJoinSource();
+		// enough rows for the hash join to be cheaper than one lookup per row
+		int rows = 48;
+		CountingJoinSource source = new CountingJoinSource(rows);
 		RowState row = new RowState(source, layout, EmptyBindingSet.getInstance());
 		assertThat(LmdbNativeAggregateCompiler.initializeRow(row, EmptyBindingSet.getInstance(), source, layout))
 				.isTrue();
 		PatternPlan left = new PatternPlan(Term.slot(0), Term.constant(7L), Term.slot(1), Term.unbound(),
-				ContextConstraint.UNRESTRICTED, false, 3);
+				ContextConstraint.UNRESTRICTED, false, rows);
 		PatternPlan right = new PatternPlan(Term.slot(0), Term.constant(8L), Term.slot(2), Term.unbound(),
-				ContextConstraint.UNRESTRICTED, false, 3);
+				ContextConstraint.UNRESTRICTED, false, rows);
 		MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[] { left, right }, new MaskedFilter[0]);
-		long buildBytes = LmdbNativeHashJoin.estimateBuildBytes(6, 1, 1);
+		long buildBytes = LmdbNativeHashJoin.estimateBuildBytes(rows, 1, 1);
 		LmdbNativeHashJoin.queryMemoryOverride = org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager
 				.createForTesting(1 << 20, buildBytes + buildBytes / 2);
 		System.setProperty(LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, "true");
@@ -552,7 +599,7 @@ class LmdbNativeHashJoinBatchTest {
 					while ((count = second.fill(batch)) > 0) {
 						total += count;
 					}
-					assertThat(total).as("refused build still answers through the fallback").isEqualTo(3);
+					assertThat(total).as("refused build still answers through the fallback").isEqualTo(rows);
 					assertThat(LmdbNativeHashJoin.PREFLIGHT_REFUSALS.get())
 							.as("second build refused by the shared per-query cap")
 							.isOne();

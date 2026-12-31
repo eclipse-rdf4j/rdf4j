@@ -323,9 +323,13 @@ class LmdbParallelOpenResultCommitTest {
 				.isGreaterThan(parallelRuns);
 	}
 
-	/** Maps that never have to grow during a test, because growth waits for open results by design. */
+	/**
+	 * Maps that never have to grow during a test, because growth waits for open results by design. An open result also
+	 * keeps every page that a later commit replaces: with pages of 16 KiB, the 4000 native commits of the NONE rings
+	 * need about 1 GiB of the triple map.
+	 */
 	private static LmdbStoreConfig roomyConfig() {
-		return new LmdbStoreConfig("spoc,posc,ospc").setTripleDBSize(1L << 30).setValueDBSize(1L << 30);
+		return new LmdbStoreConfig("spoc,posc,ospc").setTripleDBSize(1L << 32).setValueDBSize(1L << 30);
 	}
 
 	private void open(Plan plan, LmdbStoreConfig config) throws Exception {

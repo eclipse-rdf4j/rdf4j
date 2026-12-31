@@ -1,0 +1,94 @@
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeDispatchLoop.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeDispatchLoop.java
+@@ -74,6 +74,7 @@
+ 	private double sliceRows = -1D;
+ 	private boolean distinctConsumer;
+ 	private String forcedTag;
++	private boolean advisoryForcing;
+ 	private RowState sharedRow;
+ 	private NativeFilterLease filterParent;
+ 	private RowState.AttemptStart sharedRowStart;
+@@ -116,6 +117,21 @@
+ 	}
+ 
+ 	/** The strategy the request forces, or null. */
++	/**
++	 * A forced strategy that this decision cannot honour falls through to the caller instead of failing the query. Set
++	 * for an interior leaf the ordinary evaluator hosts, whose plan is not the query's root: the forced strategy
++	 * names the root plan's operator, and a leaf without that operator's inputs (a single scan has nothing to fuse)
++	 * simply runs under the engine's own selection.
++	 */
++	LmdbNativeDispatchLoop<C, T> advisoryForcing(boolean advisory) {
++		this.advisoryForcing = advisory;
++		return this;
++	}
++
++	private boolean forcedMandatory() {
++		return point.forcedMandatory() && !advisoryForcing;
++	}
++
+ 	LmdbNativeDispatchLoop<C, T> forcing(String tag) {
+ 		this.forcedTag = tag;
+ 		return this;
+@@ -424,7 +440,7 @@
+ 			admitted.admit(context);
+ 			recordProposalCosts(admitted);
+ 			if (!admitted.applyForcing()) {
+-				if (point.forcedMandatory()) {
++				if (forcedMandatory()) {
+ 					throw forcedUnavailable(forcedDecline(admitted), false);
+ 				}
+ 				admitted.releaseAll();
+@@ -548,7 +564,7 @@
+ 				}
+ 			}
+ 			restoreSharedRow();
+-			if (forcedTag != null && admitted.forcingApplies && point.forcedMandatory()) {
++			if (forcedTag != null && admitted.forcingApplies && forcedMandatory()) {
+ 				throw forcedUnavailable(forcedDecline(admitted), forcedReturnedNull);
+ 			}
+ 			if (budgetRefusal != null) {
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeEvaluationStrategy.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeEvaluationStrategy.java
+@@ -329,6 +329,14 @@
+ 	/** The standalone compiler may supply its actual native source separately from this strategy's TripleSource. */
+ 	LmdbNativeEvaluationStrategy exactOriginView(NativeLmdbQuerySource actualSource) {
+ 		return nativeSource == actualSource ? exactOriginView() : forWorker(actualSource).exactOriginView();
++	}
++
++	/**
++	 * Whether this strategy compiles the interior leaves of an ordinary evaluator hosted under the semantic projection
++	 * boundary. A strategy forced for the query names the root plan's operator; such a leaf is not the root plan.
++	 */
++	boolean hostsInteriorLeaves() {
++		return requireExactOrigins;
+ 	}
+ 
+ 	/** Immutable preparation capability; lazy callbacks and source-confined worker views retain this requirement. */
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeRowStep.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeRowStep.java
+@@ -1771,14 +1771,24 @@
+ 				LmdbNativeDecisionPoint.ROW).fallbackEstimate(LmdbNativeCostVectors.sweepWork(row))
+ 						.inputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));
+ 		offerUnorderedStrategies(row, distinctPlan, multiJoin, correlatedEntry, retainedSlots, offers);
++		boolean interiorLeaf = strategy != null && strategy.hostsInteriorLeaves();
+ 		{
+ 			LmdbNativeDispatchLoop.Selection<NativeUnorderedInput> selection = new LmdbNativeDispatchLoop<>(
+ 					LmdbNativeDecisionPoint.ROW, offers.strategies(), originalExpr)
+ 							.slice(consumableRows(), distinct)
+ 							.sharedRow(row)
+ 							.forcing(forcedStrategy)
++							.advisoryForcing(interiorLeaf)
+ 							.advice(LmdbNativeAdvisoryLearner.scope(row, arg))
+ 							.dispatch(null);
++			if (selection == null && interiorLeaf && forcedStrategy != null) {
++				selection = new LmdbNativeDispatchLoop<>(LmdbNativeDecisionPoint.ROW, offers.strategies(),
++						originalExpr)
++								.slice(consumableRows(), distinct)
++								.sharedRow(row)
++								.advice(LmdbNativeAdvisoryLearner.scope(row, arg))
++								.dispatch(null);
++			}
+ 			if (selection == null) {
+ 				throw new IllegalStateException("native nested-loop fallback declined");
+ 			}

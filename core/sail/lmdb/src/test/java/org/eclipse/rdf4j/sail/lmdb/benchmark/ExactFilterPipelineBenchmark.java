@@ -42,8 +42,8 @@ import org.openjdk.jmh.annotations.TearDown;
 import org.openjdk.jmh.annotations.Warmup;
 
 /**
- * Measures the cold-safe exact-filter rewrite against the identical query with exactly that optimizer stage removed.
- * Setup verifies the expected optimized shape before any measurements are accepted.
+ * Measures the small-finite-filter rewrite against the identical query with exactly the stage that creates the VALUES
+ * anchor removed. Setup verifies the expected optimized shape before any measurements are accepted.
  */
 @State(Scope.Benchmark)
 @Warmup(iterations = 3, time = 1, timeUnit = TimeUnit.SECONDS)
@@ -72,15 +72,16 @@ public class ExactFilterPipelineBenchmark {
 	public void setUp() throws IOException {
 		try {
 			dataDir = Files.newTemporaryFolder();
-			LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc,ospc").setSketchEstimatorEnabled(true);
+			LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc,ospc");
 			config.setExperimentalQueryOptimizations(true);
 			LmdbStore store = new LmdbStore(dataDir, config);
 			repository = new SailRepository(store);
 			BenchmarkJoinEstimatorSupport.prepareEstimatorForBulkLoad(repository, store);
 			loadData();
 			BenchmarkJoinEstimatorSupport.persistEstimatorAfterBulkLoad(repository, store);
-			store.setEvaluationStrategyFactory(new ExactFilterPipelineBenchmarkEvaluationStrategyFactory(
-					"candidatePipeline".equals(mode)));
+			if (!"candidatePipeline".equals(mode)) {
+				store.setEvaluationStrategyFactory(new ExactFilterPipelineBenchmarkEvaluationStrategyFactory(false));
+			}
 
 			query = exactFilterQuery();
 			String optimizedPlan;
@@ -89,9 +90,11 @@ public class ExactFilterPipelineBenchmark {
 						.explain(Explanation.Level.Optimized)
 						.toString();
 			}
-			boolean shouldRewrite = "candidatePipeline".equals(mode) && distinctValueCount <= 64;
 			boolean hasValues = optimizedPlan.contains("BindingSetAssignment");
-			if (hasValues != shouldRewrite) {
+			// LmdbJoinPlanSupport.smallLiteralFilterAnchor builds the anchor for at most 32 constants; the packed
+			// finite-filter rule reaches 64 but, under the default AUTO search, may stop before costing it.
+			if ("candidatePipeline".equals(mode) && distinctValueCount <= 32 && !hasValues
+					|| distinctValueCount > 64 && hasValues) {
 				throw new IllegalStateException(mode + " with " + distinctValueCount
 						+ " constants produced an unexpected optimized shape:\n" + optimizedPlan);
 			}

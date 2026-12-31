@@ -104,6 +104,10 @@ class LmdbNativeTermDomainTest {
 						+ " OPTIONAL { VALUES ?needle { \"α\" \"absent\" } FILTER(CONTAINS(?left, ?needle)) "
 						+ "BIND(STRLEN(?left) AS ?value) } MINUS { VALUES ?right { \"x\" } FILTER(CONTAINS(?right, \"x\")) } }");
 		int[] counts = { 128, 22, 64, 256, 171, 22, 149, 85 };
+		// Decided refusals of the sealed projection proof: the filter (REGEX over CONCAT: EXTENSION_SHAPE) or the
+		// OPTIONAL/MINUS scope (CONDITION_NAME) then runs in the ordinary evaluator above the native pattern plan, so
+		// the native term domain performs no scalar work for these variants.
+		String[] refusals = { null, "EXTENSION_SHAPE", null, null, null, null, null, "CONDITION_NAME" };
 		for (int index = 0; index < queries.size(); index++) {
 			String query = queries.get(index);
 			List<BindingSet> expected = evaluate(query, false);
@@ -111,8 +115,17 @@ class LmdbNativeTermDomainTest {
 			long evaluations = NativeExpressionDomain.EVALUATIONS.get();
 			assertThat(evaluate(query, true)).as("native row semantics for variant %s", index)
 					.containsExactlyInAnyOrderElementsOf(expected);
-			assertThat(NativeExpressionDomain.EVALUATIONS.get()).as("actual scalar work for variant %s", index)
-					.isGreaterThan(evaluations);
+			if (refusals[index] == null) {
+				assertThat(NativeExpressionDomain.EVALUATIONS.get()).as("actual scalar work for variant %s", index)
+						.isGreaterThan(evaluations);
+			} else {
+				assertThat(NativeExpressionDomain.EVALUATIONS.get())
+						.as("the ordinary evaluator does the scalar work of variant %s", index)
+						.isEqualTo(evaluations);
+				assertThat(telemetry(query)).as("sealed projection refusal of variant %s", index)
+						.contains("nativeSealedProjectionRefusal=" + refusals[index],
+								"nativePhysicalPlan=NativeProjection(");
+			}
 		}
 		assertThat(telemetry(queries.getFirst())).contains("nativeRowTermDomainHitsActual",
 				"nativeRowTermDomainEvaluationsActual", "nativeRowTermDomainIoReadsActual",

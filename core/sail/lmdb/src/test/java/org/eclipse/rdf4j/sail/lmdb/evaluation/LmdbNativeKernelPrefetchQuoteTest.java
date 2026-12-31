@@ -162,6 +162,25 @@ class LmdbNativeKernelPrefetchQuoteTest {
 				.isGreaterThanOrEqualTo(full.features().expected(Feature.INTERPRETED_ROW));
 	}
 
+	/**
+	 * A search that is stopped before its providers have priced the first plan hands on rows no statistic stands
+	 * behind: a hundred for every free position of a pattern. The engine sizes its strategies from the rows of the
+	 * store all the same.
+	 */
+	@Test
+	void aSearchStoppedBeforeItsFirstPriceStillQuotesTheRowsOfTheStore() throws Exception {
+		set("rdf4j.optimizer.lmdb.cascades.mode", "auto");
+		set("rdf4j.optimizer.lmdb.cascades.auto.minPlanningMillis", "0");
+		set("rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", "0");
+
+		Measured full = measure(-1);
+
+		assertThat(full.producedRows()).as("full ordinary kernel control").isEqualTo(ROWS);
+		assertThat(full.features().expected(Feature.OUTPUT_MATERIALIZATION))
+				.as("rows quoted for the complete answer of a plan the search could not price")
+				.isEqualTo(ROWS);
+	}
+
 	private Measured measure(int limit) throws Exception {
 		String query = BASE_QUERY + (limit < 0 ? "" : " LIMIT " + limit);
 		int expectedRows = limit < 0 ? ROWS : Math.min(limit, ROWS);

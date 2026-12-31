@@ -49,7 +49,7 @@ class LmdbNativeGroupedOptionalStabilityTest {
 			PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 			SELECT ?practitioner (COUNT(DISTINCT ?enc) AS ?encCount) WHERE {
 			  ?enc a med:Encounter ; med:handledBy ?practitioner ; med:recordedOn ?date .
-			  FILTER(?date IN ("2024-01-01"^^xsd:date, "2024-02-01"^^xsd:date))
+			  FILTER(?date IN ("2024-01-01"^^xsd:date, "2024-02-01"^^xsd:date, "2024-03-01"^^xsd:date, "2024-04-01"^^xsd:date))
 			  OPTIONAL { ?enc med:hasCondition ?cond . }
 			}
 			GROUP BY ?practitioner HAVING(COUNT(?enc) > 0)
@@ -82,9 +82,11 @@ class LmdbNativeGroupedOptionalStabilityTest {
 			connection.begin();
 			for (int group = 0; group < 32; group++) {
 				IRI practitioner = vf.createIRI(MED, "practitioner" + group);
-				// Eight distinct recordedOn dates (only the first two pass the IN filter): the shared optimizer roots
-				// the join at the filtered recordedOn pattern, and the parallel kernels partition that root by its
-				// date keys, which must number at least two per configured worker.
+				// Eight distinct recordedOn dates (only the first four pass the IN filter): the shared optimizer
+				// roots the join at the filtered recordedOn pattern (a finite anchor of the filter's own dates), and
+				// the
+				// parallel kernels partition that root by its date keys, which must number at least two per
+				// configured worker.
 				for (int encounter = 0; encounter < 8; encounter++) {
 					IRI enc = vf.createIRI(MED, "encounter" + group + "_" + encounter);
 					connection.add(enc, RDF.TYPE, vf.createIRI(MED, "Encounter"));
@@ -98,7 +100,7 @@ class LmdbNativeGroupedOptionalStabilityTest {
 						}
 					}
 				}
-				expected.put(practitioner.stringValue(), List.of(2L, 3L + group % 3));
+				expected.put(practitioner.stringValue(), List.of(4L, 5L + group % 3));
 			}
 			connection.commit();
 		}
@@ -128,10 +130,10 @@ class LmdbNativeGroupedOptionalStabilityTest {
 
 	@Test
 	void havingUsesOptionalMultiplicitySeparatelyFromProjectedDistinctCount() {
-		String query = MULTIPLICITY_QUERY.replace("COUNT(?enc) > 0", "COUNT(?enc) >= 4");
+		String query = MULTIPLICITY_QUERY.replace("COUNT(?enc) > 0", "COUNT(?enc) >= 6");
 		Map<String, List<Long>> filtered = new HashMap<>();
 		expected.forEach((key, counts) -> {
-			if (counts.get(1) >= 4) {
+			if (counts.get(1) >= 6) {
 				filtered.put(key, counts);
 			}
 		});

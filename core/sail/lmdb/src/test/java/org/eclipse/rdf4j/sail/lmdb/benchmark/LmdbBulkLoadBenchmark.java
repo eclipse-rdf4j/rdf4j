@@ -170,7 +170,6 @@ public class LmdbBulkLoadBenchmark {
 		return new LmdbStoreConfig("spoc,psoc")
 				.setValueDBSize(1024 * 1024)
 				.setTripleDBSize(1024 * 1024)
-				.setSketchEstimatorEnabled(false)
 				.setBackgroundRawSamplingEnabled(false);
 	}
 

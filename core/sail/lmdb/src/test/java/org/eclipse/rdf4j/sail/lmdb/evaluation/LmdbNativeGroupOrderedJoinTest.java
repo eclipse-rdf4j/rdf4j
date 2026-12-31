@@ -226,7 +226,7 @@ class LmdbNativeGroupOrderedJoinTest {
 
 	private static NativeSubqueryPlan subquery(QueryEvaluationStep rows, boolean discardable) {
 		return new NativeSubqueryPlan(rows, new int[] { WORK }, new String[] { "work" }, new int[0], new String[0],
-				new String[0], new String[0], null, null,
+				new String[0], new String[0], null, null, null,
 				worker -> new NativeSubqueryPlan.BoundExecution(rows, null, null), null, discardable);
 	}
 

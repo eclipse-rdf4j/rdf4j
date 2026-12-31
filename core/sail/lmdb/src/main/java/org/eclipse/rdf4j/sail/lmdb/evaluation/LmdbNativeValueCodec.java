@@ -32,7 +32,6 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
-import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
 import org.eclipse.rdf4j.query.impl.GeneratedBNode;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
@@ -45,7 +44,6 @@ import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.Varint;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Decision;
-import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.inlined.Dates;
 import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordView;
@@ -215,6 +213,10 @@ final class LmdbNativeValueCodec {
 			if (ValueIds.isInlined(id)) {
 				return decodeInlined(id);
 			}
+			if (valueStore == null) {
+				// A standalone codec has no dictionary to read the term from.
+				return DecodedValue.ERROR;
+			}
 			if (ValueIds.getIdType(id) == ValueIds.T_TRIPLE) {
 				// SPARQL 1.2 triple terms decode to a lazy store-backed TripleTerm; components resolve on demand.
 				Value term = valueStore.getLazyValue(id, positionMask);
@@ -223,9 +225,10 @@ final class LmdbNativeValueCodec {
 			return decodeStoredPayload(readStoredPayload(id));
 		} catch (IOException e) {
 			throw new SailException(e);
-		} catch (KernelQueryCancelledException | LmdbNativeProbeDeadlineExceeded | QueryInterruptedException signal) {
-			throw signal;
-		} catch (RuntimeException e) {
+		} catch (IllegalStateException | IllegalArgumentException | ArithmeticException | IndexOutOfBoundsException
+				| BufferUnderflowException malformed) {
+			// Only a malformed record is a term without a value, and the caller caches that answer. A failed read says
+			// nothing about the term, so it has to end the query, as query cancellation and speculative deadlines do.
 			return DecodedValue.ERROR;
 		}
 	}
@@ -1052,26 +1055,28 @@ final class LmdbNativeValueCodec {
 			if (rawType(address) != LITERAL_VALUE) {
 				return Decision.DECLINE;
 			}
-			LiteralHeader header;
+			long header;
 			try {
 				header = readLiteralHeader(address, length);
 			} catch (BufferUnderflowException | ArithmeticException | IllegalArgumentException malformed) {
 				// Keep the regular decoder in charge of errors from malformed record headers.
 				return Decision.DECLINE;
 			}
-			if (!canMatchLiteral(datatype, header.referenceId, header.direction, header.languageLength, strAccess)) {
+			long referenceId = literalReference(address);
+			int languageLength = languageLength(header);
+			if (!canMatchLiteral(datatype, referenceId, literalDirection(header), languageLength, strAccess)) {
 				return Decision.DECLINE;
 			}
-			int lexical = header.languageOffset + header.languageLength;
+			int lexical = languageOffset(header) + languageLength;
 			int size = length - lexical;
 			long bytes = address + lexical;
-			if (program != null && program.observing() && (header.languageLength > 0
-					|| header.referenceId == 0 || datatype == CoreDatatype.XSD.STRING)) {
+			if (program != null && program.observing() && (languageLength > 0
+					|| referenceId == 0 || datatype == CoreDatatype.XSD.STRING)) {
 				// Reuse prefix validation for the length proof. Even a failed match must validate its suffix.
 				byte[] prefix = operation == null ? matcher.directPrefix() : operation.directPrefix();
 				int points = NativeLexicalOps.LENGTH.scan(bytes, size, null, null);
 				if (points >= 0) {
-					program.observe(id, bytes, size, points, header.languageLength > 0);
+					program.observe(id, bytes, size, points, languageLength > 0);
 					if (prefix != null) {
 						result = NativeLexicalOps.matchesBytes(bytes, size, prefix) ? 1 : 0;
 						return operation != null || result != 0 ? Decision.TRUE : Decision.FALSE;
@@ -1215,22 +1220,25 @@ final class LmdbNativeValueCodec {
 			if (length == 0) {
 				return DecodedValue.ERROR;
 			}
-			LiteralHeader header;
+			long header;
 			try {
 				byte type = rawType(address);
 				if (type != LITERAL_VALUE) {
 					return codec.decodeStoredPayload(readRawPayload(type, address, length));
 				}
 				header = readLiteralHeader(address, length);
-				if (!codec.isStoredSimpleString(header.referenceId, header.direction, header.languageLength)) {
+				if (!codec.isStoredSimpleString(literalReference(address), literalDirection(header),
+						languageLength(header))) {
 					return codec.decodeStoredLiteral(readRawLiteral(address, length, header));
 				}
 			} catch (BufferUnderflowException | IndexOutOfBoundsException | IllegalArgumentException
 					| ArithmeticException | IllegalStateException malformed) {
 				return DecodedValue.ERROR;
 			}
-			long lexical = address + header.languageOffset;
-			int lexicalLength = length - header.languageOffset;
+			// A simple string has no language bytes, so its lexical form starts where they would.
+			int lexicalOffset = languageOffset(header);
+			long lexical = address + lexicalOffset;
+			int lexicalLength = length - lexicalOffset;
 			for (int i = 0; i < lexicalLength; i++) {
 				if ((i & (LmdbNativeStringMatcher.CHUNK_BYTES - 1)) == 0) {
 					cancellationPoll.run();
@@ -1471,12 +1479,13 @@ final class LmdbNativeValueCodec {
 			if (rawType(address) != LITERAL_VALUE) {
 				return Decision.DECLINE;
 			}
-			var header = readLiteralHeader(address, length);
-			if (!typedLiteral(header.referenceId, header.direction, header.languageLength)) {
+			long header = readLiteralHeader(address, length);
+			if (!typedLiteral(literalReference(address), literalDirection(header), languageLength(header))) {
 				return Decision.DECLINE;
 			}
-			this.address = address + header.languageOffset;
-			return validate(length - header.languageOffset);
+			int lexicalOffset = languageOffset(header);
+			this.address = address + lexicalOffset;
+			return validate(length - lexicalOffset);
 		}
 
 		@Override
@@ -1583,7 +1592,7 @@ final class LmdbNativeValueCodec {
 			if (rawType(address) != LITERAL_VALUE) {
 				return Decision.DECLINE;
 			}
-			return readLiteralHeader(address, length).languageLength > 0 ? Decision.TRUE : Decision.FALSE;
+			return languageLength(readLiteralHeader(address, length)) > 0 ? Decision.TRUE : Decision.FALSE;
 		}, record -> {
 			if (record.kind() != ValueStoreRecordView.Kind.LITERAL) {
 				return Decision.DECLINE;
@@ -1655,12 +1664,17 @@ final class LmdbNativeValueCodec {
 		return width;
 	}
 
-	private static LiteralHeader readLiteralHeader(long address, int length) {
+	/**
+	 * Validates a stored literal's header and returns its direction and language fields packed into a long. Filters and
+	 * aggregates read the header once per row, and an object per read would disappear only where C2 inlines all its
+	 * uses. Bits 0 to 30 hold the language length, bits 32 to 47 the language offset, and the bits from 48 the
+	 * direction.
+	 */
+	private static long readLiteralHeader(long address, int length) {
 		int offset = 1 + checkedWidth(address + 1, length - 1);
 		if (offset == length) {
 			throw new BufferUnderflowException();
 		}
-		long referenceId = Varint.readUnsigned(address + 1);
 		int directionAndLangLength = MemoryUtil.memGetByte(address + offset++) & 0xff;
 		int direction = directionAndLangLength >>> 6;
 		int languageLength;
@@ -1675,10 +1689,24 @@ final class LmdbNativeValueCodec {
 		if (languageLength < 0 || languageLength > length - offset) {
 			throw new IllegalArgumentException("Invalid stored language length: " + languageLength);
 		}
-		return new LiteralHeader(referenceId, direction, languageLength, offset);
+		return (long) direction << 48 | (long) offset << 32 | languageLength;
 	}
 
-	private record LiteralHeader(long referenceId, int direction, int languageLength, int languageOffset) {
+	/** The literal's datatype reference. The caller has validated the record with {@link #readLiteralHeader}. */
+	private static long literalReference(long address) {
+		return Varint.readUnsigned(address + 1);
+	}
+
+	private static int literalDirection(long header) {
+		return (int) (header >>> 48);
+	}
+
+	private static int languageOffset(long header) {
+		return (int) (header >>> 32) & 0xffff;
+	}
+
+	private static int languageLength(long header) {
+		return (int) header;
 	}
 
 	private StoredPayload readStoredPayload(long id) throws IOException {
@@ -1701,11 +1729,12 @@ final class LmdbNativeValueCodec {
 		};
 	}
 
-	private static StoredPayload readRawLiteral(long address, int length, LiteralHeader header) {
-		String language = header.languageLength == 0 ? null
-				: decodeUtf8(address + header.languageOffset, header.languageLength);
-		int lexical = header.languageOffset + header.languageLength;
-		return new StoredPayload(LITERAL_VALUE, header.referenceId, header.direction, language,
+	private static StoredPayload readRawLiteral(long address, int length, long header) {
+		int languageOffset = languageOffset(header);
+		int languageLength = languageLength(header);
+		String language = languageLength == 0 ? null : decodeUtf8(address + languageOffset, languageLength);
+		int lexical = languageOffset + languageLength;
+		return new StoredPayload(LITERAL_VALUE, literalReference(address), literalDirection(header), language,
 				decodeUtf8(address + lexical, length - lexical));
 	}
 

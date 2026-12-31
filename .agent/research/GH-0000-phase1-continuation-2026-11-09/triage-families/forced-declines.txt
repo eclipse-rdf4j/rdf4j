@@ -1,0 +1,61 @@
+NativeAggregateMetadataCostTest#contextActiveAggregateQuotesRemainUnknownForExpandedNamedGraphWork | root-not-partitionable
+LmdbNativeServiceQueryCompletenessTest#queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[103] | The compiled input has no operator fusion opportunity
+LmdbNativeServiceQueryCompletenessTest#queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[104] | no-fusion-opportunity
+LmdbNativeChunkPipelineTest#sipMasksPublishPerRootKeySlotOnAMultiKeyStage | not-multi-join
+LmdbNativePackedMorselsTest#earlyCloseAndEntryBindingsDoNotLeak | unsupported-shape
+LmdbNativePackedMorselsTest#generatedValueKeysAndIndependentMarginalsWithBothCodegenSettings(boolean)[1] | unsupported-shape
+LmdbNativePackedMorselsTest#generatedValueKeysAndIndependentMarginalsWithBothCodegenSettings(boolean)[2] | unsupported-shape
+LmdbNativePackedMorselsTest#globalOrderOffsetAndLimitRemainOutsideWorkers | unsupported-shape
+LmdbNativePackedMorselsTest#masterKillSwitchRetainsSequentialResult | unsupported-shape
+LmdbNativePackedMorselsTest#packedDistinctRetainsOptionalExtensionDependencies(boolean)[1] | unsupported-shape
+LmdbNativePackedMorselsTest#packedDistinctRetainsOptionalExtensionDependencies(boolean)[2] | unsupported-shape
+LmdbNativePackedMorselsTest#rowBagsMatchGeneric(String)[3] | unsupported-shape
+LmdbNativePackedMorselsTest#rowBagsMatchGeneric(String)[4] | unsupported-shape
+LmdbNativePackedMorselsTest#rowBagsMatchGeneric(String)[6] | unsupported-shape
+LmdbNativePackedMorselsTest#rowBagsMatchGeneric(String)[7] | unsupported-shape
+LmdbNativePackedMorselsTest#rowBagsMatchGeneric(String)[8] | unsupported-shape
+LmdbNativePackedAlgebraTest#forcedPackedNestedEligibleSubqueryOptionalMatchesGenericWithTenRows | unsupported-shape
+LmdbNativePackedAlgebraTest#generatedKeysAndIndependentMarginalsWithEitherLeafCodegenSetting(boolean)[1] | unsupported-shape
+LmdbNativePackedAlgebraTest#generatedKeysAndIndependentMarginalsWithEitherLeafCodegenSetting(boolean)[2] | unsupported-shape
+LmdbNativePackedAlgebraTest#originalOptionalUnionBagHasIndependentMemoryAndPackedSingletonOracles | unsupported-shape
+LmdbNativePackedAlgebraTest#rowsMatchGeneric(String)[19] | unsupported-shape
+LmdbNativePackedAlgebraTest#rowsMatchGeneric(String)[2] | unsupported-shape
+LmdbNativePackedAlgebraTest#rowsMatchGeneric(String)[3] | unsupported-shape
+LmdbNativePackedAlgebraTest#rowsMatchGeneric(String)[5] | unsupported-shape
+LmdbNativePackedAlgebraTest#rowsMatchGeneric(String)[9] | unsupported-shape
+LmdbNativePackedFtreeWitnessTest#constantObjectWitnessMatchesPackedOff | ERROR: LMDB execution strategy 'packedFtreeAggregate' could not be forced at GROUP BY dispatch: it was offered and declined (its opener returned null).
+LmdbNativePackedFtreeWitnessTest#existsWitnessMatchesPackedOff | ERROR: LMDB execution strategy 'packedFtreeAggregate' could not be forced at GROUP BY dispatch: it was offered and declined (its opener returned null).
+LmdbNativePackedFtreeWitnessTest#notExistsWitnessMatchesPackedOff | ERROR: LMDB execution strategy 'packedFtreeAggregate' could not be forced at GROUP BY dispatch: it was offered and declined (its opener returned null).
+LmdbNativePackedFtreeWitnessTest#originalValuesWitnessOwnersHaveIndependentMemoryAndHandBags | ERROR: LMDB execution strategy 'packedFtreeAggregate' could not be forced at GROUP BY dispatch: it was offered and declined (its opener returned null).
+LmdbNativePackedFtreeWitnessTest#packedAggregateCanBeForcedForWitnessQuery | ERROR: LMDB execution strategy 'packedFtreeAggregate' could not be forced at GROUP BY dispatch: it was offered and declined (its opener returned null).
+LmdbNativePackedFtreeWitnessTest#packedAggregateOwnsIslandDispatchAndRestoresThePublicForceBoundary | ERROR: LMDB execution strategy 'packedFtreeAggregate' could not be forced at GROUP BY dispatch: it was offered and declined (its opener returned null).
+LmdbNativeIrKernelParallelTest#composedExistsPredicatesUseIndependentParallelWorkers | The compiled input has no operator fusion opportunity
+LmdbNativeIrKernelParallelTest#correlatedLexicalPredicatesBindWorkerLocalRowState | The compiled input has no operator fusion opportunity
+LmdbNativeIrKernelParallelTest#existentialWitnessKernelRunsParallelWithoutLosingParity | The compiled input has no operator fusion opportunity
+LmdbNativeIrKernelParallelTest#optionalForkableFilterKernelRunsParallelWithoutLosingParity | The compiled input has no operator fusion opportunity
+LmdbNativeIrKernelParallelTest#parallelDistinctMergesLanguageTermsBySemanticKeys | ERROR: LMDB execution strategy 'irKernelDistinctParallelInterpreted' could not be forced at row/join dispatch: it was offered and declined (its opener returned null).
+LmdbNativeIrKernelParallelTest#witnessExistsKernelRunsParallelWithExactResults | The compiled input has no operator fusion opportunity
+LmdbNativeParallelHashBuildQuoteTest#parallelQuoteIncludesThePrivateBuildsActuallyRequiredByItsDemand(int)[1] | ERROR: LMDB execution strategy 'irKernelParallelInterpreted' could not be forced at row/join dispatch: it was offered and declined (its opener returned null).
+LmdbNativeParallelPipelinesTest#pureWitnessRebindsInsideRepeatedVariableParallelWorkers | not-multi-join
+LmdbNativeKernelExecutionTest#boundFilterOverOptionalMatchesGeneric | no-fusion-opportunity
+LmdbNativeKernelExecutionTest#optionalArmDeclinesToSemanticNativeWithNullExtension | no-fusion-opportunity
+ParallelismBenchmarkTest#selectorsReturnStableDigestsAndExposeEngagement | snapshot-unavailable
+LmdbNativeGeneratedQueryCoverageTest#generatedValuesAndGeneralBindIsNativeAndMatchesGeneric | The compiled input has no operator fusion opportunity
+LmdbNativeGeneratedQueryCoverageTest#optionalPreservesMultiplicityFromIndependentUnionBranch | no-fusion-opportunity
+LmdbNativeSampledCardinalityQuoteBoundTest#anExactRootEstimateKeepsItsPhysicalCeilings(Route)[2] | cursor-unavailable
+LmdbNativeSampledCardinalityQuoteBoundTest#anOvershootingSampleIsNotAMaterializationFloor(Route)[2] | cursor-unavailable
+LmdbNativeSampledCardinalityQuoteBoundTest#anUnderestimatedRootStillExecutesTheCompleteSelectedProducer(Route)[2] | cursor-unavailable
+LmdbNativeSampledCardinalityQuoteBoundTest#expectationsRemainTheSampledPlanningValues(Route)[2] | cursor-unavailable
+LmdbNativeSampledCardinalityQuoteBoundTest#positiveSampledEstimatesDoNotCapPhysicalFeatureHighs(Route)[2] | cursor-unavailable
+LmdbNativeAliasJoinEncounterOrderTest#volatileBindForcedBatchPreservesSequenceAndClosesAfterFirstRow | correlated-entry
+LmdbNativeExpressionSemanticsDivergenceTest#numericComparisonsUseTheDatatypePromotionLattice | cursor-unavailable
+LmdbNativeGroupedOptionalStabilityTest#forcedAggregatePreservesEveryPractitionerAndCount(String)[6] | root-too-small
+LmdbNativeGroupedOptionalStabilityTest#forcedAggregatePreservesEveryPractitionerAndCount(String)[7] | root-too-small
+LmdbNativeScopeAndValuesRegressionTest#arbitraryLengthPathPreservesBoundObjectAcrossQueryReuseAndFilter | no-fusion-opportunity
+LmdbNativeScopeAndValuesRegressionTest#nestedUnionOptionalFiltersUseTheCorrelatedLeftBinding | no-fusion-opportunity
+LmdbNativeInnerJoinSweepTest#forcedOrdinaryInnerFragmentIsServedByOneSweep | correlated-entry
+LmdbNativeInnerJoinSweepTest#ordinaryBatchInnerJoinPassesSweepEstimatesToJoinCursor | correlated-entry
+LmdbNativeNullableWitnessParityTest#anAssuredSimpleWitnessStillOpensItsKernel | The compiled input has no operator fusion opportunity
+LmdbNativeNullableWitnessParityTest#anUncorrelatedUnionWitnessStillOpensItsKernel | The compiled input has no operator fusion opportunity
+LmdbNativeScanBackedHashBuildParityTest#guardedContextAndRepeatedVariablePatternsKeepTheirExactScanBags(boolean)[1] | The compiled input has no operator fusion opportunity
+LmdbNativeScanBackedHashBuildParityTest#guardedContextAndRepeatedVariablePatternsKeepTheirExactScanBags(boolean)[2] | no-fusion-opportunity

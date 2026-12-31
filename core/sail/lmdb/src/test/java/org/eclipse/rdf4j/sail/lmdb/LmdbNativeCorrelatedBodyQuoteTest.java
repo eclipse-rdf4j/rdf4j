@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
+import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -61,7 +62,14 @@ public class LmdbNativeCorrelatedBodyQuoteTest {
 		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
-				.setDirectAdjacencyMaxBytes(LmdbStoreConfig.DIRECT_ADJACENCY_MIN_EXPLICIT_BYTES));
+				.setDirectAdjacencyMaxBytes(LmdbStoreConfig.DIRECT_ADJACENCY_MIN_EXPLICIT_BYTES)
+				// The planner chooses between the correlated body and a hash join. The estimate it has for the filter
+				// of
+				// the body decides: a random sample of 256 rows chose the hash join in about one run of four, and so do
+				// the Frontier statistics that are built in the background. Without both the body stays correlated.
+				.setOptimizerSamplingEnabled(false)
+				.setBackgroundRawSamplingEnabled(false)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF));
 		repository = new SailRepository(store);
 		repository.init();
 		try (SailRepositoryConnection conn = repository.getConnection()) {
@@ -100,6 +108,9 @@ public class LmdbNativeCorrelatedBodyQuoteTest {
 			System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", previousNative);
 		}
 	}
+
+	/** Encounters whose condition has one of the two codes of the IN filter. */
+	private static final double IN_DOMAIN_TESTS = 2000D;
 
 	private static final String COUNT_MINUS = "PREFIX ex: <" + EX + ">\n"
 			+ "SELECT (COUNT(DISTINCT ?enc) AS ?count) WHERE {\n"
@@ -168,6 +179,7 @@ public class LmdbNativeCorrelatedBodyQuoteTest {
 			plan = conn.prepareTupleQuery(ROWS_MINUS).explain(Explanation.Level.Telemetry).toGenericPlanNode();
 		}
 		assertThat(plan.toString()).contains("adjacencyAccess:\n      used: true");
+		assertThat(plan.toString()).as("the MINUS body stays correlated").doesNotContain("materialized-hash");
 		Map<String, Map<String, Double>> features = NativeProposalFeatures.offering(plan, "nestedLoop");
 		Map<String, Double> costs = NativeProposalFeatures.costs(plan, "nestedLoop");
 		Map<String, Double> sequential = features.get("nestedLoop");
@@ -178,7 +190,11 @@ public class LmdbNativeCorrelatedBodyQuoteTest {
 		String kernel = features.containsKey("irKernel") ? "irKernel" : "irKernelInterpreted";
 		assertThat(features).as("a kernel at the same decision: %s", features).containsKey(kernel);
 		assertThat(features.get(kernel).getOrDefault("BRANCH_OPEN", 0D)).isZero();
-		assertThat(features.get(kernel).getOrDefault("MEMBERSHIP_TEST", 0D)).isZero();
+		// The kernel reads the code of each condition once and tests it against the IN values: one domain test for each
+		// of
+		// the 2,000 rows. A memo lookup for each row, as the sequential path has, would come on top of these.
+		assertThat(features.get(kernel).getOrDefault("MEMBERSHIP_TEST", 0D)).as("kernel: %s", features)
+				.isEqualTo(IN_DOMAIN_TESTS);
 		assertThat(costs.get("nestedLoop")).as("prices: %s", costs).isGreaterThanOrEqualTo(1.2D * costs.get(kernel));
 	}
 
@@ -189,6 +205,7 @@ public class LmdbNativeCorrelatedBodyQuoteTest {
 			plan = conn.prepareTupleQuery(COUNT_MINUS).explain(Explanation.Level.Telemetry).toGenericPlanNode();
 		}
 		assertThat(plan.toString()).contains("adjacencyAccess:\n      used: true");
+		assertThat(plan.toString()).as("the MINUS body stays correlated").doesNotContain("materialized-hash");
 		Map<String, Map<String, Double>> features = NativeProposalFeatures.offering(plan, "nestedLoop");
 		Map<String, Double> costs = NativeProposalFeatures.costs(plan, "nestedLoop");
 		System.out.println("CORRELATED-COUNT " + plan.toString().replace('\n', ' ').substring(0, 1500));
@@ -199,7 +216,11 @@ public class LmdbNativeCorrelatedBodyQuoteTest {
 		assertThat(features.get(kernel).getOrDefault("INDEX_SEEK", 0D)).as("kernel: %s", features)
 				.isGreaterThan(0D);
 		assertThat(features.get(kernel).getOrDefault("BRANCH_OPEN", 0D)).isZero();
-		assertThat(features.get(kernel).getOrDefault("MEMBERSHIP_TEST", 0D)).isZero();
+		// The kernel reads the code of each condition once and tests it against the IN values: one domain test for each
+		// of
+		// the 2,000 rows. A memo lookup for each row, as the sequential path has, would come on top of these.
+		assertThat(features.get(kernel).getOrDefault("MEMBERSHIP_TEST", 0D)).as("kernel: %s", features)
+				.isEqualTo(IN_DOMAIN_TESTS);
 		assertThat(costs.get("nestedLoop")).as("prices: %s", costs).isGreaterThanOrEqualTo(1.2D * costs.get(kernel));
 		// the ordered DISTINCT groups, where offered, drain the same input sequentially: never a flat row count
 		// without its access work

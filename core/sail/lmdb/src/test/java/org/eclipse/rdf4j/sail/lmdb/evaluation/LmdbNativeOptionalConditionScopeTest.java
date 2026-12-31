@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 import org.eclipse.rdf4j.model.Value;
@@ -36,6 +37,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbNativeOptionalConditionScopeTest {
@@ -167,8 +169,18 @@ class LmdbNativeOptionalConditionScopeTest {
 		}
 	}
 
-	@Test
-	void volatilePreconditionRunsOncePerLeftRowRegardlessOfFanout(@TempDir Path directory) {
+	/**
+	 * SPARQL 1.1 section 18.5 defines LeftJoin(L, R, expr) by testing expr on each merged pair of compatible solutions.
+	 * A volatile condition may answer differently for each pair, also when it reads only variables of the left side, so
+	 * it must run exactly once per matched pair: twice for the left row with two matches, never for the one without a
+	 * match. Each match is then kept or dropped by its own answer. One answer for all matches of a left row, as an
+	 * evaluation ahead of the right side would give, is not equivalent.
+	 */
+	@ParameterizedTest
+	@CsvSource({ "true, true", "true, false", "false, true", "false, false" })
+	void volatileConditionRunsOncePerMatchedPair(boolean first, boolean second, @TempDir Path directory) {
+		List<Boolean> answers = List.of(first, second);
+		int kept = Collections.frequency(answers, true);
 		List<Value> calls = new ArrayList<>();
 		Function callback = new Function() {
 			@Override
@@ -183,8 +195,9 @@ class LmdbNativeOptionalConditionScopeTest {
 
 			@Override
 			public Value evaluate(ValueFactory factory, Value... arguments) {
+				boolean answer = answers.get(calls.size() % answers.size());
 				calls.add(arguments[0]);
-				return factory.createLiteral(true);
+				return factory.createLiteral(answer);
 			}
 		};
 		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,posc,ospc")
@@ -213,9 +226,23 @@ class LmdbNativeOptionalConditionScopeTest {
 					var step = strategy.precompile(parsed.getTupleExpr().clone());
 					for (int invocation = 1; invocation <= 2; invocation++) {
 						var rows = QueryResults.asList(step.evaluate(EmptyBindingSet.getInstance()));
-						assertThat(rows).extracting(row -> row.getValue("s"))
-								.containsExactlyInAnyOrder(subject, subject, other);
-						assertThat(calls).containsExactlyInAnyOrder(factory.createLiteral(1), factory.createLiteral(2));
+						assertThat(calls)
+								.as("%s: calls of invocation %s", strategy.getClass().getSimpleName(), invocation)
+								.containsExactly(factory.createLiteral(1), factory.createLiteral(1));
+						assertThat(rows).filteredOn(row -> other.equals(row.getValue("s")))
+								.singleElement()
+								.satisfies(row -> assertThat(row.hasBinding("m")).isFalse());
+						var matched = rows.stream().filter(row -> subject.equals(row.getValue("s"))).toList();
+						assertThat(rows).hasSize(matched.size() + 1);
+						if (kept == 0) {
+							assertThat(matched).singleElement()
+									.satisfies(row -> assertThat(row.hasBinding("m")).isFalse());
+						} else {
+							assertThat(matched).extracting(row -> row.getValue("m"))
+									.hasSize(kept)
+									.doesNotHaveDuplicates()
+									.isSubsetOf(factory.createLiteral(3), factory.createLiteral(4));
+						}
 						calls.clear();
 					}
 				}

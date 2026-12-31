@@ -17,16 +17,27 @@ import java.util.Objects;
 
 public class ReifiedTripleRef extends TripleRef {
 
+	// Preserve the serialized identity of the pre-metadata model class.
+	private static final long serialVersionUID = -8323267647636343329L;
+
 	private Var reifVar;
 
 	public ReifiedTripleRef() {
 	}
 
+	/**
+	 * @param reifVar the variable of the reifier, or <code>null</code> for a pattern without a reifier
+	 */
 	public ReifiedTripleRef(Var subjectVar, Var predicateVar, Var objectVar, Var exprVar, Var reifVar) {
 		super(subjectVar, predicateVar, objectVar, exprVar);
-		this.reifVar = reifVar;
+		if (reifVar != null) {
+			setReifVar(reifVar);
+		}
 	}
 
+	/**
+	 * Returns the variable of the reifier, or <code>null</code> if the pattern has none.
+	 */
 	public Var getReifVar() {
 		return reifVar;
 	}
@@ -102,7 +113,9 @@ public class ReifiedTripleRef extends TripleRef {
 		if (getExprVar() != null) {
 			clone.setExprVar(getExprVar().clone());
 		}
-		clone.setReifVar(getReifVar().clone());
+		if (getReifVar() != null) {
+			clone.setReifVar(getReifVar().clone());
+		}
 
 		return clone;
 	}

@@ -22,7 +22,9 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.AGGF;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.json.JsonSupport;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.support.ValueOrderAware;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
+import org.eclipse.rdf4j.query.parser.sparql.aggregate.AggregateFunctionFactory;
 
 /**
  * agg:histogram(x): the frequency distribution of the group's values as an {@code rdf:JSON} array of
@@ -30,7 +32,23 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
  * {@link JsonSupport}.
  */
 @Experimental
-public class HistogramAggregateFactory extends AbstractUnaryAggregateFactory {
+public class HistogramAggregateFactory extends AbstractUnaryAggregateFactory
+		implements ValueOrderAware<AggregateFunctionFactory> {
+
+	private final ValueComparator order;
+
+	public HistogramAggregateFactory() {
+		this(new ValueComparator());
+	}
+
+	private HistogramAggregateFactory(ValueComparator order) {
+		this.order = order;
+	}
+
+	@Override
+	public HistogramAggregateFactory withValueOrder(ValueComparator order) {
+		return new HistogramAggregateFactory(order);
+	}
 
 	@Override
 	public String getIri() {
@@ -50,7 +68,7 @@ public class HistogramAggregateFactory extends AbstractUnaryAggregateFactory {
 			@Override
 			protected Value computeValue() {
 				List<Value> keys = new ArrayList<>(counts.keySet());
-				keys.sort(new ValueComparator());
+				keys.sort(order);
 				List<Object> buckets = new ArrayList<>(keys.size());
 				for (Value key : keys) {
 					Map<String, Object> bucket = new LinkedHashMap<>(2);

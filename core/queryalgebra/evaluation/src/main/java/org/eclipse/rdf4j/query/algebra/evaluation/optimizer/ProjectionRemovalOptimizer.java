@@ -16,6 +16,7 @@ import java.util.Set;
 
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.algebra.MultiProjection;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
@@ -23,6 +24,7 @@ import org.eclipse.rdf4j.query.algebra.VariableScopeChange;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
+import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 
 /**
@@ -95,11 +97,25 @@ public class ProjectionRemovalOptimizer implements QueryOptimizer {
 				return;
 			}
 
+			// The projection that the parser writes into a path "X?" copies its input row only below another
+			// projection. Without this one it would return the path ends alone, and an operator that passes its left
+			// row through the path (OPTIONAL, a join without a shared name) would lose every other column.
+			if (!TupleExprs.projectionIncludesParentBindings(projection) && hasExposedPathProjection(child)) {
+				return;
+			}
+
 			if (projection.isVariableScopeChange() && child instanceof VariableScopeChange scopeChange) {
 				scopeChange.setVariableScopeChange(true);
 			}
 			projection.getParentNode().replaceChildNode(projection, child);
 			analysis.invalidate();
+		}
+
+		/** Whether a path projection has no other projection between itself and the given expression. */
+		private static boolean hasExposedPathProjection(TupleExpr expression) {
+			PathProjectionFinder finder = new PathProjectionFinder();
+			expression.visit(finder);
+			return finder.found;
 		}
 
 		private boolean isIdentityProjection(Projection projection) {
@@ -114,6 +130,31 @@ public class ProjectionRemovalOptimizer implements QueryOptimizer {
 				}
 			}
 			return !projection.getProjectionElemList().getElements().isEmpty();
+		}
+	}
+
+	/**
+	 * Finds the projections that are not a SELECT of their own, also in path expressions and EXISTS bodies. A
+	 * projection keeps enclosing what is below it, so the search stops there. FilterIterator has a narrower search of
+	 * its own, which also asks for the zero-length arm: it changes what an EXISTS body observes, while a projection
+	 * that is kept here changes no row. What it finds has to be found here too.
+	 */
+	private static class PathProjectionFinder extends AbstractSimpleQueryModelVisitor<RuntimeException> {
+
+		private boolean found;
+
+		private PathProjectionFinder() {
+			super(false);
+		}
+
+		@Override
+		public void meet(Projection projection) {
+			found |= !projection.isSubquery();
+		}
+
+		@Override
+		public void meet(MultiProjection projection) {
+			// encloses everything below it
 		}
 	}
 }

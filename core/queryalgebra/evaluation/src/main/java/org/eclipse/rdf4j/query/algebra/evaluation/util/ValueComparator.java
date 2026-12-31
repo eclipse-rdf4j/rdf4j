@@ -39,6 +39,10 @@ import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 /**
  * A comparator that compares values according the SPARQL value ordering as specified in
  * <A href="http://www.w3.org/TR/rdf-sparql-query/#modOrderBy">SPARQL Query Language for RDF</a>.
+ * <p>
+ * The comparison is transitive for all values, including those that SPARQL does not order. Within the numbers, the
+ * booleans, the calendar values and, outside the strict mode, the durations, a literal whose label denotes no value
+ * comes after those that have one.
  *
  * @author james
  * @author Arjohn Kampman
@@ -47,6 +51,9 @@ public class ValueComparator implements Comparator<Value> {
 
 	private static final ThreadLocal<CalendarSortKeyCache> CALENDAR_SORT_KEY_CACHE = ThreadLocal
 			.withInitial(CalendarSortKeyCache::new);
+
+	/** The number of bits in the significand of a double. */
+	private static final int DOUBLE_PRECISION = 53;
 
 	private boolean strict = true;
 	private final boolean exactCalendarTies;
@@ -150,31 +157,169 @@ public class ValueComparator implements Comparator<Value> {
 	}
 
 	private int compareLiterals(Literal leftLit, Literal rightLit) {
-		// Additional constraint for ORDER BY: "A plain literal is lower
-		// than an RDF literal with type CoreDatatype.XSD:string of the same lexical
-		// form."
-
-		if (!(QueryEvaluationUtility.isPlainLiteral(leftLit) || QueryEvaluationUtility.isPlainLiteral(rightLit))) {
-			CoreDatatype.XSD leftDatatype = leftLit.getCoreDatatype().asXSDDatatypeOrNull();
-			CoreDatatype.XSD rightDatatype = rightLit.getCoreDatatype().asXSDDatatypeOrNull();
-			if (leftDatatype != null && rightDatatype != null && leftDatatype.isCalendarDatatype()
-					&& rightDatatype.isCalendarDatatype()) {
+		// The datatypes of one of these families are ordered by value, across datatypes. Which family a literal belongs
+		// to, and whether it has a value at all, must depend on that literal alone. Deciding either per pair mixes the
+		// order of the values with the order of the labels, and that has cycles.
+		CoreDatatype.XSD leftDatatype = leftLit.getCoreDatatype().asXSDDatatypeOrNull();
+		CoreDatatype.XSD rightDatatype = rightLit.getCoreDatatype().asXSDDatatypeOrNull();
+		if (leftDatatype != null && rightDatatype != null) {
+			if (leftDatatype.isNumericDatatype() && rightDatatype.isNumericDatatype()) {
+				return compareNumbers(leftLit, leftDatatype, rightLit, rightDatatype);
+			}
+			if (leftDatatype.isCalendarDatatype() && rightDatatype.isCalendarDatatype()) {
 				return compareCalendars(leftLit, leftDatatype, rightLit, rightDatatype);
 			}
-			QueryEvaluationUtility.Order order = QueryEvaluationUtility.compareLiterals(leftLit, rightLit, strict);
-			if (order == QueryEvaluationUtility.Order.illegalArgument) {
-				throw new IllegalStateException();
+			if (leftDatatype == CoreDatatype.XSD.BOOLEAN && rightDatatype == CoreDatatype.XSD.BOOLEAN) {
+				return compareBooleans(leftLit, rightLit);
 			}
-			// Order.notEqual means the values are known to be unequal but have no SPARQL-defined order, e.g.
-			// indeterminate XMLGregorianCalendar comparisons between temporal values. Such pairs must use the
-			// deterministic datatype/label ordering below: picking a fixed direction would make this comparator
-			// asymmetric, so ORDER BY output would depend on the sort algorithm used.
-			if (order != QueryEvaluationUtility.Order.notEqual && order.isValid()) {
-				return order.asInt();
+			if (!strict && leftDatatype.isDurationDatatype() && rightDatatype.isDurationDatatype()) {
+				return compareDurations(leftLit, leftDatatype, rightLit, rightDatatype);
 			}
 		}
 
 		return comparePlainLiterals(leftLit, rightLit);
+	}
+
+	/**
+	 * Orders numbers by their exact values, and numeric literals without a value after them. Each operand is read once,
+	 * by the accessor of its own datatype, so "5.5"^^xsd:int has no value beside a decimal either. The values are
+	 * compared without a sort key: two numbers that differ as doubles need no object beyond the ones their accessors
+	 * return, and one BigDecimal view of an integer that meets a decimal.
+	 */
+	private static int compareNumbers(Literal leftLit, CoreDatatype.XSD leftDatatype, Literal rightLit,
+			CoreDatatype.XSD rightDatatype) {
+		boolean leftFloating = leftDatatype.isFloatingPointDatatype();
+		boolean rightFloating = rightDatatype.isFloatingPointDatatype();
+		boolean leftHasValue = false;
+		try {
+			if (leftFloating) {
+				double left = floatingValue(leftLit, leftDatatype);
+				leftHasValue = true;
+				if (rightFloating) {
+					double right = floatingValue(rightLit, rightDatatype);
+					// the signed zeros are equal, NaN is the greatest number
+					return left == right ? 0 : Double.compare(left, right);
+				}
+				return -compareExactWithFloating(exactValue(rightLit, rightDatatype), left);
+			}
+			Number left = exactValue(leftLit, leftDatatype);
+			leftHasValue = true;
+			return rightFloating ? compareExactWithFloating(left, floatingValue(rightLit, rightDatatype))
+					: compareExact(left, exactValue(rightLit, rightDatatype));
+		} catch (IllegalArgumentException noValue) {
+			if (leftHasValue) {
+				return -1;
+			}
+			return hasNumericValue(rightLit, rightDatatype) ? 1
+					: compareWithoutValues(leftLit, leftDatatype, rightLit, rightDatatype);
+		}
+	}
+
+	private static double floatingValue(Literal literal, CoreDatatype.XSD datatype) {
+		return datatype == CoreDatatype.XSD.FLOAT ? QueryOperands.floatValue(literal)
+				: QueryOperands.doubleValue(literal);
+	}
+
+	/** The BigInteger or BigDecimal value of a literal with a decimal or integer datatype. */
+	private static Number exactValue(Literal literal, CoreDatatype.XSD datatype) {
+		return datatype.isIntegerDatatype() ? QueryOperands.integerValue(literal) : QueryOperands.decimalValue(literal);
+	}
+
+	private static boolean hasNumericValue(Literal literal, CoreDatatype.XSD datatype) {
+		try {
+			if (datatype.isFloatingPointDatatype()) {
+				floatingValue(literal, datatype);
+			} else {
+				exactValue(literal, datatype);
+			}
+			return true;
+		} catch (IllegalArgumentException noValue) {
+			return false;
+		}
+	}
+
+	private static int compareExact(Number left, Number right) {
+		return left instanceof BigInteger leftInteger && right instanceof BigInteger rightInteger
+				? leftInteger.compareTo(rightInteger)
+				: toDecimal(left).compareTo(toDecimal(right));
+	}
+
+	private static BigDecimal toDecimal(Number exact) {
+		return exact instanceof BigInteger integer ? new BigDecimal(integer) : (BigDecimal) exact;
+	}
+
+	/**
+	 * Orders an exact number and a floating point number. Rounding to double is monotone, so different doubles decide.
+	 * Many exact numbers round to one double. SPARQL then treats each of them as equal to it although they differ from
+	 * each other, which no order can follow. Such a tie is decided by the shortest decimal that denotes the double, the
+	 * one that is also its canonical lexical form: 0.1 stays equal to 0.1e0 and 1 to 1.0e0.
+	 */
+	private static int compareExactWithFloating(Number exact, double floating) {
+		double rounded = exact.doubleValue();
+		if (rounded != floating) {
+			return Double.compare(rounded, floating);
+		}
+		if (exact instanceof BigInteger integer && integer.bitLength() <= DOUBLE_PRECISION) {
+			// the double is exactly this integer
+			return 0;
+		}
+		if (Double.isInfinite(floating)) {
+			return floating > 0 ? -1 : 1;
+		}
+		return toDecimal(exact).compareTo(BigDecimal.valueOf(floating));
+	}
+
+	private static int compareBooleans(Literal leftLit, Literal rightLit) {
+		boolean leftHasValue = false;
+		try {
+			boolean left = QueryOperands.booleanValue(leftLit);
+			leftHasValue = true;
+			return Boolean.compare(left, QueryOperands.booleanValue(rightLit));
+		} catch (IllegalArgumentException noValue) {
+			if (leftHasValue) {
+				return -1;
+			}
+			return hasBooleanValue(rightLit) ? 1
+					: compareWithoutValues(leftLit, CoreDatatype.XSD.BOOLEAN, rightLit, CoreDatatype.XSD.BOOLEAN);
+		}
+	}
+
+	private static boolean hasBooleanValue(Literal literal) {
+		try {
+			QueryOperands.booleanValue(literal);
+			return true;
+		} catch (IllegalArgumentException noValue) {
+			return false;
+		}
+	}
+
+	/** Orders durations of all three datatypes by {@link DurationOrder}, and those without a value after them. */
+	private static int compareDurations(Literal leftLit, CoreDatatype.XSD leftDatatype, Literal rightLit,
+			CoreDatatype.XSD rightDatatype) {
+		Duration left = durationOrNull(leftLit);
+		Duration right = durationOrNull(rightLit);
+		if (left != null && right != null) {
+			return DurationOrder.compareTotal(left, right);
+		}
+		if (left != null) {
+			return -1;
+		}
+		return right != null ? 1 : compareWithoutValues(leftLit, leftDatatype, rightLit, rightDatatype);
+	}
+
+	private static Duration durationOrNull(Literal literal) {
+		try {
+			return XMLDatatypeUtil.parseDuration(literal.getLabel());
+		} catch (IllegalArgumentException noValue) {
+			return null;
+		}
+	}
+
+	/** Orders two literals of one family that both have no value, by datatype and label. */
+	private static int compareWithoutValues(Literal leftLit, CoreDatatype.XSD leftDatatype, Literal rightLit,
+			CoreDatatype.XSD rightDatatype) {
+		int result = leftDatatype.compareTo(rightDatatype);
+		return result != 0 ? result : leftLit.getLabel().compareTo(rightLit.getLabel());
 	}
 
 	/**
@@ -623,6 +768,17 @@ public class ValueComparator implements Comparator<Value> {
 
 	private int compareDatatypes(CoreDatatype.XSD leftDatatype, CoreDatatype.XSD rightDatatype, IRI leftDatatypeIRI,
 			IRI rightDatatypeIRI) {
+		if (!strict) {
+			// The standard mode orders the three duration datatypes by value, so they need one place among the others.
+			if (leftDatatype != null && leftDatatype.isDurationDatatype()) {
+				leftDatatype = CoreDatatype.XSD.DURATION;
+				leftDatatypeIRI = leftDatatype.getIri();
+			}
+			if (rightDatatype != null && rightDatatype.isDurationDatatype()) {
+				rightDatatype = CoreDatatype.XSD.DURATION;
+				rightDatatypeIRI = rightDatatype.getIri();
+			}
+		}
 		if (leftDatatype != null && leftDatatype == rightDatatype) {
 			return 0;
 		} else if (leftDatatype != null && leftDatatype.isNumericDatatype()) {

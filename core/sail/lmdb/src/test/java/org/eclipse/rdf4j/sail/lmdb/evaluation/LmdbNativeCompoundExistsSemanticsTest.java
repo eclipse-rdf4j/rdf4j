@@ -19,6 +19,10 @@ import java.util.List;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.parser.sparql.SPARQLParser;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -140,6 +144,44 @@ class LmdbNativeCompoundExistsSemanticsTest {
 				+ "{ VALUES ?x { <urn:one> } FILTER(IF(EXISTS { VALUES ?local { <urn:a> } }, true, false)) } "
 				+ "VALUES ?local { <urn:b> } } }";
 		assertThat(counts(query, nativeEnabled)).containsExactly(1L, 1L);
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false", "true" })
+	void repeatedWitnessLocalRequiresTermEquality(boolean nativeEnabled) {
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var same = vf.createIRI("urn:same");
+			connection.add(vf.createIRI("urn:s2"), same, same);
+		}
+		String query = "SELECT (COUNT(*) AS ?rows) (COUNT(DISTINCT ?s) AS ?distinct) WHERE { "
+				+ "?s <urn:p> ?n FILTER EXISTS { ?s ?local ?local } }";
+		assertThat(counts(query, nativeEnabled)).containsExactly(1L, 1L);
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false", "true" })
+	void statementWitnessRetainsStoredTermKindRestriction(boolean nativeEnabled) {
+		System.setProperty(NATIVE, Boolean.toString(nativeEnabled));
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			connection.add(vf.createIRI("urn:s2"), vf.createIRI("urn:link"), vf.createLiteral(8));
+			var query = new SPARQLParser().parseQuery("SELECT ?s WHERE { ?s <urn:p> ?n "
+					+ "FILTER EXISTS { ?s <urn:link> ?local } }", null).getTupleExpr();
+			query.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+				@Override
+				public void meet(StatementPattern pattern) {
+					if (vf.createIRI("urn:link").equals(pattern.getPredicateVar().getValue())) {
+						pattern.setStringMetricPlanned("optimizer.idFilter", "object:LITERAL");
+					}
+				}
+			});
+			try (var rows = connection.getSailConnection()
+					.evaluate(query, null, EmptyBindingSet.getInstance(), false)) {
+				assertThat(rows.stream().map(row -> row.getValue("s")).toList())
+						.containsExactly(vf.createIRI("urn:s2"));
+			}
+		}
 	}
 
 	private List<Long> counts(String query, boolean nativeEnabled) {

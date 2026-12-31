@@ -13,7 +13,9 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 
@@ -21,10 +23,21 @@ import org.junit.jupiter.api.Test;
 
 class LmdbNativePathConstantEstimateTest {
 
+	/** The mean number of ends of a step, followed over four levels. */
 	@Test
 	void aGeneralPathWithAFixedSlottedSubjectStartsOneTraversal() {
-		GeneralPathPlan path = new GeneralPathPlan(SingletonPlan.INSTANCE, 0, 1, 0, 11L, 1, UNKNOWN, 1L, null);
-		assertThat(LmdbNativeWork.rowsOut(path, row(), 0L)).isEqualTo(100D);
+		SlotPlan step = mock(SlotPlan.class);
+		doReturn(60D).when(step).estimateRows(any(), anyLong());
+		doReturn(3D).when(step).estimateRows(any(), eq(1L));
+		GeneralPathPlan path = new GeneralPathPlan(step, 0, 1, 0, 11L, 1, UNKNOWN, 1L, null);
+		assertThat(LmdbNativeWork.rowsOut(path, row(), 0L)).as("a step has no more ends than rows").isEqualTo(60D);
+		doReturn(90D).when(step).estimateRows(any(), eq(0L));
+		assertThat(LmdbNativeWork.rowsOut(path, row(), 0L)).isEqualTo(90D);
+		doReturn(9_000D).when(step).estimateRows(any(), eq(0L));
+		assertThat(LmdbNativeWork.rowsOut(path, row(), 0L)).as("nor more than the store has statements")
+				.isEqualTo(100D);
+		doReturn(2D).when(step).estimateRows(any(), eq(1L));
+		assertThat(LmdbNativeWork.rowsOut(path, row(), 0L)).as("2 + 4 + 8 + 16").isEqualTo(30D);
 	}
 
 	@Test

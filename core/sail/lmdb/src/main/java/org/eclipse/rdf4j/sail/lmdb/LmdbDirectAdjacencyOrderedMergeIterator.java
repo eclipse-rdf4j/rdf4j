@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 final class LmdbDirectAdjacencyOrderedMergeIterator implements RecordIterator {
 
 	private final RecordIterator[] iterators;
+	private final LmdbSourceRowTotals finished = new LmdbSourceRowTotals();
 	private final long[] heads;
 	private final int[] heap;
 	private final StatementOrder order;
@@ -54,6 +55,7 @@ final class LmdbDirectAdjacencyOrderedMergeIterator implements RecordIterator {
 				long[] row = iterator.next();
 				if (row == null) {
 					iterators[ordinal] = null;
+					finished.add(iterator);
 					iterator.close();
 					continue;
 				}
@@ -71,6 +73,40 @@ final class LmdbDirectAdjacencyOrderedMergeIterator implements RecordIterator {
 	public String getIndexName() {
 		return order == StatementOrder.S ? LmdbDirectAdjacencyRootIterator.INDEX_NAME
 				: LmdbDirectAdjacencyRootIterator.INCOMING_INDEX_NAME;
+	}
+
+	/** The rows read, which includes the row each open slice is ahead of the merge. */
+	@Override
+	public long getSourceRowsScannedActual() {
+		long rows = finished.scannedWith(null);
+		for (RecordIterator iterator : iterators) {
+			if (iterator != null) {
+				rows = LmdbSourceRowTotals.sum(rows, iterator.getSourceRowsScannedActual());
+			}
+		}
+		return rows;
+	}
+
+	@Override
+	public long getSourceRowsMatchedActual() {
+		long rows = finished.matchedWith(null);
+		for (RecordIterator iterator : iterators) {
+			if (iterator != null) {
+				rows = LmdbSourceRowTotals.sum(rows, iterator.getSourceRowsMatchedActual());
+			}
+		}
+		return rows;
+	}
+
+	@Override
+	public long getSourceRowsFilteredActual() {
+		long rows = finished.filteredWith(null);
+		for (RecordIterator iterator : iterators) {
+			if (iterator != null) {
+				rows = LmdbSourceRowTotals.sum(rows, iterator.getSourceRowsFilteredActual());
+			}
+		}
+		return rows;
 	}
 
 	@Override
@@ -143,6 +179,7 @@ final class LmdbDirectAdjacencyOrderedMergeIterator implements RecordIterator {
 		long[] row = iterator.next();
 		if (row == null) {
 			iterators[ordinal] = null;
+			finished.add(iterator);
 			iterator.close();
 			return;
 		}
@@ -253,6 +290,7 @@ final class LmdbDirectAdjacencyOrderedMergeIterator implements RecordIterator {
 			if (iterator == null) {
 				continue;
 			}
+			finished.add(iterator);
 			failure = KernelRuntime.closeResource(iterator, failure);
 		}
 		heapSize = 0;

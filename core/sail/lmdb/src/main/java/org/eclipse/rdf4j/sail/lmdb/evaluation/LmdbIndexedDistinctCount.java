@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 
@@ -30,6 +31,7 @@ import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.GroupElem;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
@@ -92,13 +94,16 @@ public final class LmdbIndexedDistinctCount {
 				.stream()
 				.map(element -> context.setBinding(element.getName()))
 				.toList();
+		Set<String> producedNames = Set.copyOf(group.getBindingNames());
 		QueryEvaluationStep indexed = bindings -> {
 			try {
 				QueryExecutionContext.throwIfHeavyOperatorExecutionDisabled(OPERATOR_NAME);
 				LmdbPrefixRunCursor cursor = scan.open();
 				return cursor == null ? ordinary.evaluate(bindings)
-						: new GroupCountIteration(cursor, scan, group, groupField, distinctField, context, groupSetter,
-								countSetters);
+						: BindingSetOrigin.produced(
+								new GroupCountIteration(cursor, scan, group, groupField, distinctField, context,
+										groupSetter, countSetters),
+								producedNames, bindings);
 			} catch (IOException e) {
 				throw new QueryEvaluationException(e);
 			}

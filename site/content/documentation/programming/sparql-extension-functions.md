@@ -105,7 +105,7 @@ All entries in this section are **scalar functions**. Numeric arguments must be 
 | `mathf:round(x [, n])` | Function | 6.2.0-M2 | Numeric literal | Rounds to `n` decimal places, default `0`; ties go towards positive infinity, so `2.5` becomes `3` and `-2.5` becomes `-2`. Negative `n` rounds to tens, hundreds, and so on. |
 | `mathf:trunc(x [, n])` | Function | 6.2.0-M2 | Numeric literal | Truncates towards zero to `n` decimal places, default `0`. Negative `n` truncates to tens, hundreds, and so on. |
 | `mathf:mod(x, y)` | Function | 6.2.0-M2 | Promoted numeric datatype | Remainder of division, with the dividend's sign. Promotion order is integer → decimal → float → double. A zero divisor is an error for integer/decimal results and produces `NaN` for float/double results. |
-| `mathf:greatest(value, ...)` | Function | 6.2.0-M2 | One input RDF term | Greatest argument under RDF4J's SPARQL `ORDER BY` comparison. Requires at least one argument; ties retain the first encountered term. |
+| `mathf:greatest(value, ...)` | Function | 6.2.0-M2 | One input RDF term | Greatest argument under RDF4J's SPARQL `ORDER BY` comparison, in the query's [evaluation mode](/documentation/programming/repository/#tweaking-the-query-evaluation-mode). Requires at least one argument; ties retain the first encountered term. |
 | `mathf:least(value, ...)` | Function | 6.2.0-M2 | One input RDF term | Least argument under the same ordering. Requires at least one argument; ties retain the first encountered term. |
 | `mathf:decimalFormat(x, pattern [, locale])` | Function | 6.2.0-M2 | `xsd:string` | Formats `x` using a `java.text.DecimalFormat` pattern, such as `"#,##0.00"`. `locale` is a BCP 47 language tag; the default is `Locale.ROOT`. Invalid patterns are errors. |
 
@@ -229,13 +229,13 @@ For `dtf:parseDate`, an unquoted `y` in a pattern without an era marker `G` is i
 | `agg:first(x)` | 6.2.0-M2 | An input RDF term | First bound, successfully evaluated value in the group's evaluation order. |
 | `agg:last(x)` | 6.2.0-M2 | An input RDF term | Last bound, successfully evaluated value in the group's evaluation order. |
 | `agg:approxCountDistinct(x)` | 6.2.0-M2 | `xsd:integer` | Rounded HyperLogLog estimate of the number of distinct RDF terms, using a sketch with `lgK = 12`. This is an estimate, not an exact count. |
-| `agg:histogram(x)` | 6.2.0-M2 | `rdf:JSON` array | One `{"value": ..., "count": n}` object per distinct RDF term. Buckets are sorted by SPARQL value ordering; values use the RDF-term JSON encoding described below. |
+| `agg:histogram(x)` | 6.2.0-M2 | `rdf:JSON` array | One `{"value": ..., "count": n}` object per distinct RDF term. Buckets are sorted by SPARQL value ordering, as `ORDER BY` sorts them; values use the RDF-term JSON encoding described below. |
 | `agg:arrayAgg(x)` | 6.2.0-M2 | `rdf:JSON` array | Contributing values in evaluation order, including duplicates unless `DISTINCT` is used. Values use the RDF-term JSON encoding described below; expand the result with the `arrf:unnest` magic property. |
 | `agg:corr(x, y)` | 6.2.0-M2 | `xsd:double` | Pearson correlation of the numeric pairs. Unbound with fewer than two contributing pairs or zero variance in either series. |
 | `agg:covarPop(x, y)` | 6.2.0-M2 | `xsd:double` | Population covariance: `sum((x - mean(x)) * (y - mean(y))) / N`. A single finite pair gives zero. |
 | `agg:covarSamp(x, y)` | 6.2.0-M2 | `xsd:double` | Sample covariance, with denominator `N - 1`. Unbound with fewer than two contributing pairs. |
-| `agg:argMin(value, key)` | 6.2.0-M2 | An input RDF term | Return the `value` associated with the smallest `key` under SPARQL ordering. Ties keep the first encountered value. |
-| `agg:argMax(value, key)` | 6.2.0-M2 | An input RDF term | Return the `value` associated with the largest `key` under SPARQL ordering. Ties keep the first encountered value. |
+| `agg:argMin(value, key)` | 6.2.0-M2 | An input RDF term | Return the `value` associated with the smallest `key` under SPARQL ordering, as `MIN` compares it. Ties keep the first encountered value. |
+| `agg:argMax(value, key)` | 6.2.0-M2 | An input RDF term | Return the `value` associated with the largest `key` under SPARQL ordering, as `MAX` compares it. Ties keep the first encountered value. |
 
 </div>
 
@@ -633,7 +633,7 @@ All entries in this table are **scalar functions**. A **byte input** is a string
 
 | Invocation | Kind | Minimum RDF4J | Result | Definition |
 | --- | --- | --- | --- | --- |
-| `miscf:nullIf(a, b)` | Function | 6.2.0-M2 | The RDF term `a`, or an evaluation error | Compares using SPARQL value equality, so `1` and `1.0` compare equal. If value comparison raises an error, falls back to RDF-term equality. Equal arguments raise an evaluation error; otherwise returns `a` unchanged. Both arguments must be bound. |
+| `miscf:nullIf(a, b)` | Function | 6.2.0-M2 | The RDF term `a`, or an evaluation error | Compares as SPARQL `=` does in the query's evaluation mode, so `1` and `1.0` compare equal. If value comparison raises an error, falls back to RDF-term equality. Equal arguments raise an evaluation error; otherwise returns `a` unchanged. Both arguments must be bound. |
 
 </div>
 

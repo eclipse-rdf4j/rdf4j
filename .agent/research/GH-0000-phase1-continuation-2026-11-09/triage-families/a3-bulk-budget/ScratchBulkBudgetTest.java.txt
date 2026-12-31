@@ -1,0 +1,145 @@
+package org.eclipse.rdf4j.sail.lmdb;
+
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import org.eclipse.rdf4j.model.Statement;
+import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.rio.RDFFormat;
+import org.eclipse.rdf4j.sail.lmdb.bulk.LmdbBulkLoader;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/** TEMPORARY measurement fixture (copy only). */
+class ScratchBulkBudgetTest {
+	@TempDir
+	Path directory;
+
+	@Test
+	void measure() throws Exception {
+		String cases = System.getProperty("bb.cases", "64:1");
+		long capMinutes = Long.getLong("bb.capMin", 20L);
+		StringBuilder input = new StringBuilder();
+		for (int index = 0; index < 10_000; index++) {
+			input.append("<urn:capacity:s").append(index).append("> <urn:capacity:p> \"")
+					.append("loaded lexical payload ").append("x".repeat(96)).append(index).append("\" .\n");
+		}
+		byte[] bytes = input.toString().getBytes(StandardCharsets.UTF_8);
+		int n = 0;
+		for (String c : cases.split(",")) {
+			String[] parts = c.split(":");
+			double mib = Double.parseDouble(parts[0]);
+			int workers = Integer.parseInt(parts[1]);
+			Path target = directory.resolve("capacity-" + (n++) + "-w" + workers);
+			LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setInlineLiterals(false)
+					.setValueDBSize(1024L * 1024L).setTripleDBSize(1024L * 1024L);
+			AtomicInteger peakFiles = new AtomicInteger(), peakRuns = new AtomicInteger(), maxPass = new AtomicInteger();
+			Pattern pass = Pattern.compile("-pass-(\\d+)-");
+			boolean[] stop = { false };
+			Thread poller = new Thread(() -> {
+				while (!stop[0]) {
+					try (DirectoryStream<Path> parents = Files.newDirectoryStream(directory, ".*lmdb-bulk-load")) {
+						for (Path ws : parents) {
+							if (!Files.isDirectory(ws)) {
+								continue;
+							}
+							int files = 0, runs = 0;
+							try (DirectoryStream<Path> entries = Files.newDirectoryStream(ws)) {
+								for (Path e : entries) {
+									String name = e.getFileName().toString();
+									files++;
+									if (name.contains("-run-") || name.contains("-run")) {
+										runs++;
+									}
+									Matcher m = pass.matcher(name);
+									if (m.find()) {
+										maxPass.accumulateAndGet(Integer.parseInt(m.group(1)), Math::max);
+									}
+								}
+							} catch (Exception ignore) {
+							}
+							peakFiles.accumulateAndGet(files, Math::max);
+							peakRuns.accumulateAndGet(runs, Math::max);
+						}
+					} catch (Exception ignore) {
+					}
+					try {
+						Thread.sleep(40);
+					} catch (InterruptedException e) {
+						return;
+					}
+				}
+			});
+			poller.setDaemon(true);
+			poller.start();
+			ExecutorService ex = Executors.newSingleThreadExecutor(r -> {
+				Thread t = new Thread(r, "bb-load");
+				t.setDaemon(true);
+				return t;
+			});
+			long t0 = System.nanoTime();
+			String status = "OK";
+			Future<?> f = ex.submit(() -> {
+				LmdbBulkLoader.builder(target, config).partitionCount(4).workers(workers).memoryBudgetBytes((long) (mib * 1024L * 1024L))
+						.maxOpenFiles(16).build().load(new ByteArrayInputStream(bytes), "urn:test:", RDFFormat.NQUADS);
+				return null;
+			});
+			try {
+				f.get(capMinutes, TimeUnit.MINUTES);
+			} catch (TimeoutException t) {
+				status = "CAP-EXCEEDED";
+			} catch (Exception failure) {
+				status = "FAILED:" + failure;
+			}
+			long wallMs = (System.nanoTime() - t0) / 1_000_000L;
+			stop[0] = true;
+			String content = "n/a";
+			if (status.equals("OK")) {
+				SailRepository repo = new SailRepository(new LmdbStore(target.toFile(), config));
+				repo.init();
+				try (SailRepositoryConnection conn = repo.getConnection()) {
+					List<String> all = new ArrayList<>();
+					try (var stm = conn.getStatements(null, null, null, false)) {
+						while (stm.hasNext()) {
+							Statement s = stm.next();
+							all.add(s.getSubject() + "|" + s.getPredicate() + "|" + s.getObject() + "|" + s.getContext());
+						}
+					}
+					Collections.sort(all);
+					MessageDigest md = MessageDigest.getInstance("SHA-256");
+					for (String s : all) {
+						md.update(s.getBytes(StandardCharsets.UTF_8));
+						md.update((byte) '\n');
+					}
+					StringBuilder hex = new StringBuilder();
+					for (byte b : md.digest()) {
+						hex.append(String.format("%02x", b));
+					}
+					content = "statements=" + all.size() + " sha256=" + hex.substring(0, 16);
+				} finally {
+					repo.shutDown();
+				}
+			}
+			System.err.println("TRIAGE-BB budgetMiB=" + mib + " workers=" + workers + " status=" + status + " wallMs=" + wallMs
+					+ " peakFiles=" + peakFiles.get() + " peakRunFiles=" + peakRuns.get() + " maxPass=" + maxPass.get() + " " + content);
+			ex.shutdownNow();
+		}
+	}
+}

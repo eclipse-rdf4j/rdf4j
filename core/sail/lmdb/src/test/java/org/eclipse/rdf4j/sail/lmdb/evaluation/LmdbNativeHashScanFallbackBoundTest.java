@@ -71,12 +71,16 @@ class LmdbNativeHashScanFallbackBoundTest {
 	private static final String NATIVE = "rdf4j.lmdb.nativeQueryEngine.enabled";
 	private static final String ROUTE = LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED;
 	private static final String NS = "urn:hash-scan-fallback:";
-	private static final int SUBJECTS = 1;
+	// More subjects than the 64 values of the planner's finite domain proof: below that bound the planner replaces
+	// both scans of the shared predicate by a MultiValuePatternPlan over the exact subject set.
+	private static final int SUBJECTS = 70;
 	private static final int BUILD_PER_SUBJECT = 64;
 	private static final int PROBE_PER_SUBJECT = 64;
 	private static final int BUILD_ROWS = SUBJECTS * BUILD_PER_SUBJECT;
 	private static final int PROBE_ROWS = SUBJECTS * PROBE_PER_SUBJECT;
-	private static final double ESTIMATED_BUILD_ROWS = BUILD_ROWS / 4D;
+	// Half of the smallest prefix estimate. A bound adjacency run costs less than building and probing one row, so a
+	// hash over two inputs of equal size is not preferred to the chain.
+	private static final double ESTIMATED_BUILD_ROWS = BUILD_ROWS / 8D;
 	private static final IRI BUILD = SimpleValueFactory.getInstance().createIRI(NS + "edge");
 	private static final IRI PROBE = SimpleValueFactory.getInstance().createIRI(NS + "edge");
 	private static final String QUERY = "SELECT ?value WHERE { ?s <" + PROBE + "> ?value . ?s <" + BUILD
@@ -191,8 +195,11 @@ class LmdbNativeHashScanFallbackBoundTest {
 			TupleExpr parsed = optimized.expression();
 			QueryEvaluationStep compiled = LmdbNativeAggregateCompiler.tryCompile(parsed,
 					new QueryEvaluationContext.Minimal((Dataset) null), strategy, counted.source);
-			assertThat(compiled).isInstanceOf(NativeRowsStep.class);
-			NativeRowsStep template = (NativeRowsStep) compiled;
+			// A top projection without a proved row origin runs under the projection boundary; the sealed proof
+			// accepts this plain projection, so the row query is the sealed native step below it.
+			NativeRowsStep template = compiled instanceof NativeRowsStep direct ? direct
+					: NativeSealedProjection.sealedRowsStep(NativeRootPipeline.projectionBoundaryArgument(compiled));
+			assertThat(template).as("the sealed proof keeps the complete parsed row query").isNotNull();
 			assertThat(template.arg).isInstanceOf(MultiJoinPlan.class);
 			MultiJoinPlan original = (MultiJoinPlan) template.arg;
 			assertThat(original.children).hasSize(2);
@@ -207,7 +214,9 @@ class LmdbNativeHashScanFallbackBoundTest {
 				PatternPlan pattern = (PatternPlan) original.children[i];
 				double actualRows = pattern.p.constant == counted.buildPredicate ? BUILD_ROWS : PROBE_ROWS;
 				assertThat(pattern.p.constant).isIn(counted.buildPredicate, counted.probePredicate);
-				assertThat(pattern.staticEstimate).isEqualTo(actualRows);
+				// The planner stamps the exact per-subject fan-out (the join key is the subject) or the exact
+				// population; the test then replaces it with the quoted fraction of the population below.
+				assertThat(pattern.staticEstimate).isIn((double) PROBE_PER_SUBJECT, actualRows);
 				inputs[i] = new PatternPlan(pattern.s, pattern.p, pattern.o, pattern.c, pattern.contexts,
 						pattern.namedContextScope, pattern.statementOrder, pattern.indexName, pattern.range,
 						i == 0 ? actualRows * prefixFraction : ESTIMATED_BUILD_ROWS, pattern.accessProfile);
@@ -239,7 +248,7 @@ class LmdbNativeHashScanFallbackBoundTest {
 				assertThat(access.prefixMask()).as("the real spoc index covers this subject/predicate run")
 						.isEqualTo(LmdbNativeAccessFacts.SUBJECT | LmdbNativeAccessFacts.PREDICATE);
 				assertThat(access.residualFields()).isZero();
-				assertThat(access.scannedRows()).isEqualTo(PROBE_ROWS);
+				assertThat(access.scannedRows()).as("the bound subject/predicate run").isEqualTo(PROBE_PER_SUBJECT);
 				assertThat(planned.probe.o.isConstant()).isFalse();
 				assertThat(planned.probe.producedMask() & planned.build.producedMask())
 						.isEqualTo(1L << planned.build.s.slot);
@@ -297,14 +306,17 @@ class LmdbNativeHashScanFallbackBoundTest {
 					.isPositive();
 			assertThat(counted.buildOpens).as("the refused build and fallback each open their prefix once")
 					.isEqualTo(2);
-			assertThat(counted.buildReturned).isEqualTo(2L * BUILD_ROWS);
+			// The refused build stops at the first complete subject run that crosses the row cap; the fallback then
+			// reads the whole build prefix once more.
+			long refusedBuildRows = (long) (BUILD_ROWS / 2 / BUILD_PER_SUBJECT + 1) * BUILD_PER_SUBJECT;
+			assertThat(counted.buildReturned).isEqualTo(refusedBuildRows + BUILD_ROWS);
 			assertThat(counted.probeOpens).as("one actual run scan per real prefix row, not a hash probe pass")
 					.isEqualTo(BUILD_ROWS);
 			assertThat(counted.probeReturned).isEqualTo(BUILD_ROWS * PROBE_PER_SUBJECT);
 			assertThat(counted.scanCloses).isEqualTo(counted.scanOpens);
 			assertThat(counted.closedProbeHandles).isEqualTo(counted.probeHandles);
 			assertThat(counted.probeScanned).as("every real prefix row reopens the complete nonempty run")
-					.isGreaterThanOrEqualTo((long) BUILD_ROWS * PROBE_ROWS);
+					.isGreaterThanOrEqualTo((long) BUILD_ROWS * PROBE_PER_SUBJECT);
 			LmdbNativeCostVector features = selected.getFirst().features();
 			assertThat(features.expected(Feature.HASH_BUILD_ROW)).isEqualTo(ESTIMATED_BUILD_ROWS);
 			long actualScanned = counted.buildScanned + counted.probeScanned;

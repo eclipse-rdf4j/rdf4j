@@ -173,7 +173,8 @@ public final class FragmentIR {
 			analyze(compare.right(), analysis, key);
 			key.append(')');
 		} else if (node instanceof SameTerm sameTerm) {
-			analysis.estimatedBytecode += 8;
+			// the comparison and the test for ids that do not decide it
+			analysis.estimatedBytecode += 20;
 			key.append("st(");
 			analyze(sameTerm.left(), analysis, key);
 			key.append(',');

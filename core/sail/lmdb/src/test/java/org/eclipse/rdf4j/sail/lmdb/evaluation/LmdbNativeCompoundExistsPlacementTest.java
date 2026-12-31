@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Filter;
@@ -208,9 +209,10 @@ class LmdbNativeCompoundExistsPlacementTest {
 	void compilerPinsAnOutOfScopeScalarInputBeforeALaterSibling() {
 		Filter filter = new Filter(pattern("b", "q", "c"),
 				new Compare(new Var("a"), new Var("c"), Compare.CompareOp.NE));
+		LmdbNativeEvaluationStrategy strategy = mock(LmdbNativeEvaluationStrategy.class);
+		when(strategy.getQueryExecutionPolicy()).thenReturn(QueryExecutionPolicy.DEFAULT);
 		LmdbNativeAggregatePlanner planner = new LmdbNativeAggregatePlanner(
-				new QueryEvaluationContext.Minimal((Dataset) null), mock(LmdbNativeEvaluationStrategy.class),
-				mock(NativeLmdbQuerySource.class));
+				new QueryEvaluationContext.Minimal((Dataset) null), strategy, mock(NativeLmdbQuerySource.class));
 		SlotPlan planned = planner.compileTuple(new Join(filter, pattern("c", "r", "a")), false);
 		assertThat(planned).isInstanceOf(JoinPlan.class);
 		assertThat(((JoinPlan) planned).left).isInstanceOf(FilterPlan.class);
@@ -529,7 +531,8 @@ class LmdbNativeCompoundExistsPlacementTest {
 
 	private static StatementPattern pattern(String subject, String predicate, String object) {
 		return new StatementPattern(new Var(subject),
-				new Var("constant-" + predicate, SimpleValueFactory.getInstance().createIRI("urn:" + predicate)),
+				new Var("constant-" + predicate, SimpleValueFactory.getInstance().createIRI("urn:" + predicate), true,
+						true),
 				new Var(object));
 	}
 

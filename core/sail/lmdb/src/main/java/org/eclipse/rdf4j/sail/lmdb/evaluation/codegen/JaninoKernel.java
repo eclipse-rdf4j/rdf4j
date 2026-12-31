@@ -37,6 +37,14 @@ public interface JaninoKernel {
 	int fill(long[] rowBuffer, int maxRows);
 
 	/**
+	 * Exact input completion for filter feedback. Output exhaustion, LIMIT, close and worker END do not prove this.
+	 * Legacy or structurally opaque kernels retain native execution and return false.
+	 */
+	default boolean filterInputExhausted() {
+		return false;
+	}
+
+	/**
 	 * An owning slice may accept a negative result for an exact prefix skipped without producing any rows. The skipped
 	 * count cannot exceed either budget. A producer without this proof delivers a normal terminal page.
 	 */

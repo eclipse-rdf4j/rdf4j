@@ -106,7 +106,7 @@ class LmdbSailStoreOverlayStartupTest {
 		};
 		LmdbStoreConfig config = config(true);
 		StoreProperties properties = LmdbOwningTestStoreMetadata.open(directory, config);
-		LmdbSailStore owner = new LmdbSailStore(directory, properties, config, false,
+		LmdbSailStore owner = new LmdbSailStore(directory, properties, config,
 				LmdbStoreFormat.resolve(directory, properties, config), QueryExecutionPolicy.of(false), scanHook,
 				values -> {
 					assertThat(values.hasRetiredIds()).as("fixture has legitimate pending owner startup writes")
@@ -237,7 +237,7 @@ class LmdbSailStoreOverlayStartupTest {
 			}
 		};
 		try (LmdbSailStore owner = new LmdbSailStore(directory, new StoreProperties(directory),
-				config(true).setAsyncValueCleanup(false), false, factory, TripleStore::new)) {
+				config(true).setAsyncValueCleanup(false), factory, TripleStore::new)) {
 			try {
 				owner.startBackgroundMaintenanceAfterInitialization();
 				await(startupRequested);
@@ -299,8 +299,13 @@ class LmdbSailStoreOverlayStartupTest {
 				super.startValueOverlayWarmupAfterStoreInitialization();
 			}
 		};
-		try (LmdbSailStore owner = new LmdbSailStore(directory, new StoreProperties(directory),
-				config(true).setAsyncValueCleanup(false), false, values, TripleStore::new)) {
+		// Reopen with the owner's startup inputs: LmdbStore loads and discovers the persisted pair before it builds
+		// the backing store, so predicate-domain maintenance can attribute the post-ready retirement commit.
+		StoreProperties properties = new StoreProperties(directory);
+		assertThat(properties.load()).isTrue();
+		LegacyStoreDiscovery.discover(directory, properties);
+		try (LmdbSailStore owner = new LmdbSailStore(directory, properties,
+				config(true).setAsyncValueCleanup(false), values, TripleStore::new)) {
 			owner.startBackgroundMaintenanceAfterInitialization();
 			joinPostReadyInitializer();
 			assertThat(captureStarted.get()).isTrue();
@@ -341,7 +346,7 @@ class LmdbSailStoreOverlayStartupTest {
 		LmdbStoreFormat format = LmdbStoreFormat.fromProperties(properties, config);
 		LmdbSailStore owner = null;
 		try {
-			owner = new LmdbSailStore(directory, properties, config, false,
+			owner = new LmdbSailStore(directory, properties, config,
 					format, QueryExecutionPolicy.of(false), null,
 					values -> {
 						openedValues.set(values);
@@ -367,7 +372,7 @@ class LmdbSailStoreOverlayStartupTest {
 				.hasMessage("Transaction manager is closed");
 
 		// This deliberately metadata-free fixture owns its transient descriptor; reopening must supply it too.
-		LmdbSailStore reopened = new LmdbSailStore(directory, properties, config, false,
+		LmdbSailStore reopened = new LmdbSailStore(directory, properties, config,
 				format, QueryExecutionPolicy.of(false));
 		try {
 			assertThat(lookupScope(reopened.valueStore())).isNotNull();
@@ -397,7 +402,7 @@ class LmdbSailStoreOverlayStartupTest {
 		CountDownLatch releaseScan = new CountDownLatch(1);
 		LmdbStoreConfig config = config(true);
 		StoreProperties properties = LmdbOwningTestStoreMetadata.open(directory, config);
-		LmdbSailStore owner = new LmdbSailStore(directory, properties, config, false,
+		LmdbSailStore owner = new LmdbSailStore(directory, properties, config,
 				LmdbStoreFormat.resolve(directory, properties, config), QueryExecutionPolicy.of(false), () -> {
 					scanStarted.countDown();
 					await(releaseScan);
@@ -445,9 +450,12 @@ class LmdbSailStoreOverlayStartupTest {
 				writer.addStatement(RETIRED, PREDICATE, VF.createLiteral("removed"));
 				writer.commit();
 			}
-			try (NotifyingSailConnection reader = store.getConnection()) {
-				reader.begin(IsolationLevels.SNAPSHOT);
-				try (var statements = reader.getStatements(RETIRED, PREDICATE, null, false)) {
+			// The reader that defers the retirement is a dataset of the backing store, not a connection: the store
+			// can then be shut down while it still pins. Releasing the last pinning reader of an open store wakes
+			// the durable retirement drain, which races the shutdown and may reclaim the intent this seed preserves.
+			var snapshot = store.getBackingStore().getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT);
+			try {
+				try (var statements = snapshot.getStatements(RETIRED, PREDICATE, null)) {
 					assertThat(statements.hasNext()).isTrue();
 				}
 				try (NotifyingSailConnection writer = store.getConnection()) {
@@ -456,9 +464,12 @@ class LmdbSailStoreOverlayStartupTest {
 					writer.commit();
 				}
 				assertThat(store.getBackingStore().valueStore().hasRetiredIds()).isTrue();
-				reader.commit();
+				store.shutDown();
+			} finally {
+				snapshot.close();
 			}
 		} finally {
+			// idempotent; reached with the store still open only when a step above failed
 			store.shutDown();
 		}
 	}

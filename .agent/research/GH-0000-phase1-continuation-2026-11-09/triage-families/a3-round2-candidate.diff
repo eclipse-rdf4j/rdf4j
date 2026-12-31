@@ -1,0 +1,16 @@
+356c356,360
+< 		QueryEvaluationStep semanticProjection = NativeRootPipeline.projectionBoundary(expr, context, strategy, source);
+---
+> 		// TRIAGE round2: variant A = row compilers first everywhere; variant B = row compilers first at the root only
+> 		String triageVariant = System.getProperty("triage.variant", "");
+> 		boolean triageRowFirst = triageVariant.equals("A") || triageVariant.equals("B") && rootEvaluation;
+> 		QueryEvaluationStep semanticProjection = triageRowFirst ? null
+> 				: NativeRootPipeline.projectionBoundary(expr, context, strategy, source);
+389a394,400
+> 			if (step == null && triageRowFirst) {
+> 				QueryEvaluationStep deferredBoundary = NativeRootPipeline.projectionBoundary(expr, context, strategy,
+> 						source);
+> 				if (deferredBoundary != null) {
+> 					return new CompileResult(deferredBoundary, LmdbNativeExplain.KIND_ROW, false, false);
+> 				}
+> 			}

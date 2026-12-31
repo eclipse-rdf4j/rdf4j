@@ -127,6 +127,13 @@ final class NativeValuePositionAnalysis {
 		return null;
 	}
 
+	/** The same lexical analysis with aggregate demands carried onto aggregate elements an optimizer rebuilt. */
+	NativeValuePositionAnalysis rebindAggregateDemands(TupleExpr optimized) {
+		NativeAggregateDemandAnalysis rebound = aggregateDemands.rebind(optimized);
+		return rebound == aggregateDemands ? this
+				: new NativeValuePositionAnalysis(scopes, groupInputs, rebound, fullAggregateValues);
+	}
+
 	NativeValuePositionAnalysis copySubtree(QueryModelNode original, QueryModelNode copy) {
 		return copySubtree(original, copy, false);
 	}

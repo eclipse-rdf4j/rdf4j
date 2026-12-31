@@ -55,7 +55,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.OrderedEv
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
-import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 
 @Experimental
@@ -262,10 +261,11 @@ public final class LmdbStableOrderPlanner {
 			}
 
 			private void check(ValueExpr expr) {
-				if (!found[0]
-						&& !analysis.contextAt(expr).guaranteedNames().containsAll(VarNameCollector.process(expr))) {
-					found[0] = true;
+				if (found[0]) {
+					return;
 				}
+				Set<String> reads = LmdbJoinPlanSupport.expressionReads(expr);
+				found[0] = reads == null || !analysis.contextAt(expr).guaranteedNames().containsAll(reads);
 			}
 		});
 		return found[0];

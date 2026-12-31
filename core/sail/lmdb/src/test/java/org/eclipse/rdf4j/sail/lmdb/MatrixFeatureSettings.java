@@ -25,15 +25,14 @@ final class MatrixFeatureSettings {
 
 	static void verifyRuntime(LmdbStore store) throws Exception {
 		for (String name : new String[] { "org.eclipse.rdf4j.sail.lmdb.LmdbDirectAdjacencyStore",
-				"org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueOverlayRegistry" }) {
+				"org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueOverlayRegistry",
+				"org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator" }) {
 			try {
-				Class.forName(name, false, LmdbStore.class.getClassLoader());
+				Class.forName(name, false, store.getClass().getClassLoader());
 				throw new AssertionError("Unexpected accelerator on current-branch classpath: " + name);
 			} catch (ClassNotFoundException expected) {
 				System.out.println("feature-disabled absent-runtime-class=" + name);
 			}
 		}
-		MatrixLoadSupport.require(store.getBackingStore().getSketchBasedJoinEstimator() == null,
-				"effective sketch estimator must be disabled on both builds");
 	}
 }

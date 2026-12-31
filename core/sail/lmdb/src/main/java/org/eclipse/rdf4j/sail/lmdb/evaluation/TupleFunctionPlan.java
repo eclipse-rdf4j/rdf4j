@@ -104,6 +104,15 @@ final class TupleFunctionCursor implements RowCursor {
 				for (int i = 0; i < values.size(); i++) {
 					Value result = values.get(i);
 					Value constant = resultConstants[i];
+					if (result == null) {
+						// An unbound cell is VALUES UNDEF: it constrains and writes nothing, but it is not a value
+						// the query fixes.
+						if (constant != null) {
+							compatible = false;
+							break;
+						}
+						continue;
+					}
 					if (constant != null && !result.equals(constant)) {
 						compatible = false;
 						break;

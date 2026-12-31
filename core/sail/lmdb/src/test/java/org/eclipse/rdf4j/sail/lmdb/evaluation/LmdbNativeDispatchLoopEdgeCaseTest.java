@@ -590,6 +590,73 @@ class LmdbNativeDispatchLoopEdgeCaseTest {
 		assertThat(catchThrowable(() -> loop.dispatch(null))).isSameAs(refusal);
 	}
 
+	@Test
+	void aDispatchThatWasQuotedAheadTakesThePricedCandidates() throws IOException {
+		AtomicInteger asked = new AtomicInteger();
+		AtomicInteger selectedReleases = new AtomicInteger();
+		AtomicInteger rivalReleases = new AtomicInteger();
+		LmdbNativeCandidate<String> declining = candidate("declining", 1D, () -> null,
+				selectedReleases::incrementAndGet);
+		LmdbNativeCandidate<String> rival = candidate("rival", 100D, () -> "rival", rivalReleases::incrementAndGet);
+		LmdbNativeStrategy<Void, String> absent = LmdbNativeStrategy.of(LmdbNativeDecisionPoint.ROW, "absent",
+				context -> {
+					asked.incrementAndGet();
+					return LmdbNativeAdmission.declined("not here");
+				});
+		var loop = new LmdbNativeDispatchLoop<>(LmdbNativeDecisionPoint.ROW,
+				List.of(strategy(declining), absent, strategy(rival)), null);
+
+		assertThat(loop.quote(null)).isSameAs(declining.quote());
+		assertThat(selectedReleases).hasValue(0);
+		var selection = loop.dispatch(null);
+
+		assertThat(selection.id()).as("the rival still replaces a winner that cannot bind").isEqualTo("rival");
+		assertThat(selection.record().entries()).extracting(LmdbNativeDecisionRecord.Entry::id)
+				.as("the record names every strategy that was asked")
+				.contains("rival", "absent");
+		assertThat(asked).hasValue(1);
+		assertThat(selectedReleases).hasValue(1);
+		assertThat(rivalReleases).hasValue(0);
+		loop.releaseQuoted();
+		assertThat(rivalReleases).as("the dispatch owns the candidates it took").hasValue(0);
+
+		assertThat(catchThrowable(() -> loop.dispatch(null))).isNull();
+		assertThat(asked).as("a second dispatch asks again").hasValue(2);
+	}
+
+	@Test
+	void aQuoteThatNoDispatchTakesReleasesEveryCandidateOnce() throws IOException {
+		AtomicInteger selectedReleases = new AtomicInteger();
+		AtomicInteger rivalReleases = new AtomicInteger();
+		var loop = new LmdbNativeDispatchLoop<>(LmdbNativeDecisionPoint.ROW,
+				List.of(strategy(candidate("selected", 1D, () -> "selected", selectedReleases::incrementAndGet)),
+						strategy(candidate("rival", 2D, () -> "rival", rivalReleases::incrementAndGet))),
+				null);
+
+		loop.quote(null);
+		loop.releaseQuoted();
+		loop.releaseQuoted();
+
+		assertThat(selectedReleases).hasValue(1);
+		assertThat(rivalReleases).hasValue(1);
+	}
+
+	@Test
+	void aFailedQuoteAheadReleasesPreviouslyAdmittedCandidates() {
+		IOException admissionFailure = new IOException("later physical quote failed");
+		AtomicInteger released = new AtomicInteger();
+		LmdbNativeStrategy<Void, String> failing = LmdbNativeStrategy.of(LmdbNativeDecisionPoint.ROW,
+				"failedAdmission", context -> {
+					throw admissionFailure;
+				});
+		var loop = new LmdbNativeDispatchLoop<>(LmdbNativeDecisionPoint.ROW,
+				List.of(strategy(candidate("first", 1D, () -> "first", released::incrementAndGet)), failing), null);
+
+		assertThat(catchThrowable(() -> loop.quote(null))).isSameAs(admissionFailure);
+		loop.releaseQuoted();
+		assertThat(released).hasValue(1);
+	}
+
 	private static LmdbNativeStrategy<Void, String> strategy(LmdbNativeCandidate<String> candidate) {
 		return LmdbNativeStrategy.of(LmdbNativeDecisionPoint.ROW, candidate.id(),
 				context -> LmdbNativeAdmission.of(candidate));

@@ -43,16 +43,32 @@ public enum IdCapability {
 	 * encodings (or unknown datatypes) can still be value-equal, and triple terms are excluded because they compare the
 	 * values inside them.
 	 */
-	IDENTITY_SAFE;
+	IDENTITY_SAFE,
+	/**
+	 * The id is in the range for terms that the query makes itself (BIND, VALUES) and the store does not hold. The bits
+	 * of such an id say nothing about the term, so every other capability except {@link #BOUND} is false for it. One
+	 * term can also have two of these ids: {@code "a"@en} and {@code "a"@EN} keep their spelling.
+	 */
+	QUERY_TERM;
+
+	/** The first id of a plan constant. The ids of terms made during the evaluation follow 2^40 later. */
+	private static final long FIRST_QUERY_TERM = Long.MIN_VALUE + 1024L;
+	private static final long QUERY_TERMS_END = FIRST_QUERY_TERM + (1L << 41);
 
 	/** Evaluates this capability against an id. Never errors and never escapes. */
 	public boolean test(long id) {
 		if (id == -1L || id == 0L) {
 			return false;
 		}
-		switch (this) {
-		case BOUND:
+		if (this == BOUND) {
 			return true;
+		}
+		if (id < QUERY_TERMS_END && id >= FIRST_QUERY_TERM) {
+			return this == QUERY_TERM;
+		}
+		switch (this) {
+		case QUERY_TERM:
+			return false;
 		case ORDERED_INTEGER:
 			return ValueIds.isOrderedInteger(id);
 		case INLINE_DATE:

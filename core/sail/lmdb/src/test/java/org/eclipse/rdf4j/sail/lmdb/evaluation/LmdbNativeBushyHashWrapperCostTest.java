@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeSelectedBatchTestAccess.selectedCursor;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -88,8 +89,9 @@ class LmdbNativeBushyHashWrapperCostTest {
 	void aBatchPreservingWrapperRetainsTheSelectedHashProbePage(BatchWrapper wrapper) throws Exception {
 		int capacity = 32;
 		PatternPlan probe = spy(LmdbNativeFactorizedQuoteTest.edge(0, 1L, 1, 10_000D));
-		FilterPlan build = spy(new FilterPlan(LmdbNativeFactorizedQuoteTest.edge(0, 2L, 2, 100D),
-				ignored -> true, 0L));
+		// The selected attempt rebinds the FilterPlan, so the counted rows come from the scan below it.
+		PatternPlan scan = spy(LmdbNativeFactorizedQuoteTest.edge(0, 2L, 2, 100D));
+		FilterPlan build = new FilterPlan(scan, ignored -> true, 0L);
 		AtomicInteger buildRows = new AtomicInteger();
 		AtomicInteger probeRows = new AtomicInteger();
 		int mark = row.mark();
@@ -110,7 +112,7 @@ class LmdbNativeBushyHashWrapperCostTest {
 			public void close() {
 				row.rollback(mark);
 			}
-		}).when(build).open(row);
+		}).when(scan).open(row);
 		doReturn(new BatchCursor() {
 			@Override
 			public int fill(NativeBatch batch) {
@@ -155,7 +157,8 @@ class LmdbNativeBushyHashWrapperCostTest {
 		FilterPlan build = new FilterPlan(LmdbNativeFactorizedQuoteTest.edge(0, 2L, 2, 100D), ignored -> true, 0L);
 		JoinPlan join = new JoinPlan(probe, build);
 		try (BatchCursor direct = join.openBatch(row, 32)) {
-			assertThat(direct).isInstanceOf(HashJoinBatchCursor.class);
+			assertThat(selectedCursor(direct, LmdbNativeAttemptMetrics.BATCH_HASH_JOIN))
+					.isInstanceOf(HashJoinBatchCursor.class);
 		}
 		doReturn(EmptyCursor.INSTANCE).when(probe).open(row);
 		SlotPlan wrapped = switch (wrapper) {

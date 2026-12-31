@@ -85,12 +85,7 @@ public final class FragmentInterpreter {
 		if (node instanceof SameTerm sameTerm) {
 			long left = idValue(sameTerm.left(), a0, a1, a2, binding);
 			long right = idValue(sameTerm.right(), a0, a1, a2, binding);
-			if (left == -1L || right == -1L) {
-				return PredicateStatus.ERROR;
-			}
-			// term identity is id identity: the store encodes each term to exactly one id, so equality decides both
-			// directions — no numeric axis, no double exclusion (NaN is the same term as itself)
-			return left == right ? PredicateStatus.TRUE : PredicateStatus.FALSE;
+			return sameTerm(left, right);
 		}
 		if (node instanceof BooleanAnd and) {
 			PredicateStatus left = truth(and.left(), a0, a1, a2, binding);
@@ -142,6 +137,22 @@ public final class FragmentInterpreter {
 		throw new IllegalArgumentException("node is not a predicate: " + node);
 	}
 
+	/**
+	 * Equal ids are one term: no numeric axis, no double exclusion (NaN is the same term as itself). Different ids are
+	 * different terms only within the store, which has one id for each term. A term that the query made itself can have
+	 * another id than an equal term, so the exact tier compares it.
+	 */
+	static PredicateStatus sameTerm(long left, long right) {
+		if (!IdCapability.BOUND.test(left) || !IdCapability.BOUND.test(right)) {
+			return PredicateStatus.ERROR;
+		}
+		if (left == right) {
+			return PredicateStatus.TRUE;
+		}
+		return IdCapability.QUERY_TERM.test(left) || IdCapability.QUERY_TERM.test(right) ? PredicateStatus.ESCAPE
+				: PredicateStatus.FALSE;
+	}
+
 	private static PredicateStatus compareTruth(Compare compare, long a0, long a1, long a2, FragmentBinding binding) {
 		boolean leftNumeric = isNumericValued(compare.left());
 		boolean rightNumeric = isNumericValued(compare.right());
@@ -173,7 +184,7 @@ public final class FragmentInterpreter {
 		if (left == -1L || right == -1L) {
 			return PredicateStatus.ERROR;
 		}
-		if (ValueIds.isOrderedInteger(left) && ValueIds.isOrderedInteger(right)) {
+		if (IdCapability.ORDERED_INTEGER.test(left) && IdCapability.ORDERED_INTEGER.test(right)) {
 			int comparison = ValueIds.compareOrderedIntegers(left, right);
 			return compare.op().test(comparison) ? PredicateStatus.TRUE : PredicateStatus.FALSE;
 		}
@@ -221,7 +232,7 @@ public final class FragmentInterpreter {
 				return V_ERROR;
 			}
 			if (decode.kind() == DecodeInline.InlineKind.ORDERED_INTEGER) {
-				if (!ValueIds.isOrderedInteger(id)) {
+				if (!IdCapability.ORDERED_INTEGER.test(id)) {
 					return V_ESCAPE;
 				}
 				cell[0] = ValueIds.orderedIntegerValue(id);

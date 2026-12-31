@@ -38,6 +38,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
@@ -1269,7 +1270,20 @@ public class LmdbNativePropertyPathTest {
 		ids[1024] = ValueIds.createId(ValueIds.T_URI, 4097);
 		ids[1025] = ValueIds.createId(ValueIds.T_BNODE, 8193);
 		LmdbNativeChunkPipeline.sortUnsigned(ids);
-		discovered.addSortedDistinct(ids);
+		long[] level = ids.clone();
+		RowState row = pathRow(new PathGraphSource(new long[0][]));
+		try (var memory = new PathTraversalMemory(row)) {
+			memory.reserve(level.length);
+			discovered.addSortedDistinct(level, memory);
+			for (long id : ids) {
+				assertThat(discovered.contains(id)).isTrue();
+			}
+			// The next level moves this one out of its array, which belongs to nobody then.
+			discovered.addSortedDistinct(new long[] { ValueIds.createId(ValueIds.T_URI, 1L << 20) }, memory);
+			Arrays.fill(level, 0L);
+		} finally {
+			row.memoryScope.close();
+		}
 		for (long id : ids) {
 			assertThat(discovered.contains(id)).isTrue();
 		}
@@ -1489,6 +1503,122 @@ public class LmdbNativePropertyPathTest {
 		}
 	}
 
+	/** Forty nodes over 1,600 edges, twice: more rows than ids that are free of charge, but no level that is. */
+	@Test
+	void repetitionsInALevelNeedNoMemory() throws Exception {
+		List<long[]> edges = new ArrayList<>();
+		List<Long> expected = new ArrayList<>();
+		for (long far = 0L; far < 40L; far++) {
+			edges.add(new long[] { 10L, 1_000L + far });
+		}
+		for (long level = 1L; level <= 3L; level++) {
+			for (long near = 0L; near < 40L; near++) {
+				expected.add(1_000L * level + near);
+				for (long far = 0L; far < 40L && level < 3L; far++) {
+					edges.add(new long[] { 1_000L * level + near, 1_000L * (level + 1L) + far });
+				}
+			}
+		}
+		withPathMemory(1L, () -> assertThat(pathRows(new PathGraphSource(edges.toArray(long[][]::new))))
+				.containsExactlyElementsOf(expected));
+	}
+
+	/**
+	 * At its last level this path needs its 300 visited nodes in three arrays, and an array of 128 ids in which it
+	 * collects the level. Merged runs and rows that are out already are not needed.
+	 */
+	@Test
+	void aPathNeedsMemoryOnlyForWhatItCannotDoWithout() throws Exception {
+		long needed = 3L * arrayBytes(100L) + arrayBytes(128L);
+		withPathMemory(needed, () -> assertThat(pathRows(new PathGraphSource(layers())))
+				.containsExactlyElementsOf(layerNodes()));
+		withPathMemory(needed - 1L, () -> assertThatThrownBy(() -> pathRows(new PathGraphSource(layers())))
+				.isInstanceOf(QueryEvaluationException.class)
+				.hasMessageContaining("Property path traversal refused by query memory ledger"));
+	}
+
+	/** An ordered sweep holds no level of its own beside the one that is charged. */
+	@Test
+	void aSweepStopsReadingWhenItsLevelIsRefused() throws Exception {
+		long[][] edges = new long[1_000][];
+		Arrays.setAll(edges, far -> new long[] { 10L, 1_000L + far });
+		PathGraphSource source = new PathGraphSource(edges, null, true);
+		withPathMemory(1L, () -> assertThatThrownBy(() -> pathRows(source))
+				.isInstanceOf(QueryEvaluationException.class)
+				.hasMessageContaining("Property path traversal refused by query memory ledger"));
+		assertThat(source.orderedSweepRows).as("64 ids are free of charge, the next one is refused").hasValue(65);
+	}
+
+	@Test
+	void rowsAreKeptForTheMemoOnlyInFreeMemory() throws Exception {
+		PathGraphSource source = new PathGraphSource(layers());
+		long needed = 3L * arrayBytes(100L) + arrayBytes(128L);
+		withPathMemory(needed, () -> assertThat(rowsKeptForMemo(source)).as("no memory to spare").isEqualTo(-1));
+		withPathMemory(1L << 20, () -> assertThat(rowsKeptForMemo(source)).as("free memory").isEqualTo(300));
+	}
+
+	/** The number of rows in the memo after a complete path, or -1 when there are none. */
+	private static int rowsKeptForMemo(PathGraphSource source) throws IOException {
+		RowState row = pathRow(source);
+		PathPlan path = pathPlan(source);
+		PathResultMemo memo = PathResultMemo.tryCreate(path, row);
+		assertThat(memo).isNotNull();
+		try {
+			List<Long> rows = new ArrayList<>();
+			try (RowCursor cursor = path.open(row, null, memo)) {
+				while (cursor.next()) {
+					rows.add(row.slots[1]);
+				}
+			}
+			assertThat(rows).containsExactlyElementsOf(layerNodes());
+			int kept = memo.observedReachableSize(path, PathCursor.MODE_FORWARD, 10L);
+			assertThat(memo.bypasses).isEqualTo(kept < 0 ? 1L : 0L);
+			return kept;
+		} finally {
+			memo.close();
+		}
+	}
+
+	/** Three levels of 100 nodes; each node leads to one of the next level. */
+	private static long[][] layers() {
+		return layerNodes().stream()
+				.map(node -> new long[] { node < 2_000L ? 10L : node - 1_000L, node })
+				.toArray(long[][]::new);
+	}
+
+	private static List<Long> layerNodes() {
+		List<Long> nodes = new ArrayList<>();
+		for (long level = 1_000L; level <= 3_000L; level += 1_000L) {
+			for (long node = 0L; node < 100L; node++) {
+				nodes.add(level + node);
+			}
+		}
+		return nodes;
+	}
+
+	private static long arrayBytes(long ids) {
+		return 16L + Long.BYTES * ids;
+	}
+
+	private interface PathCheck {
+		void run() throws IOException;
+	}
+
+	/** Runs a path on this thread with so much memory for its query, all of which it has to give back. */
+	private static void withPathMemory(long bytes, PathCheck check) throws IOException {
+		LmdbQueryMemoryManager previous = LmdbNativeHashJoin.queryMemoryOverride;
+		String enabled = System.setProperty(PARALLEL_ENABLED, "false");
+		LmdbQueryMemoryManager memory = LmdbQueryMemoryManager.createForTesting(bytes, bytes);
+		LmdbNativeHashJoin.queryMemoryOverride = memory;
+		try {
+			check.run();
+			assertThat(memory.usedBytes()).as("after the path").isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			restoreProperty(PARALLEL_ENABLED, enabled);
+		}
+	}
+
 	@Test
 	void largeSingleRunIsSharedBeforeTheNextBreadthLevel() throws Exception {
 		var workerRows = new AtomicInteger();
@@ -1621,17 +1751,22 @@ public class LmdbNativePropertyPathTest {
 				NativeLmdbQuerySource.UNKNOWN_ID, TripleIndex.SUBJ_IDX, TripleIndex.OBJ_IDX, false);
 	}
 
-	private static List<Long> pathRows(PathGraphSource source) throws IOException {
-		return pathRows(source, pathPlan(source));
-	}
-
-	private static List<Long> pathRows(PathGraphSource source, PathPlan path) throws IOException {
+	private static RowState pathRow(PathGraphSource source) {
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("start", 0, "target", 1), null);
 		layout.freeze(List.of("start", "target"));
 		RowState row = new RowState(source, layout, new QueryBindingSet());
 		Arrays.fill(row.slots, NativeLmdbQuerySource.UNKNOWN_ID);
 		row.slots[0] = 10L;
 		row.recomputeBoundMask();
+		return row;
+	}
+
+	private static List<Long> pathRows(PathGraphSource source) throws IOException {
+		return pathRows(source, pathPlan(source));
+	}
+
+	private static List<Long> pathRows(PathGraphSource source, PathPlan path) throws IOException {
+		RowState row = pathRow(source);
 		List<Long> rows = new ArrayList<>();
 		try (RowCursor cursor = path.open(row)) {
 			while (cursor.next()) {
@@ -2490,6 +2625,7 @@ public class LmdbNativePropertyPathTest {
 		private boolean declineWorkers;
 		private final AtomicInteger parallelSourceCloses = new AtomicInteger();
 		private final AtomicInteger orderedSweepOpens = new AtomicInteger();
+		private final AtomicInteger orderedSweepRows = new AtomicInteger();
 		private final AtomicInteger seekForwardCalls = new AtomicInteger();
 		private final List<Long> pathStepKeys = Collections.synchronizedList(new ArrayList<>());
 		private final boolean orderedSweepEnabled;
@@ -2593,6 +2729,7 @@ public class LmdbNativePropertyPathTest {
 						return null;
 					}
 					long[] edge = matches[index++];
+					orderedSweepRows.incrementAndGet();
 					return new long[] { edge[0], PREDICATE, edge[1], 0L };
 				}
 

@@ -49,7 +49,10 @@ class TimedIterationExhaustionTest {
 			((TupleExpr) explanation.tupleExpr()).visit(new AbstractQueryModelVisitor<RuntimeException>() {
 				@Override
 				public void meet(Filter node) {
-					if (node.getHasNextCallCountActual() > 0 && node.getHasNextTrueCountActual() == 0) {
+					// At the Timed level only positive counter deltas are published (NodeTelemetryAccumulator), so a
+					// filter that was pulled but never produced a row is recognised by its empty actual result, not by
+					// a hasNext-true counter of 0 (that counter stays unset, -1, outside the Telemetry level).
+					if (node.getHasNextCallCountActual() > 0 && node.getResultSizeActual() == 0) {
 						exhaustedFilters.add(node);
 					}
 					super.meet(node);
@@ -57,9 +60,13 @@ class TimedIterationExhaustionTest {
 			});
 			assertThat(exhaustedFilters).hasSize(1);
 			var exhausted = exhaustedFilters.getFirst();
-			assertThat(exhausted.getNextCallCountActual()).isZero();
+			assertThat(exhausted.getNextCallCountActual()).isLessThanOrEqualTo(0);
+			assertThat(exhausted.getHasNextTrueCountActual()).isLessThanOrEqualTo(0);
 			assertThat(exhausted.getHasNextTimeNanosActual()).isPositive();
-			assertThat(exhausted.getTotalTimeNanosActual()).isEqualTo(exhausted.getHasNextTimeNanosActual());
+			// Since 0d0c75a833 the node total also contains the time spent constructing the iterator, so it is no
+			// longer equal to the hasNext time, but it must include the pull that found the iteration empty.
+			assertThat(exhausted.getTotalTimeNanosActual())
+					.isGreaterThanOrEqualTo(exhausted.getHasNextTimeNanosActual());
 		} finally {
 			repository.shutDown();
 		}

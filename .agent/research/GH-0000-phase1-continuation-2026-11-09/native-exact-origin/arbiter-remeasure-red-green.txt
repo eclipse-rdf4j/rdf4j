@@ -1,0 +1,13 @@
+Command: runtest.sh R LmdbStatementAccessArbiterTest (before the fix)
+[ERROR] Tests run: 13, Failures: 2, Errors: 0, Skipped: 0, Time elapsed: 0.069 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.LmdbStatementAccessArbiterTest
+	at org.eclipse.rdf4j.sail.lmdb.LmdbStatementAccessArbiterTest.aPreferredCandidateThatIsStillSlowerWhenMeasuredAgainLoses(LmdbStatementAccessArbiterTest.java:279)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbStatementAccessArbiterTest.aPreferredCandidateSampledBeforeTheAlternativeIsMeasuredAgainBeforeItCanLose(LmdbStatementAccessArbiterTest.java:263)
+[ERROR]   LmdbStatementAccessArbiterTest.aPreferredCandidateSampledBeforeTheAlternativeIsMeasuredAgainBeforeItCanLose:263 [decision 0 after the alternative was sampled] 
+[ERROR]   LmdbStatementAccessArbiterTest.aPreferredCandidateThatIsStillSlowerWhenMeasuredAgainLoses:279 
+[ERROR] Tests run: 13, Failures: 2, Errors: 0, Skipped: 0
+
+After the fix (LmdbStatementAccessArbiterTest,LmdbGenericStatementAccessTelemetryTest):
+[INFO] Tests run: 13, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.085 s -- in org.eclipse.rdf4j.sail.lmdb.LmdbStatementAccessArbiterTest
+[INFO] Tests run: 31, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.181 s -- in org.eclipse.rdf4j.sail.lmdb.LmdbGenericStatementAccessTelemetryTest
+[INFO] Tests run: 44, Failures: 0, Errors: 0, Skipped: 0
+[INFO] Tests run: 0, Failures: 0, Errors: 0, Skipped: 0

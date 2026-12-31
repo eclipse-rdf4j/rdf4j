@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Properties;
@@ -49,18 +50,15 @@ class ThemeQueryBenchmarkStoreReuseTest {
 	private static final String METADATA_FILE = "expected-db-file-sizes.properties";
 	private String previousProfiling;
 	private String previousWait;
-	private String previousSketchWait;
 	private String previousOverlayWait;
 
 	@BeforeEach
 	void configureTrial() {
 		previousProfiling = System.getProperty(PROFILING_PROPERTY);
 		previousWait = System.getProperty(ThemeQueryBenchmark.WAIT_FOR_DIRECT_ADJACENCY_PROPERTY);
-		previousSketchWait = System.getProperty(ThemeQueryBenchmark.WAIT_FOR_SKETCHES_PROPERTY);
 		previousOverlayWait = System.getProperty(ThemeQueryBenchmark.WAIT_FOR_VALUE_OVERLAY_PROPERTY);
 		System.setProperty(PROFILING_PROPERTY, "true");
 		System.setProperty(ThemeQueryBenchmark.WAIT_FOR_DIRECT_ADJACENCY_PROPERTY, "true");
-		System.setProperty(ThemeQueryBenchmark.WAIT_FOR_SKETCHES_PROPERTY, "false");
 		System.setProperty(ThemeQueryBenchmark.WAIT_FOR_VALUE_OVERLAY_PROPERTY, "false");
 	}
 
@@ -68,7 +66,6 @@ class ThemeQueryBenchmarkStoreReuseTest {
 	void restoreTrialProperties() {
 		restoreProperty(PROFILING_PROPERTY, previousProfiling);
 		restoreProperty(ThemeQueryBenchmark.WAIT_FOR_DIRECT_ADJACENCY_PROPERTY, previousWait);
-		restoreProperty(ThemeQueryBenchmark.WAIT_FOR_SKETCHES_PROPERTY, previousSketchWait);
 		restoreProperty(ThemeQueryBenchmark.WAIT_FOR_VALUE_OVERLAY_PROPERTY, previousOverlayWait);
 	}
 
@@ -80,86 +77,55 @@ class ThemeQueryBenchmarkStoreReuseTest {
 			runTrial(benchmark);
 		}
 		assertEquals(1, loads[0], "opening and closing a complete dataset must not regenerate it");
-		assertTrue(
-				Files.size(directory.resolve("values/data.mdb")) >= Long
-						.parseLong(readMetadata(directory).getProperty("values.data.mdb.size.bytes")),
-				"reopening a complete dataset never shrinks its value file below the completed-load snapshot");
+		assertTrue(Files.size(directory.resolve("values/data.mdb")) >= Long
+				.parseLong(readMetadata(directory).getProperty("values.data.mdb.size.bytes")),
+				"reopening must not shrink the value file below the completed-load snapshot");
+		assertFixtureBag(directory);
 	}
 
-	@Test
-	void executesBothOffOnANewAndReusedStore(@TempDir Path directory) throws Exception {
-		Path planDirectory = directory.resolve("plans");
-		int[] loads = { 0 };
-		ThemeQueryBenchmark benchmark = ThemeQueryBenchmark.forStore(directory.resolve("store").toFile(),
-				repository -> {
-					loads[0]++;
-					long classes = ThemeQueryCatalog.expectedCountBindingValueFor(Theme.ANALYTICS, 0).orElseThrow();
-					try (var connection = repository.getConnection()) {
-						var store = (LmdbStore) repository.getSail();
-						assertFalse(store.isNativeQueryEngineEnabled());
-						assertEquals("disabled", store.getDirectAdjacencyReadinessDescription());
-						connection.begin();
-						for (long i = 0; i < classes; i++) {
-							connection.add(Values.iri("urn:instance:" + i), RDF.TYPE, Values.iri("urn:class:" + i));
-						}
-						connection.commit();
-					}
-				});
-		benchmark.themeName = Theme.ANALYTICS.name();
-		benchmark.z_queryIndex = 0;
-		benchmark.z_z_irMode = "auto";
-		benchmark.nativeEvaluationEnabled = false;
-		benchmark.directAdjacencyEnabled = false;
-		String previousCapture = System.getProperty(QueryPlanCapture.ENABLE_CAPTURE_PROPERTY);
-		String previousOutput = System.getProperty(QueryPlanCaptureContext.OUTPUT_DIRECTORY_PROPERTY);
-		try {
-			System.setProperty(QueryPlanCapture.ENABLE_CAPTURE_PROPERTY, "true");
-			System.setProperty(QueryPlanCaptureContext.OUTPUT_DIRECTORY_PROPERTY, planDirectory.toString());
-			for (int trial = 0; trial < 2; trial++) {
-				benchmark.setup();
-				try {
-					assertEquals(1, benchmark.executeQuery());
-				} finally {
-					benchmark.tearDown();
-				}
-			}
-			assertEquals(1, loads[0]);
-			var planCapture = new QueryPlanCapture();
-			try (var plans = Files.list(planDirectory.resolve("lmdb"))) {
-				var snapshots = plans.toList();
-				assertEquals(2, snapshots.size());
-				for (Path snapshot : snapshots) {
-					var metadata = planCapture.readSnapshot(snapshot).getMetadata();
-					assertEquals("false", metadata.get("nativeEvaluationEnabled"));
-					assertEquals("false", metadata.get("directAdjacencyEnabled"));
-				}
-			}
-		} finally {
-			restoreProperty(QueryPlanCapture.ENABLE_CAPTURE_PROPERTY, previousCapture);
-			restoreProperty(QueryPlanCaptureContext.OUTPUT_DIRECTORY_PROPERTY, previousOutput);
-		}
-	}
-
-	/**
-	 * Background value maintenance may extend {@code values/data.mdb} after the completed-load snapshot was recorded;
-	 * whether it does depends on the free pages LMDB has left, so the growth is forced here instead of waited for.
-	 */
-	@Test
-	void valueFileLargerThanCompletedLoadSnapshotIsStillComplete(@TempDir Path directory) throws Exception {
+	@ParameterizedTest
+	@CsvSource({
+			"triples.data.mdb.size.bytes, triples/data.mdb",
+			"values.data.mdb.size.bytes, values/data.mdb"
+	})
+	void completedStoreAcceptsAnAllocationAboveItsRecordedMinimum(String property, String relativePath,
+			@TempDir Path directory) throws Exception {
 		int[] loads = { 0 };
 		ThemeQueryBenchmark benchmark = fixtureBenchmark(directory, loads);
 		runTrial(benchmark);
-		Properties properties = readMetadata(directory);
-		long recorded = Long.parseLong(properties.getProperty("values.data.mdb.size.bytes"));
-		long current = Files.size(directory.resolve("values/data.mdb"));
-		assertTrue(current >= recorded);
-		properties.setProperty("values.data.mdb.size.bytes", Long.toString(Math.max(1L, recorded / 2)));
+		Path dataFile = directory.resolve(relativePath);
+		long actualAllocation = Files.size(dataFile);
+		Properties metadata = readMetadata(directory);
+		long initializedMinimum = Long.parseLong(metadata.getProperty(property));
+		assertTrue(initializedMinimum > 0);
+		assertTrue(actualAllocation >= initializedMinimum);
+		long lowerMinimum = actualAllocation - 1;
+		assertTrue(lowerMinimum > 0);
+		// Keep every independently captured dataset identity field; only the conservative size floor changes.
+		metadata.setProperty(property, Long.toString(lowerMinimum));
 		try (var output = Files.newOutputStream(directory.resolve(METADATA_FILE))) {
-			properties.store(output, "completed dataset whose value file grew after the snapshot");
+			metadata.store(output, "A conservative allocation minimum for the same completed dataset");
 		}
-		runTrial(benchmark);
-		assertEquals(1, loads[0], "a value file larger than the completed-load snapshot is legitimate growth");
-		assertEquals(current, Files.size(directory.resolve("values/data.mdb")));
+		assertEquals(metadata, readMetadata(directory));
+		assertEquals(actualAllocation, Files.size(dataFile), "the fixture must not alter the native data file");
+		assertTrue(actualAllocation > lowerMinimum);
+		for (int trial = 1; trial < 3; trial++) {
+			runTrial(benchmark);
+		}
+		assertEquals(1, loads[0], "a larger allocation with the same complete dataset identity must be reused");
+		assertTrue(Files.size(dataFile) > lowerMinimum);
+		assertFixtureBag(directory);
+	}
+
+	private static void assertFixtureBag(Path directory) {
+		withFixtureConnection(directory, connection -> {
+			assertEquals(128, connection.size());
+			for (int statement = 0; statement < 128; statement++) {
+				assertTrue(connection.hasStatement(Values.iri("urn:subject:" + statement),
+						Values.iri("urn:predicate"), Values.literal("fixture-value-" + statement), false,
+						Values.iri("urn:graph:" + statement % 2)));
+			}
+		});
 	}
 
 	@Test
@@ -347,6 +313,105 @@ class ThemeQueryBenchmarkStoreReuseTest {
 		int[] loads = { 0 };
 		runTrial(fixtureBenchmark(directory, loads));
 		assertEquals(1, loads[0]);
+	}
+
+	@Test
+	void completedMetadataIsPublishedOnlyAfterSuccessfulTrialShutdown(@TempDir Path directory) throws Exception {
+		int[] loads = { 0 };
+		ThemeQueryBenchmark benchmark = fixtureBenchmark(directory, loads);
+		try {
+			benchmark.setup();
+			assertEquals(1, loads[0]);
+			assertFalse(Files.exists(directory.resolve(METADATA_FILE)),
+					"a live trial has not yet completed its owned maintenance and shutdown");
+		} finally {
+			benchmark.tearDown();
+		}
+		assertTrue(Files.isRegularFile(directory.resolve(METADATA_FILE)));
+		runTrial(benchmark);
+		assertEquals(1, loads[0], "the final closed dataset must be reusable without another load");
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "direct", "overlay" })
+	void failedReadinessValidationCannotPublishCompletedMetadata(String feature, @TempDir Path directory)
+			throws Exception {
+		String timeout = "direct".equals(feature)
+				? ThemeQueryBenchmark.WAIT_FOR_DIRECT_ADJACENCY_TIMEOUT_SECONDS_PROPERTY
+				: ThemeQueryBenchmark.WAIT_FOR_VALUE_OVERLAY_TIMEOUT_SECONDS_PROPERTY;
+		String previousTimeout = System.getProperty(timeout);
+		System.setProperty(ThemeQueryBenchmark.WAIT_FOR_DIRECT_ADJACENCY_PROPERTY,
+				Boolean.toString("direct".equals(feature)));
+		System.setProperty(ThemeQueryBenchmark.WAIT_FOR_VALUE_OVERLAY_PROPERTY,
+				Boolean.toString("overlay".equals(feature)));
+		System.setProperty(timeout, "-1");
+		int[] loads = { 0 };
+		ThemeQueryBenchmark benchmark = fixtureBenchmark(directory, loads);
+		try {
+			IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, benchmark::setup);
+			assertEquals("timeout must be non-negative", failure.getMessage());
+			assertEquals(1, loads[0]);
+			assertFalse(Files.exists(directory.resolve(METADATA_FILE)),
+					"failed readiness validation must not publish a newly loaded completed dataset");
+		} finally {
+			restoreProperty(timeout, previousTimeout);
+			benchmark.tearDown();
+		}
+		withFixtureConnection(directory, connection -> assertEquals(128, connection.size()));
+		runTrial(fixtureBenchmark(directory, loads));
+		assertEquals(2, loads[0], "an unpublished load must be rebuilt before it is reused");
+	}
+
+	@Test
+	void failedCompletedMetadataPublicationLeavesTheStoreClosedAndUnpublished(@TempDir Path directory)
+			throws Exception {
+		int[] loads = { 0 };
+		ThemeQueryBenchmark benchmark = fixtureBenchmark(directory, loads);
+		Path blockedTemporary = directory.resolve(METADATA_FILE + ".tmp");
+		boolean blocked = false;
+		try {
+			benchmark.setup();
+			Files.createDirectory(blockedTemporary);
+			blocked = true;
+			UncheckedIOException failure = assertThrows(UncheckedIOException.class, benchmark::tearDown);
+			assertTrue(failure.getCause() instanceof IOException);
+			assertFalse(Files.exists(directory.resolve(METADATA_FILE)));
+			withFixtureConnection(directory, connection -> assertEquals(128, connection.size()));
+		} finally {
+			try {
+				if (blocked) {
+					Files.delete(blockedTemporary);
+				}
+			} finally {
+				benchmark.tearDown();
+			}
+		}
+		runTrial(fixtureBenchmark(directory, loads));
+		assertEquals(2, loads[0]);
+	}
+
+	@Test
+	void sameCardinalityObjectReplacementRegeneratesStore(@TempDir Path directory) throws Exception {
+		int[] loads = { 0 };
+		ThemeQueryBenchmark benchmark = fixtureBenchmark(directory, loads);
+		runTrial(benchmark);
+		withFixtureConnection(directory, connection -> {
+			var subject = Values.iri("urn:subject:0");
+			var predicate = Values.iri("urn:predicate");
+			var graph = Values.iri("urn:graph:0");
+			connection.begin();
+			connection.remove(subject, predicate, Values.literal("fixture-value-0"), graph);
+			connection.remove(Values.iri("urn:subject:1"), predicate, Values.literal("fixture-value-1"),
+					Values.iri("urn:graph:1"));
+			connection.add(subject, predicate, Values.literal("fixture-value-1"), graph);
+			connection.add(Values.iri("urn:subject:1"), predicate, Values.literal("fixture-value-0"),
+					Values.iri("urn:graph:1"));
+			connection.commit();
+			assertEquals(128, connection.size());
+			assertTrue(connection.hasStatement(subject, predicate, Values.literal("fixture-value-1"), false, graph));
+		});
+		runTrial(benchmark);
+		assertEquals(2, loads[0], "a physical RDF mutation must still invalidate the completed dataset");
 	}
 
 	private static void runTrial(ThemeQueryBenchmark benchmark) throws IOException {

@@ -29,6 +29,8 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
@@ -126,6 +128,130 @@ class LmdbPhysicalWorkPricingRegressionTest {
 				.as("the quote also covers the observed row visits; %s: quote=%s, opens=%s", description, quote,
 						measurements.scans)
 				.isGreaterThanOrEqualTo(expectedSourceOpens * LmdbNativeWork.SEEK + expectedRows);
+	}
+
+	@Test
+	void compositeReadersBindNondefaultIndexAndRestoreEncounterOrderAfterLookupChanges() throws Exception {
+		LmdbStore store = new LmdbStore(directory.resolve("selected-planes").toFile(),
+				new LmdbStoreConfig("spoc,posc").setDirectAdjacencyEnabled(false));
+		SailRepository repository = new SailRepository(store);
+		repository.init();
+		try {
+			var values = repository.getValueFactory();
+			var predicate = values.createIRI("urn:selected:p");
+			var subject = values.createIRI("urn:selected:s");
+			try (var connection = repository.getConnection()) {
+				connection.add(subject, predicate, values.createLiteral("explicit"));
+			}
+			try (var connection = (InferencerConnection) store.getConnection()) {
+				connection.begin();
+				connection.addInferredStatement(subject, predicate, values.createLiteral("inferred"));
+				connection.commit();
+			}
+			try (var explicitDataset = NativeQuerySourceAccess.openExplicitDataset(store);
+					var inferredDataset = NativeQuerySourceAccess.openInferredDataset(store)) {
+				NativeLmdbQuerySource source = CompositeNativeLmdbQuerySource.combine(
+						List.of((NativeLmdbQuerySource) explicitDataset, (NativeLmdbQuerySource) inferredDataset));
+				long predicateId = source.idOf(predicate);
+				StatementPattern pattern = new StatementPattern(Var.of("s"), Var.of("p", predicate), Var.of("o"));
+				pattern.setSelectedStatementIndex("spoc", 2);
+				pattern.setRuntimeTelemetryEnabled(true);
+				SourceMeasurements observed = new SourceMeasurements();
+				try (RecordIterator selected = source.statementsUsingIndex(pattern, null, null, false, -1, predicateId,
+						-1, -1, observed)) {
+					assertThat(selected.fill(new long[12], 3)).isEqualTo(2);
+				}
+				assertThat(observed.selected).hasSize(2).allMatch(event -> event.contains("index=spoc"));
+				assertThat(pattern.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_RECIPE))
+						.isEqualTo("spoc");
+				try (RecordIterator rebound = source.statementsUsingIndex(pattern, null, null, true,
+						source.idOf(subject),
+						predicateId, -1, -1, observed)) {
+					assertThat(rebound.fill(new long[12], 3)).isEqualTo(2);
+				}
+				assertThat(pattern.getStringMetricActual(TelemetryMetricNames.PHYSICAL_FALLBACK_REASON))
+						.contains("bindings");
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void selectedBtreeArmStillCompetesWithSnapshotQualifiedAdjacency() throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30);
+		LmdbStore store = new LmdbStore(directory.resolve("selected-access-competition").toFile(), config);
+		SailRepository repository = new SailRepository(store);
+		repository.init();
+		try {
+			ValueFactory values = repository.getValueFactory();
+			IRI subject = values.createIRI("urn:work-cost:selected-subject");
+			seedPredicateRow(repository, values, subject, 0, PREDICATE_COUNT);
+			assertThat(store.awaitDirectAdjacencyReady(60, java.util.concurrent.TimeUnit.SECONDS))
+					.as(store.getDirectAdjacencyReadinessDescription())
+					.isTrue();
+			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+				NativeLmdbQuerySource source = (NativeLmdbQuerySource) dataset;
+				long id = source.idOf(subject);
+				SourceMeasurements control = new SourceMeasurements();
+				try (RecordIterator ordinary = source.statements(id, -1, -1, -1, control)) {
+					assertThat(ordinary.fill(new long[PREDICATE_COUNT * 4], PREDICATE_COUNT))
+							.isEqualTo(PREDICATE_COUNT);
+				}
+				assertThat(control.candidates).anyMatch(candidate -> candidate.startsWith("source: ADJACENCY"));
+
+				StatementPattern pattern = new StatementPattern(Var.of("s", subject), Var.of("p"), Var.of("o"));
+				pattern.setSelectedStatementIndex("posc", 1);
+				pattern.setRuntimeTelemetryEnabled(true);
+				SourceMeasurements observed = new SourceMeasurements();
+				try (RecordIterator cursor = source.statementsUsingIndex(pattern, null, null, false, id, -1, -1, -1,
+						observed)) {
+					assertThat(cursor.fill(new long[PREDICATE_COUNT * 4], PREDICATE_COUNT)).isEqualTo(PREDICATE_COUNT);
+				}
+				assertThat(observed.candidates).anyMatch(candidate -> candidate.startsWith("source: ADJACENCY"));
+				assertThat(observed.candidates).anyMatch(candidate -> candidate.startsWith("source: LMDB")
+						&& candidate.contains("posc"));
+				assertThat(observed.selected).hasSize(1);
+				assertThat(observed.scans).hasSize(1);
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void correlatedProbesReportBothOpenedIndexes() throws Exception {
+		LmdbStore store = new LmdbStore(directory.resolve("mixed-index-receipts").toFile(),
+				new LmdbStoreConfig("spoc,posc").setDirectAdjacencyEnabled(false));
+		SailRepository repository = new SailRepository(store);
+		repository.init();
+		try (var connection = repository.getConnection()) {
+			var values = repository.getValueFactory();
+			var subject = values.createIRI("urn:mixed:s");
+			var predicate = values.createIRI("urn:mixed:p");
+			connection.add(subject, predicate, values.createLiteral("row"));
+			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+				var source = (NativeLmdbQuerySource) dataset;
+				long property = source.idOf(predicate);
+				var pattern = new StatementPattern(Var.of("s"), Var.of("p", predicate), Var.of("o"));
+				pattern.setSelectedStatementIndex("spoc", 3);
+				pattern.setRuntimeTelemetryEnabled(true);
+				for (long actualSubject : new long[] { source.idOf(subject), -1L, source.idOf(subject) }) {
+					try (var cursor = source.statementsUsingIndex(pattern, null, null, false, actualSubject, property,
+							-1L, -1L, null)) {
+						assertThat(cursor.fill(new long[8], 2)).isEqualTo(1);
+					}
+				}
+				assertThat(pattern.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_RECIPE))
+						.contains("spoc", "posc");
+				assertThat(pattern.getStringMetricActual(TelemetryMetricNames.PHYSICAL_FALLBACK_REASON))
+						.contains("some cursors", "bindings");
+			}
+		} finally {
+			repository.shutDown();
+		}
 	}
 
 	@Test

@@ -13,18 +13,29 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.common.concurrent.locks.StampedLongAdderLockManager;
+import org.eclipse.rdf4j.sail.InterruptedSailException;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 /**
  * Tests for {@link TripleStore#planRootScanPartitions} using existing index keys whose half-open ranges tile a
@@ -260,6 +271,115 @@ public class TripleStoreRangePartitionTest {
 			List<byte[]> splits = tripleStore.planRootSplitKeys(txn, -1, 10, -1, -1, true, 4);
 			assertThat(splits).isNotEmpty();
 			assertTiling(txn, -1, 10, -1, -1, true, splits);
+		}
+	}
+
+	/** Each way to divide an index range, with the number of its barrier reads up to the one that divides. */
+	private enum RangeDivision {
+		ROOT_SCAN(2) {
+			@Override
+			int parts(TripleStore store, Txn txn, LmdbPrefixRunPlan plan) throws IOException {
+				return store.planRootScanPartitions(txn, -1, 10, -1, -1, true, 8).length;
+			}
+		},
+		PREFIX_RUNS(2) {
+			@Override
+			int parts(TripleStore store, Txn txn, LmdbPrefixRunPlan plan) throws IOException {
+				return store.planPrefixRunSplitValues(txn, plan, -1, 10, -1, -1, true, 8, 4).length;
+			}
+		},
+		BOOTSTRAP_RUNS(2) {
+			@Override
+			int parts(TripleStore store, Txn txn, LmdbPrefixRunPlan plan) throws IOException {
+				return store.planBootstrapPrefixRunSplitValues(txn, plan, -1, 10, -1, -1, true, 8, 4).length;
+			}
+		},
+		ORDERED_SPLITS(3) {
+			@Override
+			int parts(TripleStore store, Txn txn, LmdbPrefixRunPlan plan) throws IOException {
+				return store.planOrderedSplits(txn, plan, -1, 10, -1, -1, true, 8, TripleIndex.OBJ_IDX).size();
+			}
+		};
+
+		private final int dividingRead;
+
+		RangeDivision(int dividingRead) {
+			this.dividingRead = dividingRead;
+		}
+
+		abstract int parts(TripleStore store, Txn txn, LmdbPrefixRunPlan plan) throws IOException;
+	}
+
+	/**
+	 * A writer that arrives while the division is inside the barrier waits for it and keeps new reads out, so the
+	 * division's own second read has to wait too. An interrupt that ends this wait keeps its type and the flag.
+	 */
+	@ParameterizedTest
+	@EnumSource(RangeDivision.class)
+	@Timeout(60)
+	void interruptedWaitInsideARangeDivisionKeepsItsTypeAndTheInterrupt(RangeDivision division) throws Exception {
+		tripleStore.startTransaction();
+		for (long subject = 1; subject <= 2048; subject++) {
+			store(subject, 10, 1000 + subject, 1, true);
+		}
+		tripleStore.commit();
+
+		try (Txn txn = tripleStore.getTxnManager().createReadTxn()) {
+			LmdbPrefixRunPlan plan = tripleStore.prefixRunPlan(txn, new int[] { TripleIndex.OBJ_IDX }, -1, 10, -1, -1);
+			int parts = division.parts(tripleStore, txn, plan);
+			assertThat(parts).isGreaterThan(1);
+
+			WriterDuringTheRead barrier = new WriterDuringTheRead(division.dividingRead);
+			Txn behindTheWriter = spy(txn);
+			doReturn(barrier).when(behindTheWriter).lockManager();
+			Throwable failure;
+			boolean interrupted;
+			try {
+				failure = catchThrowable(() -> division.parts(tripleStore, behindTheWriter, plan));
+			} finally {
+				interrupted = Thread.interrupted();
+			}
+
+			assertThat(barrier.reads).as("the dividing read was the one that waited").isEqualTo(division.dividingRead);
+			assertThat(failure).isInstanceOf(InterruptedSailException.class)
+					.hasCauseInstanceOf(InterruptedException.class);
+			assertThat(interrupted).as("the caller still finds its interrupt").isTrue();
+			barrier.writer.get(10, TimeUnit.SECONDS);
+			assertThat(barrier.isReaderActive()).as("no read barrier is left behind").isFalse();
+			assertThat(division.parts(tripleStore, txn, plan)).isEqualTo(parts);
+		}
+	}
+
+	/** Before the given read, a writer takes its place in front of the readers and this thread is interrupted. */
+	private static final class WriterDuringTheRead extends StampedLongAdderLockManager {
+		private final int waitingRead;
+		private final CompletableFuture<Void> writer = new CompletableFuture<>();
+		private int reads;
+
+		private WriterDuringTheRead(int waitingRead) {
+			// With this preference the writer never steps back for a new read while it waits for the active one.
+			super(Integer.MAX_VALUE, 1);
+			this.waitingRead = waitingRead;
+		}
+
+		@Override
+		public long readLock() throws InterruptedException {
+			if (++reads == waitingRead) {
+				assertThat(isReaderActive()).as("the caller is inside the barrier already").isTrue();
+				Thread.ofPlatform().daemon().name("barrier-writer").start(() -> {
+					try {
+						unlockWrite(writeLock());
+						writer.complete(null);
+					} catch (Throwable failure) {
+						writer.completeExceptionally(failure);
+					}
+				});
+				while (!isWriterActive()) {
+					Thread.onSpinWait();
+				}
+				Thread.currentThread().interrupt();
+			}
+			return super.readLock();
 		}
 	}
 }

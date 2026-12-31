@@ -155,10 +155,14 @@ public class LmdbNativeLeftJoinHashTest {
 	@Test
 	public void hashedOptionalReturnsThePredicateThatAFilterFixes() {
 		for (String filter : List.of("?p = ex:tag", "sameTerm(?p, ex:tag)", "?p IN (ex:tag)")) {
-			assertAllModesAgree(q("SELECT ?s ?p ?tag WHERE {\n"
+			String pattern = " WHERE {\n"
 					+ "  ?s ex:type ex:Item .\n"
 					+ "  OPTIONAL { ?s ?p ?tag FILTER(" + filter + ") }\n"
-					+ "}"), true);
+					+ "}";
+			// The ordinary evaluator runs the operand of this projection, because the sealed plan of a projection
+			// takes no pattern with a fixed variable. A grouped query has no such boundary.
+			assertAllModesAgree(q("SELECT ?s ?p ?tag" + pattern), false);
+			assertAllModesAgree(q("SELECT ?s ?p ?tag (COUNT(*) AS ?n)" + pattern + " GROUP BY ?s ?p ?tag"), true);
 		}
 	}
 

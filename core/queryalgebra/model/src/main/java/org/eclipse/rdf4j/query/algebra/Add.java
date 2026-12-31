@@ -85,6 +85,9 @@ public class Add extends AbstractQueryModelNode implements UpdateExpr {
 		if (getSourceGraph() != null) {
 			clone.setSourceGraph(getSourceGraph().clone());
 		}
+		if (getDestinationGraph() != null) {
+			clone.setDestinationGraph(getDestinationGraph().clone());
+		}
 		return clone;
 	}
 
@@ -92,6 +95,9 @@ public class Add extends AbstractQueryModelNode implements UpdateExpr {
 	 * @param graph The graph to set.
 	 */
 	public void setSourceGraph(ValueConstant graph) {
+		if (graph != null) {
+			graph.setParentNode(this);
+		}
 		this.sourceGraph = graph;
 	}
 
@@ -123,6 +129,9 @@ public class Add extends AbstractQueryModelNode implements UpdateExpr {
 	 * @param destinationGraph The destinationGraph to set.
 	 */
 	public void setDestinationGraph(ValueConstant destinationGraph) {
+		if (destinationGraph != null) {
+			destinationGraph.setParentNode(this);
+		}
 		this.destinationGraph = destinationGraph;
 	}
 

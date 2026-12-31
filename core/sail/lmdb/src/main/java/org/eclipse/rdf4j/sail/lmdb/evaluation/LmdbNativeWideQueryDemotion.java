@@ -84,7 +84,10 @@ final class LmdbNativeWideQueryDemotion {
 		TupleExpr where = projection.getArg();
 		if (where instanceof Order) {
 			for (org.eclipse.rdf4j.query.algebra.OrderElem elem : ((Order) where).getElements()) {
-				requiredOutside.addAll(VarNameCollector.process(elem.getExpr()));
+				if (!LmdbNativeAggregatePlannerBase.collectExpressionReads(elem.getExpr(), requiredOutside)) {
+					// an EXISTS in the key can read any name, so no operand has a name that only it mentions
+					return null;
+				}
 			}
 			where = ((Order) where).getArg();
 		}
@@ -93,16 +96,16 @@ final class LmdbNativeWideQueryDemotion {
 		if (operands.size() < 2) {
 			return null;
 		}
-		List<Set<String>> operandVars = new ArrayList<>(operands.size());
+		List<NativeObservedNames> operandNames = new ArrayList<>(operands.size());
 		for (TupleExpr operand : operands) {
-			operandVars.add(LmdbNativeAggregatePlannerBase.namesUsingSlots(operand));
+			operandNames.add(NativeObservedNames.ofOperand(operand));
 		}
 		// relief(i) = names only operand i mentions and nothing outside observes
 		List<Integer> byRelief = new ArrayList<>();
 		int[] relief = new int[operands.size()];
 		for (int i = 0; i < operands.size(); i++) {
-			Set<String> visible = visibleNames(i, operandVars, requiredOutside);
-			relief[i] = operandVars.get(i).size() - visible.size();
+			Set<String> visible = visibleNames(i, operandNames, requiredOutside);
+			relief[i] = operandNames.get(i).names().size() - visible.size();
 			if (relief[i] > 0) {
 				byRelief.add(i);
 			}
@@ -114,7 +117,7 @@ final class LmdbNativeWideQueryDemotion {
 		Map<TupleExpr, Set<String>> demoted = new IdentityHashMap<>();
 		int attempts = 0;
 		for (int index : byRelief) {
-			demoted.put(operands.get(index), visibleNames(index, operandVars, requiredOutside));
+			demoted.put(operands.get(index), visibleNames(index, operandNames, requiredOutside));
 			attempts++;
 			LmdbNativeAggregatePlanner planner = new LmdbNativeAggregatePlanner(context, strategy, source);
 			planner.rootEvaluationScoped = true;
@@ -130,7 +133,7 @@ final class LmdbNativeWideQueryDemotion {
 			}
 		}
 		for (int index : byRelief) {
-			demoted.put(operands.get(index), visibleNames(index, operandVars, requiredOutside));
+			demoted.put(operands.get(index), visibleNames(index, operandNames, requiredOutside));
 		}
 		LmdbNativeAggregatePlanner planner = new LmdbNativeAggregatePlanner(context, strategy, source);
 		planner.rootEvaluationScoped = true;
@@ -142,15 +145,16 @@ final class LmdbNativeWideQueryDemotion {
 		return step;
 	}
 
-	private static Set<String> visibleNames(int index, List<Set<String>> operandVars, Set<String> requiredOutside) {
+	private static Set<String> visibleNames(int index, List<NativeObservedNames> operands,
+			Set<String> requiredOutside) {
 		Set<String> visible = new HashSet<>();
-		for (String name : operandVars.get(index)) {
+		for (String name : operands.get(index).names()) {
 			if (requiredOutside.contains(name)) {
 				visible.add(name);
 				continue;
 			}
-			for (int j = 0; j < operandVars.size(); j++) {
-				if (j != index && operandVars.get(j).contains(name)) {
+			for (int j = 0; j < operands.size(); j++) {
+				if (j != index && operands.get(j).mayMention(name)) {
 					visible.add(name);
 					break;
 				}

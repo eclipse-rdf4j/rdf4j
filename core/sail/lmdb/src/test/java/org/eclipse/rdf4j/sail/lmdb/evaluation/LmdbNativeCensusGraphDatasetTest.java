@@ -26,6 +26,11 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.TupleQueryResult;
+import org.eclipse.rdf4j.query.algebra.Group;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
+import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -34,6 +39,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
@@ -117,6 +123,81 @@ class LmdbNativeCensusGraphDatasetTest {
 			}
 		}
 		return arguments.stream();
+	}
+
+	@Test
+	void constantGraphCountPricesMetadataBackedCensus() {
+		assertMetadataBackedGraphCount("SELECT (COUNT(*) AS ?n) WHERE { GRAPH <urn:census:g1> { ?s ?p ?o } }");
+	}
+
+	@Test
+	void constantGraphCountWithExplicitNamedDatasetPricesMetadataBackedCensus() {
+		assertMetadataBackedGraphCount(
+				"SELECT (COUNT(*) AS ?n) FROM NAMED <urn:census:g1> WHERE { GRAPH <urn:census:g1> { ?s ?p ?o } }");
+	}
+
+	private void assertMetadataBackedGraphCount(String queryText) {
+		System.setProperty(NATIVE, "true");
+		try (SailRepositoryConnection c = repository.getConnection()) {
+			SailTupleQuery forced = (SailTupleQuery) c.prepareTupleQuery(queryText);
+			forced.setForcedLmdbExecutionStrategy(LmdbNativeCensusAggregate.PATH);
+			try (TupleQueryResult result = forced.evaluate()) {
+				assertThat(result.hasNext()).isTrue();
+				assertThat(((Literal) result.next().getValue("n")).longValue()).isEqualTo(3L);
+				assertThat(result.hasNext()).isFalse();
+			}
+			Explanation executedExplanation = forced.explain(Explanation.Level.Telemetry);
+			List<Group> executedGroups = groups(executedExplanation.tupleExpr());
+			assertThat(executedGroups).hasSize(1);
+			Group executed = executedGroups.getFirst();
+			assertThat(executed.getStringMetricActual("nativeExecutionPath"))
+					.isEqualTo(LmdbNativeCensusAggregate.PATH);
+			GenericPlanNode actualPlan = executedExplanation.toGenericPlanNode();
+			long metadataReads = countMetric(actualPlan, "nativeAdjacencyPlaneMetadataReadsActual");
+			long pagesVisited = countMetric(actualPlan, "nativeAdjacencyPagesVisitedActual");
+			assertThat(metadataReads).as("the selected census uses context-count metadata; pages visited=%s",
+					pagesVisited).isEqualTo(1L);
+			assertThat(pagesVisited)
+					.as("a page counter is absent when no pages were visited, or reports zero")
+					.isLessThanOrEqualTo(0L);
+
+			SailTupleQuery planned = (SailTupleQuery) c.prepareTupleQuery(queryText);
+			List<Group> plannedGroups = groups(planned.explain(Explanation.Level.Optimized).tupleExpr());
+			assertThat(plannedGroups).hasSize(1);
+			assertThat(plannedGroups.getFirst().getStringMetricPlanned("optimizer.nativeGroupPricedArms"))
+					.as("the context metadata count should compete as a physical aggregate for the selected GRAPH input")
+					.contains(LmdbNativeCensusAggregate.PATH);
+		} finally {
+			System.setProperty(NATIVE, "true");
+		}
+	}
+
+	private static List<Group> groups(Object tupleExpr) {
+		List<Group> groups = new ArrayList<>();
+		((TupleExpr) tupleExpr).visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(Group group) {
+				groups.add(group);
+				super.meet(group);
+			}
+		});
+		return groups;
+	}
+
+	private static long countMetric(GenericPlanNode node, String name) {
+		Long actual = node.getLongMetricActual(name);
+		if (actual != null) {
+			return actual;
+		}
+		if (node.getPlans() != null) {
+			for (GenericPlanNode child : node.getPlans()) {
+				long found = countMetric(child, name);
+				if (found >= 0L) {
+					return found;
+				}
+			}
+		}
+		return -1L;
 	}
 
 	@ParameterizedTest(name = "{0} GRAPH {1}")

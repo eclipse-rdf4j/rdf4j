@@ -141,6 +141,14 @@ public interface LmdbPrefixRunCursor extends AutoCloseable {
 
 	long getSourceRowsFilteredActual();
 
+	/**
+	 * Returns the number of physical seeks the cursor issued after its first positioning call, or {@code -1} when the
+	 * cursor does not count them.
+	 */
+	default long getDistinctCursorSkipSeekCountActual() {
+		return -1L;
+	}
+
 	String getIndexName();
 
 	@Override
@@ -159,6 +167,8 @@ final class LmdbPrefixRunIterator implements LmdbPrefixRunCursor {
 	private final LmdbPrefixRunPlan plan;
 	private final TripleIndex index;
 	private final boolean countRunRows;
+	/** Seek to the next prefix right after emitting a representative instead of reading ahead in its run. */
+	private final boolean eagerSkip;
 	private final LmdbRecordIterator delegate;
 	private final long[] quad = new long[4];
 	private final long[] targetQuad = new long[4];
@@ -199,11 +209,16 @@ final class LmdbPrefixRunIterator implements LmdbPrefixRunCursor {
 		this.matchObj = obj > 0 ? obj : -1;
 		this.matchContext = context >= 0 ? context : -1;
 		this.countRunRows = countRunRows;
+		this.eagerSkip = plan.eagerSkip() && !countRunRows;
 		boolean rangeSearch = index.getPatternScore(subj, pred, obj, context) > 0;
 		this.delegate = new LmdbRecordIterator(index, rangeSearch, subj, pred, obj, context, explicit, txnRef, null,
 				false,
 				null, null, cancellation);
 		LmdbPrefixRunPlan.OPENED.incrementAndGet();
+	}
+
+	void retainIndexGeneration(Runnable release) {
+		delegate.retainIndexGeneration(release);
 	}
 
 	@Override
@@ -224,6 +239,8 @@ final class LmdbPrefixRunIterator implements LmdbPrefixRunCursor {
 		runRowCount = 1;
 		if (countRunRows) {
 			countCurrentRun();
+		} else if (eagerSkip) {
+			seekPastCurrentRun();
 		} else {
 			advancePastCurrentRun();
 		}
@@ -275,9 +292,10 @@ final class LmdbPrefixRunIterator implements LmdbPrefixRunCursor {
 			if (batch == null) {
 				batch = new long[BATCH_ROWS * 4];
 			}
-			batchCount = delegate.fill(batch, BATCH_ROWS);
+			int requested = eagerSkip ? 1 : BATCH_ROWS;
+			batchCount = delegate.fill(batch, requested);
 			batchIndex = 0;
-			if (batchCount < BATCH_ROWS) {
+			if (batchCount < requested) {
 				delegateExhausted = true;
 			}
 			if (batchCount <= 0) {
@@ -293,6 +311,9 @@ final class LmdbPrefixRunIterator implements LmdbPrefixRunCursor {
 		}
 		metricsFlushed = true;
 		LmdbPrefixRunPlan.ROWS_SCANNED.addAndGet(delegate.getSourceRowsScannedActual());
+		LmdbPrefixRunPlan.CURSOR_STEPS.addAndGet(delegate.getCursorStepCallsActual());
+		LmdbPrefixRunPlan.CURSOR_SEEKS.addAndGet(delegate.getCursorSeekCallsActual());
+		LmdbPrefixRunPlan.CURSOR_KEYS_READ.addAndGet(delegate.getCursorKeysReadActual());
 		LmdbPrefixRunPlan.PREFIXES_EMITTED.addAndGet(emittedPrefixes);
 		LmdbPrefixRunPlan.RUN_ROWS_COUNTED.addAndGet(countedRunRows);
 	}
@@ -518,6 +539,12 @@ final class LmdbPrefixRunIterator implements LmdbPrefixRunCursor {
 	@Override
 	public long getSourceRowsFilteredActual() {
 		return delegate.getSourceRowsFilteredActual();
+	}
+
+	@Override
+	public long getDistinctCursorSkipSeekCountActual() {
+		// The first call positions the cursor; every later positioning call moved it past the rest of a prefix.
+		return Math.max(0L, delegate.getCursorSeekCallsActual() - 1L);
 	}
 
 	@Override

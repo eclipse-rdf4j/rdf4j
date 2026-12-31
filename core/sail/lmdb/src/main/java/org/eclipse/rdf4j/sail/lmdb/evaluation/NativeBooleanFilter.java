@@ -32,10 +32,14 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.ValueExpr;
+import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.sail.SailException;
+import org.eclipse.rdf4j.sail.lmdb.LmdbPreparedFilterOutcome;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
@@ -44,6 +48,23 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 @Experimental
 interface NativeBooleanFilter {
 	boolean accept(RowState row);
+
+	/** Bind feedback ownership once, at the opening of a physical filter input. */
+	default NativeBooleanFilter open(RowState row) {
+		return this;
+	}
+
+	/** Only the input owner may signal an actual natural input EOF. */
+	default void inputExhausted() {
+	}
+
+	/** A semantic fast path may account a decision without re-evaluating the predicate. */
+	default void recordDecision(boolean accepted) {
+	}
+
+	/** Input topology or a fast path has no exact per-filter coverage proof. */
+	default void incompleteInput() {
+	}
 
 	/** Evaluate one proven invariant predicate, preserving the number of underlying rows for feedback. */
 	default boolean acceptRun(RowState row, long rows) {
@@ -148,6 +169,26 @@ final class PlannedNativeBooleanFilter implements NativeBooleanFilter {
 	}
 
 	@Override
+	public NativeBooleanFilter open(RowState row) {
+		return new PlannedNativeBooleanFilter(delegate.open(row), plan);
+	}
+
+	@Override
+	public void inputExhausted() {
+		delegate.inputExhausted();
+	}
+
+	@Override
+	public void recordDecision(boolean accepted) {
+		delegate.recordDecision(accepted);
+	}
+
+	@Override
+	public void incompleteInput() {
+		delegate.incompleteInput();
+	}
+
+	@Override
 	public NativeScalarCosts.ScalarWork scalarWork() {
 		return NativeScalarCosts.filterWork(plan);
 	}
@@ -227,6 +268,8 @@ final class PlannedNativeBooleanFilter implements NativeBooleanFilter {
 final class NativeValueOutcomeBooleanFilter implements NativeBooleanFilter {
 	/** The shared evaluator (compile-once mode); null in per-evaluation mode. */
 	private final NativeBindingSetValueEvaluator evaluator;
+	/** Minted only while this exact shared evaluator is prepared from its pinned descriptor. */
+	private final boolean replaySafe;
 	private final long readMask;
 	/** Per-evaluation mode (M-A1a): the pinned condition, compiled once per evaluation through the row's context. */
 	private final GenericSubplanDescriptor descriptor;
@@ -235,11 +278,37 @@ final class NativeValueOutcomeBooleanFilter implements NativeBooleanFilter {
 	private volatile NativeBindingSetValueEvaluator sharedFallback;
 
 	NativeValueOutcomeBooleanFilter(NativeBindingSetValueEvaluator evaluator, long readMask) {
+		this(evaluator, readMask, false);
+	}
+
+	private NativeValueOutcomeBooleanFilter(NativeBindingSetValueEvaluator evaluator, long readMask,
+			boolean replaySafe) {
 		this.evaluator = evaluator;
+		this.replaySafe = replaySafe;
 		this.readMask = readMask;
 		this.descriptor = null;
 		this.perEvaluationCompile = null;
 		this.sharedFallbackCompile = null;
+	}
+
+	/**
+	 * The compiler's shared mode only: prepare the exact pinned expression under its captured value positions and
+	 * lexical input projection. A raw evaluator cannot grant this proof, and a repeatability proof grants neither a
+	 * correlation mask nor a worker rebind recipe. The existing query-scoped mode remains independent below.
+	 */
+	static NativeValueOutcomeBooleanFilter prepareShared(GenericSubplanDescriptor descriptor,
+			LmdbNativeEvaluationStrategy strategy, QueryEvaluationContext context,
+			Filter.ConditionBindingScope bindingScope, long readMask) {
+		ValueExpr expression = descriptor.pinnedExpr();
+		NativeBindingSetValueEvaluator prepared = descriptor.prepare(() -> bindingScope == null
+				? LmdbNativeAggregateFilterCompiler.compileSemanticValue(strategy, expression, context)
+				: LmdbNativeAggregateFilterCompiler.compileProjectedValue(strategy, expression, context, bindingScope));
+		var safety = QueryEvaluationUtility.querySafetySnapshot(expression, strategy.getQueryExecutionPolicy());
+		boolean replaySafe = descriptor.repeatable() && descriptor.shareableAcrossEvaluations()
+				&& safety.isRepeatable(expression) && !safety.mayRaiseQueryFatalError(expression)
+				&& !safety.usesMappingParameterizedEvaluation(expression)
+				&& !NativeExpressionFacts.of(expression).scopeChanging();
+		return new NativeValueOutcomeBooleanFilter(prepared, readMask, replaySafe);
 	}
 
 	/**
@@ -252,6 +321,7 @@ final class NativeValueOutcomeBooleanFilter implements NativeBooleanFilter {
 			Function<NativeExecutionContext, NativeBindingSetValueEvaluator> perEvaluationCompile,
 			Supplier<NativeBindingSetValueEvaluator> sharedFallbackCompile, long readMask) {
 		this.evaluator = null;
+		this.replaySafe = false;
 		this.readMask = readMask;
 		this.descriptor = descriptor;
 		this.perEvaluationCompile = perEvaluationCompile;
@@ -292,14 +362,16 @@ final class NativeValueOutcomeBooleanFilter implements NativeBooleanFilter {
 	}
 
 	@Override
+	public NativePredicateCapabilities capabilities() {
+		return replaySafe ? NativePredicateCapabilities.snapshot(readMask, true, false)
+				: NativePredicateCapabilities.semantic(readMask);
+	}
+
+	@Override
 	public long batchReadMask() {
 		return readMask;
 	}
 
-	@Override
-	public NativePredicateCapabilities capabilities() {
-		return NativePredicateCapabilities.semantic(readMask);
-	}
 }
 
 @Experimental
@@ -308,64 +380,108 @@ final class RecordingNativeBooleanFilter implements NativeBooleanFilter {
 	final Filter filter;
 	final EvaluationStatistics statistics;
 	final AdaptiveFilterMetadata adaptive;
-	/** Cross-worker outcome handoff only; scalar accepts remain worker-confined primitives. */
+	final RecordingNativeBooleanFilter origin;
+	final Object outcomeIdentity;
+	final NativeFilterLease attempt;
+	final LmdbPreparedFilterOutcome preparedOutcome;
+	final boolean logicalInputPopulation;
+	// Compatibility diagnostics: all live counts now belong to per-open primitive invocations.
 	final AtomicLong passed = new AtomicLong();
 	final AtomicLong filtered = new AtomicLong();
-	private final RecordingNativeBooleanFilter outcomeTarget;
-	private long localPassed;
-	private long localFiltered;
 
 	RecordingNativeBooleanFilter(NativeBooleanFilter delegate, Filter filter, EvaluationStatistics statistics) {
-		this(delegate, filter, statistics, AdaptiveFilterMetadata.missing(), null);
+		this(delegate, filter, statistics, AdaptiveFilterMetadata.missing());
 	}
 
 	RecordingNativeBooleanFilter(NativeBooleanFilter delegate, Filter filter, EvaluationStatistics statistics,
 			AdaptiveFilterMetadata adaptive) {
-		this(delegate, filter, statistics, adaptive, null);
+		this(delegate, filter, statistics, adaptive, null, null);
 	}
 
-	private RecordingNativeBooleanFilter(NativeBooleanFilter delegate, Filter filter,
-			EvaluationStatistics statistics, AdaptiveFilterMetadata adaptive,
-			RecordingNativeBooleanFilter outcomeTarget) {
+	RecordingNativeBooleanFilter(NativeBooleanFilter delegate, Filter filter, EvaluationStatistics statistics,
+			AdaptiveFilterMetadata adaptive, LmdbPreparedFilterOutcome preparedOutcome) {
+		this(delegate, filter, statistics, adaptive, null, null, preparedOutcome);
+	}
+
+	RecordingNativeBooleanFilter(NativeBooleanFilter delegate, Filter filter, EvaluationStatistics statistics,
+			AdaptiveFilterMetadata adaptive, LmdbPreparedFilterOutcome preparedOutcome,
+			boolean logicalInputPopulation) {
+		this(delegate, filter, statistics, adaptive, null, null, preparedOutcome, logicalInputPopulation);
+	}
+
+	RecordingNativeBooleanFilter(NativeBooleanFilter delegate, Filter filter, EvaluationStatistics statistics,
+			AdaptiveFilterMetadata adaptive, RecordingNativeBooleanFilter origin, NativeFilterLease attempt) {
+		this(delegate, filter, statistics, adaptive, origin, attempt, origin == null ? null : origin.preparedOutcome);
+	}
+
+	private RecordingNativeBooleanFilter(NativeBooleanFilter delegate, Filter filter, EvaluationStatistics statistics,
+			AdaptiveFilterMetadata adaptive, RecordingNativeBooleanFilter origin, NativeFilterLease attempt,
+			LmdbPreparedFilterOutcome preparedOutcome) {
+		this(delegate, filter, statistics, adaptive, origin, attempt, preparedOutcome, true);
+	}
+
+	private RecordingNativeBooleanFilter(NativeBooleanFilter delegate, Filter filter, EvaluationStatistics statistics,
+			AdaptiveFilterMetadata adaptive, RecordingNativeBooleanFilter origin, NativeFilterLease attempt,
+			LmdbPreparedFilterOutcome preparedOutcome, boolean logicalInputPopulation) {
 		this.delegate = delegate;
 		this.filter = filter;
 		this.statistics = statistics;
 		this.adaptive = adaptive;
-		this.outcomeTarget = outcomeTarget;
+		this.origin = origin == null ? this : origin;
+		this.outcomeIdentity = this.origin == this ? new Object() : this.origin.outcomeIdentity;
+		this.attempt = attempt;
+		this.preparedOutcome = preparedOutcome;
+		this.logicalInputPopulation = origin == null ? logicalInputPopulation : origin.logicalInputPopulation;
+	}
+
+	@Override
+	public NativeBooleanFilter open(RowState row) {
+		NativeBooleanFilter opened = delegate.open(row);
+		try {
+			NativeBooleanFilter invocation = new NativeFilterLease.Invocation(this, opened, row);
+			if (!logicalInputPopulation) {
+				// Physical membership decisions do not certify the removed VALUES join's logical population.
+				invocation.incompleteInput();
+			}
+			return invocation;
+		} catch (RuntimeException | Error failure) {
+			try {
+				opened.close();
+			} catch (RuntimeException | Error cleanup) {
+				if (cleanup != failure) {
+					failure.addSuppressed(cleanup);
+				}
+			}
+			throw failure;
+		}
 	}
 
 	@Override
 	public boolean accept(RowState row) {
-		return record(delegate.accept(row));
+		// Opaque physical owners retain execution, but cannot manufacture an input-EOF certificate.
+		row.noteUnqualifiedFilter(this);
+		return delegate.accept(row);
 	}
 
 	@Override
 	public boolean acceptRun(RowState row, long rows) {
-		return record(delegate.acceptRun(row, rows), rows);
+		row.noteUnqualifiedFilter(this);
+		return delegate.acceptRun(row, rows);
 	}
 
 	@Override
 	public void recordPageOutcome(boolean accepted, long rows) {
-		record(accepted, rows);
+		// Only an opened invocation owns counts. This template has no evaluation that a decision could belong to.
+		delegate.recordPageOutcome(accepted, rows);
 	}
 
 	@Override
 	public KernelScalar.Binding scalarBinding() {
 		var binding = delegate.scalarBinding();
-		return binding == null ? null : binding.observe(input -> record(binding.evaluate().test(input)), this::record);
-	}
-
-	private boolean record(boolean accepted) {
-		return record(accepted, 1L);
-	}
-
-	private boolean record(boolean accepted, long rows) {
-		if (accepted) {
-			localPassed += rows;
-		} else {
-			localFiltered += rows;
-		}
-		return accepted;
+		// A kernel lowers from this template but runs its opened invocation, which records the decisions. The outcome
+		// here only marks the filter as observed.
+		return binding == null ? null : binding.observe(binding.evaluate(), accepted -> {
+		});
 	}
 
 	@Override
@@ -379,11 +495,9 @@ final class RecordingNativeBooleanFilter implements NativeBooleanFilter {
 	}
 
 	@Override
-	public int selectBatch(NativeBatch batch, int[] sel, int n, RowState scratch) {
-		int accepted = delegate.selectBatch(batch, sel, n, scratch);
-		localPassed += accepted;
-		localFiltered += n - accepted;
-		return accepted;
+	public int selectBatch(NativeBatch batch, int[] sel, int n, RowState row) {
+		row.noteUnqualifiedFilter(this);
+		return delegate.selectBatch(batch, sel, n, row);
 	}
 
 	@Override
@@ -392,8 +506,8 @@ final class RecordingNativeBooleanFilter implements NativeBooleanFilter {
 	}
 
 	@Override
-	public KernelTermKindProof pageProof(int[] argSlots) {
-		return delegate.pageProof(argSlots);
+	public KernelTermKindProof pageProof(int[] slots) {
+		return delegate.pageProof(slots);
 	}
 
 	@Override
@@ -408,52 +522,30 @@ final class RecordingNativeBooleanFilter implements NativeBooleanFilter {
 
 	@Override
 	public NativeBooleanFilter forkForParallelWorker() {
-		return forkForParallelWorker((RecordingNativeBooleanFilter) null);
+		NativeBooleanFilter fork = delegate.forkForParallelWorker();
+		return fork == null ? null
+				: new RecordingNativeBooleanFilter(new CloseOnceNativeBooleanFilter(fork), filter, statistics, adaptive,
+						origin, attempt);
 	}
 
 	NativeBooleanFilter forkForParallelWorker(RecordingNativeBooleanFilter target) {
-		NativeBooleanFilter workerDelegate = delegate.forkForParallelWorker();
-		return workerDelegate == null ? null
-				: new RecordingNativeBooleanFilter(workerDelegate, filter, statistics, adaptive, target);
+		return forkForParallelWorker();
 	}
 
 	@Override
 	public NativeBooleanFilter forkForParallelWorker(NativeScalarPlan.WorkerContext context) {
-		NativeBooleanFilter workerDelegate = delegate.forkForParallelWorker(context);
-		return workerDelegate == null ? null
-				: new RecordingNativeBooleanFilter(workerDelegate, filter, statistics, adaptive, this);
+		NativeBooleanFilter fork = delegate.forkForParallelWorker(context);
+		return fork == null ? null
+				: new RecordingNativeBooleanFilter(new CloseOnceNativeBooleanFilter(fork), filter, statistics, adaptive,
+						origin, attempt);
 	}
 
 	@Override
 	public void close() {
-		long passedCount = localPassed + passed.getAndSet(0L);
-		long filteredCount = localFiltered + filtered.getAndSet(0L);
-		localPassed = 0L;
-		localFiltered = 0L;
-		if (passedCount > 0L || filteredCount > 0L) {
-			if (outcomeTarget != null) {
-				outcomeTarget.mergeOutcomes(passedCount, filteredCount);
-			} else {
-				try {
-					statistics.recordFilterOutcome(filter, passedCount, filteredCount);
-				} catch (RuntimeException e) {
-					// Runtime optimizer feedback must never break query evaluation.
-				}
-			}
-		}
 		delegate.close();
 	}
 
-	private void mergeOutcomes(long passedCount, long filteredCount) {
-		passed.addAndGet(passedCount);
-		filtered.addAndGet(filteredCount);
-	}
-
 	void discardOutcomes() {
-		localPassed = 0L;
-		localFiltered = 0L;
-		passed.set(0L);
-		filtered.set(0L);
 	}
 }
 
@@ -534,10 +626,42 @@ final class NativeConstantFalseWhenUnboundFilter implements NativeBooleanFilter 
 final class CloseOnceNativeBooleanFilter implements NativeBooleanFilter {
 	private final NativeBooleanFilter delegate;
 	private boolean closed;
+	private final boolean borrowedOpening;
 	private Consumer<Throwable> closeFailureObserver;
 
 	CloseOnceNativeBooleanFilter(NativeBooleanFilter delegate) {
+		this(delegate, false);
+	}
+
+	private CloseOnceNativeBooleanFilter(NativeBooleanFilter delegate, boolean borrowedOpening) {
 		this.delegate = delegate;
+		this.borrowedOpening = borrowedOpening;
+	}
+
+	@Override
+	public NativeBooleanFilter open(RowState row) {
+		NativeBooleanFilter opened = delegate.open(row);
+		// A fresh invocation owns its terminal aggregate. A reusable semantic delegate remains worker-owned.
+		CloseOnceNativeBooleanFilter invocation = new CloseOnceNativeBooleanFilter(opened, opened == delegate);
+		if (closeFailureObserver != null) {
+			invocation.observeCloseFailures(closeFailureObserver);
+		}
+		return invocation;
+	}
+
+	@Override
+	public void inputExhausted() {
+		delegate.inputExhausted();
+	}
+
+	@Override
+	public void incompleteInput() {
+		delegate.incompleteInput();
+	}
+
+	@Override
+	public void recordDecision(boolean accepted) {
+		delegate.recordDecision(accepted);
 	}
 
 	/** Planning may inspect the predicate. Its caller still owns and closes this wrapper. */
@@ -563,6 +687,11 @@ final class CloseOnceNativeBooleanFilter implements NativeBooleanFilter {
 	@Override
 	public boolean acceptRun(RowState row, long rows) {
 		return delegate.acceptRun(row, rows);
+	}
+
+	@Override
+	public void recordPageOutcome(boolean accepted, long rows) {
+		delegate.recordPageOutcome(accepted, rows);
 	}
 
 	@Override
@@ -618,13 +747,21 @@ final class CloseOnceNativeBooleanFilter implements NativeBooleanFilter {
 			return;
 		}
 		closed = true;
-		try {
-			delegate.close();
-		} catch (RuntimeException | Error problem) {
-			if (closeFailureObserver != null) {
-				closeFailureObserver.accept(problem);
+		if (!borrowedOpening) {
+			try {
+				delegate.close();
+			} catch (RuntimeException | Error problem) {
+				if (closeFailureObserver != null) {
+					try {
+						closeFailureObserver.accept(problem);
+					} catch (RuntimeException | Error observerFailure) {
+						if (observerFailure != problem) {
+							problem.addSuppressed(observerFailure);
+						}
+					}
+				}
+				throw problem;
 			}
-			throw problem;
 		}
 	}
 
@@ -1069,9 +1206,16 @@ final class ExistsFilter implements NativeBooleanFilter {
 	private final Supplier<State> stateFactory = State::new;
 	final SlotPlan subPlan;
 	final NativeExistsPatternCursor.Plan existsPlan;
+	private final long finiteWitnessInputs;
 	private final NativeWorkerPlanBinder workerBinding;
 	/** Null retains the caller's complete row; otherwise this witness owns an exact projected native input frame. */
 	final Set<String> retainedBindingNames;
+	/**
+	 * Whether this is an EXISTS of the query, which puts the values of its row in the place of the variables of the
+	 * body ({@link RowState#entryTermMask}). A test that the compiler makes from joins or an OPTIONAL only joins that
+	 * row.
+	 */
+	private final boolean substitutesRow;
 	/**
 	 * When the subplan's outcome depends only on the current values of a known slot set (see {@link #memoReadMask}),
 	 * the per-row existence probe is memoized on those values instead of reopening the whole subplan cursor tree per
@@ -1085,16 +1229,29 @@ final class ExistsFilter implements NativeBooleanFilter {
 	}
 
 	ExistsFilter(SlotPlan subPlan, Set<String> retainedBindingNames) {
-		this(subPlan, retainedBindingNames, null);
+		this(subPlan, retainedBindingNames, true, null);
 	}
 
-	private ExistsFilter(SlotPlan subPlan, Set<String> retainedBindingNames, NativeWorkerPlanBinder workerBinding) {
+	private ExistsFilter(SlotPlan subPlan, Set<String> retainedBindingNames, boolean substitutesRow,
+			NativeWorkerPlanBinder workerBinding) {
 		this.subPlan = subPlan;
+		this.substitutesRow = substitutesRow;
 		this.retainedBindingNames = retainedBindingNames == null ? null : Set.copyOf(retainedBindingNames);
 		this.workerBinding = workerBinding;
 		this.existsPlan = NativeExistsPatternCursor.plan(subPlan);
+		this.finiteWitnessInputs = subPlan instanceof MultiJoinPlan join ? join.finiteWitnessInputs() : 0L;
 		long readMask = memoReadMask(subPlan);
 		this.memoSlots = readMask < 0L ? null : slotsOf(readMask);
+	}
+
+	/** Whether a row of the plan joins the current row, for a query that has no EXISTS here. */
+	static ExistsFilter joins(SlotPlan plan) {
+		return new ExistsFilter(plan, null, false, null);
+	}
+
+	/** The same test with another copy of its body. */
+	ExistsFilter withBody(SlotPlan body) {
+		return new ExistsFilter(body, retainedBindingNames, substitutesRow, null);
 	}
 
 	@Override
@@ -1116,7 +1273,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 		}
 		NativeWorkerPlanBinder binder = new NativeWorkerPlanBinder(context);
 		try {
-			return new ExistsFilter(binder.bind(subPlan), retainedBindingNames, binder);
+			return new ExistsFilter(binder.bind(subPlan), retainedBindingNames, substitutesRow, binder);
 		} catch (IOException failure) {
 			SailException problem = new SailException(failure);
 			binder.abort(problem);
@@ -1158,7 +1315,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 			}
 		}
 		if (memoSlots == null) {
-			return exists(row);
+			return exists(row, state);
 		}
 		KeyedMatches memo = state.memo();
 		Boolean cached = memo.memoGet(row.slots, memoSlots);
@@ -1166,7 +1323,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 			return cached;
 		}
 		int marked = state.markProbe != null ? state.markProbe.test(row) : PatternMembershipProbe.NOT_APPLICABLE;
-		boolean result = marked >= 0 ? marked == 1 : exists(row);
+		boolean result = marked >= 0 ? marked == 1 : exists(row, state);
 		if (state.membershipProbe != null) {
 			state.membershipProbe.recordDirectResult(result);
 		}
@@ -1195,7 +1352,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 				}
 				return result;
 			}
-			return exists(row);
+			return exists(row, state);
 		}
 		KeyedMatches memo = state.memo();
 		Boolean cached = memo.memoGet(row.slots, memoSlots);
@@ -1203,7 +1360,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 			return cached;
 		}
 		int served = state.adjacencyProbe.test(row, -1L);
-		boolean result = served >= 0 ? served == 1 : exists(row);
+		boolean result = served >= 0 ? served == 1 : exists(row, state);
 		if (state.membershipProbe != null) {
 			state.membershipProbe.recordDirectResult(result);
 		}
@@ -1254,7 +1411,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 			return cached;
 		}
 		int marked = state.markProbe != null ? state.markProbe.test(row) : PatternMembershipProbe.NOT_APPLICABLE;
-		boolean result = marked >= 0 ? marked == 1 : exists(row);
+		boolean result = marked >= 0 ? marked == 1 : exists(row, state);
 		if (state.membershipProbe != null) {
 			state.membershipProbe.recordDirectResult(result);
 		}
@@ -1277,7 +1434,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 			return cached;
 		}
 		int served = state.adjacencyProbe.test(row, -1L);
-		boolean result = served >= 0 ? served == 1 : exists(row);
+		boolean result = served >= 0 ? served == 1 : exists(row, state);
 		if (state.membershipProbe != null) {
 			state.membershipProbe.recordDirectResult(result);
 		}
@@ -1286,35 +1443,53 @@ final class ExistsFilter implements NativeBooleanFilter {
 	}
 
 	boolean exists(RowState row) {
+		return exists(row, null);
+	}
+
+	private boolean exists(RowState row, State state) {
 		if (memoSlots == null) {
 			// Hidden entry reads (notably independent SELECT operands) need an immutable witness entry. Proven
 			// row-local probes below keep their existing current-slot path and allocation shape.
-			RowState input = row.invocationInput();
+			RowState input = row.invocationInput(substitutesRow);
 			try (NativeExecutionContext invocation = executionContext(input);
 					SyntheticValueSource.EvaluationScope ignored = SyntheticValueSource
 							.attachEvaluation(input.source)) {
-				if (!LmdbNativeAggregateCompiler.initializeRow(input, input.base, input.source, input.layout)) {
-					return false;
-				}
-				return existsInScope(input);
+				NativeRowSeeder.seedRow(input.slots, input.layout, input.base, (SyntheticValueSource) input.source);
+				input.recomputeBoundMask();
+				return existsInScope(input, state);
 			} finally {
 				input.closeDecodedInputs();
 			}
 		}
-		return existsInScope(row);
+		return existsInScope(row, state);
 	}
 
-	private boolean existsInScope(RowState row) {
+	SlotPlan witnessInput(RowState row, long mask) {
+		long entry = mask & finiteWitnessInputs;
+		return entry == 0 || row == null || row.encounterOrderRequired ? subPlan
+				: ((MultiJoinPlan) subPlan).priceFiniteWitness(row, entry);
+	}
+
+	private boolean existsInScope(RowState row, State state) {
 		long previousLexicalInput = row.enterLexicalScope(row.boundMask());
+		long previousEntryTerms = row.entryTermMask;
+		if (substitutesRow) {
+			row.entryTermMask = row.boundMask();
+		}
 		try {
 			if (existsPlan != null) {
 				try (NativeExistsPatternCursor cursor = new NativeExistsPatternCursor(existsPlan, row)) {
 					return cursor.exists();
 				}
 			}
+			long mask = row.boundMask() & finiteWitnessInputs;
+			SlotPlan selected = subPlan;
+			if (mask != 0 && !row.encounterOrderRequired) {
+				selected = state == null ? witnessInput(row, mask) : state.orderedInput(row, mask);
+			}
 			NativeRowDemand previousDemand = row.demand;
 			row.demand = NativeRowDemand.FIRST;
-			try (RowCursor cursor = subPlan.open(row)) {
+			try (RowCursor cursor = selected.open(row)) {
 				return cursor.next();
 			} finally {
 				row.demand = previousDemand;
@@ -1322,6 +1497,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 		} catch (IOException e) {
 			throw new SailException(e);
 		} finally {
+			row.entryTermMask = previousEntryTerms;
 			row.restoreLexicalScope(previousLexicalInput);
 		}
 	}
@@ -1342,6 +1518,32 @@ final class ExistsFilter implements NativeBooleanFilter {
 		RowState projected;
 		BindingSet projectedFromBase;
 		NativeLmdbQuerySource projectedFromSource;
+
+		// Shape-based prices use this execution's reader statistics. Keep one decision per borrowed entry frame.
+		private NativeLmdbQuerySource orderedSource;
+		private long orderedMask;
+		private long orderedSyntheticMask;
+		private SlotPlan orderedPlan;
+
+		SlotPlan orderedInput(RowState row, long mask) {
+			long syntheticMask = 0L;
+			if (row.source instanceof SyntheticValueSource synthetic) {
+				// A computed term outside the dictionary can rule out the probe before opening its cursor.
+				for (long remaining = mask; remaining != 0L; remaining &= remaining - 1) {
+					int slot = Long.numberOfTrailingZeros(remaining);
+					if (synthetic.synthetic(row.slots[slot])) {
+						syntheticMask |= 1L << slot;
+					}
+				}
+			}
+			if (orderedSource != row.source || orderedMask != mask || orderedSyntheticMask != syntheticMask) {
+				orderedPlan = witnessInput(row, mask);
+				orderedSource = row.source;
+				orderedMask = mask;
+				orderedSyntheticMask = syntheticMask;
+			}
+			return orderedPlan;
+		}
 
 		RowState conditionInput(RowState row) {
 			if (retainedBindingNames == null) {
@@ -1399,28 +1601,43 @@ final class ValueSetFilter implements NativeBooleanFilter {
 	final long[] accepted;
 	final Value[] queryValues;
 	final boolean checkBound;
+	/** The equality of an IN list: the generic list operator compares strictly in every evaluation mode. */
+	private final boolean strictEquality;
+	/** Present only for a domain built from the stored statement keys of exact probes. */
+	private final LongHashSet storedIds;
 	/** Worker-confined fallback for raw worker sources that do not carry a NativeExecutionContext. */
 	final State workerState;
 
-	ValueSetFilter(NativeLmdbQuerySource source, int slot, long[] accepted) {
-		this(source, slot, accepted, null);
-	}
-
-	ValueSetFilter(NativeLmdbQuerySource source, int slot, long[] accepted, Value[] queryValues) {
-		this(source, slot, accepted, queryValues, true);
-	}
-
-	ValueSetFilter(NativeLmdbQuerySource source, int slot, long[] accepted, Value[] queryValues, boolean checkBound) {
-		this(slot, accepted, queryValues, checkBound, false);
+	/** An accepted id may be {@code UNKNOWN}: the store does not hold that constant, and its query value decides. */
+	ValueSetFilter(NativeLmdbQuerySource source, int slot, long[] accepted, Value[] queryValues, boolean checkBound,
+			boolean strictEquality) {
+		this(slot, accepted, queryValues, checkBound, strictEquality, false, null);
 	}
 
 	private ValueSetFilter(int slot, long[] accepted, Value[] queryValues, boolean checkBound,
-			boolean workerConfined) {
+			boolean strictEquality, boolean workerConfined, LongHashSet storedIds) {
 		this.slot = slot;
 		this.accepted = accepted;
 		this.queryValues = queryValues;
 		this.checkBound = checkBound;
-		this.workerState = workerConfined ? new State(accepted.length) : null;
+		this.strictEquality = strictEquality;
+		this.storedIds = storedIds;
+		this.workerState = workerConfined && storedIds == null ? new State(accepted.length) : null;
+	}
+
+	/** A membership restriction can replace the UNION of exact statement probes only when the keys are unique. */
+	static ValueSetFilter uniqueStoredIds(int slot, long[] keys) {
+		var ids = new LongHashSet(keys.length);
+		for (long key : keys) {
+			if (!ids.add(key)) {
+				return null;
+			}
+		}
+		return new ValueSetFilter(slot, keys, null, true, false, false, ids);
+	}
+
+	boolean matchesStoredIds() {
+		return storedIds != null;
 	}
 
 	@Override
@@ -1453,7 +1670,8 @@ final class ValueSetFilter implements NativeBooleanFilter {
 
 	@Override
 	public ValueSetFilter forkForParallelWorker() {
-		return new ValueSetFilter(slot, accepted, queryValues, checkBound, true);
+		return storedIds != null ? this
+				: new ValueSetFilter(slot, accepted, queryValues, checkBound, strictEquality, true, null);
 	}
 
 	@Override
@@ -1465,10 +1683,18 @@ final class ValueSetFilter implements NativeBooleanFilter {
 		if (checkBound && id == UNKNOWN) {
 			return false;
 		}
+		if (storedIds != null) {
+			return storedIds.contains(id);
+		}
 		for (long candidate : accepted) {
 			if (candidate == id && safeResourceId(candidate)) {
 				return true;
 			}
+		}
+		if (safeResourceId(id) && isStoredId(id, source)) {
+			// Two stored IRIs or blank nodes with different ids are different terms, no literal equals one, and a
+			// constant without an id is not in this view. Only a term of the query itself can still be equal.
+			return false;
 		}
 		State state = state(source);
 		Boolean cached = state == null ? null : state.memo.memoGet(id);
@@ -1476,24 +1702,21 @@ final class ValueSetFilter implements NativeBooleanFilter {
 			return cached;
 		}
 		boolean result = false;
-		Value value;
-		try {
-			value = source.lazyValue(id, positionMask);
-		} catch (RuntimeException e) {
-			value = null;
-		}
+		// A term that cannot be read fails the query: neither this read nor the lazy one inside the comparison says
+		// anything about membership.
+		Value value = source.lazyValue(id, positionMask);
 		if (value != null) {
 			for (int i = 0; i < accepted.length; i++) {
 				// IN is an OR chain: a type error against one candidate must not mask a later TRUE, so each
 				// candidate gets its own error boundary (error || true = true)
 				try {
 					Value acceptedValue = acceptedValue(i, source, state);
-					if (acceptedValue != null && QueryEvaluationUtil.compareEQ(value, acceptedValue, false)) {
+					if (acceptedValue != null && QueryEvaluationUtil.compareEQ(value, acceptedValue, strictEquality)) {
 						result = true;
 						break;
 					}
-				} catch (RuntimeException e) {
-					// this candidate errored; keep testing the rest
+				} catch (ValueExprEvaluationException e) {
+					// this candidate has no comparable value; keep testing the rest
 				}
 			}
 		}
@@ -1501,6 +1724,15 @@ final class ValueSetFilter implements NativeBooleanFilter {
 			state.memo.memoPut(id, result);
 		}
 		return result;
+	}
+
+	/** A plan-local or runtime id can carry the type bits of a resource by chance, so its authority decides. */
+	private static boolean isStoredId(long id, NativeLmdbQuerySource source) {
+		if (source instanceof SyntheticValueSource synthetic) {
+			NativeTermAuthority authority = synthetic.authority();
+			return authority != null && authority.kind(id) == NativeIdKind.STORE;
+		}
+		return true;
 	}
 
 	private State state(NativeLmdbQuerySource source) {

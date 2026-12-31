@@ -570,6 +570,8 @@ class LmdbPairedReadViewAdmissionTest {
 		var repository = new SailRepository(store);
 		try (var writer = repository.getConnection()) {
 			seedDictionary(writer, store);
+			// The warm-up query reads the dictionary too, with a reader of its own.
+			assertTrue(store.awaitQueryWarmup(Duration.ofSeconds(20)));
 			var backing = store.getBackingStore();
 			var values = backing.valueStore();
 			var dictionary = values.getTxnManager();
@@ -579,7 +581,12 @@ class LmdbPairedReadViewAdmissionTest {
 					var reader = ((NativeLmdbQuerySource) dataset).openWorkerDictionaryReader()) {
 				assertNotNull(reader);
 				var retained = new AtomicReference<TxnManager.Txn>();
-				dictionary.setAdmissionObserverForTest(txn -> retained.compareAndSet(null, txn));
+				Thread caller = Thread.currentThread();
+				dictionary.setAdmissionObserverForTest(txn -> {
+					if (Thread.currentThread() == caller) {
+						retained.compareAndSet(null, txn);
+					}
+				});
 				try {
 					assertTrue(hasDictionaryPayload(values, oldId));
 				} finally {
@@ -614,7 +621,6 @@ class LmdbPairedReadViewAdmissionTest {
 				assertTrue(hasDictionaryPayload(values, oldId));
 
 				var rotations = new AtomicInteger();
-				Thread caller = Thread.currentThread();
 				dictionary.setAdmissionObserverForTest(txn -> {
 					if (Thread.currentThread() == caller) {
 						rotations.incrementAndGet();

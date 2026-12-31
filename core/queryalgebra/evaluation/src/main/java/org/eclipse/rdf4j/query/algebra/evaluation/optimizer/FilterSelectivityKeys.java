@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
@@ -54,6 +55,12 @@ public final class FilterSelectivityKeys {
 	private static final Object PATTERN_LOCAL_ROLES_KEY = new Object();
 
 	private record OriginPatternsCache(QueryModelNode arg, Set<StatementPattern> patterns) {
+	}
+
+	/** These three entries are derived caches; a detached tree's ordinary readers recompute from its own nodes. */
+	@InternalUseOnly
+	public static boolean isDerivedPlanningMetadata(Object key) {
+		return key == FILTER_ORIGIN_PATTERNS_KEY || key == FILTER_CONDITION_VARS_KEY || key == PATTERN_LOCAL_ROLES_KEY;
 	}
 
 	private FilterSelectivityKeys() {

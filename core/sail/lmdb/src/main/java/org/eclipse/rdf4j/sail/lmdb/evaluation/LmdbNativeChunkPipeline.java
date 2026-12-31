@@ -218,7 +218,8 @@ final class LmdbNativeChunkPipeline {
 	 * merge per-context ranges, which breaks the single global key order the walk relies on.
 	 */
 	static MergePlan tryPlanMerge(PatternPlan root, PatternPlan pattern, long boundBefore, RowState row) {
-		if (!mergeEnabled()) {
+		if (!mergeEnabled() || pattern.readOnlyMask() != 0L
+				|| (SlotPlan.fixedValueOutputMask(pattern) & boundBefore) != 0L) {
 			return null;
 		}
 		long keyMask = pattern.producedMask() & boundBefore;
@@ -237,7 +238,7 @@ final class LmdbNativeChunkPipeline {
 		long rootSubj = root.s.lookup(row.slots);
 		long rootPred = root.p.lookup(row.slots);
 		long rootObj = root.o.lookup(row.slots);
-		long rootCtx = root.c.lookup(row.slots);
+		long rootCtx = root.scannedContext(root.c.lookup(row.slots));
 		String rootIndex = root.statementOrder == null
 				? row.source.indexName(rootSubj, rootPred, rootObj, rootCtx)
 				: row.source.indexName(root.statementOrder, rootSubj, rootPred, rootObj, rootCtx);
@@ -257,7 +258,7 @@ final class LmdbNativeChunkPipeline {
 		long sweepSubj = PatternPlan.lookupUnbinding(pattern.s, row.slots, keyMask);
 		long sweepPred = PatternPlan.lookupUnbinding(pattern.p, row.slots, keyMask);
 		long sweepObj = PatternPlan.lookupUnbinding(pattern.o, row.slots, keyMask);
-		long sweepCtx = PatternPlan.lookupUnbinding(pattern.c, row.slots, keyMask);
+		long sweepCtx = pattern.scannedContext(PatternPlan.lookupUnbinding(pattern.c, row.slots, keyMask));
 		if (keyWidth > 1 && row.source.indexName(sweepSubj, sweepPred, sweepObj, sweepCtx).isEmpty()) {
 			// same multi-branch restriction for the walked side: its cursor must be in full index tuple order
 			return null;
@@ -437,7 +438,8 @@ final class LmdbNativeChunkPipeline {
 	 * the root's leading varying index field (ascending key runs) — otherwise it filters row by row.
 	 */
 	static SipTarget[] trySipTarget(PatternPlan root, PatternPlan pattern, long boundBefore, RowState row) {
-		if (!sipEnabled()) {
+		if (!sipEnabled() || pattern.readOnlyMask() != 0L
+				|| (SlotPlan.fixedValueOutputMask(pattern) & boundBefore) != 0L) {
 			return null;
 		}
 		long keyMask = pattern.producedMask() & boundBefore;
@@ -453,7 +455,7 @@ final class LmdbNativeChunkPipeline {
 			long rootSubj = root.s.lookup(row.slots);
 			long rootPred = root.p.lookup(row.slots);
 			long rootObj = root.o.lookup(row.slots);
-			long rootCtx = root.c.lookup(row.slots);
+			long rootCtx = root.scannedContext(root.c.lookup(row.slots));
 			rootIndex = root.statementOrder == null
 					? row.source.indexName(rootSubj, rootPred, rootObj, rootCtx)
 					: row.source.indexName(root.statementOrder, rootSubj, rootPred, rootObj, rootCtx);
@@ -477,10 +479,11 @@ final class LmdbNativeChunkPipeline {
 				template[TripleIndex.SUBJ_IDX] = boundOrZero(root.s, row);
 				template[TripleIndex.PRED_IDX] = boundOrZero(root.p, row);
 				template[TripleIndex.OBJ_IDX] = boundOrZero(root.o, row);
-				template[TripleIndex.CONTEXT_IDX] = boundOrZero(root.c, row);
+				long rootContext = root.scannedContext(root.c.lookup(row.slots));
+				template[TripleIndex.CONTEXT_IDX] = rootContext == UNKNOWN ? 0L : rootContext;
 				targets = new ArrayList<>(1);
 			}
-			targets.add(new SipTarget(quadPos, seekable, template, keyIndex));
+			targets.add(new SipTarget(quadPos, seekable, template, keyIndex, rootIndex));
 		}
 		return targets == null ? null : targets.toArray(new SipTarget[0]);
 	}
@@ -517,16 +520,19 @@ final class LmdbNativeChunkPipeline {
 		final long[] template;
 		/** Position of this target's slot within the stage's ascending key-slot order (its {@code GroupKey} index). */
 		final int keyIndex;
+		/** The root index that makes this target seekable. The root scan can still open in another order. */
+		final String rootIndex;
 
 		SipTarget(int quadPos, boolean seekable, long[] template) {
-			this(quadPos, seekable, template, 0);
+			this(quadPos, seekable, template, 0, null);
 		}
 
-		SipTarget(int quadPos, boolean seekable, long[] template, int keyIndex) {
+		SipTarget(int quadPos, boolean seekable, long[] template, int keyIndex, String rootIndex) {
 			this.quadPos = quadPos;
 			this.seekable = seekable;
 			this.template = template;
 			this.keyIndex = keyIndex;
+			this.rootIndex = rootIndex;
 		}
 	}
 
@@ -535,6 +541,7 @@ final class LmdbNativeChunkPipeline {
 		LmdbNativeIdDomain domain;
 		final int quadPos;
 		final boolean seekable;
+		final String rootIndex;
 		final long[] template;
 		final FactorizedTail.MemoBudget budget;
 		final long retainedValues;
@@ -548,6 +555,7 @@ final class LmdbNativeChunkPipeline {
 			this.domain = domain;
 			this.quadPos = target.quadPos;
 			this.seekable = target.seekable;
+			this.rootIndex = target.rootIndex;
 			this.template = target.template;
 			this.budget = budget;
 			this.retainedValues = retainedValues;
@@ -655,15 +663,20 @@ final class LmdbNativeChunkPipeline {
 
 	/** Sorts ids into unsigned ascending order (signed sort, then the negative block moves to the tail). */
 	static void sortUnsigned(long[] keys) {
-		Arrays.sort(keys);
+		sortUnsigned(keys, keys.length);
+	}
+
+	/** Sorts the first {@code length} ids and leaves the others where they are. */
+	static void sortUnsigned(long[] keys, int length) {
+		Arrays.sort(keys, 0, length);
 		int negatives = 0;
-		while (negatives < keys.length && keys[negatives] < 0L) {
+		while (negatives < length && keys[negatives] < 0L) {
 			negatives++;
 		}
-		if (negatives > 0 && negatives < keys.length) {
+		if (negatives > 0 && negatives < length) {
 			reverse(keys, 0, negatives);
-			reverse(keys, negatives, keys.length);
-			reverse(keys, 0, keys.length);
+			reverse(keys, negatives, length);
+			reverse(keys, 0, length);
 		}
 	}
 
@@ -844,7 +857,9 @@ final class LmdbNativeChunkPipeline {
 		/**
 		 * Applies the semi-join masks to one raw quad. A miss on a seekable mask after a run of consecutive misses
 		 * seeks the scan to the smallest mask key above the current one (ascending leading-field runs make everything
-		 * in between a guaranteed miss); a key beyond the largest mask key exhausts the scan entirely.
+		 * in between a guaranteed miss); a key beyond the largest mask key exhausts the scan entirely. Both conclusions
+		 * need the index order that the plan saw. The adjacency can become available after planning and then serve the
+		 * same scan in another order; the mask still filters its rows one by one.
 		 */
 		private int masksVerdict(int offset) {
 			for (int m = 0; m < masks.size();) {
@@ -871,6 +886,9 @@ final class LmdbNativeChunkPipeline {
 				metrics.recordChunkSipMaskedRow();
 				if (mask.seekable && ++consecutiveMaskMisses >= SEEK_COST_KEYS) {
 					consecutiveMaskMisses = 0;
+					if (mask.rootIndex == null || !mask.rootIndex.equals(cursor.indexName())) {
+						return MASK_SKIP;
+					}
 					if (!candidate) {
 						return MASK_EXHAUSTED;
 					}
@@ -1021,7 +1039,9 @@ final class LmdbNativeChunkPipeline {
 			this.upstream = upstream;
 			this.pattern = pattern;
 			this.row = row;
-			this.keySlots = slotsOf(pattern.producedMask() & boundBefore);
+			allowHashBuild &= (SlotPlan.fixedValueOutputMask(pattern) & boundBefore) == 0L
+					&& pattern.readOnlyMask() == 0L;
+			this.keySlots = slotsOf((pattern.producedMask() | pattern.readOnlyMask()) & boundBefore);
 			this.freshSlots = slotsOf(pattern.producedMask() & ~boundBefore);
 			this.rejectNullContext = pattern.rejectsNullContextAtBind();
 			this.input = new NativeBatch(row.slots.length, BATCH_ROWS);
@@ -1875,7 +1895,7 @@ final class LmdbNativeChunkPipeline {
 
 		FilterStage(BatchStage upstream, NativeBooleanFilter filter, RowState row, long readMask) {
 			this.upstream = upstream;
-			this.filter = filter;
+			this.filter = NativeFilterLease.openInput(filter, row, upstream::close);
 			this.row = row;
 			this.readMask = readMask;
 		}
@@ -1888,6 +1908,9 @@ final class LmdbNativeChunkPipeline {
 			while (true) {
 				int rows = upstream.fill(out);
 				if (rows == 0) {
+					if (!row.cancellation.isCancellationRequested()) {
+						filter.inputExhausted();
+					}
 					return 0;
 				}
 				observedRows += out.selectedCount;
@@ -1909,6 +1932,7 @@ final class LmdbNativeChunkPipeline {
 				upstream.close();
 			} catch (RuntimeException | Error e) {
 				failure = e;
+				filter.incompleteInput();
 			}
 			try {
 				filter.close();
@@ -1962,8 +1986,21 @@ final class LmdbNativeChunkPipeline {
 	}
 
 	static boolean bindTerm(Term term, long id, NativeBatch out, int row) {
+		if (term.readOnly) {
+			return true;
+		}
 		if (term.isConstant()) {
-			return term.constant == id && (!term.bindConstant || bindSlot(term.slot, id, out, row));
+			if (term.constant != id) {
+				return false;
+			}
+			if (!term.bindConstant) {
+				return true;
+			}
+			long current = out.get(term.slot, row);
+			if (term.preserveExisting && current != UNKNOWN) {
+				return current != 0L;
+			}
+			return bindSlot(term.slot, id, out, row);
 		}
 		return term.slot < 0 || bindSlot(term.slot, id, out, row);
 	}

@@ -1,0 +1,13 @@
+--- core/queryalgebra/model/src/main/java/org/eclipse/rdf4j/query/algebra/helpers/TupleExprs.java	2026-11-06 22:13:10
++++ core/queryalgebra/model/src/main/java/org/eclipse/rdf4j/query/algebra/helpers/TupleExprs.java	2026-11-16 11:33:21
+@@ -572,7 +572,9 @@
+ 			@Override
+ 			protected void meetNode(QueryModelNode node) {
+ 				known[0] &= BindingObservationTypes.COMPLETE.contains(node.getClass())
+-						|| functionArgumentsAreExplicit && node instanceof FunctionCall;
++						|| functionArgumentsAreExplicit && node instanceof FunctionCall
++						// A Var subclass holding a constant value contributes no binding name, like a constant Var.
++						|| node instanceof Var constant && constant.hasValue() && constant.isConstant();
+ 				if (node instanceof Var var && (!var.hasValue() || !var.isConstant()) && var.getName() != null) {
+ 					// Optimizer values do not remove named caller compatibility or parameter reification.
+ 					names.add(var.getName());

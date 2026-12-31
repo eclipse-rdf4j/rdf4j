@@ -40,7 +40,8 @@ import com.google.common.annotations.VisibleForTesting;
  */
 public class Var extends AbstractQueryModelNode implements ValueExpr {
 
-	private static final long serialVersionUID = 3530254272235103934L;
+	// Preserve the serialized identity of the pre-metadata model class.
+	private static final long serialVersionUID = -2002917920842280721L;
 
 	/**
 	 * System property that, when set to a fully qualified class name implementing {@link Var.Provider}, selects that
@@ -65,7 +66,8 @@ public class Var extends AbstractQueryModelNode implements ValueExpr {
 
 	private boolean isBNode = false;
 
-	private int cachedHashCode = 0;
+	// Derived from the current equality/hash algorithm; never trust a cache restored from an older form.
+	private transient int cachedHashCode = 0;
 
 	private int graphContextDepth;
 	private boolean legacyGraphContext;
@@ -369,6 +371,7 @@ public class Var extends AbstractQueryModelNode implements ValueExpr {
 		if (provider != Holder.DEFAULT) {
 			var = var.intrinsicCopy();
 		}
+		copyPlanningAnnotationsTo(var);
 		var.setVariableScopeChange(this.isVariableScopeChange());
 		var.graphContextDepth = graphContextDepth;
 		var.legacyGraphContext = legacyGraphContext;

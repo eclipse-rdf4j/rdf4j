@@ -12,6 +12,9 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Answers.RETURNS_SELF;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -22,6 +25,7 @@ import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -248,6 +252,29 @@ class LmdbUniversalAdjacencyCandidateTest {
 				.filter(row -> object < 0 || row.get(2) == object)
 				.filter(row -> context < 0 || row.get(3) == context)
 				.toList();
+	}
+
+	@Test
+	void rangeIsDeclinedWhenAWriterBecomesDirtyWhileItOpens() throws Exception {
+		LmdbKeyRange complete = new LmdbKeyRange(null, null, "spoc");
+		int[] checkpoints = new int[1];
+		CursorCancellation cancellation = mock(CursorCancellation.class, RETURNS_SELF);
+		doAnswer(invocation -> {
+			// The range open checks for a dirty writer after the first poll, the sweep below it after the second.
+			if (++checkpoints[0] == 2) {
+				store.storeTxnStartedFlag().set(true);
+				store.storeTxnDirtyFlag().set(true);
+			}
+			return null;
+		}).when(cancellation).checkpoint();
+		try (LmdbAdjacencyReadView view = store.acquire(tripleStore.getDataRevision());
+				RecordIterator range = store.tryOpenRange(view, complete, -1, -1, -1, -1, true, cancellation)) {
+			assertThat(checkpoints[0]).as("the writer became dirty between the two checks").isEqualTo(2);
+			assertThat(range).as("the caller must read the range from LMDB").isNull();
+		} finally {
+			store.storeTxnDirtyFlag().set(false);
+			store.storeTxnStartedFlag().set(false);
+		}
 	}
 
 	private static List<List<Long>> rows(RecordIterator iterator) {

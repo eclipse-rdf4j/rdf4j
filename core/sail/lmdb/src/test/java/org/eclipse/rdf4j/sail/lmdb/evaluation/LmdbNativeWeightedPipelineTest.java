@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Aggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindAlias;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.BindHook;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Emit;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Exists;
@@ -36,11 +37,16 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Node;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Operand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.PathExpand;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.PlanRows;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Probe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.ProbeClose;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.ScanQuad;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Union;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPlan;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQuadCursor;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -205,6 +211,223 @@ class LmdbNativeWeightedPipelineTest {
 							.containsExactly("[20]", "[21]"),
 					() -> assertCount(compiled, 2, pipeline, links));
 		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void lexicalRightBindsWhatTheCallerLeftUnbound(boolean compiled) throws Exception {
+		var links = new CountingAdjacency(10, new long[][] { { 20, 21 } });
+		var context = new KernelContext(new NativeAdjacency[] { links }, new long[] { 10, 20, 99 }, new long[0], null);
+		// Like an earlier OPTIONAL without a match.
+		var unbound = new LeftProbe(0, Operand.constant(2), 3);
+		var matches = frameOverColumn3(new Probe(0, Operand.constant(0), 3));
+		var noMatch = frameOverColumn3(new Probe(0, Operand.constant(2), 3));
+		// The right arm binds column 3 once for both neighbors, and the caller overwrites it after each of them.
+		var bindsBeforeProbe = frameOverColumn3(new BindAlias(Operand.constant(1), 3),
+				new Probe(0, Operand.constant(0), 4));
+		for (int batch : new int[] { 1, 8 }) {
+			assertAll(
+					() -> assertThat(column3(compiled, batch, context, unbound, matches))
+							.containsExactly("[20]", "[21]"),
+					() -> assertThat(column3(compiled, batch, context, new BindAlias(Operand.constant(1), 3), matches))
+							.containsExactly("[20]"),
+					() -> assertThat(column3(compiled, batch, context, new BindAlias(Operand.constant(2), 3), matches))
+							.isEmpty(),
+					() -> assertThat(column3(compiled, batch, context, unbound, noMatch)).containsExactly("[-1]"),
+					() -> assertThat(KernelExpansionContractTest.execute(
+							new Kernel(5, List.of(unbound, bindsBeforeProbe, new BindAlias(Operand.col(3), 2),
+									new BindAlias(Operand.col(4), 3)),
+									new Emit(new int[] { 2, 4 }, false, OutputMods.none())),
+							context, compiled, batch)).containsExactly("[20, 20]", "[20, 21]"));
+		}
+	}
+
+	/** A computed value is not computed again after a full output batch, so the kernel has to keep it. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void aComputedValueSurvivesAFullOutputBatch(boolean compiled) throws Exception {
+		var links = new CountingAdjacency(10, new long[][] { { 20, 21 } });
+		var context = new KernelContext(new NativeAdjacency[] { links }, new long[] { 10, 20, 99 }, new long[0], null,
+				new DoublingHooks());
+		var unbound = new LeftProbe(0, Operand.constant(2), 3);
+		var computed = new BindHook(0, new Operand[] { Operand.constant(0) }, 3);
+		var fanOut = new Probe(0, Operand.constant(0), 4);
+		var ownFrame = frameOverColumn3(computed);
+		var fanOutInside = frameOverColumn3(computed, fanOut);
+		var union = new Union(List.of(List.of(computed), List.of(new BindAlias(Operand.constant(2), 3))));
+		for (int batch : new int[] { 1, 8 }) {
+			assertAll(
+					() -> assertThat(columns3And4(compiled, batch, context, unbound, ownFrame, fanOut))
+							.as("OPTIONAL with its own frame, batch %s", batch)
+							.containsExactly("[20, 20]", "[20, 21]"),
+					() -> assertThat(columns3And4(compiled, batch, context, unbound, fanOutInside))
+							.as("fan-out inside the OPTIONAL, batch %s", batch)
+							.containsExactly("[20, 20]", "[20, 21]"),
+					() -> assertThat(columns3And4(compiled, batch, context, new LeftGroup(List.of(computed)), fanOut))
+							.as("OPTIONAL, batch %s", batch)
+							.containsExactly("[20, 20]", "[20, 21]"),
+					() -> assertThat(columns3And4(compiled, batch, context, union, fanOut))
+							.as("UNION, batch %s", batch)
+							.containsExactly("[20, 20]", "[20, 21]", "[99, 20]", "[99, 21]"));
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void aComputedValueSurvivesAFullOutputBatchInEveryContainer(boolean compiled) throws Exception {
+		var links = new CountingAdjacency(10, new long[][] { { 20, 21 } });
+		var context = new KernelContext(new NativeAdjacency[] { links }, new long[] { 10, 20, 99, 5 }, new long[0],
+				null, new DoublingHooks(), (scan, s, p, o, c) -> new Rows(4), new KernelPlan[] { new RowsPlan() }, 16);
+		var unbound = new LeftProbe(0, Operand.constant(2), 3);
+		var other = new BindAlias(Operand.constant(2), 3);
+		var fanOut = new Probe(0, Operand.constant(0), 4);
+		var computed = new BindHook(0, new Operand[] { Operand.constant(0) }, 3);
+		var error = new BindHook(1, new Operand[] { Operand.constant(0) }, 3);
+		var key = new BindHook(0, new Operand[] { Operand.constant(3) }, 3);
+		var byKey = new Probe(0, Operand.col(3), 4);
+		var ofColumn1 = new BindHook(0, new Operand[] { Operand.col(1) }, 3, false);
+		var plan = new PlanRows(0, new int[] { 1 });
+		var scan = new ScanQuad(0, new Operand[4], new int[] { 1, -1, -1, -1 });
+		var probe = new Probe(0, Operand.constant(0), 1);
+		var innerFrame = new LexicalFrameLeftJoin(List.of(new BindAlias(Operand.constant(0), 0)),
+				List.of(new BindHook(0, new Operand[] { Operand.constant(3) }, 2)), new int[] { 2 });
+		var scheduled = new Kernel(5, List.of(new Union(List.of(List.of(probe, ofColumn1), List.of(other))), fanOut),
+				new Emit(new int[] { 3, 4 }, false, OutputMods.none()));
+		assertThat(scheduled.producerSchedules.isEmpty()).as("a producer schedule in the branch").isFalse();
+		for (int batch : new int[] { 1, 8 }) {
+			assertAll(
+					() -> assertThat(KernelExpansionContractTest.execute(
+							new Kernel(5, List.of(unbound, new LeftProbe(0, Operand.constant(2), 2),
+									frameOverColumn3(computed, innerFrame), fanOut),
+									new Emit(new int[] { 2, 3, 4 }, false, OutputMods.none())),
+							context, compiled, batch))
+									.as("OPTIONAL in an OPTIONAL, batch %s", batch)
+									.containsExactlyInAnyOrder("[10, 20, 20]", "[10, 20, 21]"),
+					() -> assertThat(columns3And4(compiled, batch, context, unbound,
+							frameOverColumn3(new Union(List.of(List.of(computed), List.of(other)))), fanOut))
+									.as("UNION in an OPTIONAL, batch %s", batch)
+									.containsExactlyInAnyOrder("[20, 20]", "[20, 21]", "[99, 20]", "[99, 21]"),
+					() -> assertThat(columns3And4(compiled, batch, context,
+							new Union(List.of(List.of(key, byKey), List.of(other, byKey)))))
+									.as("key of a probe in a UNION, batch %s", batch)
+									.containsExactlyInAnyOrder("[10, 20]", "[10, 21]"),
+					() -> assertThat(columns3And4(compiled, batch, context,
+							new Union(List.of(List.of(key), List.of(other))), byKey))
+									.as("key of a probe after a UNION, batch %s", batch)
+									.containsExactlyInAnyOrder("[10, 20]", "[10, 21]"),
+					() -> assertThat(columns3And4(compiled, batch, context, unbound, frameOverColumn3(key), byKey))
+							.as("key of a probe after an OPTIONAL, batch %s", batch)
+							.containsExactlyInAnyOrder("[10, 20]", "[10, 21]"),
+					() -> assertThat(columns3And4(compiled, batch, context,
+							new Union(List.of(List.of(error), List.of(other))), fanOut))
+									.as("error in a UNION, batch %s", batch)
+									.containsExactlyInAnyOrder("[-1, 20]", "[-1, 21]", "[99, 20]", "[99, 21]"),
+					() -> assertThat(columns3And4(compiled, batch, context, unbound, frameOverColumn3(error), fanOut))
+							.as("error in an OPTIONAL, batch %s", batch)
+							.containsExactlyInAnyOrder("[-1, 20]", "[-1, 21]"),
+					() -> assertThat(KernelExpansionContractTest.execute(scheduled, context, compiled, batch))
+							.as("schedule in a UNION, batch %s", batch)
+							.containsExactlyInAnyOrder("[40, 20]", "[40, 21]", "[42, 20]", "[42, 21]", "[99, 20]",
+									"[99, 21]"));
+			for (Node producer : List.of(plan, scan)) {
+				assertAll(
+						() -> assertThat(columns3And4(compiled, batch, context,
+								new Union(List.of(List.of(producer, ofColumn1), List.of(other))), fanOut))
+										.as("%s in a UNION, batch %s", producer.getClass().getSimpleName(), batch)
+										.containsExactlyInAnyOrder("[20, 20]", "[20, 21]", "[22, 20]", "[22, 21]",
+												"[99, 20]",
+												"[99, 21]"),
+						() -> assertThat(columns3And4(compiled, batch, context, unbound,
+								frameOverColumn3(producer, ofColumn1), fanOut))
+										.as("%s in an OPTIONAL, batch %s", producer.getClass().getSimpleName(), batch)
+										.containsExactlyInAnyOrder("[20, 20]", "[20, 21]", "[22, 20]", "[22, 21]"));
+			}
+		}
+	}
+
+	private static final class RowsPlan implements KernelPlan {
+		@Override
+		public Cursor open() {
+			return new Rows(1);
+		}
+
+		@Override
+		public void close() {
+		}
+	}
+
+	/** Two rows with 10 and 11 in the first column. */
+	private static final class Rows implements KernelPlan.Cursor, KernelQuadCursor {
+		private final int width;
+		private int row;
+
+		private Rows(int width) {
+			this.width = width;
+		}
+
+		@Override
+		public int fill(long[] buffer, int maxRows) {
+			int count = Math.min(2 - row, maxRows);
+			for (int i = 0; i < count; i++) {
+				buffer[i * width] = 10 + row++;
+			}
+			return count;
+		}
+
+		@Override
+		public void close() {
+		}
+	}
+
+	private static List<String> columns3And4(boolean compiled, int batch, KernelContext context, Node... pipeline)
+			throws Exception {
+		return KernelExpansionContractTest.execute(
+				new Kernel(5, List.of(pipeline), new Emit(new int[] { 3, 4 }, false, OutputMods.none())), context,
+				compiled, batch);
+	}
+
+	private static final class DoublingHooks implements KernelHooks {
+		@Override
+		public long computeBind(int bindId, long a0, long a1) {
+			return bindId == 0 ? 2 * a0 : NativeLmdbQuerySource.UNKNOWN_ID;
+		}
+
+		@Override
+		public boolean testFilter(int filterId, long a0, long a1, long a2) {
+			throw new UnsupportedOperationException();
+		}
+
+		@Override
+		public int compareValues(long left, long right) {
+			throw new UnsupportedOperationException();
+		}
+
+		@Override
+		public boolean isNumeric(long id) {
+			throw new UnsupportedOperationException();
+		}
+
+		@Override
+		public double doubleValue(long id) {
+			throw new UnsupportedOperationException();
+		}
+
+		@Override
+		public void accumulateNumeric(int aggregateId, int groupId, long valueId) {
+			throw new UnsupportedOperationException();
+		}
+	}
+
+	private static LexicalFrameLeftJoin frameOverColumn3(Node... right) {
+		return new LexicalFrameLeftJoin(List.of(new BindAlias(Operand.constant(0), 0)), List.of(right),
+				new int[] { 3 });
+	}
+
+	private static List<String> column3(boolean compiled, int batch, KernelContext context, Node... pipeline)
+			throws Exception {
+		return KernelExpansionContractTest.execute(
+				new Kernel(5, List.of(pipeline), new Emit(new int[] { 3 }, false, OutputMods.none())), context,
+				compiled, batch);
 	}
 
 	@ParameterizedTest

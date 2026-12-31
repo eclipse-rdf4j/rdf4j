@@ -24,9 +24,12 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.math.BigInteger;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -154,6 +157,67 @@ class NativeBoundedReducerTest {
 		assertEquals(0L, manager.usedBytes());
 		assertEquals(NativeRuntimeValueSpill.CREATED.get() - created, NativeRuntimeValueSpill.DELETED.get() - deleted,
 				"both original and child payload owners must release every spill file");
+	}
+
+	/** Two spellings of one language tag are two ids of one term, in every table that does not use a bounded store. */
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 2 })
+	void unboundedTablesCompareGroupKeysByTerm(int width) {
+		String previous = System.getProperty(NativeCountGroupStore.ENABLED_PROPERTY);
+		System.setProperty(NativeCountGroupStore.ENABLED_PROPERTY, "false");
+		NativeLmdbQuerySource dictionary = source();
+		when(dictionary.hasCanonicalIds()).thenReturn(true);
+		when(dictionary.idOf(any(Value.class))).thenReturn(NativeLmdbQuerySource.UNKNOWN_ID);
+		when(dictionary.idOf(any(Value.class), anyInt())).thenReturn(NativeLmdbQuerySource.UNKNOWN_ID);
+		SyntheticValueSource source = SyntheticValueSource.forEvaluation(dictionary);
+		AggContext context = new AggContext(source, false);
+		int[] groups = IntStream.range(0, width).toArray();
+		AggregateSpec[] specs = { AggregateSpec.star("count") };
+		AggregateDistinctChannels channels = AggregateDistinctChannels.allHash(specs);
+		// more groups than the first allocation of either map holds
+		int terms = 400;
+		List<Long> twoRowsInEachGroup = Collections.nCopies(terms, 2L);
+		try (NativeGroupTable counts = NativeGroupTable.create(groups, specs, context, channels, true, false);
+				NativeGroupTable states = NativeGroupTable.create(groups, specs, context, channels, false, false);
+				NativeGroupTable worker = NativeGroupTable.createParallel(groups, specs, context, channels);
+				NativeGroupTable otherWorker = NativeGroupTable.createParallel(groups, specs, context, channels)) {
+			RowState row = row(source);
+			for (String tag : List.of("en", "EN")) {
+				for (int term = 0; term < terms; term++) {
+					int mark = row.mark();
+					long id = source.authority()
+							.idOfOrIntern(SimpleValueFactory.getInstance().createLiteral("text " + term, tag));
+					assertTrue(row.bind(0, id));
+					assertTrue(row.bind(1, id));
+					counts.add(row);
+					states.add(row);
+					(tag.equals("en") ? worker : otherWorker).add(row);
+					row.rollback(mark);
+				}
+			}
+			assertEquals(twoRowsInEachGroup, groupCounts(counts), "count columns");
+			assertEquals(twoRowsInEachGroup, groupCounts(states), "aggregate states");
+			worker.mergeFrom(otherWorker);
+			assertEquals(twoRowsInEachGroup, groupCounts(worker), "merged workers");
+		} finally {
+			context.close();
+			source.executionContext().close();
+			restore(NativeCountGroupStore.ENABLED_PROPERTY, previous);
+		}
+	}
+
+	private static List<Long> groupCounts(NativeGroupTable table) {
+		return switch (table.mode) {
+		case SINGLE_SLOT -> Arrays.stream(table.longGroups.values)
+				.filter(Objects::nonNull)
+				.map(state -> state.count(0))
+				.toList();
+		case TUPLE_COUNTS -> Arrays.stream(table.tupleCounts, 0, table.tuples.size).boxed().toList();
+		case TUPLE_STATES -> Arrays.stream(table.tupleStates, 0, table.tuples.size)
+				.map(state -> state.count(0))
+				.toList();
+		case ZERO -> throw new AssertionError("the table has group keys");
+		};
 	}
 
 	@Test

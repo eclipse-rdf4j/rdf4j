@@ -16,11 +16,13 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongUnaryOperator;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -53,6 +55,29 @@ final class RowState implements LmdbNativeSlotReader {
 	final ExactValuesRuntimeMetrics exactValuesMetrics;
 	/** One outcome-only cancellation signal shared by every row, cursor, kernel, and worker in this evaluation. */
 	final NativeCancellationToken cancellation;
+	private IdentityHashMap<RecordingNativeBooleanFilter, Boolean> unqualifiedFilters;
+
+	void noteUnqualifiedFilter(RecordingNativeBooleanFilter filter) {
+		SyntheticValueSource scope = evaluationScope();
+		if (scope == null) {
+			return;
+		}
+		if (unqualifiedFilters == null) {
+			unqualifiedFilters = new IdentityHashMap<>();
+		}
+		if (unqualifiedFilters.put(filter, Boolean.TRUE) == null) {
+			NativeExecutionContext context = scope.executionContext().filterOutcomeOwner();
+			if (filter.attempt != null) {
+				filter.attempt.unqualified(filter, context);
+			} else {
+				NativeFilterLease.Outcome outcome = context.openFilterOutcome(filter);
+				if (outcome != null) {
+					outcome.terminal(0L, 0L, false);
+				}
+			}
+		}
+	}
+
 	final int[] trailSlots;
 	final long[] trailOldValues;
 	/** Summary cells are never encoded in the primitive RDF term-id lane. */
@@ -79,6 +104,12 @@ final class RowState implements LmdbNativeSlotReader {
 	private long demandRowsConsumed;
 	/** The root result consumer reads this carrier without binding or nesting other operators on it. */
 	boolean terminalKernelOutput;
+	/** Per-evaluation decisions for the at most sixteen bound statement-field shapes of each finite domain. */
+	IdentityHashMap<MultiValuePatternPlan, byte[]> finiteAccessChoices;
+	/** Snapshot-valid shape proof, shared by every bound open of the same statement leaf in this row traversal. */
+	IdentityHashMap<PatternPlan, LmdbNativeFactorAlgebra.FunctionalEndpoints> functionalLeaves;
+	/** Qualified two-scan offers for this invocation's full-bag batch consumers. */
+	IdentityHashMap<SlotPlan, LmdbComposedBatchProgram.BoundPair> independentBatchJoins;
 	int trailSize;
 	long boundMask;
 	/**
@@ -87,6 +118,12 @@ final class RowState implements LmdbNativeSlotReader {
 	 * this mask to distinguish inherited bindings from physical bindings produced by their own left operand.
 	 */
 	long lexicalInputMask;
+	/**
+	 * The slots that the row around the innermost EXISTS had bound when its body was entered; none outside an EXISTS.
+	 * EXISTS puts the value of such a slot in the place of the variable, so it is a term of the query there. A slot
+	 * that the body binds is a variable. Unlike {@link #lexicalInputMask}, no other scope adds to this mask.
+	 */
+	long entryTermMask;
 	/** Nesting depth of explicit correlated scope frames such as EXISTS and LATERAL. */
 	int lexicalScopeDepth;
 	/** The currently active direct-LATERAL RHS occurrence, if one is being opened or advanced. */
@@ -123,7 +160,7 @@ final class RowState implements LmdbNativeSlotReader {
 	}
 
 	RowState(NativeLmdbQuerySource source, NativeSlotLayout layout, BindingSet base, TupleExpr telemetryTarget) {
-		this(source, layout, base, telemetryTarget, ExactValuesRuntimeMetrics.create(telemetryTarget),
+		this(source, layout, base, telemetryTarget, ExactValuesRuntimeMetrics.create(telemetryTarget, layout),
 				NativeCancellationToken.forSource(source));
 	}
 
@@ -134,7 +171,8 @@ final class RowState implements LmdbNativeSlotReader {
 
 	RowState(NativeLmdbQuerySource source, NativeSlotLayout layout, BindingSet base, TupleExpr telemetryTarget,
 			NativeCancellationToken cancellation) {
-		this(source, layout, base, telemetryTarget, ExactValuesRuntimeMetrics.create(telemetryTarget), cancellation);
+		this(source, layout, base, telemetryTarget, ExactValuesRuntimeMetrics.create(telemetryTarget, layout),
+				cancellation);
 	}
 
 	RowState(NativeLmdbQuerySource source, NativeSlotLayout layout, BindingSet base,
@@ -166,6 +204,7 @@ final class RowState implements LmdbNativeSlotReader {
 		}
 		this.baseBindingMask = baseMask;
 		this.lexicalInputMask = baseMask;
+		this.entryTermMask = baseMask == 0L ? 0L : NativeEntryBindings.entryTermMask(source, layout, baseMask);
 		this.view = new RowBindingSetView(source, layout, base, slots, false, this);
 		this.exactValuesMetrics = exactValuesMetrics;
 		this.cancellation = cancellation;
@@ -206,9 +245,13 @@ final class RowState implements LmdbNativeSlotReader {
 		this.demand = original.demand;
 		this.demandRowsConsumed = original.demandRowsConsumed;
 		this.terminalKernelOutput = original.terminalKernelOutput;
+		this.finiteAccessChoices = original.finiteAccessChoices;
+		this.functionalLeaves = original.functionalLeaves;
+		this.independentBatchJoins = original.independentBatchJoins;
 		this.trailSize = original.trailSize;
 		this.boundMask = original.boundMask;
 		this.lexicalInputMask = inputMask;
+		this.entryTermMask = original.entryTermMask;
 		this.lexicalScopeDepth = lexicalDepth;
 		this.lateralOccurrence = original.lateralOccurrence;
 		this.logicalSolutionIdentity = original.logicalSolutionIdentity;
@@ -515,6 +558,7 @@ final class RowState implements LmdbNativeSlotReader {
 		copy.probeWorkObserver = probeWorkObserver;
 		copy.directLmdbSweep = directLmdbSweep;
 		copy.lexicalInputMask = lexicalInputMask;
+		copy.entryTermMask = entryTermMask;
 		copy.lexicalScopeDepth = lexicalScopeDepth;
 		copy.lateralOccurrence = lateralOccurrence;
 		copy.logicalSolutionIdentity = logicalSolutionIdentity;
@@ -523,6 +567,7 @@ final class RowState implements LmdbNativeSlotReader {
 		copy.demand = demand;
 		copy.demandRowsConsumed = demandRowsConsumed;
 		copy.parallelOwnership = parallelOwnership;
+		copy.independentBatchJoins = independentBatchJoins;
 		return copy;
 	}
 
@@ -535,7 +580,7 @@ final class RowState implements LmdbNativeSlotReader {
 		if (remaining <= 1L && demand.allowGroupPrefixTrial()) {
 			return NativeRowDemand.FIRST;
 		}
-		return new NativeRowDemand(Math.max(1L, remaining), demand.allowGroupPrefixTrial());
+		return new NativeRowDemand(Math.max(1L, remaining), demand.allowGroupPrefixTrial(), demand.distinctRows());
 	}
 
 	void consumedDemandRow() {
@@ -550,9 +595,13 @@ final class RowState implements LmdbNativeSlotReader {
 		}
 	}
 
-	/** A semantic witness entry owns its current mapping and replay caches, retaining this row's execution identity. */
-	RowState invocationInput() {
-		BindingSet input = NativeEntryBindings.snapshot(view);
+	/**
+	 * A semantic witness entry owns its current mapping and replay caches, retaining this row's execution identity.
+	 *
+	 * @param substituted whether an EXISTS substitutes this row into the witness, which makes its values terms there
+	 */
+	RowState invocationInput(boolean substituted) {
+		BindingSet input = substituted ? NativeEntryBindings.substitutedRow(view) : NativeEntryBindings.snapshot(view);
 		SyntheticValueSource invocation = SyntheticValueSource.forInvocation(source, input);
 		RowState copy = new RowState(invocation, layout, input, telemetryTarget, exactValuesMetrics, cancellation);
 		copy.inheritDecodedInputAccounting(this);
@@ -608,6 +657,7 @@ final class RowState implements LmdbNativeSlotReader {
 		scalarFilterTelemetryEnabled = parent.scalarFilterTelemetryEnabled;
 		scalarFilterAttempt = parent.scalarFilterAttempt;
 		lexicalInputMask = parent.lexicalInputMask & boundMask;
+		entryTermMask = parent.entryTermMask & boundMask;
 		lexicalScopeDepth = parent.lexicalScopeDepth;
 		logicalSolutionIdentity = parent.logicalSolutionIdentity;
 		encounterOrderRequired = parent.encounterOrderRequired;
@@ -734,6 +784,49 @@ final class RowState implements LmdbNativeSlotReader {
 		return false;
 	}
 
+	/** Semantic solution compatibility: a present-null mapping has no RDF value constraining a returned term. */
+	boolean bindReturnedTerm(int slot, long id) {
+		requireRdfTerm(slot);
+		if (slots[slot] != LmdbNativeAggregateCompiler.NULL_CONTEXT_ID
+				|| base.getValue(layout.slotName(slot)) != null) {
+			return bindOrCheckTerm(slot, id);
+		}
+		if (slots[slot] == id) {
+			return true;
+		}
+		// Only lexical solution writeback uses this protocol. Pattern/default-context lookup equality and ordinary
+		// bind remain unchanged. The prior null mapping is owned by this mark and is restored by rollback.
+		trailBinding(slot, id);
+		return true;
+	}
+
+	/** A null-valued returned mapping keeps every already-present value or bound summary. */
+	void bindReturnedNull(int slot) {
+		NativeResultCell cell = summaryCell(slot);
+		if (slots[slot] != UNKNOWN || cell != null && cell.state() == NativeResultCell.State.BOUND) {
+			return;
+		}
+		// An absent/error physical cell has no mapping-domain member. Clear that lane through the same trail,
+		// instead of asking it to impersonate RDF or losing its state when the child rolls back.
+		trailBinding(slot, LmdbNativeAggregateCompiler.NULL_CONTEXT_ID);
+	}
+
+	private void trailBinding(int slot, long id) {
+		boolean wasBound = (boundMask & (1L << slot)) != 0L;
+		trailSlots[trailSize] = slot;
+		trailOldValues[trailSize] = slots[slot];
+		if (trailOldCells != null) {
+			trailOldCells[trailSize] = summaryCell(slot);
+		}
+		trailSize++;
+		slots[slot] = id;
+		if (summaryCells != null) {
+			summaryCells[slot] = null;
+		}
+		boundMask |= 1L << slot;
+		view.slotReplaced(wasBound, true);
+	}
+
 	int mark() {
 		return trailSize;
 	}
@@ -769,12 +862,12 @@ final class RowState implements LmdbNativeSlotReader {
 	 * MINUS, packed pipelines, {@link #replaceSlot(int, long)} callers) write slots without a trail entry, so an
 	 * attempt that a probe deadline stops inside its consumer loop leaves bindings the trail mark alone cannot undo.
 	 */
-	record AttemptStart(int trailMark, long lexicalInputMask, int lexicalScopeDepth, long[] slots,
+	record AttemptStart(int trailMark, long lexicalInputMask, long entryTermMask, int lexicalScopeDepth, long[] slots,
 			NativeResultCell[] summaryCells, NativeScalarFilterAttempt scalarFilterAttempt) {
 	}
 
 	AttemptStart attemptStart() {
-		return new AttemptStart(trailSize, lexicalInputMask, lexicalScopeDepth, slots.clone(),
+		return new AttemptStart(trailSize, lexicalInputMask, entryTermMask, lexicalScopeDepth, slots.clone(),
 				summaryCells == null ? null : summaryCells.clone(), scalarFilterAttempt);
 	}
 
@@ -785,6 +878,7 @@ final class RowState implements LmdbNativeSlotReader {
 	void restore(AttemptStart start) {
 		rollback(start.trailMark());
 		lexicalInputMask = start.lexicalInputMask();
+		entryTermMask = start.entryTermMask();
 		lexicalScopeDepth = start.lexicalScopeDepth();
 		scalarFilterAttempt = start.scalarFilterAttempt();
 		boolean changed = false;
@@ -1005,7 +1099,7 @@ final class RowState implements LmdbNativeSlotReader {
 final class ExactValuesAggregateCursor implements FactorizedRowCursor {
 	private final RowCursor delegate;
 	private final ExactValuesRuntimeMetrics metrics;
-	private long weight;
+	private final JoinWeightDelivery weights = new JoinWeightDelivery();
 
 	ExactValuesAggregateCursor(RowCursor delegate, ExactValuesRuntimeMetrics metrics) {
 		this.delegate = delegate;
@@ -1014,11 +1108,16 @@ final class ExactValuesAggregateCursor implements FactorizedRowCursor {
 
 	@Override
 	public boolean next() throws IOException {
+		// The query's own cancellation is polled by the aggregate that reads this cursor.
+		if (weights.repeat(null)) {
+			return true;
+		}
 		if (!delegate.next()) {
 			return false;
 		}
-		weight = delegate instanceof FactorizedRowCursor factorized ? factorized.multiplicity() : 1L;
+		long weight = JoinWeightDelivery.claim(delegate);
 		metrics.recordMatchedRows(weight);
+		weights.emit(weight);
 		return true;
 	}
 
@@ -1029,7 +1128,7 @@ final class ExactValuesAggregateCursor implements FactorizedRowCursor {
 
 	@Override
 	public long multiplicity() {
-		return weight;
+		return weights.multiplicity();
 	}
 }
 
@@ -1045,8 +1144,10 @@ final class ExactValuesRuntimeMetrics {
 		this.target = target;
 	}
 
-	static ExactValuesRuntimeMetrics create(TupleExpr target) {
-		return target != null && target.isRuntimeTelemetryEnabled() ? new ExactValuesRuntimeMetrics(target) : null;
+	static ExactValuesRuntimeMetrics create(TupleExpr target, NativeSlotLayout layout) {
+		return target != null && target.isRuntimeTelemetryEnabled() && layout.mayEmitExactValuesProbes()
+				? new ExactValuesRuntimeMetrics(target)
+				: null;
 	}
 
 	void recordProbes(long count) {
@@ -1080,15 +1181,27 @@ final class ExactValuesRuntimeMetrics {
  */
 @Experimental
 final class LongAggStateMap {
+	/** What decides whether two keys are the same term, or null when the keys themselves do. */
+	private final LongUnaryOperator termKeys;
+	/** The key of each group as its first row wrote it. */
 	long[] keys = new long[32];
 	AggState[] values = new AggState[32];
 	int size;
 
+	LongAggStateMap() {
+		this(null);
+	}
+
+	LongAggStateMap(LongUnaryOperator termKeys) {
+		this.termKeys = termKeys;
+	}
+
 	AggState get(long key) {
 		int mask = keys.length - 1;
-		int idx = mix(key) & mask;
+		long term = term(key);
+		int idx = mix(term) & mask;
 		while (values[idx] != null) {
-			if (keys[idx] == key) {
+			if (keys[idx] == key || termKeys != null && term(keys[idx]) == term) {
 				return values[idx];
 			}
 			idx = (idx + 1) & mask;
@@ -1104,9 +1217,13 @@ final class LongAggStateMap {
 		size++;
 	}
 
-	static void insert(long[] keys, AggState[] values, long key, AggState value) {
+	private long term(long key) {
+		return termKeys == null ? key : termKeys.applyAsLong(key);
+	}
+
+	private void insert(long[] keys, AggState[] values, long key, AggState value) {
 		int mask = keys.length - 1;
-		int idx = mix(key) & mask;
+		int idx = mix(term(key)) & mask;
 		while (values[idx] != null) {
 			idx = (idx + 1) & mask;
 		}
@@ -1420,6 +1537,8 @@ final class CopyBinding {
 	 * context requests that any more.
 	 */
 	boolean setNullOnError = false;
+	/** Actual Extension assignment, rather than a synthetic compatibility copy. RDF-null is an expression error. */
+	boolean assignment;
 
 	CopyBinding(int targetSlot, int sourceSlot, long constant) {
 		this(targetSlot, sourceSlot, constant, null);
@@ -1518,6 +1637,7 @@ final class CopyBinding {
 	CopyBinding withComputed(LmdbNativeCompiledInlineId workerComputed) {
 		CopyBinding rebound = new CopyBinding(targetSlot, -1, UNKNOWN, workerComputed, generatedKeyProof);
 		rebound.setNullOnError = setNullOnError;
+		rebound.assignment = assignment;
 		return rebound;
 	}
 
@@ -1526,6 +1646,7 @@ final class CopyBinding {
 		CopyBinding rebound = new CopyBinding(targetSlot, workerComputedValue, encounterOrderReplaySafe,
 				generatedKeyProof);
 		rebound.setNullOnError = setNullOnError;
+		rebound.assignment = assignment;
 		return rebound;
 	}
 
@@ -1575,7 +1696,8 @@ final class CopyBinding {
 							row.positionMask(targetSlot), row)
 					: UNKNOWN;
 		}
-		return computed != null ? computed.id(row) : sourceSlot >= 0 ? row.id(sourceSlot) : constant;
+		long value = computed != null ? computed.id(row) : sourceSlot >= 0 ? row.id(sourceSlot) : constant;
+		return assignment && value == 0L ? UNKNOWN : value;
 	}
 
 	boolean mayReadDictionary() {
@@ -1686,12 +1808,16 @@ final class FoldedValueSet {
 	final String valuesVariable;
 	final long[] ids;
 	final Value[] values;
+	/** Whether the folded condition compares strictly, see {@link ValueSetFilter}. */
+	final boolean strictEquality;
 
-	FoldedValueSet(String filteredVariable, String valuesVariable, long[] ids, Value[] values) {
+	FoldedValueSet(String filteredVariable, String valuesVariable, long[] ids, Value[] values,
+			boolean strictEquality) {
 		this.filteredVariable = filteredVariable;
 		this.valuesVariable = valuesVariable;
 		this.ids = ids;
 		this.values = values;
+		this.strictEquality = strictEquality;
 	}
 }
 

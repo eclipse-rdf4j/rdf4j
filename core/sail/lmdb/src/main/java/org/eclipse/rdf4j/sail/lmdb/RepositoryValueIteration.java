@@ -41,6 +41,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet.ResultSnapshotLayout;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.impl.WriterBindingSet;
 import org.eclipse.rdf4j.sail.SailException;
@@ -93,6 +94,7 @@ final class RepositoryValueIteration<T>
 	private final AtomicBoolean closed = new AtomicBoolean();
 	/** Nesting depth of hasNext and next calls; only read and written under this iteration's monitor. */
 	private int activeCalls;
+	private int activeCancellationCalls;
 	private volatile boolean cancellationRequested;
 	/**
 	 * The thread inside hasNext or next, or null. Calls are serialized by this iteration's monitor, so only the calling
@@ -233,6 +235,10 @@ final class RepositoryValueIteration<T>
 			}
 		}
 		if (!available) {
+			// An iteration below answers an interrupt with "no more rows"; the rows so far are not the whole result.
+			if (cancellationRequested || Thread.currentThread().isInterrupted()) {
+				throw new QueryInterruptedException("Query evaluation was interrupted before its last row");
+			}
 			sourceEnded = true;
 			close();
 			return false;
@@ -273,10 +279,14 @@ final class RepositoryValueIteration<T>
 			}
 			snapshot = arraySnapshotLayout.snapshotForResult(array);
 			flatValues = snapshot == null ? null : arraySnapshotLayout.resultValues();
-		} else if (!captured && extractor == SailResultValueExtractor.BINDING_SETS && sourceRow != null
-				&& sourceRow.getClass() == MapBindingSet.class) {
-			// A row that is still a compact projection is copied by sharing the projection it never writes.
-			snapshot = ((MapBindingSet) sourceRow).compactSnapshot();
+		} else if (!captured && extractor == SailResultValueExtractor.BINDING_SETS
+				&& sourceRow instanceof BindingSet bindings) {
+			// The repository snapshot exports only the mapping. Share the compact layout even when evaluation
+			// still needs an internal origin carrier on the source row.
+			BindingSet mapping = BindingSetOrigin.unwrap(bindings);
+			if (mapping.getClass() == MapBindingSet.class) {
+				snapshot = ((MapBindingSet) mapping).compactSnapshot();
+			}
 		}
 		// Identity with the default binding-set extractor guarantees T accepts a BindingSet.
 		@SuppressWarnings("unchecked")
@@ -1038,20 +1048,41 @@ final class RepositoryValueIteration<T>
 	 */
 	@Override
 	public boolean requestCancellation() {
-		if (closed.get()) {
-			return false;
-		}
-		cancellationRequested = true;
-		attention = true;
-		CooperativeCancellation.forward(source);
 		synchronized (lifetime) {
-			Thread thread = activeThread;
-			if (thread != null && thread != Thread.currentThread() && !interruptDelivered) {
-				interruptDelivered = true;
-				thread.interrupt();
+			if (closed.get()) {
+				return false;
+			}
+			activeCancellationCalls++;
+			attention = true;
+			cancellationRequested = true;
+		}
+		Throwable failure = null;
+		try {
+			CooperativeCancellation.forward(source);
+			return true;
+		} catch (RuntimeException | Error caught) {
+			failure = caught;
+			throw caught;
+		} finally {
+			synchronized (lifetime) {
+				Thread thread = activeThread;
+				if (thread != null && thread != Thread.currentThread() && !interruptDelivered) {
+					interruptDelivered = true;
+					thread.interrupt();
+				}
+				activeCancellationCalls--;
+			}
+			try {
+				drainIfIdle();
+			} catch (RuntimeException | Error cleanup) {
+				if (failure == null) {
+					throw cleanup;
+				}
+				if (cleanup != failure) {
+					failure.addSuppressed(cleanup);
+				}
 			}
 		}
-		return true;
 	}
 
 	/** Interrupts the thread inside hasNext or next, for a source whose own cancellation was requested directly. */
@@ -1121,7 +1152,7 @@ final class RepositoryValueIteration<T>
 	private void drainIfIdle() {
 		List<ValueResolutionScope> retired;
 		synchronized (lifetime) {
-			if (!closed.get() || activeThread != null || drainClaimed) {
+			if (!closed.get() || activeThread != null || activeCancellationCalls != 0 || drainClaimed) {
 				return;
 			}
 			drainClaimed = true;

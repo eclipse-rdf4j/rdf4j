@@ -1,0 +1,58 @@
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeSealedProjection.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeSealedProjection.java
+@@ -359,6 +359,9 @@
+ 		int conditions = 0;
+ 		IdentityHashMap<TupleExpr, Set<String>> conditionVars = new IdentityHashMap<>();
+ 		Map<List<String>, Integer> computedRecipes = new HashMap<>();
++		// Slots that are computed targets inside each node's subtree, carried beside Domain so no Domain consumer
++		// changes. A computed value's id is not a store id, so such a name never serves as a join key or condition name.
++		IdentityHashMap<TupleExpr, Long> computedMasks = new IdentityHashMap<>();
+ 		IdentityHashMap<TupleExpr, Boolean> spine = mandatorySpine(body);
+ 		java.util.LinkedHashMap<String, Integer> slots = new java.util.LinkedHashMap<>();
+ 		for (String name : observed)
+@@ -442,6 +445,7 @@
+ 				long possible = input.possible, assured = input.assured, resources = input.resource;
+ 				java.util.ArrayList<Alias> copies = new java.util.ArrayList<>();
+ 				java.util.ArrayList<String> computedTargets = new java.util.ArrayList<>();
++				long computedMask = computedMasks.getOrDefault(extension.getArg(), 0L);
+ 				for (ExtensionElem element : extension.getElements()) {
+ 					if (element.getClass() == ExtensionElem.class && element.getExpr().getClass() != Var.class) {
+ 						// A computed element: only on the mandatory spine, only the condition whitelist, every read
+@@ -469,6 +473,7 @@
+ 						if ((possible & computedBit) != 0L)
+ 							return null;
+ 						possible |= computedBit;
++						computedMask |= computedBit;
+ 						computedTargets.add(element.getName());
+ 						targets.add(element.getName());
+ 						continue;
+@@ -506,6 +511,7 @@
+ 					recipes.merge(List.copyOf(copies), 1, Integer::sum);
+ 				if (!computedTargets.isEmpty())
+ 					computedRecipes.merge(List.copyOf(computedTargets), 1, Integer::sum);
++				computedMasks.put(node, computedMask);
+ 				domains.put(node, new Domain(possible, assured, resources));
+ 				continue;
+ 			}
+@@ -535,6 +541,10 @@
+ 				continue;
+ 			}
+ 			Domain a = domains.get(left), b = domains.get(right);
++			long computedBoth = computedMasks.getOrDefault(left, 0L) | computedMasks.getOrDefault(right, 0L);
++			computedMasks.put(node, computedBoth);
++			if (type != Union.class && (a.possible & b.possible & computedBoth) != 0L)
++				return null; // A computed target is never a Join/LeftJoin key.
+ 			Set<String> conditionNames = conditionVars.get(node);
+ 			if (conditionNames != null) {
+ 				// Every condition variable must be produced by one of the operands. The condition adds no name and
+@@ -542,8 +552,8 @@
+ 				long produced = a.possible | b.possible;
+ 				for (String name : conditionNames) {
+ 					Integer slot = slots.get(name);
+-					if (slot == null || (produced & 1L << slot) == 0L)
+-						return null;
++					if (slot == null || (produced & 1L << slot) == 0L || (computedBoth & 1L << slot) != 0L)
++						return null; // nor a computed target a condition name
+ 				}
+ 				conditions++;
+ 			}

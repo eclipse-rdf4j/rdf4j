@@ -191,6 +191,11 @@ public class BindingSetAssignment extends AbstractQueryModelNode implements Tupl
 		if (source != null) {
 			var lookup = new ColumnLookup();
 			for (BindingSet set : source) {
+				if (set == null) {
+					guaranteedNames.clear();
+					firstRow = false;
+					continue;
+				}
 				Set<String> rowNames = set.getBindingNames();
 				lookup.select(set);
 				// Re-analyzing a filtered prepared table should not allocate a set per row when every row
@@ -225,8 +230,13 @@ public class BindingSetAssignment extends AbstractQueryModelNode implements Tupl
 		} else {
 			bindingNames = allNames;
 		}
-		if (firstRow && bindingNamesExplicit) {
-			guaranteedNames.addAll(bindingNames);
+		if (bindingNamesExplicit) {
+			if (restricted && firstRow && source != null) {
+				// The supplied values removed every row, so no remaining row can lack a declared name.
+				guaranteedNames.addAll(declaredBindingNames);
+			} else {
+				guaranteedNames.retainAll(declaredBindingNames);
+			}
 		}
 		assuredBindingNames = guaranteedNames;
 		if (source == null) {
@@ -269,6 +279,19 @@ public class BindingSetAssignment extends AbstractQueryModelNode implements Tupl
 	@Override
 	public int hashCode() {
 		return Objects.hash(bindingNamesExplicit, bindingNamesExplicit ? declaredBindingNames : null, bindingSets);
+	}
+
+	@Override
+	public boolean copyDetachedPlanningStateTo(QueryModelNode target, DetachedMetadataCopier metadata) {
+		if (!(target instanceof BindingSetAssignment copy) || !super.copyDetachedPlanningStateTo(target, metadata)) {
+			return false;
+		}
+		if (bindingNamesExplicit) {
+			copy.setDeclaredBindingNames(declaredBindingNames);
+		} else {
+			copy.setBindingNames(null);
+		}
+		return true;
 	}
 
 	@Override

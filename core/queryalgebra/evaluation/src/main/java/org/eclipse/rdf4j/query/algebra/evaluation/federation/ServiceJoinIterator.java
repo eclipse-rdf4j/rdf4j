@@ -14,16 +14,22 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.federation;
 
 import java.nio.charset.StandardCharsets;
+import java.util.NoSuchElementException;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLongArray;
+import java.util.function.LongConsumer;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.ConvertingIteration;
+import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
 import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.ServiceQueryEvaluationStep;
@@ -40,6 +46,13 @@ import org.eclipse.rdf4j.repository.sparql.federation.JoinExecutorBase;
  * @author Andreas Schwarte
  */
 public class ServiceJoinIterator extends JoinExecutorBase<BindingSet> {
+	private static final String DEFERRED_TELEMETRY_METADATA = "org.eclipse.rdf4j.query.algebra.evaluation.impl.deferredServiceTelemetry";
+	private static final int REQUEST = 0;
+	private static final int EVALUATE = 3;
+	private static final int ERROR = 4;
+	private static final int TIMEOUT = 5;
+	private static final int BYTES_SENT = 6;
+	private static final int BYTES_RECEIVED = 7;
 
 	protected Service service;
 
@@ -102,13 +115,14 @@ public class ServiceJoinIterator extends JoinExecutorBase<BindingSet> {
 	@Override
 	protected void handleBindings() throws Exception {
 		boolean runtimeTelemetryEnabled = isRuntimeTelemetryEnabled(service);
+		Object[] deferredTelemetry = deferredTelemetry(service);
 		boolean fallbackEvaluation = false;
 		try {
 			Var serviceRef = service.getServiceRef();
 			fallbackEvaluation = !serviceRef.hasValue();
 
 			if (!serviceRef.hasValue() || service.isSilent()) {
-				addScalarResults();
+				addScalarResults(deferredTelemetry);
 				return;
 			}
 			SPARQLQueries.initializeServiceReferences(service);
@@ -130,7 +144,7 @@ public class ServiceJoinIterator extends JoinExecutorBase<BindingSet> {
 			}
 			FederatedService fs = strategy.getService(serviceRef.getValue().stringValue());
 			if (!fs.preservesBNodeResultProvenance()) {
-				addScalarResults();
+				addScalarResults(deferredTelemetry);
 				return;
 			}
 			Object receivingScope = fs.getBNodeIdentityScope();
@@ -141,59 +155,203 @@ public class ServiceJoinIterator extends JoinExecutorBase<BindingSet> {
 			}
 
 			// use vectored evaluation
-			if (runtimeTelemetryEnabled) {
-				incrementLongMetric(service, TelemetryMetricNames.REMOTE_REQUEST_COUNT_ACTUAL);
-				incrementLongMetric(service, TelemetryMetricNames.REMOTE_EVALUATE_REQUEST_COUNT_ACTUAL);
-				addLongMetric(service, TelemetryMetricNames.REMOTE_BYTES_SENT_ACTUAL,
-						estimateUtf8Bytes(service.getServiceExpressionString()));
-			}
-			long started = runtimeTelemetryEnabled ? System.nanoTime() : 0L;
-			CloseableIteration<BindingSet> result = null;
+			ExternalValuePreparation.initializeQueryModel(service);
+			Set<String> writtenNames = ServiceQueryEvaluationStep.producedNames(service);
+			InputRuns runs = new InputRuns(leftIter);
+			runs.start();
+			CloseableIteration<BindingSet> first = evaluateRun(fs, runs, writtenNames, receivingScope,
+					referenceSupport, canonicalIDs, runtimeTelemetryEnabled, deferredTelemetry);
+			CloseableIteration<BindingSet> owned = first;
 			try {
-				try {
-					ExternalValuePreparation.initializeQueryModel(service);
-					CloseableIteration<BindingSet> checkedInputs = new ConvertingIteration<>(leftIter) {
-						@Override
-						protected BindingSet convert(BindingSet input) {
-							return ServiceQueryEvaluationStep.prepareOutgoingBindings(service, input, receivingScope,
-									referenceSupport, canonicalIDs);
+				addResult(new LookAheadIteration<>() {
+					private CloseableIteration<BindingSet> current = first;
+
+					@Override
+					protected BindingSet getNextElement() {
+						while (current != null) {
+							if (current.hasNext()) {
+								return current.next();
+							}
+							CloseableIteration<BindingSet> finished = current;
+							current = null;
+							finished.close();
+							// The next input row has other origin facts: it starts a further invocation. A service
+							// that left rows of its own invocation unread ends the join, as it always did.
+							if (runs.hasNext() || !runs.start()) {
+								return null;
+							}
+							try {
+								current = evaluateRun(fs, runs, writtenNames, receivingScope, referenceSupport,
+										canonicalIDs, runtimeTelemetryEnabled, deferredTelemetry);
+							} catch (RuntimeException failure) {
+								recordFailure(failure, runtimeTelemetryEnabled, deferredTelemetry);
+								throw failure;
+							}
 						}
-					};
-					CloseableIteration<BindingSet> externalBindings = ExternalValuePreparation
-							.initializeBindings(checkedInputs);
-					try (var active = allocation.activate();
-							QueryExecutionContext.Activation ignored = QueryExecutionContext.deferReplaySafepoints()) {
-						result = fs.evaluate(service, externalBindings, service.getBaseURI(), serviceContext);
+						return null;
 					}
-				} finally {
-					if (runtimeTelemetryEnabled) {
-						recordRequestLatency(service, started);
+
+					@Override
+					protected void handleClose() {
+						CloseableIteration<BindingSet> open = current;
+						current = null;
+						if (open != null) {
+							open.close();
+						}
 					}
-				}
+				});
+				owned = null;
 			} catch (RuntimeException | Error failure) {
-				ExternalValuePreparation.closeWithSuppressed(result, failure);
+				ExternalValuePreparation.closeWithSuppressed(owned, failure);
 				throw failure;
 			}
-			addResultAfterReplaySafepoint(result, runtimeTelemetryEnabled);
 		} catch (Exception e) {
-			if (runtimeTelemetryEnabled && !fallbackEvaluation) {
-				incrementLongMetric(service, TelemetryMetricNames.REMOTE_ERROR_COUNT_ACTUAL);
-				if (isTimeoutException(e)) {
-					incrementLongMetric(service, TelemetryMetricNames.REMOTE_TIMEOUT_COUNT_ACTUAL);
-				}
+			if (!fallbackEvaluation) {
+				recordFailure(e, runtimeTelemetryEnabled, deferredTelemetry);
 			}
 			throw e;
 		}
 	}
 
-	private void addScalarResults() {
+	private void recordFailure(Exception failure, boolean runtimeTelemetryEnabled, Object[] deferredTelemetry) {
+		if (runtimeTelemetryEnabled) {
+			addLongMetric(service, deferredTelemetry, ERROR, TelemetryMetricNames.REMOTE_ERROR_COUNT_ACTUAL, 1L);
+			if (isTimeoutException(failure)) {
+				addLongMetric(service, deferredTelemetry, TIMEOUT, TelemetryMetricNames.REMOTE_TIMEOUT_COUNT_ACTUAL,
+						1L);
+			}
+		}
+	}
+
+	/**
+	 * One batched invocation for the input rows of the current run. The service returns joined mappings without
+	 * provenance; every input row of a run has the same origin facts, so each mapping takes those facts and the names
+	 * the service wrote become local ({@link BindingSetOrigin.ExternalInput}).
+	 */
+	private CloseableIteration<BindingSet> evaluateRun(FederatedService fs, InputRuns runs, Set<String> writtenNames,
+			Object receivingScope, boolean referenceSupport, boolean canonicalIDs, boolean runtimeTelemetryEnabled,
+			Object[] deferredTelemetry) {
+		if (runtimeTelemetryEnabled) {
+			addLongMetric(service, deferredTelemetry, REQUEST, TelemetryMetricNames.REMOTE_REQUEST_COUNT_ACTUAL, 1L);
+			addLongMetric(service, deferredTelemetry, EVALUATE,
+					TelemetryMetricNames.REMOTE_EVALUATE_REQUEST_COUNT_ACTUAL, 1L);
+			addLongMetric(service, deferredTelemetry, BYTES_SENT, TelemetryMetricNames.REMOTE_BYTES_SENT_ACTUAL,
+					estimateUtf8Bytes(service.getServiceExpressionString()));
+		}
+		long started = runtimeTelemetryEnabled ? System.nanoTime() : 0L;
+		CloseableIteration<BindingSet> owned = null;
+		BindingSetOrigin.ExternalInput facts = runs.facts();
+		try {
+			try {
+				CloseableIteration<BindingSet> checkedInputs = new ConvertingIteration<>(runs) {
+					@Override
+					protected BindingSet convert(BindingSet input) {
+						return ServiceQueryEvaluationStep.prepareOutgoingBindings(service, input, receivingScope,
+								referenceSupport, canonicalIDs);
+					}
+				};
+				CloseableIteration<BindingSet> externalBindings = ExternalValuePreparation
+						.initializeBindings(checkedInputs);
+				try (var active = allocation.activate();
+						QueryExecutionContext.Activation ignored = QueryExecutionContext.deferReplaySafepoints()) {
+					owned = fs.evaluate(service, externalBindings, service.getBaseURI(), serviceContext);
+				}
+			} finally {
+				if (runtimeTelemetryEnabled) {
+					recordRequestLatency(service, deferredTelemetry, started);
+				}
+			}
+			QueryExecutionContext.checkpointReplaySafepoint();
+			if (runtimeTelemetryEnabled) {
+				owned = trackResponseBytes(service, deferredTelemetry, owned);
+			}
+			owned = ExternalValuePreparation.checkReplayAfterCalls(owned);
+			return new ConvertingIteration<>(owned) {
+				@Override
+				protected BindingSet convert(BindingSet row) {
+					return facts.extended(row, writtenNames);
+				}
+			};
+		} catch (RuntimeException | Error failure) {
+			ExternalValuePreparation.closeWithSuppressed(owned, failure);
+			throw failure;
+		}
+	}
+
+	/**
+	 * The left input as consecutive runs of rows with equal origin facts. The iteration ends at the first row whose
+	 * facts differ; {@link #start} then opens the next run with that row. Closing a run does not close the input.
+	 */
+	private static final class InputRuns implements CloseableIteration<BindingSet> {
+		private final CloseableIteration<BindingSet> input;
+		private BindingSet pending;
+		private BindingSetOrigin.ExternalInput pendingFacts;
+		private BindingSetOrigin.ExternalInput facts;
+
+		InputRuns(CloseableIteration<BindingSet> input) {
+			this.input = input;
+		}
+
+		private boolean peek() {
+			if (pending == null && input.hasNext()) {
+				pending = input.next();
+				pendingFacts = BindingSetOrigin.ExternalInput.of(pending);
+			}
+			return pending != null;
+		}
+
+		/** Opens the run of the next unread input row; false when the input is exhausted. */
+		boolean start() {
+			if (!peek()) {
+				return false;
+			}
+			facts = pendingFacts;
+			return true;
+		}
+
+		BindingSetOrigin.ExternalInput facts() {
+			return facts;
+		}
+
+		@Override
+		public boolean hasNext() {
+			return peek() && pendingFacts.sameAs(facts);
+		}
+
+		@Override
+		public BindingSet next() {
+			if (!hasNext()) {
+				throw new NoSuchElementException();
+			}
+			BindingSet row = pending;
+			pending = null;
+			pendingFacts = null;
+			return row;
+		}
+
+		@Override
+		public void remove() {
+			throw new UnsupportedOperationException();
+		}
+
+		@Override
+		public void close() {
+			// The join owns and closes the left input.
+		}
+	}
+
+	private void addScalarResults(Object[] deferredTelemetry) {
 		// Enqueue one lazy join, rather than one result per input, so a long input cannot fill the queue in the
 		// constructor.
 		QueryEvaluationStep request = input -> {
-			incrementLongMetric(service, TelemetryMetricNames.REMOTE_EVALUATE_REQUEST_COUNT_ACTUAL);
-			return scalarRight.evaluate(input);
+			addLongMetric(service, deferredTelemetry, EVALUATE,
+					TelemetryMetricNames.REMOTE_EVALUATE_REQUEST_COUNT_ACTUAL, 1L);
+			try (QueryExecutionContext.Activation ignored = QueryExecutionContext.deferReplaySafepoints()) {
+				return scalarRight.evaluate(input);
+			}
 		};
-		addResultAfterReplaySafepoint(JoinIterator.getInstance(ignored -> leftIter, request, bindings), false);
+		addResultAfterReplaySafepoint(JoinIterator.getInstance(ignored -> leftIter, request, bindings), false,
+				deferredTelemetry);
 	}
 
 	@Override
@@ -210,12 +368,13 @@ public class ServiceJoinIterator extends JoinExecutorBase<BindingSet> {
 		}
 	}
 
-	private void addResultAfterReplaySafepoint(CloseableIteration<BindingSet> result, boolean trackResponseBytes) {
+	private void addResultAfterReplaySafepoint(CloseableIteration<BindingSet> result, boolean trackResponseBytes,
+			Object[] deferredTelemetry) {
 		CloseableIteration<BindingSet> owned = result;
 		try {
 			QueryExecutionContext.checkpointReplaySafepoint();
 			if (trackResponseBytes) {
-				owned = trackResponseBytes(service, owned);
+				owned = trackResponseBytes(service, deferredTelemetry, owned);
 			}
 			owned = ExternalValuePreparation.checkReplayAfterCalls(owned);
 			addResult(owned);
@@ -237,8 +396,27 @@ public class ServiceJoinIterator extends JoinExecutorBase<BindingSet> {
 		service.setLongMetricActual(metricName, Math.max(0L, service.getLongMetricActual(metricName)) + delta);
 	}
 
-	private static void recordRequestLatency(Service service, long startedNanos) {
+	private static void addLongMetric(Service service, Object[] deferredTelemetry, int counter, String metricName,
+			long delta) {
+		if (deferredTelemetry != null && delta > 0L) {
+			AtomicLongArray counters = (AtomicLongArray) deferredTelemetry[0];
+			while (true) {
+				long current = counters.get(counter);
+				long next = current > Long.MAX_VALUE - delta ? Long.MAX_VALUE : current + delta;
+				if (counters.compareAndSet(counter, current, next)) {
+					return;
+				}
+			}
+		}
+		addLongMetric(service, metricName, delta);
+	}
+
+	private static void recordRequestLatency(Service service, Object[] deferredTelemetry, long startedNanos) {
 		long latencyNanos = Math.max(0L, System.nanoTime() - startedNanos);
+		if (deferredTelemetry != null) {
+			((LongConsumer) deferredTelemetry[1]).accept(latencyNanos);
+			return;
+		}
 		addLongMetric(service, TelemetryMetricNames.REMOTE_LATENCY_TOTAL_NANOS_ACTUAL, latencyNanos);
 		updateLatencyQuantileEstimate(service, TelemetryMetricNames.REMOTE_LATENCY_P50_NANOS_ACTUAL, 0.50,
 				latencyNanos);
@@ -266,12 +444,13 @@ public class ServiceJoinIterator extends JoinExecutorBase<BindingSet> {
 		service.setDoubleMetricActual(metricName, Math.max(0D, updated));
 	}
 
-	private static CloseableIteration<BindingSet> trackResponseBytes(Service service,
+	private static CloseableIteration<BindingSet> trackResponseBytes(Service service, Object[] deferredTelemetry,
 			CloseableIteration<BindingSet> delegate) {
 		return new ConvertingIteration<BindingSet, BindingSet>(delegate) {
 			@Override
 			protected BindingSet convert(BindingSet sourceObject) {
-				addLongMetric(service, TelemetryMetricNames.REMOTE_BYTES_RECEIVED_ACTUAL,
+				addLongMetric(service, deferredTelemetry, BYTES_RECEIVED,
+						TelemetryMetricNames.REMOTE_BYTES_RECEIVED_ACTUAL,
 						estimateUtf8Bytes(sourceObject == null ? null : sourceObject.toString()));
 				return sourceObject;
 			}
@@ -292,6 +471,15 @@ public class ServiceJoinIterator extends JoinExecutorBase<BindingSet> {
 
 	private static boolean isRuntimeTelemetryEnabled(Service service) {
 		return service != null && service.isRuntimeTelemetryEnabled();
+	}
+
+	private static Object[] deferredTelemetry(Service service) {
+		Object state = service == null ? null : service.getQueryModelMetadata(DEFERRED_TELEMETRY_METADATA);
+		if (!(state instanceof Object[] values) || values.length < 2
+				|| !(values[0] instanceof AtomicLongArray) || !(values[1] instanceof LongConsumer)) {
+			return null;
+		}
+		return values;
 	}
 
 	private static boolean isTimeoutException(Throwable throwable) {

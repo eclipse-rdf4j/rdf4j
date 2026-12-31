@@ -164,6 +164,92 @@ class LmdbDirectAdjacencyEphemeralTest {
 	}
 
 	@Test
+	void rebuildUsesTheCompleteNeighborContextOrderOfItsSnapshot() throws Exception {
+		for (String indexes : List.of("spco,spoc,pocs,posc", "psco,psoc,opcs,opsc", "spoc,opsc")) {
+			try (TripleStore store = new TripleStore(new File(dataDir, indexes), new LmdbStoreConfig(indexes), null)) {
+				long[] predicates = { uri(10), uri(11) };
+				long[] subjects = { uri(20), uri(21) };
+				long[] objects = { uri(30), uri(31) };
+				long graph = uri(40);
+				store.startTransaction();
+				for (long predicate : predicates) {
+					for (long subject : subjects) {
+						for (long object : objects) {
+							store.storeTriple(subject, predicate, object, 0, predicate == predicates[0]);
+							store.storeTriple(subject, predicate, object, graph, predicate == predicates[0]);
+						}
+					}
+				}
+				store.commit();
+				try (Txn reader = store.getTxnManager().createReadTxnPinned(store::getDataRevision)) {
+					var scanner = new LmdbAdjacencyTripleStoreScanner(store, reader, store.getDataRevision());
+					var account = new LmdbAdjacencyMemoryAccount(1 << 26);
+					for (var coverage : List.of(LmdbAdjacencyCoverage.full(),
+							LmdbAdjacencyCoverage.selected(new long[] { predicates[1] }, Set.of()))) {
+						try (var index = LmdbPagedCsfBaseBuilder.build(scanner, coverage, account, 1 << 20, 1 << 17)) {
+							assertThat(index.statementCount()).isEqualTo(coverage.isFull() ? 16 : 8);
+							for (int p = coverage.isFull() ? 0 : 1; p < predicates.length; p++) {
+								for (long subject : subjects) {
+									verifyRow(index, subject, p == 0 ? LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT
+											: LmdbAdjacencyPlane.PLANE_OUTGOING_INFERRED, predicates[p],
+											pairsInBothGraphs(objects, graph));
+								}
+								for (long object : objects) {
+									verifyRow(index, object, p == 0 ? LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+											: LmdbAdjacencyPlane.PLANE_INCOMING_INFERRED, predicates[p],
+											pairsInBothGraphs(subjects, graph));
+								}
+							}
+						}
+						assertThat(account.totalChargedBytes()).isZero();
+					}
+				}
+			}
+		}
+	}
+
+	private static List<long[]> pairsInBothGraphs(long[] neighbors, long graph) {
+		List<long[]> pairs = new ArrayList<>();
+		for (long neighbor : neighbors) {
+			pairs.add(new long[] { neighbor, 0 });
+			pairs.add(new long[] { neighbor, graph });
+		}
+		return pairs;
+	}
+
+	@Test
+	void rowLeadingIndexesCollectPredicatesAcrossNoncontiguousRuns() throws Exception {
+		try (var store = new TripleStore(new File(dataDir, "row-leading"), new LmdbStoreConfig("spoc,opsc"), null)) {
+			store.startTransaction();
+			store.storeTriple(uri(1), uri(30), uri(3), 0, true);
+			store.storeTriple(uri(2), uri(10), uri(4), 0, true);
+			store.storeTriple(uri(2), uri(30), uri(5), 0, true);
+			store.storeTriple(uri(1), uri(20), uri(4), 0, false);
+			store.storeTriple(uri(2), uri(10), uri(5), 0, false);
+			store.commit();
+			try (var reader = store.getTxnManager().createReadTxnPinned(store::getDataRevision)) {
+				var scanner = new LmdbAdjacencyTripleStoreScanner(store, reader, store.getDataRevision());
+				List<Long> predicates = new ArrayList<>();
+				scanner.scanPredicates(predicates::add);
+				assertThat(predicates).containsExactly(uri(10), uri(20), uri(30));
+			}
+		}
+	}
+
+	@Test
+	void groupingPrefixesAloneCannotAttestNeighborContextOrdering() throws Exception {
+		try (var store = new TripleStore(new File(dataDir, "context-before-neighbor"),
+				new LmdbStoreConfig("spco,psco,pocs,opcs"), null);
+				var reader = store.getTxnManager().createReadTxnPinned(store::getDataRevision)) {
+			var scanner = new LmdbAdjacencyTripleStoreScanner(store, reader, store.getDataRevision());
+			for (boolean outgoing : List.of(true, false)) {
+				assertThat(scanner.supportsOrderedScan(outgoing)).isFalse();
+				assertThat(scanner.supportsPredicatePartitionedScan(outgoing)).isFalse();
+			}
+		}
+	}
+
+	@Test
 	void buildAndCloseCreatesNoAdjacencyFiles() throws Exception {
 		long g1 = uri(9001);
 		long[][] quads = {

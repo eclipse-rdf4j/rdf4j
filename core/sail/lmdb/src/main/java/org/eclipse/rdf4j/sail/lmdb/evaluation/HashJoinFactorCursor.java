@@ -72,6 +72,7 @@ final class HashJoinFactorCursor implements LmdbNativeFactorCursor {
 					}
 					// The core's existing unfiltered fallback cannot recursively reopen this producer.
 					fallback = LmdbNativeFactorRows.scalar(core.fallbackPlan.open(row), row.slots.length);
+					core.recordBuildOutcome(false);
 				} else if (core.payloadSlots.length != 0 && !core.table.uniqueKeys && !inlinePayload) {
 					source = new PrimitiveHashJoinFactorSource(core.table);
 					groups = new BorrowedTupleBatch(source, 1);

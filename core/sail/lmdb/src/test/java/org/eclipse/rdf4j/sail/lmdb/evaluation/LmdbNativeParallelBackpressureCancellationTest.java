@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -58,8 +59,9 @@ class LmdbNativeParallelBackpressureCancellationTest {
 	@Timeout(30)
 	void closingResultDrainsFullOutputQueueWithoutClosingConnection() throws Exception {
 		Map<String, String> previousProperties = new HashMap<>();
-		SailRepository repository = new SailRepository(new LmdbStore(dataDir,
-				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)));
+		LmdbStore store = new LmdbStore(dataDir,
+				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true));
+		SailRepository repository = new SailRepository(store);
 		try {
 			setProperty(previousProperties, "rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 			setProperty(previousProperties, "rdf4j.lmdb.parallel.enabled", "true");
@@ -71,6 +73,9 @@ class LmdbNativeParallelBackpressureCancellationTest {
 			setProperty(previousProperties, "rdf4j.lmdb.kernelInterpreter.enabled", "false");
 			setProperty(previousProperties, "rdf4j.lmdb.janinoCodegen.enabled", "false");
 			loadData(repository);
+			// Forced parallel strategies need sibling snapshots of the query's own LMDB snapshot. Startup maintenance
+			// (deferred RDF-term-domain publication) may still commit after this load and would make them decline.
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
 			Set<Thread> workers = ConcurrentHashMap.newKeySet();
 			CountDownLatch workerScopesClosed = new CountDownLatch(WORKERS);
 			long initialBatches = LmdbNativeParallelPipelines.OUTPUT_BATCHES.get();

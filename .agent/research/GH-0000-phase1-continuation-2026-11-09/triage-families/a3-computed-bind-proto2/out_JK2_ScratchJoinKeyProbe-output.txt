@@ -1,0 +1,29 @@
+04:01:27,688 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found logback-core version 1.6.6
+04:01:27,688 |-INFO in ch.qos.logback.classic.util.ContextInitializer@64b31700 - No custom configurators were discovered as a service.
+04:01:27,688 |-INFO in ch.qos.logback.classic.util.ContextInitializer@64b31700 - Trying to configure with ch.qos.logback.classic.util.DefaultJoranConfigurator
+04:01:27,688 |-INFO in ch.qos.logback.classic.util.ContextInitializer@64b31700 - Constructed configurator of type class ch.qos.logback.classic.util.DefaultJoranConfigurator
+04:01:27,689 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found resource [logback-test.xml] at [file:/private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkA/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes/logback-test.xml]
+04:01:27,705 |-WARN in ch.qos.logback.classic.joran.action.LevelAction - <level> element is deprecated. Near [level] on line 9
+04:01:27,705 |-WARN in ch.qos.logback.classic.joran.action.LevelAction - Please use "level" attribute within <logger> or <root> elements instead.
+04:01:27,717 |-INFO in ch.qos.logback.classic.model.processor.ConfigurationModelHandlerFull - Scan attribute not set.
+04:01:27,720 |-INFO in ch.qos.logback.classic.model.processor.CallerInstructionLogic@3b65e559 - No contradictions in caller extraction instruction were detected
+04:01:27,720 |-INFO in ch.qos.logback.core.model.processor.AppenderModelHandler - Processing appender named [STDOUT]
+04:01:27,720 |-INFO in ch.qos.logback.core.model.processor.AppenderModelHandler - About to instantiate appender of type [ch.qos.logback.core.ConsoleAppender]
+04:01:27,722 |-INFO in ch.qos.logback.core.model.processor.ImplicitModelHandler - Assuming default type [ch.qos.logback.classic.encoder.PatternLayoutEncoder] for [encoder] property
+04:01:27,735 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - NOTE: Writing to the console can be slow. Try to avoid logging to the 
+04:01:27,735 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - console in production environments, especially in high volume systems.
+04:01:27,735 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - See also https://logback.qos.ch/codes.html#slowConsole
+04:01:27,735 |-INFO in ch.qos.logback.classic.model.processor.LevelModelHandler - ROOT level set to WARN
+04:01:27,736 |-INFO in ch.qos.logback.core.model.processor.AppenderRefModelHandler - Attaching appender named [STDOUT] to Logger[ROOT]
+04:01:27,736 |-INFO in ch.qos.logback.core.model.processor.DefaultProcessor@bae47a0 - End of configuration.
+04:01:27,736 |-INFO in ch.qos.logback.classic.joran.JoranConfigurator@74a9c4b0 - Registering current configuration as safe fallback point
+04:01:27,737 |-INFO in ch.qos.logback.classic.util.ContextInitializer@64b31700 - ch.qos.logback.classic.util.DefaultJoranConfigurator.configure() call lasted 48 milliseconds. ExecutionStatus=DO_NOT_INVOKE_NEXT_IF_ANY
+
+TRIAGE-JK [a1 computed IRI as subject] shape=0Projection  | rows=739 sealedRows=739 bag=equal originFacts=equal
+TRIAGE-JK [a2 computed IRI, OPTIONAL] shape=0Projection  | rows=752 sealedRows=739 bag=equal originFacts=equal
+TRIAGE-JK [a3a v+1 as object] shape=0Projection  | rows=1376 sealedRows=1376 bag=equal originFacts=equal
+TRIAGE-JK [a3b str(v) as object] shape=0Projection  | rows=391 sealedRows=391 bag=equal originFacts=equal
+TRIAGE-JK [a4a LeftJoin condition >] shape=0Projection  | rows=50 sealedRows=0 bag=equal originFacts=equal
+TRIAGE-JK [a4b LeftJoin condition =] shape=0Projection  | rows=50 sealedRows=0 bag=equal originFacts=equal
+TRIAGE-JK [a5a UNION off spine] shape=0Projection  | rows=105 sealedRows=0 bag=equal originFacts=equal
+TRIAGE-JK [a5b BIND on spine, UNION beside] shape=0Projection 5MathExpr 6ValueConstant  | rows=41 sealedRows=0 bag=equal originFacts=equal

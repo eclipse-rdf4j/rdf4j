@@ -36,6 +36,8 @@ final class LmdbNativeLexicalTopK {
 	private final LmdbNativeTopKExpression expression;
 	private final LmdbNativeTopKJoin join;
 	private final NativeBooleanFilter filter;
+	/** The filter of the running ranking pass. */
+	private NativeBooleanFilter opened;
 	private final LmdbNativePagePredicate predicate;
 	private final boolean ascending;
 	private final boolean lengthOrder;
@@ -162,7 +164,7 @@ final class LmdbNativeLexicalTopK {
 						&& view.lexicalPageCount() == view.pageCount();
 				try (var memory = reorder ? row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
 						.reserveIfAvailable(PageOrder.BYTES) : null) {
-					if (!visit(view, capacity, sort, dependent, memory == null ? null : new PageOrder())) {
+					if (!visitFiltered(view, capacity, sort, dependent, memory == null ? null : new PageOrder())) {
 						return null;
 					}
 				}
@@ -182,6 +184,32 @@ final class LmdbNativeLexicalTopK {
 		}
 	}
 
+	/** The ranking pass. Only this pass decides rows, so the filter is open only while it runs. */
+	private boolean visitFiltered(NativeAdjacency view, int capacity, NativeSpillSort sort, NativeProbe dependent,
+			PageOrder order) throws IOException {
+		if (filter == null) {
+			return visit(view, capacity, sort, dependent, order);
+		}
+		opened = filter.open(row);
+		Throwable primary = null;
+		try {
+			if (join != null && join.filter == null) {
+				// The filter is above the join, and this pass decides rows of the driver.
+				opened.incompleteInput();
+			}
+			boolean complete = visit(view, capacity, sort, dependent, order);
+			if (complete && !row.cancellation.isCancellationRequested()) {
+				opened.inputExhausted();
+			}
+			return complete;
+		} catch (Throwable failure) {
+			primary = failure;
+			throw failure;
+		} finally {
+			KernelRuntime.rethrowCloseFailureIfNotPrimary(KernelRuntime.closeResource(opened::close, primary), primary);
+		}
+	}
+
 	// The header pass (sort == null) only tightens the cutoff. In both passes a complete group
 	// can be rejected before opening any cursor into its pages. Never count skipped work twice.
 	private boolean visit(NativeAdjacency view, int capacity, NativeSpillSort sort, NativeProbe dependent,
@@ -198,6 +226,10 @@ final class LmdbNativeLexicalTopK {
 			if (!iri && end - start == LEXICAL_GROUP_PAGES && view.readLexicalGroup(start, bounds)
 					&& (outside() || decision(null) < 0)) {
 				if (sort != null) {
+					if (filter != null) {
+						// The rows of the group are not counted.
+						opened.incompleteInput();
+					}
 					skippedGroups++;
 					skipped += end - start;
 				}
@@ -251,9 +283,12 @@ final class LmdbNativeLexicalTopK {
 						continue;
 					}
 					if (filter != null && match != 0) {
-						filter.recordPageOutcome(match > 0, pages.quadCount());
+						opened.recordPageOutcome(match > 0, pages.quadCount());
 					}
 					if (match < 0 || outside()) {
+						if (match == 0) {
+							opened.incompleteInput();
+						}
 						skipped++;
 					} else {
 						collect(pages, sort, dependent, match > 0);
@@ -399,7 +434,7 @@ final class LmdbNativeLexicalTopK {
 	private boolean accepts(long object, long weight) {
 		int mark = row.mark();
 		try {
-			return row.bind(rootSlot, object) && filter.acceptRun(row, weight);
+			return row.bind(rootSlot, object) && opened.acceptRun(row, weight);
 		} finally {
 			row.rollback(mark);
 		}

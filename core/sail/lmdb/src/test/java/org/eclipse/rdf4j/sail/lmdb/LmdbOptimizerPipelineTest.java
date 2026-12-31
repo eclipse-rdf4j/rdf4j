@@ -18,29 +18,43 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 
 import org.eclipse.rdf4j.collection.factory.api.CollectionFactory;
 import org.eclipse.rdf4j.collection.factory.mapdb.MapDb3CollectionFactory;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Resource;
@@ -59,16 +73,30 @@ import org.eclipse.rdf4j.query.algebra.AggregateOperator;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Compare;
+import org.eclipse.rdf4j.query.algebra.Difference;
+import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.ListMemberOperator;
+import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.Or;
+import org.eclipse.rdf4j.query.algebra.Order;
+import org.eclipse.rdf4j.query.algebra.OrderElem;
+import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.ProjectionElem;
+import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
+import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
@@ -83,38 +111,254 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.StrictEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.StrictEvaluationStrategyFactory;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.BindingAssignerOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.BindingSetAssignmentInlinerOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.CompareOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ConstantOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.FilterOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.GraphScopeOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.IterativeEvaluationOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.OrderLimitOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ParentReferenceChecker;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryJoinOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryModelNormalizerOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.SameTermFilterOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.StandardQueryOptimizerPipeline;
-import org.eclipse.rdf4j.query.algebra.evaluation.sketch.SketchBasedJoinEstimator;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.TupleFunctionMagicPropertyOptimizer;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
+import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.parser.ParsedTupleQuery;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.NotifyingSailConnection;
+import org.eclipse.rdf4j.sail.base.SailDataset;
+import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.base.SailSourceConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategyFactory;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbOptimizerPipelineTest {
 
 	@Test
+	void nativePackedSearchPricesTheReflexivePathThatWillExecute() {
+		TripleSource source = new EmptyTripleSource();
+		var pipeline = new LmdbQueryOptimizerPipeline(new StrictEvaluationStrategy(source, null), source,
+				new EvaluationStatistics(), false, true);
+		TupleExpr input = parseTupleExpr("SELECT ?s WHERE { ?s <urn:p>* ?s }");
+		for (QueryOptimizer optimizer : pipeline.getOptimizers()) {
+			if (optimizer instanceof LmdbCascadesOptimizer) {
+				assertTrue(input.toString().contains("ZeroLengthPath"), input.toString());
+				assertFalse(input.toString().contains("ArbitraryLengthPath"), input.toString());
+				return;
+			}
+			optimizer.optimize(input, null, EmptyBindingSet.getInstance());
+		}
+		fail("missing packed planner");
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void distinctFinalizationReplaysTheSamePhysicalChoices(boolean nativeEngine, @TempDir Path directory)
+			throws Exception {
+		assertDistinctPhysicalChoices(nativeEngine, directory, true);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void autoDistinctReplaysAndExecutesItsPricedStatementAccesses(boolean nativeEngine, @TempDir Path directory)
+			throws Exception {
+		assertDistinctPhysicalChoices(nativeEngine, directory, false);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void genericStatementReaderCanStillExecuteDistinctCursorSkip(boolean nativeEngine, @TempDir Path directory)
+			throws Exception {
+		String property = "rdf4j.lmdb.nativeQueryEngine.forceRootGeneric";
+		String previous = System.setProperty(property, "true");
+		try {
+			assertGenericDistinctCursorSkip(nativeEngine, directory);
+		} finally {
+			restoreProperty(property, previous);
+		}
+	}
+
+	private static void assertGenericDistinctCursorSkip(boolean nativeEngine, Path directory) throws Exception {
+		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(nativeEngine));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI("urn:edge");
+			Set<String> expectedSubjects = new HashSet<>();
+			connection.begin();
+			for (int s = 0; s < 8; s++) {
+				var subject = vf.createIRI("urn:s" + s);
+				expectedSubjects.add(subject.stringValue());
+				for (int o = 0; o < 16; o++) {
+					connection.add(subject, predicate, vf.createIRI("urn:o" + o));
+				}
+			}
+			connection.commit();
+			store.rebuildFrontierStatistics();
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 120, TimeUnit.SECONDS);
+			String query = "SELECT DISTINCT ?s { ?s <urn:edge> ?hidden }";
+			try (var result = connection.prepareTupleQuery(query).evaluate()) {
+				assertThat(QueryResults.asList(result)).extracting(row -> row.getValue("s").stringValue())
+						.containsExactlyInAnyOrderElementsOf(expectedSubjects);
+			}
+			var explanation = connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry);
+			var pattern = LmdbDistinctCursorSkipTestSupport.firstStatementPattern((TupleExpr) explanation.tupleExpr());
+			assertEquals(LmdbDistinctCursorSkipSupport.ACCESS_MODE,
+					pattern.getStringMetricPlanned(TelemetryMetricNames.PLANNED_INDEX_ACCESS_MODE));
+			if (!nativeEngine) {
+				// The ordinary evaluator reports cursor events on the leaf. The generic native host reports at its
+				// root.
+				assertEquals(expectedSubjects.size(), pattern.getSourceRowsMatchedActual());
+				assertTrue(pattern.getLongMetricActual(TelemetryMetricNames.DISTINCT_CURSOR_SKIP_COUNT_ACTUAL) > 0);
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static void assertDistinctPhysicalChoices(boolean nativeEngine, Path directory, boolean exact)
+			throws Exception {
+		String previous = System.setProperty(LmdbCascadesOptimizer.MODE_PROPERTY, exact ? "exact" : "auto");
+		try {
+			verifyDistinctPhysicalChoices(nativeEngine, directory, exact);
+		} finally {
+			restoreProperty(LmdbCascadesOptimizer.MODE_PROPERTY, previous);
+		}
+	}
+
+	private static void verifyDistinctPhysicalChoices(boolean nativeEngine, Path directory, boolean exact)
+			throws Exception {
+		var config = new LmdbStoreConfig().setNativeEvaluationEnabled(nativeEngine).setOptimizerSamplingEnabled(false);
+		var store = new LmdbStore(directory.toFile(), config);
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var type = vf.createIRI("urn:t");
+			var ordinary = vf.createIRI("urn:Person");
+			var rare = vf.createIRI("urn:rare");
+			var edge = vf.createIRI("urn:q");
+			var selected = vf.createIRI("urn:s1");
+			connection.begin();
+			for (int i = 0; i < 30; i++) {
+				var subject = vf.createIRI("urn:s" + i);
+				connection.add(subject, type, ordinary);
+				for (int j = 0; j < 4; j++) {
+					connection.add(subject, edge, vf.createIRI("urn:s" + (i + j) % 30));
+				}
+			}
+			connection.add(selected, type, rare);
+			connection.commit();
+			store.rebuildFrontierStatistics();
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 120, TimeUnit.SECONDS);
+			String query = "SELECT DISTINCT ?s { ?s <urn:t> <urn:rare> . ?s <urn:q> ?hidden }";
+			TupleExpr fresh = (TupleExpr) connection.prepareTupleQuery(query)
+					.explain(Explanation.Level.Optimized)
+					.tupleExpr();
+			TupleExpr warm = (TupleExpr) connection.prepareTupleQuery(query)
+					.explain(Explanation.Level.Optimized)
+					.tupleExpr();
+			assertEquals("false", fresh.getStringMetricPlanned("optimizer.pipelinePlanCacheHit"));
+			assertEquals("true", warm.getStringMetricPlanned("optimizer.pipelinePlanCacheHit"));
+			var runtime = ((LmdbEvaluationStatistics) store.getSailStore().getEvaluationStatistics())
+					.estimatorRuntime();
+			var variant = runtime.frontierSettings()
+					.pipelinePlanCache()
+					.decisionCacheForTest()
+					.residentFamiliesForTest()
+					.values()
+					.stream()
+					.flatMap(family -> family.dispatcher().variants().stream())
+					.findFirst()
+					.orElseThrow();
+			var champion = variant.champion();
+			List<TupleExpr> plans = new ArrayList<>(List.of(fresh, warm));
+			if (variant.searchCertificate().exactInputIncumbent()) {
+				assertFalse(exact);
+				assertNull(champion.detachedRefreshWork());
+			} else {
+				assertNotNull(champion.detachedRefreshWork());
+				var refreshed = champion.detachedRefreshWork().execute();
+				assertEquals(champion.physicalFingerprint(), refreshed.physicalFingerprint());
+				assertEquals(champion.estimatedCostInterval(), refreshed.selectedCostInterval());
+				plans.add(refreshed.executableTemplate());
+			}
+			if (exact) {
+				assertEquals(!nativeEngine, containsExists(fresh), fresh.toString());
+			}
+			List<String> recipes = statementRecipes(fresh, false);
+			for (TupleExpr plan : plans) {
+				assertEquals(containsExists(fresh), containsExists(plan), plan.toString());
+				assertEquals(recipes, statementRecipes(plan, false));
+			}
+			if (nativeEngine) {
+				assertEquals(2, recipes.size(), "both native statement accesses must have priced recipes");
+				TupleExpr executed = (TupleExpr) connection.prepareTupleQuery(query)
+						.explain(Explanation.Level.Telemetry)
+						.tupleExpr();
+				assertEquals(recipes, statementRecipes(executed, true));
+			}
+			try (var rows = connection.prepareTupleQuery(query).evaluate()) {
+				assertEquals(List.of(selected),
+						QueryResults.asList(rows).stream().map(row -> row.getValue("s")).toList());
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static List<String> statementRecipes(TupleExpr expression, boolean executed) {
+		List<String> recipes = new ArrayList<>();
+		expression.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(StatementPattern pattern) {
+				String recipe = executed ? pattern.getStringMetricActual("optimizer.executedPhysicalRecipe")
+						: pattern.getStringMetricPlanned("optimizer.selectedPhysicalRecipe");
+				if (recipe != null) {
+					recipes.add(pattern.getPredicateVar().getValue() + "=" + recipe);
+				}
+			}
+		});
+		return recipes;
+	}
+
+	@Test
+	void automaticLmdbStoreUsesLmdbEvaluationStrategyFactoryBeforeInitialization() {
+		LmdbStore store = new LmdbStore();
+		assertInstanceOf(LmdbEvaluationStrategyFactory.class, store.getEvaluationStrategyFactory());
+	}
+
 	void physicalJoinReorderingPreservesGroupScope(@TempDir File dataDir) {
 		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc")
 				.setNativeEvaluationEnabled(false)
-				.setDirectAdjacencyEnabled(false)
-				.setSketchEstimatorEnabled(false));
+				.setDirectAdjacencyEnabled(false));
 		store.setExperimentalQueryOptimizations(true);
 		SailRepository repository = new SailRepository(store);
 		try (SailRepositoryConnection connection = repository.getConnection()) {
@@ -154,9 +398,15 @@ class LmdbOptimizerPipelineTest {
 				() -> assertThat(LmdbPartitionedDistinctIteration.class.getModifiers() & accessModifiers)
 						.as("partitioned DISTINCT iteration access")
 						.isZero(),
+				// The native strategy factory lives in the evaluation package and builds this pipeline, so the
+				// constructor is public; it is marked as internal API instead of being package-private.
 				() -> assertThat(experimentalConstructor & accessModifiers)
 						.as("experimental pipeline's stable DISTINCT constructor access")
-						.isZero(),
+						.isEqualTo(Modifier.PUBLIC),
+				() -> assertThat(LmdbQueryOptimizerPipeline.class.getDeclaredConstructor(constructorParameters)
+						.isAnnotationPresent(InternalUseOnly.class))
+								.as("experimental pipeline's constructor is internal API")
+								.isTrue(),
 				() -> assertThat(standardConstructor & accessModifiers)
 						.as("standard pipeline's stable DISTINCT constructor access")
 						.isZero());
@@ -175,7 +425,2145 @@ class LmdbOptimizerPipelineTest {
 		assertInstanceOf(DefaultEvaluationStrategy.class, strategy);
 		assertTrue(optimizers.stream().anyMatch(QueryJoinOptimizer.class::isInstance));
 		assertTrue(optimizers.stream().anyMatch(LmdbOrderByOptimizer.class::isInstance));
-		assertFalse(optimizers.stream().anyMatch(LmdbSketchJoinOptimizer.class::isInstance));
+		assertFalse(optimizers.stream().anyMatch(LmdbCascadesOptimizer.class::isInstance));
+	}
+
+	@Test
+	void automaticLmdbStoreKeepsLmdbEvaluationStrategyFactoryAfterFrontierRebuild(@TempDir File dataDir)
+			throws Exception {
+		LmdbStore store = new LmdbStore(dataDir, frontierConfig("spoc"));
+		store.init();
+		try {
+			addSingleStatement(store, "urn:ready");
+			LmdbGcTestMaintenance.awaitPostReady(store);
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+			LmdbPlannerAwait.awaitLmdbOptimizerPipeline(store, Duration.ofSeconds(10));
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@Test
+	void lowHeapAutomaticStoreUsesUnifiedEngineAndPageCardinality(@TempDir File dataDir) throws Exception {
+		ProcessResult result = runLowHeapProbe(dataDir);
+		assertEquals(0, result.exitCode, result.output);
+		assertTrue(result.output.contains("LOW_HEAP_UNIFIED_ENGINE_OK"), result.output);
+	}
+
+	@Test
+	void longLivedConnectionsChooseCurrentAutomaticFactoryPerQueryCreation(@TempDir File dataDir) throws Exception {
+		LmdbStore store = new LmdbStore(dataDir, frontierConfig("spoc"));
+		store.init();
+		try (NotifyingSailConnection connection = store.getConnection()) {
+			EvaluationStrategyFactory factory = capturedEvaluationStrategyFactory(connection);
+			assertInstanceOf(LmdbEvaluationStrategy.class, createEvaluationStrategy(factory));
+			addSingleStatement(store, "urn:adaptive");
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+			LmdbPlannerAwait.awaitPlannerAssertion("long-lived connection chooses LMDB factory",
+					() -> assertInstanceOf(LmdbEvaluationStrategy.class, createEvaluationStrategy(factory)));
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@Test
+	void automaticFactoryPreservesConfiguredPipelineAfterFrontierRebuild(@TempDir File dataDir) throws Exception {
+		QueryOptimizerPipeline customPipeline = List::of;
+		LmdbStore store = new LmdbStore(dataDir, frontierConfig("spoc"));
+		store.getEvaluationStrategyFactory().setOptimizerPipeline(customPipeline);
+		store.init();
+		try {
+			addSingleStatement(store, "urn:configured-pipeline");
+			LmdbGcTestMaintenance.awaitPostReady(store);
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+			LmdbPlannerAwait.awaitPlannerAssertion("automatic factory preserves configured pipeline",
+					() -> assertSame(customPipeline,
+							store.getEvaluationStrategyFactory().getOptimizerPipeline().orElse(null)));
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@Test
+	void configuredOptimizerPipelineRunsForEveryQueryWithoutDefaultPlanReuse(@TempDir File dataDir) {
+		AtomicInteger invocations = new AtomicInteger();
+		QueryOptimizerPipeline customPipeline = () -> List.of((tupleExpr, dataset, bindings) -> {
+			invocations.incrementAndGet();
+			tupleExpr.setStringMetricPlanned("optimizer.customPipelineInvoked", "true");
+		});
+		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc"));
+		store.getEvaluationStrategyFactory().setOptimizerPipeline(customPipeline);
+		var repository = new SailRepository(store);
+		repository.init();
+		try (var connection = repository.getConnection()) {
+			String query = "SELECT ?subject WHERE { ?subject <urn:predicate> ?object }";
+			TupleExpr first = (TupleExpr) connection.prepareTupleQuery(query)
+					.explain(Explanation.Level.Optimized)
+					.tupleExpr();
+			TupleExpr second = (TupleExpr) connection.prepareTupleQuery(query)
+					.explain(Explanation.Level.Optimized)
+					.tupleExpr();
+			assertEquals(2, invocations.get());
+			assertEquals("true", first.getStringMetricPlanned("optimizer.customPipelineInvoked"));
+			assertEquals("true", second.getStringMetricPlanned("optimizer.customPipelineInvoked"));
+			assertFalse(Boolean.parseBoolean(second.getStringMetricPlanned("optimizer.pipelinePlanCacheHit")));
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void correlatedPositiveOptionalRetainsSerializableBoundLookup(@TempDir File dataDir) {
+		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,ospc,psoc,posc"));
+		SailRepository repository = new SailRepository(store);
+		repository.init();
+		try (var connection = repository.getConnection()) {
+			String namespace = "urn:test:serializable-optional:";
+			IRI painter = SimpleValueFactory.getInstance().createIRI(namespace, "Painter");
+			IRI paints = SimpleValueFactory.getInstance().createIRI(namespace, "paints");
+			IRI rembrandt = SimpleValueFactory.getInstance().createIRI(namespace, "rembrandt");
+			connection.add(rembrandt, RDF.TYPE, painter);
+			for (String painting : List.of("nightwatch", "artemisia", "danae")) {
+				connection.add(rembrandt, paints, SimpleValueFactory.getInstance().createIRI(namespace, painting));
+			}
+			connection.begin(IsolationLevels.SERIALIZABLE);
+			TupleExpr optimized = (TupleExpr) connection.prepareTupleQuery("""
+					SELECT ?painting WHERE {
+					  ?painter a <urn:test:serializable-optional:Painter>
+					  OPTIONAL { ?painter <urn:test:serializable-optional:paints> ?painting }
+					}
+					""").explain(Explanation.Level.Optimized).tupleExpr();
+			List<LeftJoin> optionals = new ArrayList<>();
+			optimized.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+				@Override
+				public void meet(LeftJoin node) {
+					optionals.add(node);
+					super.meet(node);
+				}
+			});
+			assertEquals(1, optionals.size(), () -> diagnosticPlan(optimized));
+			assertFalse("hash".equals(optionals.getFirst().getStringMetricPlanned("optimizer.joinAlgorithmHint")),
+					() -> "A correlated OPTIONAL hash scan broadens the SERIALIZABLE observation range:\n"
+							+ diagnosticPlan(optimized));
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void configuredEvaluationStrategyFactoryIsHonored() {
+		LmdbStoreConfig config = new LmdbStoreConfig();
+		config.setEvaluationStrategyFactoryClassName(StrictEvaluationStrategyFactory.class.getName());
+		LmdbStore store = new LmdbStore(config);
+		assertInstanceOf(StrictEvaluationStrategyFactory.class, store.getEvaluationStrategyFactory());
+		assertFalse(store.getEvaluationStrategyFactory() instanceof LmdbEvaluationStrategyFactory);
+	}
+
+	@Test
+	void lmdbPipelineRunsNormalizationBeforePackedCascadesByDefault() {
+		TripleSource tripleSource = new EmptyTripleSource();
+		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+		List<QueryOptimizer> optimizers = optimizers(
+				new LmdbQueryOptimizerPipeline(strategy, tripleSource, new EvaluationStatistics()).getOptimizers());
+		int filterIndex = indexOf(optimizers, FilterOptimizer.class);
+		int filterSimplifierIndex = indexOf(optimizers, LmdbFilterSimplifierOptimizer.class);
+		int cascadesIndex = indexOf(optimizers, LmdbCascadesOptimizer.class);
+		int graphScopeIndex = indexOf(optimizers, GraphScopeOptimizer.class);
+		int tupleFunctionIndex = indexOf(optimizers, TupleFunctionMagicPropertyOptimizer.class);
+		assertTrue(graphScopeIndex > indexOf(optimizers, BindingAssignerOptimizer.class));
+		assertTrue(tupleFunctionIndex > graphScopeIndex);
+		assertTrue(tupleFunctionIndex < indexOf(optimizers, ConstantOptimizer.class));
+		assertEquals(1L, optimizers.stream().filter(TupleFunctionMagicPropertyOptimizer.class::isInstance).count());
+		assertEquals(1L, optimizers.stream().filter(GraphScopeOptimizer.class::isInstance).count());
+		assertTrue(filterIndex >= 0);
+		assertTrue(filterSimplifierIndex >= 0);
+		assertTrue(cascadesIndex >= 0);
+		assertTrue(filterIndex < cascadesIndex);
+		assertTrue(filterSimplifierIndex < cascadesIndex);
+		assertTrue(indexOf(optimizers, CompareOptimizer.class) < cascadesIndex);
+		assertTrue(indexOf(optimizers, SameTermFilterOptimizer.class) < cascadesIndex);
+		assertTrue(optimizers.stream().anyMatch(LmdbFilterSimplifierOptimizer.class::isInstance));
+		assertTrue(indexOf(optimizers, LmdbBoundSimplifierOptimizer.class) >= 0);
+		assertTrue(indexOf(optimizers, LmdbBoundSimplifierOptimizer.class) < indexOf(optimizers,
+				LmdbFilterSimplifierOptimizer.class));
+		assertFalse(optimizers.stream()
+				.anyMatch(optimizer -> "ProjectionRemovalOptimizer".equals(optimizer.getClass().getSimpleName())));
+		assertTrue(indexOf(optimizers, LmdbBoundSimplifierOptimizer.class) < indexOf(optimizers,
+				LmdbSetSemanticsOptimizer.class));
+		assertTrue(indexOf(optimizers, LmdbSetSemanticsOptimizer.class) < indexOf(optimizers,
+				LmdbFilterSimplifierOptimizer.class));
+		assertEquals(1L, optimizers.stream().filter(LmdbSetSemanticsOptimizer.class::isInstance).count(),
+				"Finite membership semi-filters are Cascades alternatives; a second eager set-semantics pass would "
+						+ "suppress the reorderable finite-anchor join before costing");
+		assertTrue(indexOf(optimizers, LmdbFilterSimplifierOptimizer.class) < cascadesIndex);
+		assertFalse(optimizers.stream().anyMatch(BindingSetAssignmentInlinerOptimizer.class::isInstance));
+		assertFalse(optimizers.subList(cascadesIndex + 1, optimizers.size())
+				.stream()
+				.anyMatch(FilterOptimizer.class::isInstance));
+		assertFalse(optimizers.subList(cascadesIndex + 1, optimizers.size())
+				.stream()
+				.anyMatch(IterativeEvaluationOptimizer.class::isInstance));
+		assertEquals(List.of(ReflexiveStarPathOptimizer.class, LmdbDistinctOrderMarkingOptimizer.class,
+				StandardQueryOptimizerPipeline.getFilterInValuesOptimizer().getClass(), OrderLimitOptimizer.class,
+				LmdbDistinctWitnessOptimizer.class), nonCheckerOptimizerTypesAfter(optimizers, cascadesIndex),
+				"The generic path and DISTINCT finalizers consume the chosen join order");
+		assertFalse(optimizers.stream().anyMatch(QueryJoinOptimizer.class::isInstance));
+	}
+
+	@Test
+	void lmdbPrepassesRetainSharedUnionInputsForCostedSearch() {
+		ValueFactory values = SimpleValueFactory.getInstance();
+		BindingSetAssignment sharedInput = new BindingSetAssignment();
+		sharedInput.setBindingNames(Set.of("s"));
+		sharedInput.setBindingSets(List.of(new ListBindingSet(List.of("s"),
+				values.createIRI("urn:union:subject"))));
+		QueryRoot root = new QueryRoot(new Join(sharedInput,
+				new Union(firstStatementPattern(values.createIRI("urn:union:first")).clone(),
+						firstStatementPattern(values.createIRI("urn:union:second")).clone())));
+		QueryRoot legacy = root.clone();
+		new QueryModelNormalizerOptimizer().optimize(legacy, null, EmptyBindingSet.getInstance());
+		assertInstanceOf(Union.class, legacy.getArg(), "the legacy normalizer still distributes this eligible fixture");
+
+		TripleSource tripleSource = new EmptyTripleSource();
+		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+		for (QueryOptimizer optimizer : new LmdbQueryOptimizerPipeline(strategy, tripleSource,
+				new EvaluationStatistics()).getOptimizers()) {
+			if (optimizer instanceof LmdbCascadesOptimizer) {
+				break;
+			}
+			optimizer.optimize(root, null, EmptyBindingSet.getInstance());
+		}
+		Join retained = assertInstanceOf(Join.class, root.getArg(),
+				"the packed optimizer must receive the shared input before deciding whether distribution is cheaper");
+		assertInstanceOf(BindingSetAssignment.class, retained.getLeftArg());
+		assertInstanceOf(Union.class, retained.getRightArg());
+	}
+
+	@Test
+	void lmdbPipelineHasNoPostCascadesCorrelatedPlacementPass() {
+		TripleSource tripleSource = new EmptyTripleSource();
+		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+		List<QueryOptimizer> optimizers = optimizers(
+				new LmdbQueryOptimizerPipeline(strategy, tripleSource, new EvaluationStatistics()).getOptimizers());
+		int cascadesIndex = indexOf(optimizers, LmdbCascadesOptimizer.class);
+		assertFalse(
+				optimizers.subList(cascadesIndex + 1, optimizers.size())
+						.stream()
+						.anyMatch(optimizer -> "LmdbCorrelatedFilterPlacementOptimizer"
+								.equals(optimizer.getClass().getSimpleName())),
+				"Correlated predicate placement is saturated and costed in the memo; extracted winners are immutable");
+	}
+
+	@Test
+	void lmdbPipelineFinalizesOrderLimitAfterCascades() {
+		TripleSource tripleSource = new EmptyTripleSource();
+		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+		List<QueryOptimizer> optimizers = optimizers(
+				new LmdbQueryOptimizerPipeline(strategy, tripleSource, new EvaluationStatistics()).getOptimizers());
+		int cascadesIndex = indexOf(optimizers, LmdbCascadesOptimizer.class);
+		assertTrue(
+				optimizers.subList(cascadesIndex + 1, optimizers.size())
+						.stream()
+						.anyMatch(OrderLimitOptimizer.class::isInstance),
+				"the final algebra pass must expose bounded top-k through width-preserving projections");
+	}
+
+	@Test
+	void narrowingProjectionSurvivesPrepassesAndIsCostedBeforeBlockingOrder() {
+		String previousMode = System.setProperty(LmdbCascadesOptimizer.MODE_PROPERTY, "exact");
+		try {
+			// Packed planning declines numeric literal objects (see LmdbCacheValueCopies and
+			// LmdbBuiltinValueCacheAdmissionTest), so the rows carry lexical xsd:int terms.
+			BindingSetAssignment rows = wideOrderValuesWithLexicalNumbers(128);
+			ProjectionElemList projectedNames = new ProjectionElemList();
+			projectedNames.addElement(new ProjectionElem("o"));
+			QueryRoot root = new QueryRoot(new Slice(
+					new Projection(new Order(rows, new OrderElem(new Var("o"))), projectedNames, false), 0L, 10L));
+			TripleSource tripleSource = new EmptyTripleSource();
+			StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+			for (QueryOptimizer optimizer : new LmdbQueryOptimizerPipeline(strategy, tripleSource,
+					new EvaluationStatistics()).getOptimizers()) {
+				if (optimizer instanceof LmdbCascadesOptimizer) {
+					Slice beforeCascades = assertInstanceOf(Slice.class, root.getArg());
+					Projection survivingProjection = assertInstanceOf(Projection.class, beforeCascades.getArg());
+					assertInstanceOf(Order.class, survivingProjection.getArg(),
+							"narrowing projection must reach memo import instead of being erased by an eager pass");
+					optimizer.optimize(root, null, EmptyBindingSet.getInstance());
+					break;
+				}
+				optimizer.optimize(root, null, EmptyBindingSet.getInstance());
+			}
+			Slice selectedSlice = assertInstanceOf(Slice.class, root.getArg(), () -> root.toString());
+			Order selectedOrder = assertInstanceOf(Order.class, selectedSlice.getArg(), () -> root.toString());
+			Projection selectedInput = assertInstanceOf(Projection.class, selectedOrder.getArg(),
+					() -> root.toString());
+			assertInstanceOf(BindingSetAssignment.class, selectedInput.getArg());
+			assertEquals("COMPLETE", root.getStringMetricPlanned("optimizer.cascadesCompleteness"));
+		} finally {
+			restoreProperty(LmdbCascadesOptimizer.MODE_PROPERTY, previousMode);
+		}
+	}
+
+	@Test
+	void widthPreservingProjectionRetainsBoundedTopKAfterCascades() {
+		QueryRoot root = new QueryRoot(new Slice(new Projection(
+				new Order(wideOrderValues(128), new OrderElem(new Var("o"))), allOrderValueNames(), false), 0L, 10L));
+		optimizeWithLmdbPipeline(root);
+		Slice selectedSlice = assertInstanceOf(Slice.class, root.getArg());
+		Order selectedOrder = assertInstanceOf(Order.class, selectedSlice.getArg(),
+				"the bounded slice must remain visible above ORDER through a width-preserving projection");
+		Projection selectedInput = assertInstanceOf(Projection.class, selectedOrder.getArg());
+		assertInstanceOf(BindingSetAssignment.class, selectedInput.getArg());
+	}
+
+	@Test
+	void distinctWidthPreservingProjectionRetainsBoundedTopKAfterCascades() {
+		QueryRoot root = new QueryRoot(
+				new Slice(new Distinct(new Projection(new Order(wideOrderValues(128), new OrderElem(new Var("o"))),
+						allOrderValueNames(), false)), 0L, 10L));
+		optimizeWithLmdbPipeline(root);
+		Slice selectedSlice = assertInstanceOf(Slice.class, root.getArg());
+		Reduced selectedReduced = assertInstanceOf(Reduced.class, selectedSlice.getArg(),
+				"DISTINCT above a reordered top-k must become REDUCED to preserve bounded execution");
+		Order selectedOrder = assertInstanceOf(Order.class, selectedReduced.getArg());
+		Projection selectedInput = assertInstanceOf(Projection.class, selectedOrder.getArg());
+		assertInstanceOf(BindingSetAssignment.class, selectedInput.getArg());
+	}
+
+	@Test
+	void lmdbPipelineDelegatesCommonUnionPrefixFactoringToUnifiedMemoSearch() {
+		TripleSource tripleSource = new EmptyTripleSource();
+		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+		List<QueryOptimizer> optimizers = optimizers(
+				new LmdbQueryOptimizerPipeline(strategy, tripleSource, new EvaluationStatistics()).getOptimizers());
+		assertFalse(optimizers.stream().anyMatch(IterativeEvaluationOptimizer.class::isInstance),
+				"an eager factoring pass must not erase the original UNION alternative before memo import");
+	}
+
+	@Test
+	void lmdbPipelineEnablesCascadesByDefault() {
+		String previousMode = System.clearProperty("rdf4j.optimizer.lmdb.cascades.mode");
+		try {
+			TripleSource tripleSource = new EmptyTripleSource();
+			StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+			List<String> optimizers = optimizers(
+					new LmdbQueryOptimizerPipeline(strategy, tripleSource, new EvaluationStatistics()).getOptimizers())
+							.stream()
+							.map(optimizer -> optimizer.getClass().getSimpleName())
+							.collect(Collectors.toList());
+			int cascadesIndex = optimizers.indexOf("LmdbCascadesOptimizer");
+			int filterSimplifierIndex = optimizers.indexOf("LmdbFilterSimplifierOptimizer");
+			assertTrue(cascadesIndex >= 0, optimizers.toString());
+			assertTrue(filterSimplifierIndex < cascadesIndex, optimizers.toString());
+			assertTrue(optimizers.indexOf("OrderLimitOptimizer") > cascadesIndex, optimizers.toString());
+			assertFalse(optimizers.contains("LmdbSketchJoinOptimizer"), optimizers.toString());
+		} finally {
+			restoreProperty("rdf4j.optimizer.lmdb.cascades.mode", previousMode);
+		}
+	}
+
+	@Test
+	void lmdbPipelineDoesNotRunEagerDomainFilterOptimizer() {
+		TripleSource tripleSource = new EmptyTripleSource();
+		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+		List<String> optimizers = optimizers(
+				new LmdbQueryOptimizerPipeline(strategy, tripleSource, new EvaluationStatistics()).getOptimizers())
+						.stream()
+						.map(optimizer -> optimizer.getClass().getSimpleName())
+						.collect(Collectors.toList());
+		int guaranteeIndex = optimizers.indexOf("Lmdb" + "GuaranteeFilterOptimizer");
+		assertEquals(-1, guaranteeIndex, optimizers.toString());
+	}
+
+	@Test
+	void lmdbPipelineAttachesReadOnlyLmdbLookupMetadataBeforeCompare(@TempDir File dataDir) throws Exception {
+		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig());
+		store.init();
+		LmdbSailStore backing = store.getBackingStore();
+		LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) backing.getEvaluationStatistics();
+		ValueStore valueStore = statistics.estimatorRuntime().valueStore();
+		try (LmdbSailStore.DatasetAdmission admission = backing.beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ,
+				null);
+				SailDataset dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT_READ);
+				TripleStore.PlanningReadPin pin = statistics.estimatorRuntime()
+						.pinQueryPlanningReads(admission.view().tripleTxn(), admission.view().valueSnapshot())) {
+			ValueFactory vf = SimpleValueFactory.getInstance();
+			IRI missingSubject = vf.createIRI("urn:lmdb-normalize:missing-subject");
+			IRI missingPredicate = vf.createIRI("urn:lmdb-normalize:missing-predicate");
+			IRI missingFilterIri = vf.createIRI("urn:lmdb-normalize:missing-filter");
+			Literal filterLiteral = vf.createLiteral("filter-value");
+			Literal valuesLiteral = vf.createLiteral("values-value");
+			assertEquals(LmdbValue.UNKNOWN_ID, valueStore.getId(missingSubject));
+			assertEquals(LmdbValue.UNKNOWN_ID, valueStore.getId(missingFilterIri));
+			StatementPattern statementPattern = new StatementPattern(Var.of("s", missingSubject),
+					Var.of("p", missingPredicate), Var.of("o"));
+			BindingSetAssignment values = new BindingSetAssignment();
+			MapBindingSet row = new MapBindingSet();
+			row.addBinding("choice", missingFilterIri);
+			row.addBinding("literalChoice", valuesLiteral);
+			values.setBindingSets(List.of(row));
+			Compare literalFilter = new Compare(Var.of("o"), new ValueConstant(filterLiteral), Compare.CompareOp.EQ);
+			Compare varFilter = new Compare(Var.of("fixed", missingFilterIri), Var.of("o"), Compare.CompareOp.NE);
+			Filter query = new Filter(new Join(statementPattern, values), new And(literalFilter, varFilter));
+			PlanningGraphDomains.capture(query, PlanningGraphDomain.defaultGraph());
+			TripleSource tripleSource = new SailDatasetTripleTermSource(backing.getValueFactory(), dataset);
+			StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+			for (QueryOptimizer optimizer : new LmdbQueryOptimizerPipeline(strategy, tripleSource, statistics)
+					.getOptimizers()) {
+				if (optimizer instanceof CompareOptimizer) {
+					break;
+				}
+				optimizer.optimize(query, null, EmptyBindingSet.getInstance());
+			}
+			assertLmdbVarResolvedMissing(valueStore, statementPattern.getSubjectVar(), missingSubject);
+			assertLmdbVarResolvedMissing(valueStore, statementPattern.getPredicateVar(), missingPredicate);
+			assertOwnedLmdbValue(valueStore, ((ValueConstant) literalFilter.getRightArg()).getValue());
+			LmdbValueVar scalarVar = assertInstanceOf(LmdbValueVar.class, varFilter.getLeftArg());
+			assertEquals(missingFilterIri, scalarVar.getValue());
+			assertOwnedLmdbValue(valueStore, scalarVar.getValue());
+			assertFalse(scalarVar.isLmdbValueResolved(), "scalar capture does not require dictionary membership");
+			assertNull(scalarVar.getLmdbValue());
+			BindingSet normalizedRow = values.getBindingSets().iterator().next();
+			assertOwnedLmdbValue(valueStore, normalizedRow.getValue("choice"));
+			assertOwnedLmdbValue(valueStore, normalizedRow.getValue("literalChoice"));
+			assertEquals(LmdbValue.UNKNOWN_ID, valueStore.getId(missingSubject));
+			assertEquals(LmdbValue.UNKNOWN_ID, valueStore.getId(missingFilterIri));
+			assertEquals(LmdbValue.UNKNOWN_ID, valueStore.getId(normalizedRow.getValue("choice")));
+		} finally {
+			store.shutDown();
+			LmdbTestUtil.deleteDir(dataDir);
+		}
+	}
+
+	@Test
+	void lmdbPreCascadesPipelineRetainsSmallLiteralFilterEvidence() {
+		TripleSource tripleSource = new EmptyTripleSource();
+		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+		List<QueryOptimizer> optimizers = optimizers(
+				new LmdbQueryOptimizerPipeline(strategy, tripleSource, new EvaluationStatistics()).getOptimizers());
+		TupleExpr tupleExpr = parseTupleExpr(ENGINEERING_Q4);
+		assertEngineeringNameEvidence(tupleExpr, "initial parse");
+		for (QueryOptimizer optimizer : optimizers) {
+			if (optimizer instanceof LmdbCascadesOptimizer) {
+				break;
+			}
+			optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
+			assertEngineeringNameEvidence(tupleExpr, optimizer.getClass().getSimpleName());
+		}
+	}
+
+	@Test
+	void lmdbPreCascadesFilterOptimizerDoesNotAskSketchStatsForBroadFilterTelemetry() {
+		TripleSource tripleSource = new EmptyTripleSource();
+		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+		List<QueryOptimizer> optimizers = optimizers(
+				new LmdbQueryOptimizerPipeline(strategy, tripleSource, new FailingFilterPassStatistics())
+						.getOptimizers());
+		TupleExpr tupleExpr = parseTupleExpr(ENGINEERING_Q4);
+		for (QueryOptimizer optimizer : optimizers) {
+			optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
+			if (optimizer instanceof FilterOptimizer) {
+				return;
+			}
+		}
+		fail("LMDB pipeline should include a pre-Cascades FilterOptimizer");
+	}
+
+	@Test
+	void lmdbPipelineRetainsSmallLiteralFilterEvidenceAfterPlanning() {
+		TripleSource tripleSource = new EmptyTripleSource();
+		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+		TupleExpr tupleExpr = parseTupleExpr(ENGINEERING_Q4);
+		for (QueryOptimizer optimizer : new LmdbQueryOptimizerPipeline(strategy, tripleSource,
+				new EvaluationStatistics()).getOptimizers()) {
+			optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
+		}
+		assertEngineeringNameEvidence(tupleExpr, "LMDB planning");
+	}
+
+	@Test
+	void lmdbPipelineDoesNotSplitPrefixFilterOntoBindingAssignmentOnlyRoot() {
+		TripleSource tripleSource = new EmptyTripleSource();
+		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+		TupleExpr tupleExpr = parseTupleExpr("""
+				SELECT (COUNT(DISTINCT ?entity) AS ?count) WHERE {
+				  VALUES ?target { "DX-200" "DX-201" }
+				  { ?entity a <urn:test:Condition> ; <urn:test:code> ?code . }
+				  UNION
+				  { ?entity a <urn:test:Medication> ; <urn:test:code> ?code . }
+				  FILTER(?code = ?target || ?code = "DX-202")
+				}
+				""");
+		for (QueryOptimizer optimizer : new LmdbQueryOptimizerPipeline(strategy, tripleSource,
+				new EvaluationStatistics()).getOptimizers()) {
+			optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
+		}
+		assertNoUnsafeSplitBindingAssignmentFilter(tupleExpr);
+	}
+
+	@Test
+	void lmdbCascadesKeepsOuterUnionOptionalInputSeparateFromNotExistsProbe() {
+		TupleExpr tupleExpr = parseTupleExpr("""
+				PREFIX med: <http://example.com/theme/medical/>
+				SELECT (COUNT(DISTINCT ?patient) AS ?count) WHERE {
+				  { ?patient a med:Patient ; med:hasMedication ?med . }
+				  UNION
+				  { ?patient a med:Patient ; med:hasEncounter ?enc . ?enc med:hasObservation ?obs . }
+				  OPTIONAL { ?patient med:name ?optName . }
+				  FILTER(?optName != "")
+				  FILTER NOT EXISTS {
+				    ?patient med:hasMedication ?m2 . ?m2 med:code ?c .
+				    FILTER(?c = "MED-1005")
+				  }
+				}
+				""");
+		optimizeWithLmdbPipelineThrough(tupleExpr, "LmdbCascadesOptimizer");
+		String diagnosticPlan = diagnosticPlan(tupleExpr);
+		assertTrue(groupInputContainsUnion(tupleExpr), diagnosticPlan);
+		assertTrue(groupInputContainsBindings(tupleExpr, Set.of("patient", "optName")), diagnosticPlan);
+	}
+
+	@Test
+	void lmdbEligibilityUnionBecomesLiftedExistsForGroupedDistinctCount() {
+		TupleExpr tupleExpr = parseTupleExpr("""
+				PREFIX medical: <http://example.com/theme/medical/>
+
+				SELECT ?patient (COUNT(DISTINCT ?med) AS ?medCount)
+				WHERE {
+					?patient medical:hasMedication ?med .
+					BIND(?med AS ?optMed)
+
+					{
+						?patient a medical:Patient .
+					}
+					UNION
+					{
+						?patient medical:hasEncounter ?enc .
+					}
+
+					FILTER (?optMed != ?patient)
+				}
+				GROUP BY ?patient
+				HAVING (COUNT(?med) > 0)
+				""");
+		repairParentReferences(tupleExpr);
+		optimizeWithLmdbPipelineThrough(tupleExpr, "LmdbCascadesOptimizer");
+		String diagnosticPlan = diagnosticPlan(tupleExpr);
+		assertFalse(containsVariableName(tupleExpr, "optMed"), diagnosticPlan);
+		assertFalse(containsVariableName(tupleExpr, "enc"), diagnosticPlan);
+		assertFalse(containsAnonymousHavingBinding(tupleExpr), diagnosticPlan);
+		assertFalse(groupInputContainsUnion(tupleExpr), diagnosticPlan);
+		assertTrue(groupIsWrappedByExistsFilter(tupleExpr), diagnosticPlan);
+		assertTrue(containsPlannedStringMetric(tupleExpr, "optimizer.cascadesProofs", "packed-trivial-bind-alias"),
+				diagnosticPlan);
+		assertTrue(containsPlannedStringMetric(tupleExpr, "optimizer.cascadesProofs",
+				"packed-tautological-positive-having"), diagnosticPlan);
+		assertTrue(
+				containsPlannedStringMetric(tupleExpr, "optimizer.cascadesProofs", "packed-eligibility-union-exists"),
+				diagnosticPlan);
+		assertTrue(containsPlannedStringMetric(tupleExpr, "optimizer.cascadesProofs", "packed-group-key-exists-lift"),
+				diagnosticPlan);
+	}
+
+	@Test
+	void lmdbEligibilityUnionKeepsRowProducingUnionForGroupedCount() {
+		TupleExpr tupleExpr = parseTupleExpr("""
+				PREFIX medical: <http://example.com/theme/medical/>
+
+				SELECT ?patient (COUNT(?med) AS ?medCount)
+				WHERE {
+					?patient medical:hasMedication ?med .
+					BIND(?med AS ?optMed)
+
+					{
+						?patient a medical:Patient .
+					}
+					UNION
+					{
+						?patient medical:hasEncounter ?enc .
+					}
+
+					FILTER (?optMed != ?patient)
+				}
+				GROUP BY ?patient
+				HAVING (COUNT(?med) > 0)
+				""");
+		repairParentReferences(tupleExpr);
+		optimizeWithLmdbPipelineThrough(tupleExpr, "LmdbCascadesOptimizer");
+		String diagnosticPlan = diagnosticPlan(tupleExpr);
+		assertTrue(groupInputContainsUnion(tupleExpr), diagnosticPlan);
+		assertFalse(
+				containsPlannedStringMetric(tupleExpr, "optimizer.cascadesProofs", "packed-eligibility-union-exists"),
+				diagnosticPlan);
+	}
+
+	@Test
+	void lmdbEligibilityUnionKeepsRowProducingUnionWhenBranchLocalIsGrouped() {
+		TupleExpr tupleExpr = parseTupleExpr("""
+				PREFIX medical: <http://example.com/theme/medical/>
+
+				SELECT ?patient ?enc (COUNT(DISTINCT ?med) AS ?medCount)
+				WHERE {
+					?patient medical:hasMedication ?med .
+					BIND(?med AS ?optMed)
+
+					{
+						?patient a medical:Patient .
+					}
+					UNION
+					{
+						?patient medical:hasEncounter ?enc .
+					}
+
+					FILTER (?optMed != ?patient)
+				}
+				GROUP BY ?patient ?enc
+				HAVING (COUNT(?med) > 0)
+				""");
+		repairParentReferences(tupleExpr);
+		optimizeWithLmdbPipelineThrough(tupleExpr, "LmdbCascadesOptimizer");
+		String diagnosticPlan = diagnosticPlan(tupleExpr);
+		assertTrue(groupInputContainsUnion(tupleExpr), diagnosticPlan);
+		assertTrue(containsVariableName(tupleExpr, "enc"), diagnosticPlan);
+		assertFalse(
+				containsPlannedStringMetric(tupleExpr, "optimizer.cascadesProofs", "packed-eligibility-union-exists"),
+				diagnosticPlan);
+	}
+
+	@Test
+	void lmdbTrivialBindAliasKeepsOptionalSourceAlias() {
+		TupleExpr tupleExpr = parseTupleExpr("""
+				PREFIX medical: <http://example.com/theme/medical/>
+
+				SELECT ?patient (COUNT(DISTINCT ?optMed) AS ?medCount)
+				WHERE {
+					?patient a medical:Patient .
+					OPTIONAL {
+						?patient medical:hasMedication ?med .
+					}
+					BIND(?med AS ?optMed)
+					FILTER (?optMed != ?patient)
+				}
+				GROUP BY ?patient
+				""");
+		optimizeWithLmdbPipelineThrough(tupleExpr, "LmdbCascadesOptimizer");
+		String diagnosticPlan = diagnosticPlan(tupleExpr);
+		assertTrue(containsVariableName(tupleExpr, "optMed"), diagnosticPlan);
+		assertFalse(containsPlannedStringMetric(tupleExpr, "optimizer.cascadesProofs", "packed-trivial-bind-alias"),
+				diagnosticPlan);
+	}
+
+	@Test
+	void lmdbTrivialBindAliasKeepsAliasUsedByLaterGraphPattern() {
+		TupleExpr tupleExpr = parseTupleExpr("""
+				PREFIX medical: <http://example.com/theme/medical/>
+
+				SELECT ?patient (COUNT(DISTINCT ?med) AS ?medCount)
+				WHERE {
+					?patient medical:hasMedication ?med .
+					BIND(?med AS ?optMed)
+					?x medical:uses ?optMed .
+					FILTER (?optMed != ?patient)
+				}
+				GROUP BY ?patient
+				""");
+		repairParentReferences(tupleExpr);
+		optimizeWithLmdbPipelineThrough(tupleExpr, "LmdbCascadesOptimizer");
+		String diagnosticPlan = diagnosticPlan(tupleExpr);
+		assertFalse(containsPlannedStringMetric(tupleExpr, "optimizer.cascadesProofs", "packed-trivial-bind-alias"),
+				diagnosticPlan);
+	}
+
+	@Test
+	void lmdbPositiveHavingKeepsOptionalOnlyCountFilter() {
+		TupleExpr tupleExpr = parseTupleExpr("""
+				PREFIX medical: <http://example.com/theme/medical/>
+
+				SELECT ?patient (COUNT(?med) AS ?medCount)
+				WHERE {
+					?patient a medical:Patient .
+					OPTIONAL {
+						?patient medical:hasMedication ?med .
+					}
+				}
+				GROUP BY ?patient
+				HAVING (COUNT(?med) > 0)
+				""");
+		repairParentReferences(tupleExpr);
+		optimizeWithLmdbPipelineThrough(tupleExpr, "LmdbCascadesOptimizer");
+		String diagnosticPlan = diagnosticPlan(tupleExpr);
+		assertTrue(containsAnonymousHavingBinding(tupleExpr), diagnosticPlan);
+		assertFalse(containsPlannedStringMetric(tupleExpr, "optimizer.cascadesProofs",
+				"packed-tautological-positive-having"), diagnosticPlan);
+	}
+
+	@Test
+	void lmdbPositiveHavingKeepsNonIntegralCountThresholdFilter() {
+		TupleExpr tupleExpr = parseTupleExpr("""
+				PREFIX medical: <http://example.com/theme/medical/>
+
+				SELECT ?patient (COUNT(?med) AS ?medCount)
+				WHERE {
+					?patient medical:hasMedication ?med .
+				}
+				GROUP BY ?patient
+				HAVING (COUNT(?med) >= 1.5)
+				""");
+		tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			public void meet(ValueConstant node) {
+				if (node.getValue() instanceof Literal literal && "1.5".equals(literal.getLabel())) {
+					node.setValue(SimpleValueFactory.getInstance().createLiteral(new BigDecimal("1.5")));
+				}
+			}
+		});
+		repairParentReferences(tupleExpr);
+		optimizeWithLmdbPipelineThrough(tupleExpr, "LmdbCascadesOptimizer");
+		String diagnosticPlan = diagnosticPlan(tupleExpr);
+		assertTrue(containsAnonymousHavingBinding(tupleExpr), diagnosticPlan);
+		assertFalse(containsPlannedStringMetric(tupleExpr, "optimizer.cascadesProofs",
+				"packed-tautological-positive-having"), diagnosticPlan);
+	}
+
+	@Test
+	void lmdbCascadesCostsUnusedOptionalRemovalForDistinctAggregate() {
+		String previousPolicy = System.setProperty("rdf4j.optimizer.lmdb.cascades.standardPlanPolicy", "off");
+		TripleSource tripleSource = new EmptyTripleSource();
+		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+		TupleExpr tupleExpr = parseTupleExpr("""
+				SELECT (COUNT(DISTINCT ?enc) AS ?count) WHERE {
+				  VALUES ?code { "DX-200" "DX-201" }
+				  ?cond <http://example.com/theme/medical/code> ?code .
+				  ?enc <http://example.com/theme/medical/hasCondition> ?cond .
+				  ?enc a <http://example.com/theme/medical/Encounter> .
+				  OPTIONAL {
+				    ?enc <http://example.com/theme/medical/handledBy> ?practitioner .
+				  }
+				  FILTER EXISTS {
+				    ?enc <http://example.com/theme/medical/hasObservation> ?obs .
+				  }
+				}
+				""");
+		try {
+			for (QueryOptimizer optimizer : new LmdbQueryOptimizerPipeline(strategy, tripleSource,
+					new EvaluationStatistics()).getOptimizers()) {
+				optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
+			}
+			String diagnosticPlan = diagnosticPlan(tupleExpr);
+			assertFalse(containsLeftJoin(tupleExpr), diagnosticPlan);
+			assertTrue(tupleExpr.getDoubleMetricPlanned("plannedCostWorkRows") > 0, diagnosticPlan);
+		} finally {
+			restoreProperty("rdf4j.optimizer.lmdb.cascades.standardPlanPolicy", previousPolicy);
+		}
+	}
+
+	@Test
+	void lmdbCascadesPresentsUnusedOptionalRemovalWithFallbackPolicy() {
+		TripleSource tripleSource = new EmptyTripleSource();
+		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+		TupleExpr tupleExpr = parseTupleExpr("""
+				SELECT (COUNT(DISTINCT ?enc) AS ?count) WHERE {
+				  VALUES ?code { "DX-200" "DX-201" }
+				  ?cond <http://example.com/theme/medical/code> ?code .
+				  ?enc <http://example.com/theme/medical/hasCondition> ?cond .
+				  ?enc a <http://example.com/theme/medical/Encounter> .
+				  OPTIONAL {
+				    ?enc <http://example.com/theme/medical/handledBy> ?practitioner .
+				  }
+				  FILTER EXISTS {
+				    ?enc <http://example.com/theme/medical/hasObservation> ?obs .
+				  }
+				}
+				""");
+		for (QueryOptimizer optimizer : new LmdbQueryOptimizerPipeline(strategy, tripleSource,
+				new EvaluationStatistics()).getOptimizers()) {
+			optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
+		}
+		String diagnosticPlan = diagnosticPlan(tupleExpr);
+		assertFalse(containsLeftJoin(tupleExpr), diagnosticPlan);
+		assertFalse(diagnosticPlan.contains("handledBy"), diagnosticPlan);
+		assertTrue(containsPlannedStringMetric(tupleExpr, "optimizer.cascadesProofs", "lmdb-remove-unused-optional"),
+				diagnosticPlan);
+		assertTrue(tupleExpr.getDoubleMetricPlanned("plannedCostWorkRows") > 0, diagnosticPlan);
+	}
+
+	@Test
+	void lmdbCascadesRemovesGroupedPositiveHavingUnusedOptionalWithFallbackPolicy() {
+		TripleSource tripleSource = new EmptyTripleSource();
+		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+		TupleExpr tupleExpr = parseTupleExpr("""
+				SELECT ?practitioner (COUNT(DISTINCT ?enc) AS ?encCount) WHERE {
+				  VALUES ?date {
+				    "2024-01-01"^^<http://www.w3.org/2001/XMLSchema#date>
+				    "2024-02-01"^^<http://www.w3.org/2001/XMLSchema#date>
+				  }
+				  ?enc <http://example.com/theme/medical/recordedOn> ?date .
+				  ?enc a <http://example.com/theme/medical/Encounter> .
+				  ?enc <http://example.com/theme/medical/handledBy> ?practitioner .
+				  OPTIONAL {
+				    ?enc <http://example.com/theme/medical/hasCondition> ?cond .
+				  }
+				}
+				GROUP BY ?practitioner
+				HAVING (COUNT(?enc) > 0)
+				""");
+		repairParentReferences(tupleExpr);
+		for (QueryOptimizer optimizer : new LmdbQueryOptimizerPipeline(strategy, tripleSource,
+				new EvaluationStatistics()).getOptimizers()) {
+			optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
+		}
+		String diagnosticPlan = diagnosticPlan(tupleExpr);
+		assertFalse(containsLeftJoin(tupleExpr), diagnosticPlan);
+		assertFalse(diagnosticPlan.contains("hasCondition"), diagnosticPlan);
+		assertTrue(
+				containsPlannedStringMetric(tupleExpr, "optimizer.cascadesProofs", "rule=lmdb-remove-unused-optional"),
+				diagnosticPlan);
+		assertTrue(tupleExpr.getDoubleMetricPlanned("plannedCostWorkRows") > 0, diagnosticPlan);
+	}
+
+	@Test
+	void lmdbCascadesPresentsFiniteFilterValuesRewriteWithFallbackPolicy() {
+		TripleSource tripleSource = new EmptyTripleSource();
+		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+		TupleExpr tupleExpr = parseTupleExpr("""
+				SELECT (COUNT(DISTINCT ?entity) AS ?count) WHERE {
+				  VALUES ?target { "DX-200" "DX-201" }
+				  {
+				    ?entity a <http://example.com/theme/medical/Condition> .
+				    ?entity <http://example.com/theme/medical/code> ?code .
+				  }
+				  UNION
+				  {
+				    ?entity a <http://example.com/theme/medical/Medication> .
+				    ?entity <http://example.com/theme/medical/code> ?code .
+				  }
+				  FILTER ((?code = ?target) || (?code = "DX-202"))
+				  OPTIONAL {
+				    ?entity <http://example.com/theme/medical/code> ?alt .
+				  }
+				}
+				""");
+		for (QueryOptimizer optimizer : new LmdbQueryOptimizerPipeline(strategy, tripleSource,
+				new EvaluationStatistics()).getOptimizers()) {
+			optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
+		}
+		String diagnosticPlan = diagnosticPlan(tupleExpr);
+		assertTrue(containsBindingSetAssignmentFor(tupleExpr, "code"), diagnosticPlan);
+		assertTrue(containsBindingSetAssignmentFor(tupleExpr, "type"), diagnosticPlan);
+		assertFalse(containsBindingSetAssignmentFor(tupleExpr, "target"), diagnosticPlan);
+		assertFalse(containsUnion(tupleExpr), diagnosticPlan);
+		assertFalse(containsLeftJoin(tupleExpr), diagnosticPlan);
+		assertTrue(containsPlannedStringMetric(tupleExpr, "optimizer.cascadesProofs",
+				"rule=lmdb-finite-code-type-values-rewrite"), diagnosticPlan);
+		assertTrue(tupleExpr.getDoubleMetricPlanned("plannedCostWorkRows") > 0, diagnosticPlan);
+	}
+
+	@Test
+	void lmdbCascadesRemovesUnusedOptionalAndPreservesExistsWhenSemiDoesNotWin() {
+		TripleSource tripleSource = new EmptyTripleSource();
+		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+		TupleExpr tupleExpr = parseTupleExpr("""
+				SELECT (COUNT(DISTINCT ?enc) AS ?count) WHERE {
+				  VALUES ?code { "DX-200" "DX-201" }
+				  ?cond <http://example.com/theme/medical/code> ?code .
+				  ?enc <http://example.com/theme/medical/hasCondition> ?cond .
+				  ?enc a <http://example.com/theme/medical/Encounter> .
+				  OPTIONAL {
+				    ?enc <http://example.com/theme/medical/handledBy> ?practitioner .
+				  }
+				  FILTER EXISTS {
+				    ?enc <http://example.com/theme/medical/hasObservation> ?obs .
+				  }
+				}
+				""");
+		for (QueryOptimizer optimizer : new LmdbQueryOptimizerPipeline(strategy, tripleSource,
+				new EvaluationStatistics()).getOptimizers()) {
+			optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
+		}
+		String diagnosticPlan = diagnosticPlan(tupleExpr);
+		assertFalse(containsLeftJoin(tupleExpr), diagnosticPlan);
+		assertTrue(containsExists(tupleExpr), diagnosticPlan);
+		assertTrue(
+				containsPlannedStringMetric(tupleExpr, "optimizer.cascadesProofs", "rule=lmdb-remove-unused-optional"),
+				diagnosticPlan);
+		assertTrue(tupleExpr.getDoubleMetricPlanned("plannedCostWorkRows") > 0, diagnosticPlan);
+	}
+
+	@Test
+	void lmdbCascadesComposesOrFilterValuesAndExistsJoinForDistinctAggregateWithFallbackPolicy(@TempDir File dataDir)
+			throws Exception {
+		LmdbStore store = new LmdbStore(dataDir,
+				new LmdbStoreConfig("spoc,ospc,psoc,posc"));
+		store.init();
+		ValueFactory vf = SimpleValueFactory.getInstance();
+		String namespace = "http://example.com/theme/medical/";
+		IRI code = vf.createIRI(namespace, "code");
+		IRI condition = vf.createIRI(namespace, "hasCondition");
+		IRI observation = vf.createIRI(namespace, "hasObservation");
+		IRI handledBy = vf.createIRI(namespace, "handledBy");
+		IRI encounterType = vf.createIRI(namespace, "Encounter");
+		IRI urgentType = vf.createIRI(namespace, "UrgentEncounter");
+		try (NotifyingSailConnection connection = store.getConnection()) {
+			connection.begin();
+			// The two finite codes select eight of 1,024 encounters. Only four have observations. The real
+			// page counts give the finite anchor a selective lookup advantage over an unbound code scan; no
+			// synopsis or learned feedback is needed to choose the composed plan.
+			for (int index = 0; index < 1_024; index++) {
+				IRI encounter = vf.createIRI("urn:composition:enc:" + index);
+				IRI primary = vf.createIRI("urn:composition:cond:" + index);
+				Value diagnosis = vf.createLiteral(index < 8 ? "DX-20" + index % 2 : "Unselected " + index);
+				connection.addStatement(encounter, RDF.TYPE, encounterType);
+				connection.addStatement(primary, code, diagnosis);
+				connection.addStatement(encounter, condition, primary);
+				if (index < 8) {
+					IRI duplicate = vf.createIRI("urn:composition:duplicate-cond:" + index);
+					connection.addStatement(duplicate, code, diagnosis);
+					connection.addStatement(encounter, condition, duplicate);
+				}
+				if (index < 4) {
+					connection.addStatement(encounter, RDF.TYPE, urgentType);
+					for (int duplicate = 0; duplicate < 2; duplicate++) {
+						connection.addStatement(encounter, observation,
+								vf.createIRI("urn:composition:obs:" + index + ":" + duplicate));
+					}
+				}
+				// Both matched OPTIONAL duplicates and unmatched rows are present among finite-code inputs.
+				if (index != 3) {
+					for (int duplicate = 0; duplicate < 3; duplicate++) {
+						connection.addStatement(encounter, handledBy,
+								vf.createIRI("urn:composition:practitioner:" + duplicate));
+					}
+				}
+			}
+			connection.commit();
+			TripleSource tripleSource = new TripleSource() {
+
+				@Override
+				public CloseableIteration<? extends Statement> getStatements(Resource subject, IRI predicate,
+						Value object, Resource... contexts) {
+					return connection.getStatements(subject, predicate, object, false, contexts);
+				}
+
+				@Override
+				public ValueFactory getValueFactory() {
+					return vf;
+				}
+			};
+			Function<TupleExpr, List<BindingSet>> evaluate = expression -> {
+				List<BindingSet> rows = new ArrayList<>();
+				try (CloseableIteration<BindingSet> result = new StrictEvaluationStrategy(tripleSource, null)
+						.precompile(expression)
+						.evaluate(EmptyBindingSet.getInstance())) {
+					while (result.hasNext()) {
+						rows.add(result.next());
+					}
+				}
+				return rows;
+			};
+			for (String types : List.of("?enc a <http://example.com/theme/medical/Encounter> .", """
+					{ ?enc a <http://example.com/theme/medical/Encounter> }
+					UNION { ?enc a <http://example.com/theme/medical/UrgentEncounter> }
+					""")) {
+				StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+				TupleExpr tupleExpr = parseTupleExpr("""
+						SELECT (COUNT(DISTINCT ?enc) AS ?count) WHERE {
+						  ?cond <http://example.com/theme/medical/code> ?code .
+						  ?enc <http://example.com/theme/medical/hasCondition> ?cond .
+						  %s
+						  OPTIONAL {
+						    ?enc <http://example.com/theme/medical/handledBy> ?practitioner .
+						  }
+						  FILTER EXISTS {
+						    ?enc <http://example.com/theme/medical/hasObservation> ?obs .
+						  }
+						  FILTER(?code = "DX-200" || ?code = "DX-201")
+						}
+						""".formatted(types));
+				List<BindingSet> expected = evaluate.apply(tupleExpr.clone());
+				assertEquals(1, expected.size());
+				assertEquals("4", expected.get(0).getValue("count").stringValue());
+				// This manual optimizer traversal starts with the complete DEFAULT-domain fixture query,
+				// bypassing the native connection's usual pipeline entry adapter.
+				PlanningGraphDomains.capture(tupleExpr, PlanningGraphDomain.defaultGraph());
+				for (QueryOptimizer optimizer : new LmdbQueryOptimizerPipeline(strategy, tripleSource,
+						store.getBackingStore().getEvaluationStatistics()).getOptimizers()) {
+					optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
+				}
+				String diagnosticPlan = diagnosticPlan(tupleExpr);
+				assertTrue(tupleExpr.getDoubleMetricPlanned("plannedCostWorkRows") > 0, diagnosticPlan);
+				assertThat(evaluate.apply(tupleExpr.clone())).containsExactlyInAnyOrderElementsOf(expected);
+				assertTrue(containsPlannedStringMetric(tupleExpr, "optimizer.cascadesProofs",
+						"packed-finite-filter-values"), diagnosticPlan);
+				assertFalse(containsLeftJoin(tupleExpr), diagnosticPlan);
+				assertTrue(containsExists(tupleExpr), diagnosticPlan);
+				assertFalse(diagnosticPlan.contains("handledBy"), diagnosticPlan);
+				assertTrue(containsPlannedStringMetric(tupleExpr, "optimizer.cascadesProofs",
+						"rule=lmdb-materialized-exists-semi"), diagnosticPlan);
+				assertTrue(containsPlannedStringMetric(tupleExpr, "optimizer.cascadesProofs", "materializedExists"),
+						diagnosticPlan);
+				assertFalse(containsPlannedStringMetric(tupleExpr, "optimizer.semanticRewrite",
+						"lmdb-distinct-exists-join"), diagnosticPlan);
+			}
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@Test
+	void lmdbCascadesPushesFiniteMembershipBelowMinusBeforeMaterializedExists(@TempDir File dataDir) throws Exception {
+		ValueStore valueStore = new ValueStore(new File(dataDir, "values"), new LmdbStoreConfig());
+		try {
+			TripleSource tripleSource = new EmptyTripleSource();
+			StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+			TupleExpr tupleExpr = parseTupleExpr("""
+					SELECT (COUNT(DISTINCT ?requirement) AS ?count) WHERE {
+					  ?requirement a <http://example.com/theme/engineering/Requirement> .
+					  MINUS {
+					    ?requirement <http://example.com/theme/engineering/verifiedBy> ?test .
+					    ?test <http://example.com/theme/engineering/verifiedBy> ?measurement .
+					  }
+					  FILTER EXISTS {
+					    VALUES ?name { "REQ-1000" "REQ-1001" }
+					    ?requirement <http://example.com/theme/engineering/name> ?name .
+					  }
+					  FILTER EXISTS {
+					    ?requirement <http://example.com/theme/engineering/satisfies> ?component .
+					  }
+					}
+					""");
+			for (QueryOptimizer optimizer : new LmdbQueryOptimizerPipeline(strategy, tripleSource,
+					new LmdbEvaluationStatistics(valueStore, null)).getOptimizers()) {
+				optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
+			}
+			String diagnosticPlan = diagnosticPlan(tupleExpr);
+			assertTrue(minusProbeInputContainsExistsPredicate(tupleExpr, "http://example.com/theme/engineering/name"),
+					diagnosticPlan);
+			assertFalse(existsPredicateFilterWrapsMinusProbe(tupleExpr, "http://example.com/theme/engineering/name"),
+					diagnosticPlan);
+			assertTrue(containsPlannedStringMetric(tupleExpr, "optimizer.cascadesProofs",
+					"rule=lmdb-filter-minus-left-pushdown"), diagnosticPlan);
+		} finally {
+			valueStore.close();
+		}
+	}
+
+	@Test
+	void lmdbCascadesSelectsFinitePrefixAfterRemovingUnusedOptional() {
+		TripleSource tripleSource = new EmptyTripleSource();
+		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+		TupleExpr tupleExpr = parseTupleExpr("""
+				SELECT (COUNT(DISTINCT ?enc) AS ?count) WHERE {
+				  VALUES ?code { "DX-200" "DX-201" }
+				  ?cond <http://example.com/theme/medical/code> ?code .
+				  ?enc <http://example.com/theme/medical/hasCondition> ?cond .
+				  ?enc a <http://example.com/theme/medical/Encounter> .
+				  OPTIONAL {
+				    ?enc <http://example.com/theme/medical/handledBy> ?practitioner .
+				  }
+				  FILTER EXISTS {
+				    ?enc <http://example.com/theme/medical/hasObservation> ?obs .
+				  }
+				}
+				""");
+		for (QueryOptimizer optimizer : new LmdbQueryOptimizerPipeline(strategy, tripleSource,
+				new FallbackJoinFactorStatistics()).getOptimizers()) {
+			optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
+		}
+		String diagnosticPlan = diagnosticPlan(tupleExpr);
+		assertUnusedOptionalFinitePrefixPlan(tupleExpr, diagnosticPlan);
+	}
+
+	@Test
+	void lmdbCascadesSelectsFinitePrefixWithFullStandardAnnotations() {
+		String previousFullAnnotations = System.setProperty("rdf4j.optimizer.lmdb.cascades.standardPlanFullAnnotations",
+				"true");
+		TripleSource tripleSource = new EmptyTripleSource();
+		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+		TupleExpr tupleExpr = parseTupleExpr("""
+				SELECT (COUNT(DISTINCT ?enc) AS ?count) WHERE {
+				  VALUES ?code { "DX-200" "DX-201" }
+				  ?cond <http://example.com/theme/medical/code> ?code .
+				  ?enc <http://example.com/theme/medical/hasCondition> ?cond .
+				  ?enc a <http://example.com/theme/medical/Encounter> .
+				  OPTIONAL {
+				    ?enc <http://example.com/theme/medical/handledBy> ?practitioner .
+				  }
+				  FILTER EXISTS {
+				    ?enc <http://example.com/theme/medical/hasObservation> ?obs .
+				  }
+				}
+				""");
+		try {
+			for (QueryOptimizer optimizer : new LmdbQueryOptimizerPipeline(strategy, tripleSource,
+					new FallbackJoinFactorStatistics()).getOptimizers()) {
+				optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
+			}
+			String diagnosticPlan = diagnosticPlan(tupleExpr);
+			assertUnusedOptionalFinitePrefixPlan(tupleExpr, diagnosticPlan);
+		} finally {
+			restoreProperty("rdf4j.optimizer.lmdb.cascades.standardPlanFullAnnotations", previousFullAnnotations);
+		}
+	}
+
+	@Test
+	void lmdbCascadesPipelineCarriesUnifiedThreeWayEvidence(@TempDir File dataDir) throws Exception {
+		ValueFactory vf = SimpleValueFactory.getInstance();
+		String namespace = "urn:omni:pipeline:three-way:";
+		IRI first = vf.createIRI(namespace, "left");
+		IRI second = vf.createIRI(namespace, "middle");
+		IRI third = vf.createIRI(namespace, "right");
+		IRI encounterClass = vf.createIRI(namespace, "Encounter");
+		LmdbStore store = new LmdbStore(dataDir, frontierConfig("spoc,posc"));
+		SailRepository repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			connection.begin();
+			for (int index = 0; index < 3; index++) {
+				IRI encounter = vf.createIRI(namespace, "enc:" + index);
+				IRI drug = vf.createIRI(namespace, index < 2 ? "drug:shared" : "drug:other");
+				connection.add(encounter, RDF.TYPE, encounterClass);
+				connection.add(encounter, first, drug);
+				connection.add(encounter, second, drug);
+				connection.add(encounter, third, drug);
+			}
+			connection.commit();
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+			var query = connection.prepareTupleQuery("""
+					SELECT (COUNT(DISTINCT ?enc) AS ?count) WHERE {
+					  ?enc a <urn:omni:pipeline:three-way:Encounter> .
+					  ?enc <urn:omni:pipeline:three-way:left> ?drug .
+					  ?enc <urn:omni:pipeline:three-way:middle> ?drug .
+					  ?enc <urn:omni:pipeline:three-way:right> ?drug .
+					}
+					""");
+			String diagnosticPlan = query.explain(Explanation.Level.Optimized).toString();
+			assertTrue(diagnosticPlan.contains("plannedEstimateSource="), diagnosticPlan);
+			try (var rows = query.evaluate()) {
+				assertEquals(3, ((Literal) rows.next().getValue("count")).intValue());
+				assertFalse(rows.hasNext());
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void lmdbCascadesCostsFiniteCodeTypeRewriteForDistinctAggregateUnion() {
+		String previousPolicy = System.setProperty("rdf4j.optimizer.lmdb.cascades.standardPlanPolicy", "off");
+		TripleSource tripleSource = new EmptyTripleSource();
+		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+		TupleExpr tupleExpr = parseTupleExpr("""
+				SELECT (COUNT(DISTINCT ?entity) AS ?count) WHERE {
+				  VALUES ?target { "DX-200" "DX-201" }
+				  {
+				    ?entity a <http://example.com/theme/medical/Condition> .
+				    ?entity <http://example.com/theme/medical/code> ?code .
+				  }
+				  UNION
+				  {
+				    ?entity a <http://example.com/theme/medical/Medication> .
+				    ?entity <http://example.com/theme/medical/code> ?code .
+				  }
+				  FILTER ((?code = ?target) || (?code = "DX-202"))
+				  OPTIONAL {
+				    ?entity <http://example.com/theme/medical/code> ?alt .
+				  }
+				}
+				""");
+		try {
+			for (QueryOptimizer optimizer : new LmdbQueryOptimizerPipeline(strategy, tripleSource,
+					new EvaluationStatistics()).getOptimizers()) {
+				optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
+			}
+			String diagnosticPlan = diagnosticPlan(tupleExpr);
+			assertTrue(containsBindingSetAssignmentFor(tupleExpr, "code"), diagnosticPlan);
+			assertTrue(containsBindingSetAssignmentFor(tupleExpr, "type"), diagnosticPlan);
+			assertFalse(containsBindingSetAssignmentFor(tupleExpr, "target"), diagnosticPlan);
+			assertFalse(containsUnion(tupleExpr), diagnosticPlan);
+			assertFalse(containsLeftJoin(tupleExpr), diagnosticPlan);
+			assertTrue(tupleExpr.getDoubleMetricPlanned("plannedCostWorkRows") > 0, diagnosticPlan);
+		} finally {
+			restoreProperty("rdf4j.optimizer.lmdb.cascades.standardPlanPolicy", previousPolicy);
+		}
+	}
+
+	@Test
+	void lmdbPipelineKeepsConservativeFilterWithoutFiniteAccessProfile() {
+		TripleSource tripleSource = new EmptyTripleSource();
+		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+		TupleExpr tupleExpr = parseTupleExpr("""
+				SELECT * WHERE {
+				  ?entity <urn:unclassified-predicate> ?candidate .
+				  ?entity a <urn:unclassified-type> .
+				  FILTER (?candidate IN ("alpha", "beta"))
+				}
+				""");
+		boolean encounteredCascades = false;
+		for (QueryOptimizer optimizer : new LmdbQueryOptimizerPipeline(strategy, tripleSource,
+				new FixedFilterPassStatistics(0.50d)).getOptimizers()) {
+			optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
+			if (optimizer instanceof LmdbCascadesOptimizer) {
+				encounteredCascades = true;
+				break;
+			}
+		}
+		assertTrue(encounteredCascades, "The costed D3 boundary must actually be executed before finalization");
+		// Generic statistics expose no physical lookup/invocation profile. Costed D3 retains the conservative filter,
+		// and the shared FilterInValuesOptimizer no longer authors a new VALUES anchor (b89b1fcca6): it only
+		// intersects the filter with an existing VALUES relation, so the filter stays authoritative.
+		assertFalse(containsBindingSetAssignmentFor(tupleExpr, "candidate"), tupleExpr.toString());
+		assertTrue(hasLiteralFilterFor(tupleExpr, "candidate", Set.of("alpha", "beta")), tupleExpr.toString());
+		StandardQueryOptimizerPipeline.getFilterInValuesOptimizer()
+				.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
+		assertFalse(containsBindingSetAssignmentFor(tupleExpr, "candidate"), tupleExpr.toString());
+		assertTrue(hasLiteralFilterFor(tupleExpr, "candidate", Set.of("alpha", "beta")), tupleExpr.toString());
+	}
+
+	@Test
+	void lmdbPipelineRemovesProjectionDeadOptionalUnderDistinct() {
+		TripleSource tripleSource = new EmptyTripleSource();
+		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+		TupleExpr tupleExpr = parseTupleExpr("""
+				PREFIX foaf: <http://xmlns.com/foaf/0.1/>
+				SELECT DISTINCT ?p WHERE {
+				  ?a a foaf:Person ;
+				     ?p ?o .
+				  OPTIONAL {
+				    ?o a ?type .
+				  }
+				}
+				""");
+		for (QueryOptimizer optimizer : new LmdbQueryOptimizerPipeline(strategy, tripleSource,
+				new EvaluationStatistics()).getOptimizers()) {
+			optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
+		}
+		assertFalse(containsLeftJoin(tupleExpr), tupleExpr.toString());
+	}
+
+	@Test
+	void standardPipelineStillUsesLegacyFilterAndJoinOptimizer() {
+		TripleSource tripleSource = new EmptyTripleSource();
+		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+		List<QueryOptimizer> optimizers = optimizers(
+				new StandardQueryOptimizerPipeline(strategy, tripleSource, new EvaluationStatistics()).getOptimizers());
+		assertTrue(optimizers.stream().anyMatch(FilterOptimizer.class::isInstance));
+		assertTrue(optimizers.stream().anyMatch(QueryJoinOptimizer.class::isInstance));
+	}
+
+	private static List<QueryOptimizer> optimizers(Iterable<QueryOptimizer> optimizers) {
+		return StreamSupport.stream(optimizers.spliterator(), false).collect(Collectors.toList());
+	}
+
+	private static int indexOf(List<QueryOptimizer> optimizers, Class<? extends QueryOptimizer> optimizerType) {
+		for (int i = 0; i < optimizers.size(); i++) {
+			if (optimizerType.isInstance(optimizers.get(i))) {
+				return i;
+			}
+		}
+		return -1;
+	}
+
+	private static int lastIndexOf(List<QueryOptimizer> optimizers, Class<? extends QueryOptimizer> optimizerType) {
+		for (int i = optimizers.size() - 1; i >= 0; i--) {
+			if (optimizerType.isInstance(optimizers.get(i))) {
+				return i;
+			}
+		}
+		return -1;
+	}
+
+	private static void assertLmdbVarResolvedMissing(ValueStore valueStore, Var var, Value originalValue)
+			throws Exception {
+		LmdbValueVar lmdbValueVar = assertInstanceOf(LmdbValueVar.class, var);
+		assertEquals(originalValue, var.getValue());
+		assertOwnedLmdbValue(valueStore, var.getValue());
+		assertTrue(lmdbValueVar.isLmdbValueResolved());
+		assertEquals(null, lmdbValueVar.getLmdbValue());
+	}
+
+	private static void assertOwnedLmdbValue(ValueStore valueStore, Value value) {
+		LmdbValue lmdbValue = assertInstanceOf(LmdbValue.class, value);
+		assertSame(valueStore, lmdbValue.getValueStoreRevision().getValueStore());
+	}
+
+	private static List<Class<? extends QueryOptimizer>> nonCheckerOptimizerTypesAfter(List<QueryOptimizer> optimizers,
+			int index) {
+		return optimizers.subList(index + 1, optimizers.size())
+				.stream()
+				.filter(optimizer -> !(optimizer instanceof ParentReferenceChecker))
+				.map(QueryOptimizer::getClass)
+				.collect(Collectors.toList());
+	}
+
+	private static TupleExpr parseTupleExpr(String query) {
+		ParsedTupleQuery parsedQuery = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null);
+		return parsedQuery.getTupleExpr();
+	}
+
+	private static void optimizeWithLmdbPipelineThrough(TupleExpr tupleExpr, String finalOptimizerName) {
+		TripleSource tripleSource = new EmptyTripleSource();
+		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+		for (QueryOptimizer optimizer : new LmdbQueryOptimizerPipeline(strategy, tripleSource,
+				new EvaluationStatistics()).getOptimizers()) {
+			optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
+			if (optimizer.getClass().getSimpleName().equals(finalOptimizerName)) {
+				return;
+			}
+		}
+		fail("LMDB pipeline should include " + finalOptimizerName);
+	}
+
+	private static boolean containsBindingSetAssignmentFor(TupleExpr tupleExpr, String bindingName) {
+		boolean[] found = { false };
+		tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			public void meet(BindingSetAssignment node) {
+				if (node.getBindingNames().contains(bindingName)) {
+					found[0] = true;
+				}
+				super.meet(node);
+			}
+		});
+		return found[0];
+	}
+
+	private static void assertUnusedOptionalFinitePrefixPlan(TupleExpr tupleExpr, String diagnosticPlan) {
+		String codePredicate = "http://example.com/theme/medical/code";
+		String observationPredicate = "http://example.com/theme/medical/hasObservation";
+		assertFalse(containsLeftJoin(tupleExpr), diagnosticPlan);
+		assertTrue(containsBindingSetAssignmentFor(tupleExpr, "code"), diagnosticPlan);
+		assertTrue(bindingPrefixPrecedesPredicate(tupleExpr, "code", codePredicate), diagnosticPlan);
+		assertTrue(containsStatementPredicate(tupleExpr, codePredicate), diagnosticPlan);
+		assertTrue(containsStatementPredicate(tupleExpr, "http://example.com/theme/medical/hasCondition"),
+				diagnosticPlan);
+		assertTrue(containsStatementPredicate(tupleExpr, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
+				diagnosticPlan);
+		assertTrue(existsSubqueryContainsPredicate(tupleExpr, observationPredicate), diagnosticPlan);
+		assertFalse(diagnosticPlan.contains("handledBy"), diagnosticPlan);
+		assertTrue(
+				containsPlannedStringMetric(tupleExpr, "optimizer.cascadesProofs", "rule=lmdb-remove-unused-optional"),
+				diagnosticPlan);
+	}
+
+	private static boolean bindingPrefixPrecedesPredicate(TupleExpr tupleExpr, String bindingName, String predicate) {
+		boolean[] found = { false };
+		tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			public void meet(Join node) {
+				if (containsBindingSetAssignmentFor(node.getLeftArg(), bindingName)
+						&& containsStatementPredicate(node.getRightArg(), predicate)) {
+					found[0] = true;
+					return;
+				}
+				super.meet(node);
+			}
+		});
+		return found[0];
+	}
+
+	private static boolean containsFilter(QueryModelNode queryModelNode) {
+		boolean[] found = { false };
+		queryModelNode.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			public void meet(Filter node) {
+				found[0] = true;
+			}
+		});
+		return found[0];
+	}
+
+	private static void assertNoUnsafeSplitBindingAssignmentFilter(TupleExpr tupleExpr) {
+		List<String> unsafeFilters = new ArrayList<>();
+		tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			public void meet(Filter node) {
+				if (node.getArg() instanceof BindingSetAssignment assignment) {
+					Set<String> conditionVars = VarNameCollector.process(node.getCondition());
+					if (!assignment.getBindingNames().containsAll(conditionVars)
+							&& !isJoinRightBindingPrefixFilter(node, assignment, conditionVars)) {
+						unsafeFilters.add(node.toString());
+					}
+				}
+				super.meet(node);
+			}
+		});
+		assertTrue(unsafeFilters.isEmpty(),
+				"Unsafe split binding-prefix filter(s):\n" + unsafeFilters + "\nOptimized query:\n" + tupleExpr);
+	}
+
+	private static boolean isJoinRightBindingPrefixFilter(Filter filter, BindingSetAssignment assignment,
+			Set<String> conditionVars) {
+		QueryModelNode parent = filter.getParentNode();
+		if (!(parent instanceof Join join) || join.getRightArg() != filter) {
+			return false;
+		}
+		Set<String> availableVars = new HashSet<>(join.getLeftArg().getBindingNames());
+		availableVars.addAll(assignment.getBindingNames());
+		return availableVars.containsAll(conditionVars)
+				&& conditionVars.stream().anyMatch(assignment.getBindingNames()::contains)
+				&& conditionVars.stream().anyMatch(join.getLeftArg().getBindingNames()::contains);
+	}
+
+	private static boolean containsLeftJoin(QueryModelNode queryModelNode) {
+		boolean[] found = { false };
+		queryModelNode.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			public void meet(LeftJoin node) {
+				found[0] = true;
+			}
+		});
+		return found[0];
+	}
+
+	private static boolean containsUnion(QueryModelNode queryModelNode) {
+		boolean[] found = { false };
+		queryModelNode.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			public void meet(Union node) {
+				found[0] = true;
+			}
+		});
+		return found[0];
+	}
+
+	private static boolean containsVariableName(QueryModelNode queryModelNode, String name) {
+		boolean[] found = { false };
+		queryModelNode.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			public void meet(Var node) {
+				if (!node.hasValue() && name.equals(node.getName())) {
+					found[0] = true;
+				}
+			}
+		});
+		return found[0];
+	}
+
+	private static boolean containsAnonymousHavingBinding(QueryModelNode queryModelNode) {
+		boolean[] found = { false };
+		queryModelNode.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				if (node.getSignature().contains("_anon_having_")) {
+					found[0] = true;
+				}
+				super.meetNode(node);
+			}
+		});
+		return found[0];
+	}
+
+	private static boolean groupInputContainsUnion(QueryModelNode queryModelNode) {
+		boolean[] found = { false };
+		queryModelNode.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			public void meet(Group node) {
+				if (containsUnion(node.getArg())) {
+					found[0] = true;
+				}
+				super.meet(node);
+			}
+		});
+		return found[0];
+	}
+
+	private static boolean groupInputContainsBindings(QueryModelNode queryModelNode, Set<String> bindingNames) {
+		boolean[] found = { false };
+		queryModelNode.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			public void meet(Group node) {
+				if (node.getArg().getBindingNames().containsAll(bindingNames)) {
+					found[0] = true;
+				}
+				super.meet(node);
+			}
+		});
+		return found[0];
+	}
+
+	private static boolean groupIsWrappedByExistsFilter(QueryModelNode queryModelNode) {
+		boolean[] found = { false };
+		queryModelNode.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			public void meet(Filter node) {
+				if (node.getArg() instanceof Group && containsExists(node.getCondition())) {
+					found[0] = true;
+				}
+				super.meet(node);
+			}
+		});
+		return found[0];
+	}
+
+	private static boolean containsExists(QueryModelNode queryModelNode) {
+		boolean[] found = { false };
+		queryModelNode.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			public void meet(Exists node) {
+				found[0] = true;
+			}
+		});
+		return found[0];
+	}
+
+	private static boolean existsSubqueryContainsPredicate(QueryModelNode queryModelNode, String predicate) {
+		if (queryModelNode == null || predicate == null) {
+			return false;
+		}
+		boolean[] found = { false };
+		queryModelNode.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			public void meet(Exists node) {
+				if (containsStatementPredicate(node.getSubQuery(), predicate)) {
+					found[0] = true;
+					return;
+				}
+				super.meet(node);
+			}
+		});
+		return found[0];
+	}
+
+	private static boolean minusProbeInputContainsExistsPredicate(QueryModelNode queryModelNode, String predicate) {
+		boolean[] found = { false };
+		queryModelNode.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			public void meet(Difference node) {
+				if (containsExistsPredicate(node.getLeftArg(), predicate)) {
+					found[0] = true;
+					return;
+				}
+				super.meet(node);
+			}
+
+			@Override
+			public void meet(Filter node) {
+				if (containsNotExistsConjunct(node.getCondition())
+						&& containsExistsPredicate(node.getArg(), predicate)) {
+					found[0] = true;
+					return;
+				}
+				super.meet(node);
+			}
+		});
+		return found[0];
+	}
+
+	private static boolean existsPredicateFilterWrapsMinusProbe(QueryModelNode queryModelNode, String predicate) {
+		boolean[] found = { false };
+		queryModelNode.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			public void meet(Filter node) {
+				if (containsExistsPredicate(node.getCondition(), predicate)
+						&& (node.getArg() instanceof Difference || containsNotExistsFilter(node.getArg()))) {
+					found[0] = true;
+					return;
+				}
+				super.meet(node);
+			}
+		});
+		return found[0];
+	}
+
+	private static boolean containsNotExistsFilter(QueryModelNode queryModelNode) {
+		boolean[] found = { false };
+		queryModelNode.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			public void meet(Filter node) {
+				if (containsNotExistsConjunct(node.getCondition())) {
+					found[0] = true;
+					return;
+				}
+				super.meet(node);
+			}
+		});
+		return found[0];
+	}
+
+	private static boolean containsExistsPredicate(QueryModelNode queryModelNode, String predicate) {
+		if (containsStatementPredicate(queryModelNode, predicate)
+				|| queryModelNode != null && queryModelNode.toString().contains(predicate)) {
+			return true;
+		}
+		boolean[] found = { false };
+		queryModelNode.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			public void meet(Filter node) {
+				if (containsExistsPredicate(node.getCondition(), predicate)) {
+					found[0] = true;
+					return;
+				}
+				super.meet(node);
+			}
+
+			@Override
+			public void meet(Exists node) {
+				if (node.toString().contains(predicate)) {
+					found[0] = true;
+					return;
+				}
+				super.meet(node);
+			}
+		});
+		return found[0];
+	}
+
+	private static boolean containsExistsPredicate(ValueExpr condition, String predicate) {
+		if (condition == null) {
+			return false;
+		}
+		if (condition instanceof Exists exists) {
+			return containsStatementPredicate(exists.getSubQuery(), predicate)
+					|| condition.toString().contains(predicate);
+		}
+		if (condition instanceof And and) {
+			return containsExistsPredicate(and.getLeftArg(), predicate)
+					|| containsExistsPredicate(and.getRightArg(), predicate);
+		}
+		if (condition instanceof Or or) {
+			return containsExistsPredicate(or.getLeftArg(), predicate)
+					|| containsExistsPredicate(or.getRightArg(), predicate);
+		}
+		if (condition instanceof Not not) {
+			return containsExistsPredicate(not.getArg(), predicate);
+		}
+		return containsStatementPredicate(condition, predicate) || condition.toString().contains(predicate);
+	}
+
+	private static boolean containsStatementPredicate(QueryModelNode queryModelNode, String predicate) {
+		if (queryModelNode == null || predicate == null) {
+			return false;
+		}
+		boolean[] found = { false };
+		queryModelNode.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			public void meet(StatementPattern node) {
+				Var predicateVar = node.getPredicateVar();
+				if (predicateVar != null && predicateVar.hasValue()
+						&& predicate.equals(predicateVar.getValue().stringValue())) {
+					found[0] = true;
+					return;
+				}
+				super.meet(node);
+			}
+		});
+		return found[0];
+	}
+
+	private static boolean containsNotExistsConjunct(ValueExpr condition) {
+		if (condition instanceof Not not && not.getArg() instanceof Exists) {
+			return true;
+		}
+		if (condition instanceof And and) {
+			return containsNotExistsConjunct(and.getLeftArg()) || containsNotExistsConjunct(and.getRightArg());
+		}
+		return false;
+	}
+
+	private static boolean containsPlannedStringMetric(QueryModelNode queryModelNode, String metricName,
+			String expectedFragment) {
+		boolean[] found = { false };
+		queryModelNode.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				String metricValue = node.getStringMetricPlanned(metricName);
+				if (metricValue != null && metricValue.contains(expectedFragment)) {
+					found[0] = true;
+					return;
+				}
+				super.meetNode(node);
+			}
+		});
+		return found[0];
+	}
+
+	private static String diagnosticPlan(TupleExpr tupleExpr) {
+		return "traceJson=" + tupleExpr.getStringMetricPlanned("optimizer.cascadesTraceJson") + "\nmetrics="
+				+ plannedMetricSummary(tupleExpr) + "\n" + tupleExpr;
+	}
+
+	private static void repairParentReferences(TupleExpr tupleExpr) {
+		tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			private final Deque<QueryModelNode> ancestors = new ArrayDeque<>();
+
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				if (!ancestors.isEmpty() && !(node instanceof Var)) {
+					QueryModelNode expectedParent = ancestors.peekLast();
+					if (node.getParentNode() != expectedParent) {
+						node.setParentNode(expectedParent);
+					}
+				}
+				ancestors.addLast(node);
+				node.visitChildren(this);
+				ancestors.removeLast();
+			}
+		});
+	}
+
+	private static String plannedMetricSummary(TupleExpr tupleExpr) {
+		List<String> metrics = new ArrayList<>();
+		tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				String rule = node.getStringMetricPlanned("optimizer.cascadesRule");
+				String proofs = node.getStringMetricPlanned("optimizer.cascadesProofs");
+				String rewrite = node.getStringMetricPlanned("optimizer.semanticRewrite");
+				if (rule != null || proofs != null || rewrite != null) {
+					metrics.add(node.getSignature() + "{rule=" + rule + ", proofs=" + proofs + ", semanticRewrite="
+							+ rewrite + "}");
+				}
+				super.meetNode(node);
+			}
+		});
+		return metrics.toString();
+	}
+
+	private static StatementPattern firstStatementPattern(IRI predicate) {
+		TupleExpr tupleExpr = parseTupleExpr("SELECT * WHERE { ?s <" + predicate.stringValue() + "> ?o . }");
+		StatementPattern[] found = new StatementPattern[1];
+		tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			public void meet(StatementPattern node) {
+				if (found[0] == null) {
+					found[0] = node;
+				}
+				super.meet(node);
+			}
+		});
+		return found[0];
+	}
+
+	private static ProcessResult runLowHeapProbe(File dataDir) throws IOException, InterruptedException {
+		return runLowHeapProbe(dataDir, false);
+	}
+
+	private static ProcessResult runLowHeapProbe(File dataDir, boolean nativeEnabled)
+			throws IOException, InterruptedException {
+		String javaBinary = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+		List<String> command = new ArrayList<>();
+		command.add(javaBinary);
+		command.add("-Xmx1536m");
+		command.add("-cp");
+		command.add(System.getProperty("java.class.path"));
+		command.add(LowHeapUnifiedEngineProbe.class.getName());
+		command.add(new File(dataDir, "store").getAbsolutePath());
+		command.add(Boolean.toString(nativeEnabled));
+		File outputFile = new File(dataDir, "low-heap-unified-engine-output.log");
+		Process process = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(outputFile).start();
+		boolean finished = process.waitFor(30, TimeUnit.SECONDS);
+		byte[] output = Files.readAllBytes(outputFile.toPath());
+		if (!finished) {
+			process.destroyForcibly();
+			fail("Low-heap planner probe timed out:\n" + new String(output, StandardCharsets.UTF_8));
+		}
+		return new ProcessResult(process.exitValue(), new String(output, StandardCharsets.UTF_8));
+	}
+
+	private static void addSingleStatement(LmdbStore store, String prefix) {
+		ValueFactory vf = SimpleValueFactory.getInstance();
+		try (NotifyingSailConnection connection = store.getConnection()) {
+			connection.begin();
+			connection.addStatement(vf.createIRI(prefix + ":s"), vf.createIRI(prefix + ":p"),
+					vf.createIRI(prefix + ":o"));
+			connection.commit();
+		}
+	}
+
+	private static BindingSetAssignment singleValueAssignment(String bindingName, Value value) {
+		BindingSetAssignment assignment = new BindingSetAssignment();
+		MapBindingSet bindingSet = new MapBindingSet();
+		bindingSet.addBinding(bindingName, value);
+		assignment.setBindingNames(Set.of(bindingName));
+		assignment.setBindingSets(List.of(bindingSet));
+		return assignment;
+	}
+
+	private static BindingSetAssignment wideOrderValues(int rowCount) {
+		ValueFactory valueFactory = SimpleValueFactory.getInstance();
+		List<BindingSet> rows = new ArrayList<>(rowCount);
+		for (int index = 0; index < rowCount; index++) {
+			MapBindingSet row = new MapBindingSet();
+			row.addBinding("s", valueFactory.createIRI("urn:subject:" + index));
+			row.addBinding("p", valueFactory.createIRI("urn:predicate:" + index % 4));
+			row.addBinding("o", valueFactory.createLiteral(index % 16));
+			rows.add(row);
+		}
+		BindingSetAssignment assignment = new BindingSetAssignment();
+		assignment.setBindingSets(rows);
+		return assignment;
+	}
+
+	private static BindingSetAssignment wideOrderValuesWithLexicalNumbers(int rowCount) {
+		ValueFactory valueFactory = SimpleValueFactory.getInstance();
+		List<BindingSet> rows = new ArrayList<>(rowCount);
+		for (int index = 0; index < rowCount; index++) {
+			MapBindingSet row = new MapBindingSet();
+			row.addBinding("s", valueFactory.createIRI("urn:subject:" + index));
+			row.addBinding("p", valueFactory.createIRI("urn:predicate:" + index % 4));
+			row.addBinding("o", valueFactory.createLiteral(String.valueOf(index % 16),
+					org.eclipse.rdf4j.model.vocabulary.XSD.INT));
+			rows.add(row);
+		}
+		BindingSetAssignment assignment = new BindingSetAssignment();
+		assignment.setBindingSets(rows);
+		return assignment;
+	}
+
+	private static ProjectionElemList allOrderValueNames() {
+		return new ProjectionElemList(new ProjectionElem("s"), new ProjectionElem("p"), new ProjectionElem("o"));
+	}
+
+	private static void optimizeWithLmdbPipeline(QueryRoot root) {
+		TripleSource tripleSource = new EmptyTripleSource();
+		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+		new LmdbQueryOptimizerPipeline(strategy, tripleSource, new EvaluationStatistics()).optimize(root, null,
+				EmptyBindingSet.getInstance());
+	}
+
+	private static EvaluationStrategyFactory capturedEvaluationStrategyFactory(NotifyingSailConnection connection)
+			throws Exception {
+		Field field = SailSourceConnection.class.getDeclaredField("evalStratFactory");
+		field.setAccessible(true);
+		return (EvaluationStrategyFactory) field.get(connection);
+	}
+
+	private static EvaluationStrategy createEvaluationStrategy(EvaluationStrategyFactory factory) {
+		return factory.createEvaluationStrategy((Dataset) null, new EmptyTripleSource(), new EvaluationStatistics());
+	}
+
+	private static void restoreProperty(String property, String previousValue) {
+		if (previousValue == null) {
+			System.clearProperty(property);
+		} else {
+			System.setProperty(property, previousValue);
+		}
+	}
+
+	public static final class LowHeapUnifiedEngineProbe {
+
+		public static void main(String[] args) throws Exception {
+			File dataDir = new File(args[0]);
+			boolean nativeEnabled = Boolean.parseBoolean(args[1]);
+			LmdbStore store = new LmdbStore(dataDir,
+					new LmdbStoreConfig("spoc").setNativeEvaluationEnabled(nativeEnabled));
+			store.init();
+			try {
+				ValueFactory vf = SimpleValueFactory.getInstance();
+				IRI predicate = vf.createIRI("urn:lowheap:p");
+				addSingleStatement(store, "urn:lowheap");
+				if (Runtime.getRuntime().maxMemory() >= 2L * 1024 * 1024 * 1024) {
+					throw new AssertionError("Probe must run with less than 2 GiB max heap");
+				}
+				if (nativeEnabled) {
+					if (!(store.getEvaluationStrategyFactory() instanceof LmdbNativeEvaluationStrategyFactory)) {
+						throw new AssertionError("The explicit low-heap native profile must select its native factory");
+					}
+				} else if (!(store.getEvaluationStrategyFactory() instanceof LmdbEvaluationStrategyFactory)) {
+					throw new AssertionError("Low heap should keep the LMDB evaluation strategy factory");
+				}
+				EvaluationStatistics statistics = store.getBackingStore().getEvaluationStatistics();
+				if (!(statistics instanceof LmdbEvaluationStatistics) || !statistics.supportsJoinEstimation()) {
+					throw new AssertionError("Low heap should retain the unified LMDB estimation engine");
+				}
+				if (statistics.getCardinality(firstStatementPattern(predicate)) <= 0.0d) {
+					throw new AssertionError("Low heap should retain page-walking statement cardinality");
+				}
+				System.out.println(nativeEnabled ? "LOW_HEAP_NATIVE_ENGINE_OK" : "LOW_HEAP_UNIFIED_ENGINE_OK");
+			} finally {
+				store.shutDown();
+			}
+		}
+	}
+
+	private static LmdbStoreConfig frontierConfig(String tripleIndexes) {
+		LmdbStoreConfig config = new LmdbStoreConfig(tripleIndexes);
+		config.setExperimentalQueryOptimizations(true);
+		return config;
+	}
+
+	private static final class ProcessResult {
+
+		final int exitCode;
+
+		final String output;
+
+		private ProcessResult(int exitCode, String output) {
+			this.exitCode = exitCode;
+			this.output = output;
+		}
+	}
+
+	private static void assertEngineeringNameEvidence(TupleExpr tupleExpr, String stage) {
+		assertTrue(hasRetainedEngineeringNameFilter(tupleExpr) || hasPrecomputedEngineeringNameAssignment(tupleExpr),
+				"Expected engineering name filter evidence after " + stage + ":\n" + tupleExpr);
+	}
+
+	private static boolean hasRetainedEngineeringNameFilter(TupleExpr tupleExpr) {
+		boolean[] found = { false };
+		tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			public void meet(Filter node) {
+				if (engineeringNameFilterLiterals(node.getCondition())
+						.containsAll(Set.of("Component 1", "Component 2"))) {
+					found[0] = true;
+				}
+				super.meet(node);
+			}
+		});
+		return found[0];
+	}
+
+	private static boolean hasPrecomputedEngineeringNameAssignment(TupleExpr tupleExpr) {
+		boolean[] found = { false };
+		tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			public void meet(BindingSetAssignment node) {
+				Set<String> values = new HashSet<>();
+				for (BindingSet bindingSet : node.getBindingSets()) {
+					Value value = bindingSet.getValue("name");
+					if (value instanceof Literal literal) {
+						values.add(literal.getLabel());
+					}
+				}
+				if (values.containsAll(Set.of("Component 1", "Component 2"))) {
+					found[0] = true;
+				}
+				super.meet(node);
+			}
+		});
+		return found[0];
+	}
+
+	private static boolean hasLiteralFilterFor(TupleExpr tupleExpr, String bindingName, Set<String> expectedValues) {
+		boolean[] found = { false };
+		tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
+			@Override
+			public void meet(Filter node) {
+				Set<String> values = literalFilterValues(node.getCondition(), bindingName);
+				if (values.containsAll(expectedValues)) {
+					found[0] = true;
+				}
+				super.meet(node);
+			}
+		});
+		return found[0];
+	}
+
+	private static Set<String> engineeringNameFilterLiterals(ValueExpr valueExpr) {
+		return literalFilterValues(valueExpr, "name");
+	}
+
+	private static Set<String> literalFilterValues(ValueExpr valueExpr, String bindingName) {
+		Set<String> values = new HashSet<>();
+		collectLiteralFilterValues(valueExpr, bindingName, values);
+		return values;
+	}
+
+	private static void collectLiteralFilterValues(ValueExpr valueExpr, String bindingName, Set<String> values) {
+		if (valueExpr instanceof Or or) {
+			collectLiteralFilterValues(or.getLeftArg(), bindingName, values);
+			collectLiteralFilterValues(or.getRightArg(), bindingName, values);
+			return;
+		}
+		if (valueExpr instanceof And and) {
+			collectLiteralFilterValues(and.getLeftArg(), bindingName, values);
+			collectLiteralFilterValues(and.getRightArg(), bindingName, values);
+			return;
+		}
+		if (valueExpr instanceof ListMemberOperator list) {
+			if (!list.getArguments().isEmpty() && list.getArguments().getFirst() instanceof Var var
+					&& bindingName.equals(var.getName())) {
+				for (int i = 1; i < list.getArguments().size(); i++) {
+					ValueExpr argument = list.getArguments().get(i);
+					if (argument instanceof ValueConstant constant && constant.getValue() instanceof Literal literal) {
+						values.add(literal.getLabel());
+					}
+				}
+			}
+			return;
+		}
+		if (!(valueExpr instanceof Compare compare)) {
+			return;
+		}
+		if (compare.getOperator() != Compare.CompareOp.EQ) {
+			return;
+		}
+		collectLiteralFilterValue(compare.getLeftArg(), compare.getRightArg(), bindingName, values);
+		collectLiteralFilterValue(compare.getRightArg(), compare.getLeftArg(), bindingName, values);
+	}
+
+	private static void collectLiteralFilterValue(ValueExpr possibleName, ValueExpr possibleLiteral, String bindingName,
+			Set<String> values) {
+		if (!(possibleName instanceof Var) || !(possibleLiteral instanceof ValueConstant)) {
+			return;
+		}
+		if (!bindingName.equals(((Var) possibleName).getName())) {
+			return;
+		}
+		Value value = ((ValueConstant) possibleLiteral).getValue();
+		if (value instanceof Literal) {
+			values.add(((Literal) value).getLabel());
+		}
+	}
+
+	private static final String ENGINEERING_Q4 = """
+			SELECT (COUNT(DISTINCT ?component) AS ?count) WHERE {
+			  VALUES ?name { "Component 1" "Component 2" }
+			  ?component <http://example.com/theme/engineering/name> ?name .
+			  FILTER ((?name = "Component 1") || (?name = "Component 2"))
+			  ?component a <http://example.com/theme/engineering/Component> .
+			  OPTIONAL {
+			    ?component <http://example.com/theme/engineering/partOf> ?assembly .
+			  }
+			  FILTER EXISTS {
+			    ?component <http://example.com/theme/engineering/dependsOn> ?dep .
+			  }
+			}
+			""";
+
+	private static final class FailingFilterPassStatistics extends EvaluationStatistics {
+
+		@Override
+		public FilterPassEstimate estimateFilterPass(Filter filter) {
+			throw new AssertionError("Pre-Cascades LMDB FilterOptimizer must not estimate broad filter telemetry");
+		}
+
+		@Override
+		public double estimateFilterPassRatio(Filter filter) {
+			throw new AssertionError("Pre-Cascades LMDB FilterOptimizer must not estimate broad filter telemetry");
+		}
+	}
+
+	private static final class FixedFilterPassStatistics extends EvaluationStatistics {
+
+		private final double passRatio;
+
+		private FixedFilterPassStatistics(double passRatio) {
+			this.passRatio = passRatio;
+		}
+
+		@Override
+		public FilterPassEstimate estimateFilterPass(Filter filter) {
+			return new FilterPassEstimate(passRatio, FilterPassEstimate.Source.LEARNED_FILTER, 1_000L);
+		}
+	}
+
+	private static final class FallbackJoinFactorStatistics extends EvaluationStatistics
+			implements JoinFactorCostModel {
+
+		@Override
+		public Optional<FactorCostEstimate> estimateFactorCost(TupleExpr factor, Set<String> currentlyBoundVars) {
+			return Optional.empty();
+		}
+	}
+
+	private static final class EmptyTripleSource implements TripleSource {
+
+		@Override
+		public CloseableIteration<? extends Statement> getStatements(Resource subj, IRI pred, Value obj,
+				Resource... contexts) throws QueryEvaluationException {
+			return EMPTY_ITERATION;
+		}
+
+		@Override
+		public ValueFactory getValueFactory() {
+			return SimpleValueFactory.getInstance();
+		}
+	}
+
+	// REINFORCE: the post-cascades ORDER/LIMIT finalizer is null-safe and idempotent, so the detached refresh path and
+	// fresh planning can both apply it without re-cloning an already finalized plan.
+	@Test
+	void finalizeOrderAndLimitIsNullSafeAndIdempotent() {
+		assertNull(LmdbQueryOptimizerPipeline.finalizeOrderAndLimit(null, null, EmptyBindingSet.getInstance()));
+		QueryRoot root = new QueryRoot(new Slice(
+				new Projection(new Order(wideOrderValues(4), new OrderElem(new Var("o"))), allOrderValueNames(), false),
+				0L, 2L));
+		assertSame(root, LmdbQueryOptimizerPipeline.finalizeOrderAndLimit(root, null, EmptyBindingSet.getInstance()));
+		Slice slice = assertInstanceOf(Slice.class, root.getArg());
+		Order order = assertInstanceOf(Order.class, slice.getArg());
+		Projection projection = assertInstanceOf(Projection.class, order.getArg());
+		assertInstanceOf(BindingSetAssignment.class, projection.getArg());
+		LmdbQueryOptimizerPipeline.finalizeOrderAndLimit(root, null, EmptyBindingSet.getInstance());
+		assertSame(slice, root.getArg());
+		assertSame(order, slice.getArg());
+		assertSame(projection, order.getArg());
+	}
+
+	// REINFORCE: committed-store evidence requires the complete source's actual admitted triple/dictionary pair;
+	// a raw epoch, uncommitted overlay, or unknown wrapper plans without it.
+	@Test
+	void committedEvidenceRewritesFollowTheTripleSourceSnapshotEpoch(@TempDir File dataDir) throws Exception {
+		assertFalse(committedEvidenceUsable(new EmptyTripleSource()),
+				"An unknown triple source wrapper cannot prove it reads committed data only");
+		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig());
+		store.init();
+		LmdbSailStore backing = store.getBackingStore();
+		try (LmdbSailStore.DatasetAdmission admission = backing.beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ,
+				null);
+				SailDataset dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT_READ)) {
+			assertTrue(committedEvidenceUsable(new SailDatasetTripleTermSource(backing.getValueFactory(), dataset),
+					backing.getEvaluationStatistics()));
+		} finally {
+			store.shutDown();
+		}
+		SailDataset committedDataset = mock(SailDataset.class);
+		when(committedDataset.getSnapshotEpoch()).thenReturn(OptionalLong.of(7L));
+		assertFalse(
+				committedEvidenceUsable(
+						new SailDatasetTripleTermSource(SimpleValueFactory.getInstance(), committedDataset)),
+				"A raw epoch without an actual native pair cannot enable committed-evidence rewrites");
+		SailDataset uncommittedDataset = mock(SailDataset.class);
+		when(uncommittedDataset.getSnapshotEpoch()).thenReturn(OptionalLong.empty());
+		assertFalse(
+				committedEvidenceUsable(
+						new SailDatasetTripleTermSource(SimpleValueFactory.getInstance(), uncommittedDataset)),
+				"A dataset reading through an uncommitted overlay must suspend committed-evidence rewrites");
+	}
+
+	private static boolean committedEvidenceUsable(TripleSource tripleSource) throws Exception {
+		return committedEvidenceUsable(tripleSource, new EvaluationStatistics());
+	}
+
+	private static boolean committedEvidenceUsable(TripleSource tripleSource, EvaluationStatistics statistics)
+			throws Exception {
+		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
+		LmdbQueryOptimizerPipeline pipeline = new LmdbQueryOptimizerPipeline(strategy, tripleSource, statistics);
+		LmdbFilterSimplifierOptimizer simplifier = optimizers(pipeline.getOptimizers()).stream()
+				.filter(LmdbFilterSimplifierOptimizer.class::isInstance)
+				.map(LmdbFilterSimplifierOptimizer.class::cast)
+				.findFirst()
+				.orElseThrow(() -> new AssertionError("The LMDB pipeline must contain its filter simplifier"));
+		Field field = LmdbFilterSimplifierOptimizer.class.getDeclaredField("committedEvidenceUsable");
+		field.setAccessible(true);
+		return field.getBoolean(simplifier);
 	}
 
 	@Test
@@ -207,8 +2595,19 @@ class LmdbOptimizerPipelineTest {
 	}
 
 	@Test
-	void pageOnlyPipelineKeepsExistsAfterSelectiveJoinBeforeOptional(@TempDir File dataDir) {
-		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc").setSketchEstimatorEnabled(false));
+	// The default search measures its allowance on the clock and returns its first plan on a loaded machine; the exact
+	// search prices every alternative it can. Which ones it can price depends on what the store has published: with
+	// "spoc" alone a scan by predicate has no price, and only the exact surface of VALUES and the name pattern, which
+	// is used between the publication of the planning providers and the first Frontier generation, prices the VALUES
+	// plan. The test therefore waits for the first and holds back the second.
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	void pageOnlyPipelineKeepsExistsAfterSelectiveJoinBeforeOptional(@TempDir File dataDir) throws Exception {
+		// This is a planner-admission fixture, not a foreground-deadline test. Its bounded 304-row name
+		// population fits the sampling cap, with ample time for a complete finite-support observation.
+		LmdbStore store = new PageOnlyStore(dataDir,
+				new LmdbStoreConfig("spoc")
+						.setOptimizerSamplingMaxMillis(1_000L)
+						.setOptimizerSamplingMaxRows(4_096));
 		store.init();
 		ValueFactory vf = SimpleValueFactory.getInstance();
 		IRI name = vf.createIRI("urn:name");
@@ -222,8 +2621,9 @@ class LmdbOptimizerPipelineTest {
 				}
 				""";
 		try (NotifyingSailConnection connection = store.getConnection()) {
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			connection.begin();
-			for (int index = 0; index < 12; index++) {
+			for (int index = 0; index < 256; index++) {
 				IRI subject = vf.createIRI("urn:component:" + index);
 				connection.addStatement(subject, RDF.TYPE, vf.createIRI("urn:Component"));
 				connection.addStatement(subject, name, vf.createLiteral("Component " + index));
@@ -232,13 +2632,24 @@ class LmdbOptimizerPipelineTest {
 					connection.addStatement(subject, vf.createIRI("urn:partOf"), vf.createIRI("urn:part:" + part));
 				}
 			}
+			// The finite name anchor admits 50 subjects, while the type/name join admits just two. The
+			// untyped subjects share the selected names and also satisfy EXISTS, so probing before that
+			// join cannot exploit the selective type restriction.
 			for (int index = 0; index < 48; index++) {
-				connection.addStatement(vf.createIRI("urn:untyped:" + index), name,
-						vf.createLiteral("Unselected " + index));
+				IRI subject = vf.createIRI("urn:untyped:" + index);
+				connection.addStatement(subject, name, vf.createLiteral("Component " + (1 + index % 2)));
+				connection.addStatement(subject, depends, vf.createIRI("urn:dependency"));
+			}
+			// A one-time materialized scan would read at least 2,048 additional EXISTS keys; the two
+			// post-join bound probes have a clear advantage and still precede OPTIONAL's threefold bag.
+			for (int index = 0; index < 2_048; index++) {
+				connection.addStatement(vf.createIRI("urn:unrelated-dependency:" + index), depends,
+						vf.createIRI("urn:dependency"));
 			}
 			connection.commit();
-			assertInstanceOf(DefaultEvaluationStrategyFactory.class, store.getEvaluationStrategyFactory());
-			assertFalse(store.getBackingStore().getEvaluationStatistics().supportsJoinEstimation());
+			assertInstanceOf(LmdbEvaluationStrategyFactory.class, store.getEvaluationStrategyFactory());
+			assertTrue(store.getBackingStore().getEvaluationStatistics().supportsJoinEstimation(),
+					"the unified estimator retains page-based join costing without the optional synopsis");
 			assertTrue(
 					store.getBackingStore().getEvaluationStatistics().getCardinality(firstStatementPattern(name)) > 0);
 			List<BindingSet> expected = new ArrayList<>();
@@ -258,11 +2669,14 @@ class LmdbOptimizerPipelineTest {
 				}
 			}
 			assertThat(actual).containsExactlyInAnyOrderElementsOf(expected);
-			TupleExpr executed = (TupleExpr) connection.explain(Explanation.Level.Telemetry, parseTupleExpr(query),
-					null, EmptyBindingSet.getInstance(), false, 10).tupleExpr();
+			TupleExpr executed = (TupleExpr) connection
+					.explain(Explanation.Level.Telemetry, parseTupleExpr(query), null, EmptyBindingSet.getInstance(),
+							false, 10)
+					.tupleExpr();
 			Filter[] exists = { null };
 			StatementPattern[] probe = { null };
 			executed.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
 				@Override
 				public void meet(Filter filter) {
 					if (filter.getCondition() instanceof Exists) {
@@ -279,9 +2693,31 @@ class LmdbOptimizerPipelineTest {
 					super.meet(pattern);
 				}
 			});
+			assertEquals(FrontierStatisticsAvailability.NO_GENERATION,
+					store.getBackingStore().frontierStatisticsStatus().availability(),
+					"the plan under test is the one before the first statistics generation");
 			assertThat(exists[0]).isNotNull();
-			assertInstanceOf(Join.class, exists[0].getArg());
-			assertInstanceOf(LeftJoin.class, exists[0].getParentNode());
+			Supplier<String> existsDiagnostic = () -> "EXISTS probe lookups="
+					+ (probe[0] == null ? "missing"
+							: probe[0].getLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL))
+					+ ", plannedAlgorithm=" + exists[0].getStringMetricPlanned("optimizer.filterAlgorithmHint")
+					+ ", actualAlgorithm=" + exists[0].getStringMetricActual("actualSemiAntiAlgorithm")
+					+ ", disposition=" + exists[0].getStringMetricActual("actualSemiAntiRuntimeDisposition")
+					+ ", strategyChange=" + exists[0].getStringMetricActual("actualSemiAntiStrategyChangeReason")
+					+ ", hashBuildRows=" + exists[0].getLongMetricActual("actualSemiAntiHashBuildRows")
+					+ ", hashProbeRows=" + exists[0].getLongMetricActual("actualSemiAntiHashProbeRows")
+					+ ", iteratorOpens=" + exists[0].getLongMetricActual("actualSemiAntiIteratorOpens") + "\n"
+					+ executed;
+			assertInstanceOf(Join.class, exists[0].getArg(), existsDiagnostic);
+			assertInstanceOf(LeftJoin.class, exists[0].getParentNode(), existsDiagnostic);
+			assertTrue(containsBindingSetAssignmentFor(executed, "name"), existsDiagnostic);
+			assertTrue(containsPlannedStringMetric(executed, "plannedEstimateSource", "lmdb-finite-derived-surface"),
+					existsDiagnostic);
+			assertEquals("streaming-correlated", exists[0].getStringMetricPlanned("optimizer.filterAlgorithmHint"),
+					existsDiagnostic);
+			assertEquals("streaming-correlated", exists[0].getStringMetricActual("actualSemiAntiAlgorithm"),
+					existsDiagnostic);
+			assertEquals(2L, exists[0].getLongMetricActual("actualSemiAntiIteratorOpens"), existsDiagnostic);
 			assertThat(probe[0]).isNotNull();
 			assertThat(probe[0].getLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL)).isEqualTo(2L);
 		} finally {
@@ -289,9 +2725,29 @@ class LmdbOptimizerPipelineTest {
 		}
 	}
 
+	/** A store that never builds a Frontier generation: its plans rest on index pages and exact finite surfaces. */
+	private static final class PageOnlyStore extends LmdbStore {
+
+		private PageOnlyStore(File dataDir, LmdbStoreConfig config) {
+			super(dataDir, config);
+		}
+
+		@Override
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config, null, TripleStore::new, PersistentSetFactory::new,
+					null) {
+				@Override
+				void runScheduledFrontierRebuild() {
+					// The commit of the test data requests a build for one second later, however far the test has got.
+				}
+			};
+		}
+	}
+
 	@Test
 	void pageOnlyPipelineFiltersGroupsBeforeAggregatePlaceholder(@TempDir File dataDir) {
-		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc").setSketchEstimatorEnabled(false));
+		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc"));
 		store.init();
 		ValueFactory vf = SimpleValueFactory.getInstance();
 		IRI accepted = vf.createIRI("urn:group:accepted");
@@ -313,8 +2769,9 @@ class LmdbOptimizerPipelineTest {
 			connection.addStatement(single, item, vf.createLiteral(2));
 			connection.addStatement(unbound, tag, vf.createLiteral("a"));
 			connection.commit();
-			assertInstanceOf(DefaultEvaluationStrategyFactory.class, store.getEvaluationStrategyFactory());
-			assertFalse(store.getBackingStore().getEvaluationStatistics().supportsJoinEstimation());
+			assertInstanceOf(LmdbEvaluationStrategyFactory.class, store.getEvaluationStrategyFactory());
+			assertTrue(store.getBackingStore().getEvaluationStatistics().supportsJoinEstimation(),
+					"the unified estimator retains page-based join costing without the optional synopsis");
 			List<BindingSet> rows = new ArrayList<>();
 			try (CloseableIteration<? extends BindingSet> iteration = connection.evaluate(parseTupleExpr(query), null,
 					EmptyBindingSet.getInstance(), false)) {
@@ -327,11 +2784,14 @@ class LmdbOptimizerPipelineTest {
 				assertThat(row.getValue("key")).isEqualTo(accepted);
 				assertThat(((Literal) row.getValue("count")).intValue()).isEqualTo(1);
 			});
-			TupleExpr executed = (TupleExpr) connection.explain(Explanation.Level.Telemetry, parseTupleExpr(query),
-					null, EmptyBindingSet.getInstance(), false, 10).tupleExpr();
+			TupleExpr executed = (TupleExpr) connection
+					.explain(Explanation.Level.Telemetry, parseTupleExpr(query), null, EmptyBindingSet.getInstance(),
+							false, 10)
+					.tupleExpr();
 			Extension[] placeholder = { null };
 			Group[] group = { null };
 			executed.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+
 				@Override
 				public void meet(Extension extension) {
 					if (extension.getElements()
@@ -358,6 +2818,13 @@ class LmdbOptimizerPipelineTest {
 	}
 
 	@Test
+	void lowHeapExplicitNativeStoreRetainsPageCardinalityWithoutSketches(@TempDir File dataDir) throws Exception {
+		ProcessResult result = runLowHeapProbe(dataDir, true);
+		assertEquals(0, result.exitCode, result.output);
+		assertTrue(result.output.contains("LOW_HEAP_NATIVE_ENGINE_OK"), result.output);
+	}
+
+	@Test
 	void automaticLmdbStoreUsesDefaultEvaluationStrategyFactoryUntilSketchesAreReady() {
 		LmdbStore store = new LmdbStore();
 
@@ -365,7 +2832,7 @@ class LmdbOptimizerPipelineTest {
 	}
 
 	@Test
-	void defaultEvaluationStrategyFactoryUsesOptedInSketchPipelineWhenJoinEstimationIsReady() throws Exception {
+	void defaultEvaluationStrategyFactoryUsesPackedPipelineWhenJoinEstimationIsSupported() throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig();
 		config.setExperimentalQueryOptimizations(true);
 		LmdbStore store = new LmdbStore(config);
@@ -381,12 +2848,12 @@ class LmdbOptimizerPipelineTest {
 
 		assertInstanceOf(DefaultEvaluationStrategyFactory.class, factory);
 		assertInstanceOf(DefaultEvaluationStrategy.class, strategy);
-		assertTrue(optimizers.stream().anyMatch(LmdbSketchJoinOptimizer.class::isInstance));
+		assertTrue(optimizers.stream().anyMatch(LmdbCascadesOptimizer.class::isInstance));
 		assertFalse(optimizers.stream().anyMatch(QueryJoinOptimizer.class::isInstance));
 	}
 
 	@Test
-	void automaticLmdbStoreUsesNativeEvaluationWithStandardPipelineUntilSketchesAreReady() throws Exception {
+	void automaticLmdbStoreUsesNativeEvaluationWithStandardPipelineWithoutJoinEvidence() throws Exception {
 		LmdbStore store = new LmdbStore(new LmdbStoreConfig().setNativeEvaluationEnabled(true));
 
 		EvaluationStrategyFactory factory = store.getEvaluationStrategyFactory();
@@ -396,7 +2863,7 @@ class LmdbOptimizerPipelineTest {
 		assertInstanceOf(LmdbNativeEvaluationStrategyFactory.class, factory);
 		assertInstanceOf(LmdbNativeEvaluationStrategy.class, strategy);
 		assertTrue(optimizers.stream().anyMatch(QueryJoinOptimizer.class::isInstance));
-		assertFalse(optimizers.stream().anyMatch(LmdbSketchJoinOptimizer.class::isInstance));
+		assertFalse(optimizers.stream().anyMatch(LmdbCascadesOptimizer.class::isInstance));
 	}
 
 	@Test
@@ -423,8 +2890,8 @@ class LmdbOptimizerPipelineTest {
 		List<QueryOptimizer> optimizers = optimizers(
 				createExperimentalEvaluationStrategy(store.getEvaluationStrategyFactory(), readyStatistics));
 		int pushdown = indexOf(optimizers, LmdbSubqueryGroupPushdownOptimizer.class);
-		assertTrue(pushdown > indexOf(optimizers, IterativeEvaluationOptimizer.class));
-		assertTrue(pushdown < indexOf(optimizers, LmdbSketchJoinOptimizer.class));
+		assertTrue(pushdown > indexOf(optimizers, FilterOptimizer.class));
+		assertTrue(pushdown < indexOf(optimizers, LmdbCascadesOptimizer.class));
 	}
 
 	@Test
@@ -441,20 +2908,16 @@ class LmdbOptimizerPipelineTest {
 	}
 
 	@Test
-	void automaticLmdbStoreUsesNativeEvaluationWithLmdbPipelineAfterSketchesAreReady(@TempDir File dataDir)
+	void automaticLmdbStoreUsesNativeEvaluationWithCascadesPipelineAfterFrontierRebuild(@TempDir File dataDir)
 			throws Exception {
-		LmdbStore store = new LmdbStore(dataDir, sketchEnabledConfig("spoc"));
+		LmdbStore store = new LmdbStore(dataDir, frontierConfig("spoc").setNativeEvaluationEnabled(true));
 		store.init();
 		try {
 			addSingleStatement(store, "urn:ready");
 			LmdbGcTestMaintenance.awaitPostReady(store);
 
-			SketchBasedJoinEstimator estimator = store.getBackingStore().getSketchBasedJoinEstimator();
-			estimator.stop();
-			estimator.rebuild();
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
 
-			assertTrue(estimator.isReadyNonBlocking());
-			assertTrue(store.awaitSketchesReady(1, TimeUnit.SECONDS));
 			EvaluationStrategyFactory factory = store.getEvaluationStrategyFactory();
 			EvaluationStrategy strategy = createExperimentalEvaluationStrategy(factory, store.getBackingStore()
 					.getEvaluationStatistics());
@@ -462,7 +2925,7 @@ class LmdbOptimizerPipelineTest {
 
 			assertInstanceOf(LmdbNativeEvaluationStrategyFactory.class, factory);
 			assertInstanceOf(LmdbNativeEvaluationStrategy.class, strategy);
-			assertTrue(optimizers.stream().anyMatch(LmdbSketchJoinOptimizer.class::isInstance));
+			assertTrue(optimizers.stream().anyMatch(LmdbCascadesOptimizer.class::isInstance));
 			assertFalse(optimizers.stream().anyMatch(QueryJoinOptimizer.class::isInstance));
 		} finally {
 			store.shutDown();
@@ -470,94 +2933,15 @@ class LmdbOptimizerPipelineTest {
 	}
 
 	@Test
-	void lowHeapAutomaticStoreUsesNativeFactoryAndPageCardinality(@TempDir File dataDir) throws Exception {
-		ProcessResult result = runLowHeapProbe(dataDir);
-
-		assertEquals(0, result.exitCode, result.output);
-		assertTrue(result.output.contains("LOW_HEAP_SKETCH_GATE_OK"), result.output);
-	}
-
-	@Test
-	void explicitNoSketchAutomaticStoreUsesNativeEvaluationWithStandardPipeline(@TempDir File dataDir)
-			throws Exception {
-		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc")
-				.setNativeEvaluationEnabled(true)
-				.setSketchEstimatorEnabled(false));
-		store.init();
-		try {
-			assertTrue(store.getBackingStore().getSketchBasedJoinEstimator() == null);
-
-			EvaluationStrategyFactory factory = store.getEvaluationStrategyFactory();
-			EvaluationStrategy strategy = createEvaluationStrategy(factory, store.getBackingStore()
-					.getEvaluationStatistics());
-			List<QueryOptimizer> optimizers = optimizers(strategy);
-
-			assertInstanceOf(LmdbNativeEvaluationStrategyFactory.class, factory);
-			assertInstanceOf(LmdbNativeEvaluationStrategy.class, strategy);
-			assertTrue(optimizers.stream().anyMatch(QueryJoinOptimizer.class::isInstance));
-			assertFalse(optimizers.stream().anyMatch(LmdbSketchJoinOptimizer.class::isInstance));
-		} finally {
-			store.shutDown();
-		}
-	}
-
-	@Test
-	void longLivedConnectionsUseStandardPipelineUntilSketchesReady(@TempDir File dataDir) throws Exception {
-		ControlledSketchStartupStore store = new ControlledSketchStartupStore(dataDir);
-		store.init();
-		try (NotifyingSailConnection connection = store.getConnection()) {
-			assertTrue(store.providerEntered.await(30, TimeUnit.SECONDS));
-			EvaluationStrategyFactory factory = capturedEvaluationStrategyFactory(connection);
-
-			EvaluationStrategy initialStrategy = createExperimentalEvaluationStrategy(factory, store.getBackingStore()
-					.getEvaluationStatistics());
-			List<QueryOptimizer> initialOptimizers = optimizers(initialStrategy);
-			assertInstanceOf(LmdbNativeEvaluationStrategy.class, initialStrategy);
-			assertTrue(initialOptimizers.stream().anyMatch(QueryJoinOptimizer.class::isInstance));
-			assertFalse(initialOptimizers.stream().anyMatch(LmdbSketchJoinOptimizer.class::isInstance));
-
-			addSingleStatement(store, "urn:adaptive");
-			SketchBasedJoinEstimator estimator = store.getBackingStore().getSketchBasedJoinEstimator();
-			store.releaseProvider.countDown();
-			assertTrue(store.refreshEntered.await(30, TimeUnit.SECONDS));
-			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
-			estimator.stop();
-			assertEquals(1L, estimator.rebuild());
-
-			assertTrue(estimator.isReadyNonBlocking());
-			EvaluationStrategy readyStrategy = createExperimentalEvaluationStrategy(factory, store.getBackingStore()
-					.getEvaluationStatistics());
-			List<QueryOptimizer> readyOptimizers = optimizers(readyStrategy);
-			assertInstanceOf(LmdbNativeEvaluationStrategy.class, readyStrategy);
-			assertTrue(readyOptimizers.stream().anyMatch(LmdbSketchJoinOptimizer.class::isInstance));
-			assertFalse(readyOptimizers.stream().anyMatch(QueryJoinOptimizer.class::isInstance));
-		} finally {
-			store.releaseProvider.countDown();
-			store.releaseRefresh.countDown();
-			store.shutDown();
-		}
-	}
-
-	@Test
-	void automaticFactoryPreservesConfiguredPipelineAfterSketchesBecomeReady(@TempDir File dataDir) throws Exception {
-		QueryOptimizerPipeline customPipeline = List::of;
-		LmdbStore store = new LmdbStore(dataDir, sketchEnabledConfig("spoc"));
-		store.getEvaluationStrategyFactory().setOptimizerPipeline(customPipeline);
-		store.init();
-		try {
-			addSingleStatement(store, "urn:configured-pipeline");
-			LmdbGcTestMaintenance.awaitPostReady(store);
-			SketchBasedJoinEstimator estimator = store.getBackingStore().getSketchBasedJoinEstimator();
-			estimator.stop();
-			estimator.rebuild();
-
-			assertTrue(estimator.isReadyNonBlocking());
-			assertSame(customPipeline, store.getEvaluationStrategyFactory().getOptimizerPipeline().orElse(null));
-			assertTrue(optimizers(createEvaluationStrategy(store.getEvaluationStrategyFactory(), store.getBackingStore()
-					.getEvaluationStatistics())).isEmpty());
-		} finally {
-			store.shutDown();
-		}
+	void lowHeapStoreRespectsConfiguredEvaluationFactory(@TempDir File dataDir) throws Exception {
+		File unifiedDir = Files.createDirectory(dataDir.toPath().resolve("unified")).toFile();
+		File nativeDir = Files.createDirectory(dataDir.toPath().resolve("native")).toFile();
+		ProcessResult unified = runLowHeapProbe(unifiedDir);
+		assertEquals(0, unified.exitCode, unified.output);
+		assertTrue(unified.output.contains("LOW_HEAP_UNIFIED_ENGINE_OK"), unified.output);
+		ProcessResult nativeResult = runLowHeapProbe(nativeDir, true);
+		assertEquals(0, nativeResult.exitCode, nativeResult.output);
+		assertTrue(nativeResult.output.contains("LOW_HEAP_NATIVE_ENGINE_OK"), nativeResult.output);
 	}
 
 	@Test
@@ -573,12 +2957,10 @@ class LmdbOptimizerPipelineTest {
 			EvaluationStrategyFactory connectionFactory = capturedEvaluationStrategyFactory(connection);
 			QueryOptimizerPipeline customPipeline = List::of;
 			connectionFactory.setOptimizerPipeline(customPipeline);
-
-			EvaluationStrategy strategy = createEvaluationStrategy(connectionFactory, store.getBackingStore()
-					.getEvaluationStatistics());
+			EvaluationStrategy strategy = createEvaluationStrategy(connectionFactory,
+					store.getBackingStore().getEvaluationStatistics());
 			DefaultEvaluationStrategyFactory defaultFactory = (DefaultEvaluationStrategyFactory) store
 					.getEvaluationStrategyFactory();
-
 			assertInstanceOf(DefaultEvaluationStrategyFactory.class, defaultFactory);
 			assertSame(serviceResolver, defaultFactory.getFederatedServiceResolver());
 			assertSame(customPipeline, store.getEvaluationStrategyFactory().getOptimizerPipeline().orElse(null));
@@ -597,23 +2979,12 @@ class LmdbOptimizerPipelineTest {
 	}
 
 	@Test
-	void configuredEvaluationStrategyFactoryIsHonored() {
-		LmdbStoreConfig config = new LmdbStoreConfig();
-		config.setEvaluationStrategyFactoryClassName(StrictEvaluationStrategyFactory.class.getName());
-		LmdbStore store = new LmdbStore(config);
-
-		assertInstanceOf(StrictEvaluationStrategyFactory.class, store.getEvaluationStrategyFactory());
-		assertFalse(store.getEvaluationStrategyFactory() instanceof LmdbNativeEvaluationStrategyFactory);
-	}
-
-	@Test
 	void nativeFactoryRequiresExplicitConfigAndConfigIsCapturedAtConstruction() {
 		LmdbStoreConfig disabledConfig = new LmdbStoreConfig();
 		LmdbStore defaultStore = new LmdbStore(disabledConfig);
 		assertInstanceOf(DefaultEvaluationStrategyFactory.class, defaultStore.getEvaluationStrategyFactory());
 		disabledConfig.setNativeEvaluationEnabled(true);
 		assertInstanceOf(DefaultEvaluationStrategyFactory.class, defaultStore.getEvaluationStrategyFactory());
-
 		LmdbStoreConfig enabledConfig = new LmdbStoreConfig().setNativeEvaluationEnabled(true);
 		LmdbStore nativeStore = new LmdbStore(enabledConfig);
 		enabledConfig.setNativeEvaluationEnabled(false);
@@ -626,7 +2997,6 @@ class LmdbOptimizerPipelineTest {
 		StrictEvaluationStrategyFactory explicit = new StrictEvaluationStrategyFactory();
 		store.setEvaluationStrategyFactory(explicit);
 		assertSame(explicit, store.getEvaluationStrategyFactory());
-
 		store.setEvaluationStrategyFactory(null);
 		assertInstanceOf(LmdbNativeEvaluationStrategyFactory.class, store.getEvaluationStrategyFactory());
 	}
@@ -637,62 +3007,66 @@ class LmdbOptimizerPipelineTest {
 		StrictEvaluationStrategyFactory explicit = new StrictEvaluationStrategyFactory();
 		store.setEvaluationStrategyFactory(explicit);
 		assertSame(explicit, store.getEvaluationStrategyFactory());
-
 		store.setEvaluationStrategyFactory(null);
 		assertInstanceOf(DefaultEvaluationStrategyFactory.class, store.getEvaluationStrategyFactory());
 	}
 
 	@Test
-	void lmdbPipelineRunsSharedExactValuesPassAfterSketchPlanning() {
+	void lmdbPipelineRunsSharedExactValuesPassAfterCascadesPlanning() {
 		TripleSource tripleSource = new EmptyTripleSource();
 		StrictEvaluationStrategy strategy = experimentalStrategy(tripleSource);
 		List<QueryOptimizer> optimizers = optimizers(
 				new LmdbQueryOptimizerPipeline(strategy, tripleSource, new EvaluationStatistics()).getOptimizers());
 
 		int filterIndex = indexOf(optimizers, FilterOptimizer.class);
-		int sketchIndex = indexOf(optimizers, LmdbSketchJoinOptimizer.class);
+		int cascadesIndex = indexOf(optimizers, LmdbCascadesOptimizer.class);
 
 		assertTrue(filterIndex >= 0);
-		assertTrue(sketchIndex >= 0);
-		assertTrue(filterIndex < sketchIndex);
+		assertTrue(cascadesIndex >= 0);
+		assertTrue(filterIndex < cascadesIndex);
 		assertTrue(optimizers.stream().anyMatch(LmdbFilterSimplifierOptimizer.class::isInstance));
 		assertFalse(optimizers.stream().anyMatch(BindingSetAssignmentInlinerOptimizer.class::isInstance));
-		assertFalse(optimizers.subList(sketchIndex + 1, optimizers.size())
+		assertFalse(optimizers.subList(cascadesIndex + 1, optimizers.size())
 				.stream()
 				.anyMatch(FilterOptimizer.class::isInstance));
-		assertFalse(optimizers.subList(sketchIndex + 1, optimizers.size())
+		assertFalse(optimizers.subList(cascadesIndex + 1, optimizers.size())
 				.stream()
 				.anyMatch(IterativeEvaluationOptimizer.class::isInstance));
-		assertEquals(List.of("ReflexiveStarPathOptimizer", "FilterInValuesOptimizer", "OrderLimitOptimizer",
-				"LmdbOrderByOptimizer", "LmdbDistinctWitnessOptimizer"),
-				nonCheckerOptimizerNamesAfter(optimizers, sketchIndex));
+		assertEquals(List.of("ReflexiveStarPathOptimizer", "LmdbDistinctOrderMarkingOptimizer",
+				"FilterInValuesOptimizer", "OrderLimitOptimizer", "LmdbOrderByOptimizer",
+				"LmdbDistinctWitnessOptimizer"),
+				nonCheckerOptimizerNamesAfter(optimizers, cascadesIndex));
 		assertFalse(optimizers.stream().anyMatch(QueryJoinOptimizer.class::isInstance));
 	}
 
 	@Test
-	void lmdbSketchPipelineRewritesSafeColdInFilterAfterJoinPlanning() {
+	void lmdbPackedPipelineRewritesSafeColdInFilterAfterJoinPlanning() {
 		TripleSource tripleSource = new EmptyTripleSource();
 		StrictEvaluationStrategy strategy = experimentalStrategy(tripleSource);
-		TupleExpr tupleExpr = parseTupleExpr("SELECT * WHERE { ?s <urn:test:name> ?name . "
-				+ "FILTER(?name IN (\"u0\", \"u1\")) }");
-
+		TupleExpr tupleExpr = parseTupleExpr(
+				"SELECT * WHERE { ?s <urn:test:name> ?name . " + "FILTER(?name IN (\"u0\", \"u1\")) }");
 		for (QueryOptimizer optimizer : new LmdbQueryOptimizerPipeline(strategy, tripleSource,
 				new EvaluationStatistics()).getOptimizers()) {
 			optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
 		}
-
 		List<TupleExpr> joinArgs = joinArgsWithBindingSetAssignment(tupleExpr);
 		assertFalse(joinArgs.isEmpty(), "Expected the cold safe IN filter to become a VALUES join:\n" + tupleExpr);
 		assertFalse(containsFilter(tupleExpr),
 				"The optimizer-authored VALUES join must replace the filter:\n" + tupleExpr);
 	}
 
+	/**
+	 * Without a store there are no estimates: every statement pattern is priced at the default 10K rows and a bound
+	 * lookup at 1K rows, so a VALUES join costs about 1K work per constant against a flat 20K for the filter. One
+	 * constant (duplicates counted once) is priced below the filter and becomes VALUES; 32 or more constants are not,
+	 * and the filter stays. The choice that follows real counted work on a store, for 8 to 64 constants, is in
+	 * {@link LmdbFilterInValuesChoiceTest}. Above the shared 64-value limit the filter always stays.
+	 */
 	@Test
-	void lmdbSketchPipelineHonorsSharedExactValuesDistinctLimitOnColdAndWarmPlans() {
+	void lmdbPackedPipelineHonorsSharedExactValuesDistinctLimitOnUnpricedPlans() {
 		TripleSource tripleSource = new EmptyTripleSource();
 		StrictEvaluationStrategy strategy = experimentalStrategy(tripleSource);
 		EvaluationStatistics statistics = new EvaluationStatistics();
-
 		for (int valueCount : List.of(1, 32, 64, 65)) {
 			for (int execution = 0; execution < 2; execution++) {
 				TupleExpr tupleExpr = parseTupleExpr(exactInQuery(valueCount, true));
@@ -700,62 +3074,48 @@ class LmdbOptimizerPipelineTest {
 						.getOptimizers()) {
 					optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
 				}
-
 				BindingSetAssignment assignment = firstBindingSetAssignment(tupleExpr);
-				if (valueCount <= 64) {
+				if (valueCount == 1) {
 					assertFalse(containsFilter(tupleExpr),
-							"Safe exact values should replace the filter for " + valueCount + " distinct constants");
+							"One constant is priced below the filter and replaces it (run " + execution + "):\n"
+									+ tupleExpr);
 					assertEquals(valueCount, bindingSetCount(assignment),
 							"Duplicate constants must not count against the shared distinct-value limit");
 				} else {
 					assertTrue(containsFilter(tupleExpr),
-							"The shared optimizer must retain filters above its 64-value contract");
-					assertEquals(null, assignment, "No LMDB-specific VALUES rewrite may bypass the shared limit");
+							"Unpriced lookups cost more than the filter for " + valueCount + " constants (run "
+									+ execution + "):\n" + tupleExpr);
+					assertEquals(null, assignment,
+							"No LMDB-specific VALUES rewrite may bypass the pricing or the limit");
 				}
 			}
 		}
 	}
 
 	@Test
-	void exactValuesResultsMatchGenericStandardAndLmdbPipelines(@TempDir File dataDir) throws Exception {
-		LmdbStore store = new LmdbStore(dataDir, sketchEnabledConfig("spoc,posc,ospc"));
+	void exactValuesResultsMatchGenericAndNativeExecutionBeforeAndAfterFrontierRebuild(@TempDir File dataDir)
+			throws Exception {
+		LmdbStoreConfig config = frontierConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true);
+		LmdbStore store = new LmdbStore(dataDir, config);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		try {
 			LmdbGcTestMaintenance.awaitPostReady(store);
-			SketchBasedJoinEstimator estimator = store.getBackingStore().getSketchBasedJoinEstimator();
-			estimator.stop();
 			addExactNameData(repository, 70);
-			List<QueryOptimizer> fallbackOptimizers = optimizers(createExperimentalEvaluationStrategy(
-					store.getEvaluationStrategyFactory(), store.getBackingStore().getEvaluationStatistics()));
-			assertTrue(fallbackOptimizers.stream().anyMatch(QueryJoinOptimizer.class::isInstance));
-			assertFalse(fallbackOptimizers.stream().anyMatch(LmdbSketchJoinOptimizer.class::isInstance));
-
-			List<String> queries = List.of(1, 32, 64, 65)
-					.stream()
-					.map(valueCount -> exactInQuery(valueCount, true))
-					.collect(Collectors.toList());
-			List<List<String>> genericRows = new ArrayList<>();
-			List<List<String>> standardPipelineRows = new ArrayList<>();
-			for (String query : queries) {
-				genericRows.add(queryRows(repository, query, false));
-				standardPipelineRows.add(queryRows(repository, query, true));
+			List<Integer> sizes = List.of(1, 32, 64, 65);
+			List<List<String>> expected = new ArrayList<>();
+			for (int size : sizes) {
+				String query = exactInQuery(size, true);
+				List<String> generic = queryRows(repository, query, false);
+				assertEquals(size, generic.size(), "generic result cardinality for " + size + " constants");
+				assertEquals(generic, queryRows(repository, query, true));
+				expected.add(generic);
 			}
-			assertEquals(genericRows, standardPipelineRows);
-
-			estimator.rebuild();
-			assertTrue(estimator.isReadyNonBlocking());
-			List<QueryOptimizer> readyOptimizers = optimizers(createExperimentalEvaluationStrategy(
-					store.getEvaluationStrategyFactory(), store.getBackingStore().getEvaluationStatistics()));
-			assertTrue(readyOptimizers.stream().anyMatch(LmdbSketchJoinOptimizer.class::isInstance));
-
-			for (int i = 0; i < queries.size(); i++) {
-				assertEquals(genericRows.get(i), queryRows(repository, queries.get(i), true),
-						"Cold LMDB sketch-pipeline result mismatch for " + List.of(1, 32, 64, 65).get(i)
-								+ " distinct constants");
-				assertEquals(genericRows.get(i), queryRows(repository, queries.get(i), true),
-						"Warm LMDB sketch-pipeline result mismatch for " + List.of(1, 32, 64, 65).get(i)
-								+ " distinct constants");
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+			for (int i = 0; i < sizes.size(); i++) {
+				String query = exactInQuery(sizes.get(i), true);
+				assertEquals(expected.get(i), queryRows(repository, query, true), "cold plan for " + sizes.get(i));
+				assertEquals(expected.get(i), queryRows(repository, query, true), "warm plan for " + sizes.get(i));
 			}
 		} finally {
 			repository.shutDown();
@@ -763,68 +3123,14 @@ class LmdbOptimizerPipelineTest {
 	}
 
 	@Test
-	void lmdbPreSketchPipelineRetainsSmallLiteralFilterEvidence() {
-		TripleSource tripleSource = new EmptyTripleSource();
-		StrictEvaluationStrategy strategy = experimentalStrategy(tripleSource);
-		List<QueryOptimizer> optimizers = optimizers(
-				new LmdbQueryOptimizerPipeline(strategy, tripleSource, new EvaluationStatistics()).getOptimizers());
-		TupleExpr tupleExpr = parseTupleExpr(ENGINEERING_Q4);
-
-		assertRetainedEngineeringNameFilter(tupleExpr, "initial parse");
-		for (QueryOptimizer optimizer : optimizers) {
-			if (optimizer instanceof LmdbSketchJoinOptimizer) {
-				break;
-			}
-			optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
-			assertRetainedEngineeringNameFilter(tupleExpr, optimizer.getClass().getSimpleName());
-		}
-	}
-
-	@Test
-	void lmdbPreSketchFilterOptimizerDoesNotAskSketchStatsForBroadFilterTelemetry() {
-		TripleSource tripleSource = new EmptyTripleSource();
-		StrictEvaluationStrategy strategy = experimentalStrategy(tripleSource);
-		List<QueryOptimizer> optimizers = optimizers(
-				new LmdbQueryOptimizerPipeline(strategy, tripleSource, new FailingFilterPassStatistics())
-						.getOptimizers());
-		TupleExpr tupleExpr = parseTupleExpr(ENGINEERING_Q4);
-
-		for (QueryOptimizer optimizer : optimizers) {
-			optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
-			if (optimizer instanceof FilterOptimizer) {
-				return;
-			}
-		}
-		fail("LMDB pipeline should include a pre-sketch FilterOptimizer");
-	}
-
-	@Test
-	void lmdbSketchPipelineRetainsSmallLiteralFilterEvidenceAfterPlanning() {
-		TripleSource tripleSource = new EmptyTripleSource();
-		StrictEvaluationStrategy strategy = experimentalStrategy(tripleSource);
-		TupleExpr tupleExpr = parseTupleExpr(ENGINEERING_Q4);
-
-		for (QueryOptimizer optimizer : new LmdbQueryOptimizerPipeline(strategy, tripleSource,
-				new EvaluationStatistics())
-						.getOptimizers()) {
-			optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
-		}
-
-		assertRetainedEngineeringNameFilter(tupleExpr, "LMDB sketch planning");
-	}
-
-	@Test
-	void lmdbSketchPipelineKeepsUnusedSingletonValuesAtJoinPrefix() {
+	void lmdbPackedPipelineKeepsUnusedSingletonValuesAtJoinPrefix() {
 		TripleSource tripleSource = new EmptyTripleSource();
 		StrictEvaluationStrategy strategy = experimentalStrategy(tripleSource);
 		TupleExpr tupleExpr = parseTupleExpr(MEDICAL_Q5_UNUSED_LIMIT);
-
 		for (QueryOptimizer optimizer : new LmdbQueryOptimizerPipeline(strategy, tripleSource,
-				new EvaluationStatistics())
-						.getOptimizers()) {
+				new EvaluationStatistics()).getOptimizers()) {
 			optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
 		}
-
 		List<TupleExpr> joinArgs = joinArgsWithBindingSetAssignment(tupleExpr);
 		assertFalse(joinArgs.isEmpty(), "Expected optimized query to retain VALUES in a join segment:\n" + tupleExpr);
 		assertInstanceOf(BindingSetAssignment.class, joinArgs.getFirst(),
@@ -832,50 +3138,27 @@ class LmdbOptimizerPipelineTest {
 	}
 
 	@Test
-	void readyLmdbSketchPipelineKeepsUnusedSingletonValuesAtJoinPrefix(@TempDir File dataDir) throws Exception {
-		LmdbStore store = new LmdbStore(dataDir, sketchEnabledConfig("spoc"));
+	void readyLmdbPackedPipelineKeepsUnusedSingletonValuesAtJoinPrefix(@TempDir File dataDir) throws Exception {
+		LmdbStore store = new LmdbStore(dataDir, frontierConfig("spoc"));
 		store.init();
 		try {
 			addMedicalQueryShape(store);
 			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
-			SketchBasedJoinEstimator estimator = store.getBackingStore().getSketchBasedJoinEstimator();
-			estimator.stop();
-			estimator.rebuild();
-			assertTrue(estimator.isReadyNonBlocking());
-
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
 			TupleExpr tupleExpr = parseTupleExpr(MEDICAL_Q5_UNUSED_LIMIT);
 			EvaluationStrategy strategy = createExperimentalEvaluationStrategy(store.getEvaluationStrategyFactory(),
-					store
-							.getBackingStore()
-							.getEvaluationStatistics());
+					store.getBackingStore().getEvaluationStatistics());
 			for (QueryOptimizer optimizer : optimizers(strategy)) {
 				optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
 			}
-
 			List<TupleExpr> joinArgs = joinArgsWithBindingSetAssignment(tupleExpr);
 			assertFalse(joinArgs.isEmpty(),
 					"Expected optimized query to retain VALUES in a join segment:\n" + tupleExpr);
 			assertInstanceOf(BindingSetAssignment.class, joinArgs.getFirst(),
-					"Unused singleton VALUES should stay as high as possible with ready sketches:\n" + tupleExpr);
+					"Unused singleton VALUES should stay as high as possible with ready Frontier:\n" + tupleExpr);
 		} finally {
 			store.shutDown();
 		}
-	}
-
-	@Test
-	void standardPipelineStillUsesLegacyFilterAndJoinOptimizer() {
-		TripleSource tripleSource = new EmptyTripleSource();
-		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
-		List<QueryOptimizer> optimizers = optimizers(
-				new StandardQueryOptimizerPipeline(strategy, tripleSource, new EvaluationStatistics()).getOptimizers());
-
-		assertTrue(optimizers.stream().anyMatch(FilterOptimizer.class::isInstance));
-		assertTrue(optimizers.stream().anyMatch(QueryJoinOptimizer.class::isInstance));
-	}
-
-	private static List<QueryOptimizer> optimizers(Iterable<QueryOptimizer> optimizers) {
-		return StreamSupport.stream(optimizers.spliterator(), false)
-				.collect(Collectors.toList());
 	}
 
 	private static List<QueryOptimizer> optimizers(EvaluationStrategy strategy) throws Exception {
@@ -885,17 +3168,7 @@ class LmdbOptimizerPipelineTest {
 		return optimizers(pipeline.getOptimizers());
 	}
 
-	private static int indexOf(List<QueryOptimizer> optimizers, Class<? extends QueryOptimizer> optimizerType) {
-		for (int i = 0; i < optimizers.size(); i++) {
-			if (optimizerType.isInstance(optimizers.get(i))) {
-				return i;
-			}
-		}
-		return -1;
-	}
-
-	private static List<String> nonCheckerOptimizerNamesAfter(List<QueryOptimizer> optimizers,
-			int index) {
+	private static List<String> nonCheckerOptimizerNamesAfter(List<QueryOptimizer> optimizers, int index) {
 		return optimizers.subList(index + 1, optimizers.size())
 				.stream()
 				.filter(optimizer -> !(optimizer instanceof ParentReferenceChecker))
@@ -992,27 +3265,6 @@ class LmdbOptimizerPipelineTest {
 				.collect(Collectors.joining(";", "[", "]"));
 	}
 
-	private static TupleExpr parseTupleExpr(String query) {
-		ParsedTupleQuery parsedQuery = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null);
-		return parsedQuery.getTupleExpr();
-	}
-
-	private static StatementPattern firstStatementPattern(IRI predicate) {
-		TupleExpr tupleExpr = parseTupleExpr("SELECT * WHERE { ?s <" + predicate.stringValue() + "> ?o . }");
-		StatementPattern[] found = new StatementPattern[1];
-		tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
-
-			@Override
-			public void meet(StatementPattern node) {
-				if (found[0] == null) {
-					found[0] = node;
-				}
-				super.meet(node);
-			}
-		});
-		return found[0];
-	}
-
 	private static List<TupleExpr> joinArgsWithBindingSetAssignment(TupleExpr tupleExpr) {
 		List<TupleExpr>[] found = new List[] { List.of() };
 		tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
@@ -1044,58 +3296,6 @@ class LmdbOptimizerPipelineTest {
 		args.add(tupleExpr);
 	}
 
-	private static ProcessResult runLowHeapProbe(File dataDir) throws IOException, InterruptedException {
-		String javaBinary = Path.of(System.getProperty("java.home"), "bin", "java").toString();
-		List<String> command = new ArrayList<>();
-		command.add(javaBinary);
-		command.add("-Xmx1536m");
-		command.add("-cp");
-		command.add(System.getProperty("java.class.path"));
-		command.add(LowHeapSketchGateProbe.class.getName());
-		command.add(dataDir.getAbsolutePath());
-
-		Path outputFile = Files.createTempFile("rdf4j-lmdb-low-heap-optimizer-", ".log");
-		Process process = new ProcessBuilder(command)
-				.redirectErrorStream(true)
-				.redirectOutput(outputFile.toFile())
-				.start();
-		try {
-			boolean finished = process.waitFor(30, TimeUnit.SECONDS);
-			if (!finished) {
-				process.destroyForcibly();
-				process.waitFor();
-				fail("Low-heap sketch gate probe timed out (" + outputFile + "):\n"
-						+ Files.readString(outputFile, StandardCharsets.UTF_8));
-			}
-			return new ProcessResult(process.exitValue(), Files.readString(outputFile, StandardCharsets.UTF_8));
-		} finally {
-			boolean interrupted = false;
-			if (process.isAlive()) {
-				process.destroyForcibly();
-				while (process.isAlive()) {
-					try {
-						process.waitFor();
-					} catch (InterruptedException failure) {
-						interrupted = true;
-					}
-				}
-			}
-			if (interrupted) {
-				Thread.currentThread().interrupt();
-			}
-		}
-	}
-
-	private static void addSingleStatement(LmdbStore store, String prefix) {
-		ValueFactory vf = SimpleValueFactory.getInstance();
-		try (NotifyingSailConnection connection = store.getConnection()) {
-			connection.begin();
-			connection.addStatement(vf.createIRI(prefix + ":s"), vf.createIRI(prefix + ":p"),
-					vf.createIRI(prefix + ":o"));
-			connection.commit();
-		}
-	}
-
 	private static void addMedicalQueryShape(LmdbStore store) {
 		ValueFactory vf = SimpleValueFactory.getInstance();
 		IRI patientClass = vf.createIRI("http://example.com/theme/medical/Patient");
@@ -1117,17 +3317,6 @@ class LmdbOptimizerPipelineTest {
 		}
 	}
 
-	private static EvaluationStrategyFactory capturedEvaluationStrategyFactory(NotifyingSailConnection connection)
-			throws Exception {
-		Field field = SailSourceConnection.class.getDeclaredField("evalStratFactory");
-		field.setAccessible(true);
-		return (EvaluationStrategyFactory) field.get(connection);
-	}
-
-	private static EvaluationStrategy createEvaluationStrategy(EvaluationStrategyFactory factory) {
-		return createEvaluationStrategy(factory, new EvaluationStatistics());
-	}
-
 	private static EvaluationStrategy createEvaluationStrategy(EvaluationStrategyFactory factory,
 			EvaluationStatistics evaluationStatistics) {
 		return factory.createEvaluationStrategy((Dataset) null, new EmptyTripleSource(), evaluationStatistics);
@@ -1143,142 +3332,15 @@ class LmdbOptimizerPipelineTest {
 				QueryExecutionPolicy.EXPERIMENTAL);
 	}
 
-	public static final class LowHeapSketchGateProbe {
-
-		public static void main(String[] args) throws Exception {
-			File dataDir = new File(args[0]);
-			LmdbStore store = new LmdbStore(dataDir,
-					new LmdbStoreConfig("spoc").setNativeEvaluationEnabled(true));
-			store.init();
-			try {
-				ValueFactory vf = SimpleValueFactory.getInstance();
-				IRI predicate = vf.createIRI("urn:lowheap:p");
-				addSingleStatement(store, "urn:lowheap");
-
-				if (Runtime.getRuntime().maxMemory() >= 2L * 1024 * 1024 * 1024) {
-					throw new AssertionError("Probe must run with less than 2 GiB max heap");
-				}
-				if (store.getBackingStore().getSketchBasedJoinEstimator() != null) {
-					throw new AssertionError("Low heap should not allocate the sketch estimator");
-				}
-				if (!(store.getEvaluationStrategyFactory() instanceof LmdbNativeEvaluationStrategyFactory)) {
-					throw new AssertionError("Low heap should keep the native evaluation strategy factory");
-				}
-
-				EvaluationStatistics statistics = store.getBackingStore().getEvaluationStatistics();
-				if (statistics.supportsJoinEstimation()) {
-					throw new AssertionError("Low heap should not expose sketch join estimation");
-				}
-				EvaluationStrategy strategy = createEvaluationStrategy(store.getEvaluationStrategyFactory(),
-						statistics);
-				if (!(strategy instanceof LmdbNativeEvaluationStrategy)) {
-					throw new AssertionError("Low heap should create the native evaluation strategy");
-				}
-				List<QueryOptimizer> optimizers = optimizers(strategy);
-				if (optimizers.stream().anyMatch(LmdbSketchJoinOptimizer.class::isInstance)) {
-					throw new AssertionError("Low heap should use the standard optimizer pipeline");
-				}
-				if (optimizers.stream().noneMatch(QueryJoinOptimizer.class::isInstance)) {
-					throw new AssertionError("Low heap should retain the standard join optimizer");
-				}
-				if (statistics.getCardinality(firstStatementPattern(predicate)) <= 0.0d) {
-					throw new AssertionError("Low heap should retain page-walking statement cardinality");
-				}
-				System.out.println("LOW_HEAP_SKETCH_GATE_OK");
-			} finally {
-				store.shutDown();
-			}
-		}
-	}
-
-	private static LmdbStoreConfig sketchEnabledConfig(String tripleIndexes) {
-		LmdbStoreConfig config = new LmdbStoreConfig(tripleIndexes)
-				.setNativeEvaluationEnabled(true)
-				.setSketchEstimatorEnabled(true);
-		config.setExperimentalQueryOptimizations(true);
-		return config;
-	}
-
-	private static final class ControlledSketchStartupStore extends LmdbStore {
-		private final CountDownLatch providerEntered = new CountDownLatch(1);
-		private final CountDownLatch releaseProvider = new CountDownLatch(1);
-		private final CountDownLatch refreshEntered = new CountDownLatch(1);
-		private final CountDownLatch releaseRefresh = new CountDownLatch(1);
-
-		private ControlledSketchStartupStore(File dataDir) {
-			super(dataDir, sketchEnabledConfig("spoc"));
-		}
-
-		@Override
-		LmdbSailStore createBackingStore(File data, StoreProperties properties, LmdbStoreConfig settings,
-				boolean sketches) throws IOException {
-			return new LmdbSailStore(data, properties, settings, sketches) {
-				@Override
-				void beforeSketchProviderPublicationForTest() {
-					providerEntered.countDown();
-					awaitGate(releaseProvider);
-				}
-
-				@Override
-				void beforeSketchRefreshReadForTest() {
-					refreshEntered.countDown();
-					awaitGate(releaseRefresh);
-				}
-			};
-		}
-
-		private static void awaitGate(CountDownLatch gate) {
-			try {
-				gate.await();
-			} catch (InterruptedException interrupted) {
-				Thread.currentThread().interrupt();
-				throw new IllegalStateException(interrupted);
-			}
-		}
-	}
-
 	private static StrictEvaluationStrategy experimentalStrategy(TripleSource tripleSource) {
 		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
 		strategy.setQueryExecutionPolicy(QueryExecutionPolicy.EXPERIMENTAL);
 		return strategy;
 	}
 
-	private static final class ProcessResult {
-
-		final int exitCode;
-		final String output;
-
-		private ProcessResult(int exitCode, String output) {
-			this.exitCode = exitCode;
-			this.output = output;
-		}
-	}
-
 	private static void assertRetainedEngineeringNameFilter(TupleExpr tupleExpr, String stage) {
 		assertTrue(hasRetainedEngineeringNameFilter(tupleExpr),
 				"Expected retained engineering name filter after " + stage + ":\n" + tupleExpr);
-	}
-
-	private static boolean hasRetainedEngineeringNameFilter(TupleExpr tupleExpr) {
-		boolean[] found = { false };
-		tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
-
-			@Override
-			public void meet(Filter node) {
-				if (engineeringNameFilterLiterals(node.getCondition()).containsAll(Set.of("Component 1",
-						"Component 2"))) {
-					found[0] = true;
-				}
-				super.meet(node);
-			}
-		});
-		return found[0];
-	}
-
-	private static Set<String> engineeringNameFilterLiterals(ValueExpr valueExpr) {
-		Set<String> values = new HashSet<>();
-		collectEngineeringNameFilterLiterals(valueExpr, values);
-		return values;
 	}
 
 	private static void collectEngineeringNameFilterLiterals(ValueExpr valueExpr, Set<String> values) {
@@ -1316,21 +3378,6 @@ class LmdbOptimizerPipelineTest {
 		}
 	}
 
-	private static final String ENGINEERING_Q4 = """
-			SELECT (COUNT(DISTINCT ?component) AS ?count) WHERE {
-			  VALUES ?name { "Component 1" "Component 2" }
-			  ?component <http://example.com/theme/engineering/name> ?name .
-			  FILTER ((?name = "Component 1") || (?name = "Component 2"))
-			  ?component a <http://example.com/theme/engineering/Component> .
-			  OPTIONAL {
-			    ?component <http://example.com/theme/engineering/partOf> ?assembly .
-			  }
-			  FILTER EXISTS {
-			    ?component <http://example.com/theme/engineering/dependsOn> ?dep .
-			  }
-			}
-			""";
-
 	private static final String MEDICAL_Q5_UNUSED_LIMIT = """
 			PREFIX med: <http://example.com/theme/medical/>
 			PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
@@ -1344,30 +3391,4 @@ class LmdbOptimizerPipelineTest {
 			}
 			""";
 
-	private static final class FailingFilterPassStatistics extends EvaluationStatistics {
-
-		@Override
-		public FilterPassEstimate estimateFilterPass(Filter filter) {
-			throw new AssertionError("Pre-sketch LMDB FilterOptimizer must not estimate broad filter telemetry");
-		}
-
-		@Override
-		public double estimateFilterPassRatio(Filter filter) {
-			throw new AssertionError("Pre-sketch LMDB FilterOptimizer must not estimate broad filter telemetry");
-		}
-	}
-
-	private static final class EmptyTripleSource implements TripleSource {
-
-		@Override
-		public CloseableIteration<? extends Statement> getStatements(Resource subj, IRI pred, Value obj,
-				Resource... contexts) throws QueryEvaluationException {
-			return EMPTY_ITERATION;
-		}
-
-		@Override
-		public ValueFactory getValueFactory() {
-			return SimpleValueFactory.getInstance();
-		}
-	}
 }

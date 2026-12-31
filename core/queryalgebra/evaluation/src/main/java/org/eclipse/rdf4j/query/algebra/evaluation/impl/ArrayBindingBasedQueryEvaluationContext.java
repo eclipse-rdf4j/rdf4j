@@ -54,6 +54,7 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
 import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet.IndexedLayout;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionReplayMemory;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ZeroLengthPathIteration;
@@ -284,6 +285,7 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 
 		@Override
 		public boolean test(BindingSet bs) {
+			bs = BindingSetOrigin.unwrap(bs);
 			if (bs.isEmpty()) {
 				return false;
 			}
@@ -318,6 +320,7 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 
 		if (directAccessForVariable != null) {
 			return (bs) -> {
+				bs = BindingSetOrigin.unwrap(bs);
 				if (bs.isEmpty()) {
 					return null;
 				} else if (bs instanceof ArrayBindingSet) {
@@ -385,6 +388,7 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 
 		@Override
 		public Value apply(BindingSet bs) {
+			bs = BindingSetOrigin.unwrap(bs);
 			if (bs.isEmpty()) {
 				return null;
 			}
@@ -495,18 +499,24 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 
 	@Override
 	public ArrayBindingSet createBindingSet(BindingSet bindings) {
+		BindingSet original = bindings;
+		bindings = BindingSetOrigin.unwrap(bindings);
+		ArrayBindingSet copy;
 		if (bindings instanceof ArrayBindingSet) {
-			return ((ArrayBindingSet) bindings).copyFor(allVariables, sortedBindingNamesCache);
+			copy = ((ArrayBindingSet) bindings).copyFor(allVariables, sortedBindingNamesCache);
 		} else if (bindings == EmptyBindingSet.getInstance()) {
-			return createBindingSet();
+			copy = createBindingSet();
 		} else if (bindings instanceof ListBindingSet list && ColumnCopy.supports(list, allVariables.length)) {
 			ColumnCopy columns = listColumnCopy;
 			if (columns == null) {
 				columns = initializeListColumnCopy();
 			}
-			return defaultArrayBindingSet.copyFromOwnedValues(columns.copy(list));
+			copy = defaultArrayBindingSet.copyFromOwnedValues(columns.copy(list));
+		} else {
+			copy = new ArrayBindingSet(bindings, allVariablesSet, allVariables, sortedBindingNamesCache);
 		}
-		return new ArrayBindingSet(bindings, allVariablesSet, allVariables, sortedBindingNamesCache);
+		BindingSetOrigin.copy(original, copy);
+		return copy;
 	}
 
 	private synchronized ColumnCopy initializeListColumnCopy() {

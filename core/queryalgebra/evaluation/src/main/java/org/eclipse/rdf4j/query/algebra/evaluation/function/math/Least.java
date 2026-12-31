@@ -14,12 +14,26 @@ package org.eclipse.rdf4j.query.algebra.evaluation.function.math;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.vocabulary.MATHF;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 
 /**
  * mathf:least(a, b, ...): the smallest argument under SPARQL ordering.
  */
 @InternalUseOnly
 public class Least extends AbstractExtremumFunction {
+
+	public Least() {
+		this(new ValueComparator());
+	}
+
+	private Least(ValueComparator order) {
+		super(order);
+	}
+
+	@Override
+	public Least withValueOrder(ValueComparator order) {
+		return new Least(order);
+	}
 
 	@Override
 	public String getURI() {

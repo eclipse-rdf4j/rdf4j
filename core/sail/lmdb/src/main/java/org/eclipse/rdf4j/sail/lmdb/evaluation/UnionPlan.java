@@ -145,7 +145,7 @@ final class UnionBatchCursor implements BatchCursor {
 }
 
 @Experimental
-final class UnionCursor implements RowCursor {
+final class UnionCursor implements FactorizedRowCursor {
 	final SlotPlan rightPlan;
 	final RowState row;
 	RowCursor current;
@@ -169,6 +169,11 @@ final class UnionCursor implements RowCursor {
 			return current.next();
 		}
 		return false;
+	}
+
+	@Override
+	public long multiplicity() {
+		return current instanceof FactorizedRowCursor factorized ? factorized.multiplicity() : 1L;
 	}
 
 	@Override
@@ -329,18 +334,28 @@ final class FilterCursor implements FactorizedRowCursor {
 	// The probe deadline is cooperative: a low-selectivity filter can reject rows for arbitrarily long without the
 	// consumer's drain loop (which polls per EMITTED row) ever regaining control, so this loop must poll itself.
 	int probePollTick;
+	/** Some inputs hand their weight over only once, and it is read here before the consumer asks for it. */
+	private final JoinWeightDelivery weights = new JoinWeightDelivery();
 
 	FilterCursor(RowCursor arg, NativeBooleanFilter filter, RowState row) {
 		this.arg = arg;
-		this.filter = filter;
+		this.filter = NativeFilterLease.openInput(filter, row, arg);
 		this.row = row;
 		this.scalarFilterAttempt = row == null ? null : row.scalarFilterAttempt;
 	}
 
 	@Override
 	public boolean next() throws IOException {
+		if (weights.repeat(row)) {
+			return true;
+		}
 		while (arg.next()) {
 			LmdbNativeProbeDeadline.poll(++probePollTick);
+			long weight = JoinWeightDelivery.claim(arg);
+			// A physical factor invocation is not a logical input row when its multiplicity is non-unit.
+			if (weight != 1L) {
+				filter.incompleteInput();
+			}
 			if (row != null) {
 				row.cancellation.poll(probePollTick);
 			}
@@ -353,6 +368,7 @@ final class FilterCursor implements FactorizedRowCursor {
 					scalarFilterCalls++;
 				}
 				if (filter.accept(row)) {
+					weights.emit(weight);
 					return true;
 				}
 			} finally {
@@ -360,6 +376,9 @@ final class FilterCursor implements FactorizedRowCursor {
 					row.expressionProducer = previous;
 				}
 			}
+		}
+		if (row == null || !row.cancellation.isCancellationRequested()) {
+			filter.inputExhausted();
 		}
 		return false;
 	}
@@ -371,7 +390,12 @@ final class FilterCursor implements FactorizedRowCursor {
 		}
 		closed = true;
 		Throwable failure = null;
-		failure = KernelRuntime.closeResource(arg, failure);
+		try {
+			arg.close();
+		} catch (RuntimeException | Error problem) {
+			failure = problem;
+			failure = KernelRuntime.closeResource(filter::incompleteInput, failure);
+		}
 		failure = KernelRuntime.closeResource(filter::close, failure);
 		if (scalarFilterAttempt != null && scalarFilterCalls != 0L) {
 			long calls = scalarFilterCalls;
@@ -385,7 +409,7 @@ final class FilterCursor implements FactorizedRowCursor {
 
 	@Override
 	public long multiplicity() {
-		return arg instanceof FactorizedRowCursor factorized ? factorized.multiplicity() : 1L;
+		return weights.multiplicity();
 	}
 
 	@Override
@@ -480,6 +504,8 @@ final class ExtensionCursor implements FactorizedRowCursor {
 	int probePollTick;
 	boolean closed;
 	final NativeExecutionPhaseEvent.Span executionPhase;
+	/** Taken from every input row, so that a rejected row does not come again for each of its copies. */
+	private final JoinWeightDelivery weights = new JoinWeightDelivery();
 
 	ExtensionCursor(RowCursor arg, CopyBinding[] copies, RowState row) {
 		boolean replaySafe = true;
@@ -498,8 +524,12 @@ final class ExtensionCursor implements FactorizedRowCursor {
 		if (closed)
 			return false;
 		try {
+			if (weights.repeat(row)) {
+				return true;
+			}
 			release();
 			while (arg.next()) {
+				long weight = JoinWeightDelivery.claim(arg);
 				LmdbNativeProbeDeadline.poll(++probePollTick);
 				row.cancellation.poll(probePollTick);
 				activeMark = row.mark();
@@ -507,6 +537,7 @@ final class ExtensionCursor implements FactorizedRowCursor {
 				row.expressionProducer = arg;
 				try {
 					if (bindCopies(copies, row)) {
+						weights.emit(weight);
 						return true;
 					}
 				} finally {
@@ -572,7 +603,7 @@ final class ExtensionCursor implements FactorizedRowCursor {
 
 	@Override
 	public long multiplicity() {
-		return arg instanceof FactorizedRowCursor factorized ? factorized.multiplicity() : 1L;
+		return weights.multiplicity();
 	}
 }
 
@@ -622,6 +653,8 @@ final class RowDistinctPlan implements SlotPlan {
 			@Override
 			public boolean next() throws IOException {
 				while (inner.next()) {
+					// One of the copies that a row stands for is enough.
+					JoinWeightDelivery.claim(inner);
 					// a long duplicate run advances without emitting; poll or the probe deadline starves
 					LmdbNativeProbeDeadline.poll(++probePollTick);
 					row.cancellation.poll(probePollTick);
@@ -759,6 +792,8 @@ final class MinusCursor implements FactorizedRowCursor {
 	LongVerdictMemo memo;
 	int probePollTick;
 	boolean disjointRightDrained;
+	/** Taken from every left row, so that a removed row is not probed again for each of its copies. */
+	private final JoinWeightDelivery weights = new JoinWeightDelivery();
 
 	MinusCursor(RowCursor leftCursor, SlotPlan right, long sharedMask, RowState row) {
 		this.leftCursor = leftCursor;
@@ -788,11 +823,16 @@ final class MinusCursor implements FactorizedRowCursor {
 
 	@Override
 	public boolean next() throws IOException {
+		if (weights.repeat(row)) {
+			return true;
+		}
 		while (leftCursor.next()) {
+			long weight = JoinWeightDelivery.claim(leftCursor);
 			// every removed left row performs right-side probe work without emitting; poll or the deadline starves
 			LmdbNativeProbeDeadline.poll(++probePollTick);
 			row.cancellation.poll(probePollTick);
 			if (!hasCompatibleRight()) {
+				weights.emit(weight);
 				return true;
 			}
 		}
@@ -809,7 +849,7 @@ final class MinusCursor implements FactorizedRowCursor {
 
 	@Override
 	public long multiplicity() {
-		return leftCursor instanceof FactorizedRowCursor factorized ? factorized.multiplicity() : 1L;
+		return weights.multiplicity();
 	}
 
 	boolean hasCompatibleRight() throws IOException {
@@ -1026,12 +1066,19 @@ final class ValuesPlan implements SlotPlan {
 	 */
 	final boolean bindsAllSlotsEveryRow;
 	final boolean exactFilterRewrite;
+	/** Whether the rows are every stored value of a pattern in the same join, so that they restrict nothing. */
+	final boolean completeStoredDomain;
 
 	ValuesPlan(ValuesRow[] rows) {
 		this(rows, false);
 	}
 
 	ValuesPlan(ValuesRow[] rows, boolean exactFilterRewrite) {
+		this(rows, exactFilterRewrite, false);
+	}
+
+	ValuesPlan(ValuesRow[] rows, boolean exactFilterRewrite, boolean completeStoredDomain) {
+		this.completeStoredDomain = completeStoredDomain;
 		this.rows = rows;
 		this.exactFilterRewrite = exactFilterRewrite;
 		long mask = 0L;

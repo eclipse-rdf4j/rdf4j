@@ -1,0 +1,68 @@
+--- core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregateValuesCompilerTest.java	2026-11-06 07:46:45
++++ core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregateValuesCompilerTest.java	2026-11-16 12:03:49
+@@ -737,8 +737,65 @@
+ 			assertThat(rows.next().size()).isEqualTo(60);
+ 			assertThat(rows.hasNext()).isFalse();
+ 		}
++	}
++
++	@Test
++	void valuesReferenceAnalysisSkipsConstantVarSubclassesWithValues() {
++		StatementPattern pattern = new StatementPattern(Var.of("entity"), new SubclassedVar("_const_0", LINK, true, true),
++				new SubclassedVar("_const_1", NAME_1, true, true));
++		assertThat(LmdbNativeAggregateValuesCompiler.references(pattern, "term"))
++				.as("a pattern whose only Var subclasses are valued constants cannot observe ?term")
++				.isFalse();
++		assertThat(LmdbNativeAggregateValuesCompiler.references(pattern, "entity"))
++				.as("its named plain variable is still observed")
++				.isTrue();
++		Join joined = new Join(pattern, new StatementPattern(Var.of("entity"), Var.of("link", LINK, true),
++				Var.of("code")));
++		assertThat(LmdbNativeAggregateValuesCompiler.references(joined, "term")).isFalse();
++		assertThat(LmdbNativeAggregateValuesCompiler.references(joined, "code")).isTrue();
+ 	}
+ 
++	@Test
++	void valuesReferenceAnalysisStillDeclinesWhatItCannotProve() {
++		assertAll(
++				() -> assertThat(LmdbNativeAggregateValuesCompiler.references(
++						new StatementPattern(Var.of("entity"), new SubclassedVar("_const_0", null, true, true),
++								Var.of("object")),
++						"term"))
++								.as("a constant without a value is not a proven constant")
++								.isTrue(),
++				() -> assertThat(LmdbNativeAggregateValuesCompiler.references(
++						new StatementPattern(Var.of("entity"), new SubclassedVar("named", LINK, false, false),
++								Var.of("object")),
++						"term"))
++								.as("a non-constant Var subclass is unknown even when it carries a value")
++								.isTrue(),
++				() -> assertThat(LmdbNativeAggregateValuesCompiler.references(
++						new Union(new StatementPattern(Var.of("entity"), new SubclassedVar("_c", LINK, true, true),
++								Var.of("object")),
++								new StatementPattern(Var.of("entity"), new SubclassedVar("_d", LINK, true, true),
++										Var.of("object"))),
++						"term"))
++								.as("an unknown-domain node type other than a pattern or join stays unknown")
++								.isTrue(),
++				() -> assertThat(LmdbNativeAggregateValuesCompiler.references(
++						new Join(new StatementPattern(Var.of("entity"), new SubclassedVar("_c", LINK, true, true),
++								Var.of("object")),
++								new TupleFunctionCall()),
++						"term"))
++								.as("an unknown node under a join keeps the join unknown")
++								.isTrue());
++	}
++
++	/** Stands in for the store's constant-carrying Var subclass, which the binding-observation table does not list. */
++	private static final class SubclassedVar extends Var {
++		private static final long serialVersionUID = 1L;
++
++		SubclassedVar(String name, Value value, boolean anonymous, boolean constant) {
++			super(name, value, anonymous, constant);
++		}
++	}
++
+ 	private static BindingSetAssignment values(String name, Value value) {
+ 		MapBindingSet row = new MapBindingSet(1);
+ 		row.addBinding(name, value);

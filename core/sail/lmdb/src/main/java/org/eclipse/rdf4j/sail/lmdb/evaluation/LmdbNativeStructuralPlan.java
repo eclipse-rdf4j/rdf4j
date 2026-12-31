@@ -359,10 +359,18 @@ record LmdbNativeStructuralPlan(int rootSlot, List<Leaf> leaves, Expr expression
 	}
 
 	static NativeBooleanFilter inspect(NativeBooleanFilter filter) {
-		filter = NativeFilterLease.inspect(filter);
-		if (filter instanceof RecordingNativeBooleanFilter recording) {
-			filter = NativeFilterLease.inspect(recording.delegate);
+		while (true) {
+			filter = NativeFilterLease.inspect(filter);
+			// A kernel opens its filters before it plans the page scan, so the opened facades are peeled as well.
+			if (filter instanceof CloseOnceNativeBooleanFilter opened) {
+				filter = opened.inspectDelegate();
+			} else if (filter instanceof NativeFilterLease.Invocation invocation) {
+				filter = invocation.delegate;
+			} else if (filter instanceof RecordingNativeBooleanFilter recording) {
+				filter = recording.delegate;
+			} else {
+				return filter;
+			}
 		}
-		return filter;
 	}
 }

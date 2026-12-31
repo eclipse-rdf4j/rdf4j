@@ -44,7 +44,8 @@ record LmdbNativeFilteredScan(PatternPlan pattern, List<MaskedFilter> filters, b
 		if (filters.isEmpty() || !(plan instanceof PatternPlan pattern) || !pattern.s.hasSlot()
 				|| !pattern.o.hasSlot() || pattern.s.isConstant() || pattern.o.isConstant()
 				|| pattern.p.bindConstant || pattern.statementOrder != null || pattern.range != null
-				|| pattern.hasRepeatedSlot() || pattern.contexts.isEmpty() || pattern.contexts.isFixed()
+				|| pattern.hasRepeatedSlot() || pattern.hasFieldEqualities() || pattern.hasEntryDependentFields()
+				|| pattern.contexts.isEmpty() || pattern.contexts.isFixed()
 				|| pattern.namedContextScope || pattern.c.hasSlot() || pattern.c.isConstant()
 				|| !pattern.p.isConstant() && (!pattern.p.hasSlot() || !row.source.mayHaveWildcardViews())) {
 			return null;

@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -385,6 +386,7 @@ final class LmdbNativeJaninoAggregate {
 	}
 
 	private static final class Recognized {
+		/** The group keys, each once: the kernel emits one group for every entry. */
 		long[] domain;
 		long producerPredicate;
 		boolean producerBySubject;
@@ -420,7 +422,7 @@ final class LmdbNativeJaninoAggregate {
 						|| values.alternatives.length == 0) {
 					return decline("mvpp: constrainedSlot=" + values.constrainedSlot + " groupSlot=" + groupSlot);
 				}
-				shape.domain = values.constants.clone();
+				shape.domain = distinctIds(values.constants);
 				producerFromValues = values.alternatives[0];
 			} else if (child instanceof ValuesPlan) {
 				ValuesPlan values = (ValuesPlan) child;
@@ -434,7 +436,7 @@ final class LmdbNativeJaninoAggregate {
 					}
 					ids[i] = values.rows[i].values[0];
 				}
-				shape.domain = ids;
+				shape.domain = distinctIds(ids);
 			} else if (child instanceof PatternPlan) {
 				patterns.add((PatternPlan) child);
 			} else {
@@ -572,6 +574,22 @@ final class LmdbNativeJaninoAggregate {
 		shape.shapeKey = key.toString();
 		shape.className = "org.eclipse.rdf4j.sail.lmdb.gen.AggregateKernel_" + Long.toHexString(fnv(shape.shapeKey));
 		return shape;
+	}
+
+	/**
+	 * The ids in their first order without repeats. A repeated VALUES row repeats the joined rows of its group, which
+	 * COUNT(DISTINCT), the only aggregate this route takes, does not see; it does not make a second group.
+	 */
+	private static long[] distinctIds(long[] ids) {
+		LongHashSet seen = new LongHashSet(ids.length);
+		long[] distinct = new long[ids.length];
+		int size = 0;
+		for (long id : ids) {
+			if (seen.add(id)) {
+				distinct[size++] = id;
+			}
+		}
+		return Arrays.copyOf(distinct, size);
 	}
 
 	private static double multiplyEstimate(double left, double right) {

@@ -183,6 +183,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		this.comparator = new ValueComparator(evaluationScope == null ? QueryExecutionPolicy.DEFAULT
 				: evaluationScope.queryExecutionPolicy);
 		this.memory = new HookMemory(liveRow.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()));
+		this.filters = new LmdbNativeKernelBindings.FilterHook[filterHooks.length];
+		this.residuals = new MaskedFilter[bindings.kernelResiduals.length];
 		try {
 			this.memory.reserveOrThrow(fixedMemoryBytes(liveRow, bindings, filterHooks, bindHooks),
 					"kernel-hook-memory");
@@ -196,6 +198,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			this.scratch.inheritDecodedInputAccounting(liveRow);
 			this.scratch.runtimePlan = liveRow.runtimePlan;
 			this.scratch.lexicalInputMask = liveRow.lexicalInputMask;
+			this.scratch.entryTermMask = liveRow.entryTermMask;
 			this.scratch.lexicalScopeDepth = liveRow.lexicalScopeDepth;
 			this.scratch.encounterOrderRequired = liveRow.encounterOrderRequired;
 			System.arraycopy(liveRow.slots, 0, scratch.slots, 0, liveRow.slots.length);
@@ -203,7 +206,19 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			this.codec = liveRow.source.nativeValueCodec();
 			this.scalarInput = new KernelScalarInput(scratch);
 			this.adjacencyRequests = bindings.adjacencies;
-			this.filters = filterHooks;
+			for (int i = 0; i < filterHooks.length; i++) {
+				var hook = filterHooks[i];
+				NativeBooleanFilter opened = hook.source.filter.open(scratch);
+				// Page-level proofs may bypass testFilter; their physical coverage is not this recorder's coverage. A
+				// proof that makes no claim (every outcome possible) can never prune a page, so every row still
+				// reaches the recorder and the population stays complete.
+				KernelTermKindProof proof = hook.source.filter.pageProof(hook.argSlots);
+				if (proof != null && !proof.equals(KernelTermKindProof.unknown())) {
+					opened.incompleteInput();
+				}
+				this.filters[i] = new LmdbNativeKernelBindings.FilterHook(new MaskedFilter(opened,
+						hook.source.mask, hook.source.adaptive, hook.source.plannedDepth), hook.argSlots);
+			}
 			this.binds = bindHooks;
 			this.bindInputs = new long[binds.length][];
 			this.bindPrevious = new long[binds.length][];
@@ -226,7 +241,11 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				}
 			}
 			this.arithmetic = programs;
-			this.residuals = bindings.kernelResiduals;
+			for (int i = 0; i < residuals.length; i++) {
+				MaskedFilter residual = bindings.kernelResiduals[i];
+				this.residuals[i] = new MaskedFilter(residual.filter.open(scratch), residual.mask,
+						residual.adaptive, residual.plannedDepth);
+			}
 			this.groupLayout = bindings.groupLayout;
 			this.columnSlots = bindings.kernelColumnEngineSlots;
 			this.outputSlots = bindings.columnEngineSlots;
@@ -288,7 +307,35 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				this.fragmentFastBindings = null;
 			}
 		} catch (RuntimeException | Error problem) {
-			this.memory.close();
+			for (var hook : filters) {
+				if (hook != null) {
+					try {
+						hook.source.filter.close();
+					} catch (RuntimeException | Error cleanup) {
+						if (cleanup != problem) {
+							problem.addSuppressed(cleanup);
+						}
+					}
+				}
+			}
+			for (MaskedFilter residual : residuals) {
+				if (residual != null) {
+					try {
+						residual.filter.close();
+					} catch (RuntimeException | Error cleanup) {
+						if (cleanup != problem) {
+							problem.addSuppressed(cleanup);
+						}
+					}
+				}
+			}
+			try {
+				this.memory.close();
+			} catch (RuntimeException | Error cleanup) {
+				if (cleanup != problem) {
+					problem.addSuppressed(cleanup);
+				}
+			}
 			throw problem;
 		}
 	}
@@ -380,6 +427,11 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	}
 
 	@Override
+	public void recordFilterDecision(int filterId, boolean accepted) {
+		filters[filterId].source.filter.recordDecision(accepted);
+	}
+
+	@Override
 	public LmdbStoreFormat storedIdFormat() {
 		var store = codec == null ? null : codec.storeForSource(source);
 		return store == null ? null : store.getFormat();
@@ -448,6 +500,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 		pageSumBind = sumOfTrue;
 		var program = LmdbNativePageProgram.create(view, scratch, predicate, reduceLengths);
+		if (program != null && filter >= 0) {
+			// The program settles whole pages without testFilter, so the recorder does not see every row.
+			filters[filter].source.filter.incompleteInput();
+		}
 		if (program != null && scan != null) {
 			program.scan(scan, filter < 0 ? null : filters[filter].source.filter);
 			if (!adjacencyRequests[adjacency].bySubject) {
@@ -522,9 +578,12 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 	@Override
 	public boolean recordScalarOutcome(int filterId, boolean accepted) {
-		var scalar = filters[filterId].scalar;
-		if (scalar != null && scalar.outcome() != null) {
-			scalar.outcome().accept(accepted);
+		var hook = filters[filterId];
+		if (hook.scalar == null) {
+			// An opened recorder without a scalar binding still counts every decision of its input.
+			hook.source.filter.recordDecision(accepted);
+		} else if (hook.scalar.outcome() != null) {
+			hook.scalar.outcome().accept(accepted);
 		}
 		return accepted;
 	}
@@ -553,6 +612,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 					if (status != PredicateStatus.TRUE) {
 						FragmentTelemetry.PHYSICAL_REJECTIONS.increment();
 					}
+					filters[filterId].source.filter.recordDecision(status == PredicateStatus.TRUE);
 					return status == PredicateStatus.TRUE;
 				}
 				FragmentTelemetry.ESCAPES.increment();
@@ -1457,9 +1517,16 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	 * 2026-08-05). Filter close is reuse-tolerant by convention (closed filters lazily re-acquire).
 	 */
 	void closeFilters() {
+		closeFilters(false);
+	}
+
+	void closeFilters(boolean inputExhausted) {
 		Throwable failure = null;
 		for (LmdbNativeKernelBindings.FilterHook hook : filters) {
 			try {
+				if (inputExhausted) {
+					hook.source.filter.inputExhausted();
+				}
 				hook.source.filter.close();
 			} catch (RuntimeException | Error problem) {
 				if (failure == null) {
@@ -1471,6 +1538,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 		for (MaskedFilter residual : residuals) {
 			try {
+				if (inputExhausted) {
+					residual.filter.inputExhausted();
+				}
 				residual.filter.close();
 			} catch (RuntimeException | Error problem) {
 				if (failure == null) {

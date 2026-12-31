@@ -32,6 +32,12 @@ public final class LmdbPrefixRunPlan {
 	static final AtomicLong OPENED = new AtomicLong();
 	static final AtomicLong PREFIXES_EMITTED = new AtomicLong();
 	static final AtomicLong ROWS_SCANNED = new AtomicLong();
+	/** Physical MDB_NEXT calls of closed prefix-run cursors. */
+	static final AtomicLong CURSOR_STEPS = new AtomicLong();
+	/** Physical positioning calls (MDB_SET_RANGE, MDB_FIRST) of closed prefix-run cursors. */
+	static final AtomicLong CURSOR_SEEKS = new AtomicLong();
+	/** Physical cursor calls of closed prefix-run cursors that returned a key. */
+	static final AtomicLong CURSOR_KEYS_READ = new AtomicLong();
 	static final AtomicLong RUN_ROWS_COUNTED = new AtomicLong();
 	static final AtomicLong ADJACENCY_OPENED = new AtomicLong();
 	static final AtomicLong ADJACENCY_PREFIXES_EMITTED = new AtomicLong();
@@ -63,6 +69,7 @@ public final class LmdbPrefixRunPlan {
 	private final long[] acceptedContexts;
 	private final boolean namedContextsOnly;
 	private final LmdbKeyRange keyRange;
+	private final boolean eagerSkip;
 
 	enum AdjacencyKind {
 		NONE,
@@ -75,12 +82,12 @@ public final class LmdbPrefixRunPlan {
 
 	LmdbPrefixRunPlan(TripleIndex index, int[] prefixFields, int prefixLength) {
 		this(index, prefixFields, prefixLength, index.getFieldSeq(), index.getName(false), AdjacencyKind.NONE, false,
-				null, false, null);
+				null, false, null, false);
 	}
 
 	private LmdbPrefixRunPlan(TripleIndex index, int[] prefixFields, int prefixLength, char[] fieldSequence,
 			String indexName, AdjacencyKind adjacencyKind, boolean wholePlaneCount, long[] acceptedContexts,
-			boolean namedContextsOnly, LmdbKeyRange keyRange) {
+			boolean namedContextsOnly, LmdbKeyRange keyRange, boolean eagerSkip) {
 		this.index = index;
 		this.prefixFields = Arrays.copyOf(prefixFields, prefixFields.length);
 		this.prefixLength = prefixLength;
@@ -92,6 +99,7 @@ public final class LmdbPrefixRunPlan {
 				: Arrays.copyOf(acceptedContexts, acceptedContexts.length);
 		this.namedContextsOnly = namedContextsOnly;
 		this.keyRange = keyRange;
+		this.eagerSkip = eagerSkip;
 		PLANNED.incrementAndGet();
 	}
 
@@ -119,7 +127,8 @@ public final class LmdbPrefixRunPlan {
 			throw new IllegalArgumentException("directional adjacency runs require [root] or [root, neighbor]");
 		}
 		return new LmdbPrefixRunPlan(null, prefixFields, prefixFields.length, fieldSequence,
-				"direct-adjacency", prefixFields.length == 1 ? rootKind : neighborKind, false, null, false, null);
+				"direct-adjacency", prefixFields.length == 1 ? rootKind : neighborKind, false, null, false, null,
+				false);
 	}
 
 	static LmdbPrefixRunPlan adjacencyPredicate(int[] prefixFields) {
@@ -128,7 +137,7 @@ public final class LmdbPrefixRunPlan {
 					"adjacency predicate runs require the predicate as their only prefix field");
 		}
 		return new LmdbPrefixRunPlan(null, prefixFields, 1, new char[] { 'p', 's', 'o', 'c' },
-				"direct-adjacency", AdjacencyKind.PREDICATE, false, null, false, null);
+				"direct-adjacency", AdjacencyKind.PREDICATE, false, null, false, null, false);
 	}
 
 	@InternalUseOnly
@@ -137,7 +146,7 @@ public final class LmdbPrefixRunPlan {
 			throw new IllegalStateException("whole-plane counts require a direct-adjacency prefix plan");
 		}
 		return new LmdbPrefixRunPlan(index, prefixFields, prefixLength, fieldSequence, indexName, adjacencyKind, true,
-				acceptedContexts, namedContextsOnly, keyRange);
+				acceptedContexts, namedContextsOnly, keyRange, false);
 	}
 
 	/** Returns the same physical scan constrained to the accepted context ids and/or named contexts. */
@@ -147,7 +156,7 @@ public final class LmdbPrefixRunPlan {
 			throw new IllegalStateException("context-filtered prefix runs require direct adjacency");
 		}
 		return new LmdbPrefixRunPlan(index, prefixFields, prefixLength, fieldSequence, indexName, adjacencyKind,
-				false, contexts, namedOnly, keyRange);
+				false, contexts, namedOnly, keyRange, false);
 	}
 
 	/** Returns the same physical adjacency scan with an exact residual key-range constraint. */
@@ -157,7 +166,25 @@ public final class LmdbPrefixRunPlan {
 			throw new IllegalStateException("key-ranged prefix runs require a directional adjacency plan");
 		}
 		return new LmdbPrefixRunPlan(index, prefixFields, prefixLength, fieldSequence, indexName, adjacencyKind,
-				false, acceptedContexts, namedContextsOnly, range);
+				false, acceptedContexts, namedContextsOnly, range, false);
+	}
+
+	/**
+	 * Returns the same scan that seeks to the next prefix right after emitting a representative, instead of reading
+	 * ahead in the run first. For a pattern the planner priced as a distinct cursor skip: one seek per prefix reads
+	 * fewer keys than reading ahead.
+	 */
+	@InternalUseOnly
+	public LmdbPrefixRunPlan withEagerSkip() {
+		if (usesAdjacency()) {
+			return this;
+		}
+		return new LmdbPrefixRunPlan(index, prefixFields, prefixLength, fieldSequence, indexName, adjacencyKind,
+				wholePlaneCount, acceptedContexts, namedContextsOnly, keyRange, true);
+	}
+
+	boolean eagerSkip() {
+		return eagerSkip;
 	}
 
 	/** Copies context and key-range constraints from a compatible composite plan. */
@@ -182,6 +209,9 @@ public final class LmdbPrefixRunPlan {
 		OPENED.set(0);
 		PREFIXES_EMITTED.set(0);
 		ROWS_SCANNED.set(0);
+		CURSOR_STEPS.set(0);
+		CURSOR_SEEKS.set(0);
+		CURSOR_KEYS_READ.set(0);
 		RUN_ROWS_COUNTED.set(0);
 		ADJACENCY_OPENED.set(0);
 		ADJACENCY_PREFIXES_EMITTED.set(0);

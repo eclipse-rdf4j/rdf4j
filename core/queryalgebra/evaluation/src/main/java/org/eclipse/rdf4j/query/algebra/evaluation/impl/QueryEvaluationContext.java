@@ -15,6 +15,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -93,6 +94,23 @@ public interface QueryEvaluationContext {
 	}
 
 	/**
+	 * Captures the actual bound-name domain at one EXISTS entry while sharing the enclosing query state. Locally
+	 * introduced bindings do not join this immutable domain; a nested EXISTS captures its own entry independently.
+	 */
+	@InternalUseOnly
+	static QueryEvaluationContext withSubstitutionBindings(QueryEvaluationContext context, BindingSet bindings) {
+		Objects.requireNonNull(context, "context");
+		Objects.requireNonNull(bindings, "bindings");
+		Set<String> names = new HashSet<>();
+		for (String name : bindings.getBindingNames()) {
+			if (bindings.getValue(name) != null) {
+				names.add(name);
+			}
+		}
+		return new BindingSubstitutionQueryEvaluationContext(context, names);
+	}
+
+	/**
 	 * Whether the evaluated subtree was detached from an enclosing projection. Projections in that subtree must retain
 	 * parent bindings just as they did before detachment; their own live algebra ancestry still applies as well.
 	 */
@@ -101,6 +119,14 @@ public interface QueryEvaluationContext {
 		return false;
 	}
 
+	/**
+	 * The order in which the store's ordered statement scans return values, for operators that merge such scans. It is
+	 * not SPARQL order: a store can use its insertion order and reject a value that it does not hold. Operators that
+	 * order or compare solutions use {@link org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator}.
+	 *
+	 * @return the store's order, or <var>null</var> if it has none
+	 * @see org.eclipse.rdf4j.query.algebra.evaluation.TripleSource#getComparator()
+	 */
 	@Experimental
 	default Comparator<Value> getComparator() {
 		return null;

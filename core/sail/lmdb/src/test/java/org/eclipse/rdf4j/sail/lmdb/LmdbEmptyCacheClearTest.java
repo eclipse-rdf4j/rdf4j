@@ -238,9 +238,9 @@ class LmdbEmptyCacheClearTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchEnabled) throws IOException {
-			return new LmdbSailStore(directory, properties, config, sketchEnabled, ValueStore::new, TripleStore::new,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config, ValueStore::new, TripleStore::new,
 					cacheDirectory -> cache = new PersistentSetFactory<>(cacheDirectory, operations),
 					LmdbFilterSelectivityStats::new);
 		}

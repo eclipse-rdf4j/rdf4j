@@ -13,7 +13,10 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.util.lmdb.LMDB.mdb_env_info;
@@ -118,11 +121,51 @@ class FreshValueReservationTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
+	void transientCodecWithoutCoreReferencesCannotClaimAnEmptyFreshDictionary(boolean canonicalLanguages)
+			throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig().setAutoGrow(true).setInlineLiterals(false);
+		StoreProperties properties = new StoreProperties().setCanonicalLanguageTags(canonicalLanguages
+				? StoreProperties.CANONICAL_LANGUAGE_TAGS_LOWERCASE_V1
+				: null);
+		ValueStore store = new ValueStore(directory, properties, config);
+		try {
+			assertFalse(store.getFormat().usesCoreDatatypeLiteralReferences());
+			assertEquals(XSD.STRING, store.getValue(store.getId(XSD.STRING)),
+					"the codec bootstrap has real datatype owners before a session can be claimed");
+			assertFalse(store.canStartFreshValueSession());
+			assertNull(store.startFreshValueSessionIfEmpty());
+		} finally {
+			store.close();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void explicitLegacyDictionaryNeverClaimsAFormatSixFreshSession(boolean inline) throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig().setAutoGrow(true).setInlineLiterals(inline);
+		StoreProperties properties = new StoreProperties()
+				.setVersion(Integer.toString(LmdbStoreFormat.LEGACY_VERSION));
+		ValueStore store = new ValueStore(directory, properties, config);
+		try {
+			assertTrue(store.getFormat().isLegacy());
+			assertFalse(store.canStartFreshValueSession());
+			assertNull(store.startFreshValueSessionIfEmpty());
+		} finally {
+			store.close();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	void reservationPersistsUtf8AndStorageBoundaryValues(boolean canonicalLanguages) throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig().setAutoGrow(true)
 				.setValueDBSize(64L * 1024)
 				.setInlineLiterals(false);
-		StoreProperties properties = new StoreProperties().setCanonicalLanguageTags(canonicalLanguages
+		StoreProperties properties = new StoreProperties();
+		LmdbStoreFormat.forNewStore(config).initializeProperties(properties);
+		// This explicitly supplied, transient codec seam tests both language encodings. It must retain the
+		// current core-reference encoding so initialization does not populate ordinary datatype owners.
+		properties.setCanonicalLanguageTags(canonicalLanguages
 				? StoreProperties.CANONICAL_LANGUAGE_TAGS_LOWERCASE_V1
 				: null);
 		ValueStore store = new ValueStore(directory, properties, config);
@@ -144,11 +187,14 @@ class FreshValueReservationTest {
 			}
 			for (int languageLength : new int[] { 21, 22, 63, 64, 127, 128 }) {
 				values.add(factory.createLiteral("language-" + languageLength, "EN-" + "İ".repeat(languageLength)));
+				// The canonical spelling of this letter needs three bytes, the written one two.
+				values.add(factory.createLiteral("wider-" + languageLength, "EN-" + "Ⱥ".repeat(languageLength)));
 				values.add(factory.createLiteral("direction-" + languageLength, "A".repeat(languageLength),
 						Literal.BaseDirection.RTL));
 			}
 			Value[] input = values.toArray(Value[]::new);
 			ValueStore.FreshValueSession session = store.startFreshValueSessionIfEmpty();
+			assertNotNull(session, "the boundary fixture must select the actual empty-dictionary fresh encoder");
 			store.reservePreparedValueClosureCapacity(session, input);
 			long reservedGrowth = store.getBulkMapGrowthCount();
 			long[] ids = persist(store, session, input);
@@ -161,11 +207,13 @@ class FreshValueReservationTest {
 				if (input[i] instanceof Literal literal && literal.getLanguage().isPresent()) {
 					String language = literal.getLanguage().get();
 					if (canonicalLanguages) {
-						language = language.toLowerCase(Locale.ROOT);
+						language = language.replace("EN-", "en-").replace('A', 'a').replace('İ', 'i').replace('Ⱥ', 'ⱥ');
 					}
 					expected = factory.createLiteral(literal.getLabel(), language, literal.getBaseDirection());
 					assertEquals(language,
 							((Literal) store.getValue(ids[i])).getLanguage().orElseThrow());
+					assertEquals(input[i], store.getValue(ids[i]), "the stored literal is the same RDF term");
+					assertEquals(ids[i], store.getId(input[i]), "the written spelling finds it");
 				}
 				assertEquals(expected, store.getValue(ids[i]));
 				assertEquals(ids[i], store.getId(expected));

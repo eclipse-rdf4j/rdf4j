@@ -201,6 +201,9 @@ class LmdbNativeFilteredKernelHashCostTest {
 
 	private MultiJoinPlan payloadWitnessPlan() {
 		set(LmdbNativeKernelLowering.ROW_EXISTS_PROPERTY, "true");
+		// A single-pattern witness is priced from its own lookup prefix. Only an index that covers the bound subject
+		// and predicate reaches the first record with one seek; without one the witness walks the store per match.
+		((StatsSource) row.source).indexes(LmdbNativeFactorizedQuoteTest.coveringProfile(1_000_000L));
 		NativeBooleanFilter witness = new StatementPatternExistsFilter(row.source, Term.slot(1), Term.constant(3L),
 				Term.unbound(), Term.unbound(), ContextConstraint.UNRESTRICTED, false);
 		var indexed = orderedProfile();

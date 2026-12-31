@@ -82,6 +82,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.support.ValueOrderAware;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DistinctBindingSetKey;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.PreparedBlankNodeExecution;
@@ -216,7 +217,7 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 		this.context = context;
 		this.vf = vf;
 		this.cf = cf;
-		this.arguments = arguments;
+		this.arguments = Objects.requireNonNull(arguments, "arguments");
 		this.reusableAggregateArguments = reusableAggregateArguments;
 	}
 
@@ -754,8 +755,12 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 					ge.getName(), argument);
 		} else if (operator instanceof AggregateFunctionCall aggOperator) {
 			int argumentCount = aggOperator.getArguments().size();
-			var nAryFactory = CustomAggregateNAryFunctionRegistry.getInstance().get(aggOperator.getIRI());
-			var unaryFactory = CustomAggregateFunctionRegistry.getInstance().get(aggOperator.getIRI());
+			var nAryFactory = CustomAggregateNAryFunctionRegistry.getInstance()
+					.get(aggOperator.getIRI())
+					.map(factory -> ValueOrderAware.bind(factory, strategy));
+			var unaryFactory = CustomAggregateFunctionRegistry.getInstance()
+					.get(aggOperator.getIRI())
+					.map(factory -> ValueOrderAware.bind(factory, strategy));
 
 			if (argumentCount == 1 && unaryFactory.isPresent()) {
 				return createUnaryCustomAggregate(ge, operator, aggOperator, unaryFactory.get());

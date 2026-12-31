@@ -1,0 +1,13 @@
+Candidate (b) vs S0 (S0 = real tree + 2 new model tests; S1 = S0 + TupleExprs change only)
+Not run: lmdb b03-S1 (b03-S0 was run: not compared), b04-b09 of round3 selection
+Compile lines: m-S0-compile-lines.txt, m-S1-compile-lines.txt (each state: queryalgebra-model 135/52, queryalgebra-evaluation 664/456, sail-lmdb 877/1803 main/test files, all rebuilt from touched sources)
+## model whole module {'PASS/PASS': 251, 'red->green': 1, 'SKIP/SKIP': 1}
+  RED->GREEN TupleExprsTest#constantVarSubclassWithAValueIsKnownLikeAPlainConstantVar
+## evaluation whole module {'PASS/PASS': 7599, 'FAIL/FAIL': 176}
+## lmdb b01 {'PASS/PASS': 1810, 'FAIL/FAIL': 208, 'green->red': 1}
+  GREEN->RED LmdbNativeGeneratedQueryCoverageTest#everyLocalGeneratedTupleQueryHasParityAndAnExplicitJaninoCoverageState
+## lmdb b02 {'PASS/PASS': 1488, 'FAIL/FAIL': 159, 'SKIP/SKIP': 11, 'red->green': 2}
+  RED->GREEN LmdbNativeValuesFilterFoldShapesTest#nativePlanAndResultsMatchExpectation(String, Expectation, String)[14]
+  RED->GREEN LmdbNativeValuesFilterFoldShapesTest#nativePlanAndResultsMatchExpectation(String, Expectation, String)[7]
+## lmdb b03 NOT COMPARED (missing state)
+GeneratedQueryCoverageTest#everyLocal... green->red: failure was QueryInterruptedException 'took too long'/'cancelled' (timeouts under load, no result mismatch); class alone rerun in S1 x2: PASS, PASS -> not stable. Stable green->red: 0.

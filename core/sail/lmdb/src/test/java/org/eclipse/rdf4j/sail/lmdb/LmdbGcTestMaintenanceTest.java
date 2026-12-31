@@ -91,9 +91,9 @@ class LmdbGcTestMaintenanceTest {
 		CountDownLatch releaseCleanup = new CountDownLatch(1);
 		LmdbStore store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,posc")) {
 			@Override
-			LmdbSailStore createBackingStore(File root, StoreProperties properties, LmdbStoreConfig config,
-					boolean sketches) throws IOException {
-				return new LmdbSailStore(root, properties, config, sketches,
+			LmdbSailStore createBackingStore(File root, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException {
+				return new LmdbSailStore(root, properties, config,
 						(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties,
 								valueConfig, false, null, LmdbStoreFormat.fromProperties(valueProperties, valueConfig),
 								true) {

@@ -349,6 +349,13 @@ final class RowBindingSetView extends AbstractBindingSet implements Serializable
 		return slot >= 0 ? slots[slot] : UNKNOWN;
 	}
 
+	/** Whether an EXISTS puts the value of this name in the place of the variable, as far as this view knows. */
+	boolean holdsEntryTerm(String name) {
+		int slot = slot(name);
+		return slot >= 0 && slots[slot] != UNKNOWN ? row != null && (row.entryTermMask & 1L << slot) != 0L
+				: base instanceof NativeEntryBindings entry && entry.isEntryTerm(name);
+	}
+
 	void slotBound() {
 		if (!stable) {
 			boundSlotCount++;
@@ -456,6 +463,12 @@ final class RowBindingSetView extends AbstractBindingSet implements Serializable
 			return value;
 		}
 		return source.lazyValue(id, layout.positionMask(slot));
+	}
+
+	/** The value this view already holds for a column, or null. It never creates or loads one. */
+	Value heldValue(String bindingName) {
+		int slot = memoIds == null ? -1 : slot(bindingName);
+		return slot < 0 || memoIds[slot] != slots[slot] ? null : memoValues[slot];
 	}
 
 	private void requireRdfTerm(int slot) {

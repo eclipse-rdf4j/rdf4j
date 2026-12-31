@@ -1,0 +1,6 @@
+reruns available: ['RR1', 'RR2']
+R2G LmdbRetirementPairedReaderAdmissionTest#nativeBarrierWaitReleasesBothReaders(String, Path)[1] [('green', 'green'), ('green', 'green')] not stable
+R2G LmdbRdfTermDomainStartupCapacityTest#publicationCloseFailureRetainsOperationCapacityAndNeverInventsRetry(boole [('green', 'green'), ('green', 'green')] not stable
+G2R LmdbNativeKernelDeclineCensusTest#noThemeQueryDeclinesTheKernel [('RED', 'RED'), ('RED', 'green')] not stable
+R2G LmdbNoneStreamingIngestionTest#publicNoneCapacityRecoveryFailureRejectsContinuationAndPreservesPrefix(Path) [('green', 'green'), ('green', 'green')] not stable
+R2G LmdbNativeKernelDeclineCensusTest#pharmaQ11RetainsTheRequiredSemanticNestedLoopFallback [('green', 'RED'), ('RED', 'green')] not stable

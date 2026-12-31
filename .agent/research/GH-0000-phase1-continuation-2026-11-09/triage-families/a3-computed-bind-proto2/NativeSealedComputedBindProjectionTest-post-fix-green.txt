@@ -1,0 +1,4 @@
+-------------------------------------------------------------------------------
+Test set: org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest
+-------------------------------------------------------------------------------
+Tests run: 183, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 38.62 s -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedComputedBindProjectionTest

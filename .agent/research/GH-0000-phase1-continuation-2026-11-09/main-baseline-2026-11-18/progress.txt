@@ -1,0 +1,8 @@
+22:24:42 START MAIN classes=128 batches=4 chains=2 head=314bba3beb(copy)(main copy)
+22:26:44 done MAIN pb_00 chain=0 classes=32 xmls=32 exit=0 secs=122 free-before=>=3200
+22:28:08 done MAIN pb_02 chain=0 classes=32 xmls=32 exit=0 secs=84 free-before=>=3200
+22:28:08 CHAIN-DONE MAIN 0
+22:32:08 done MAIN pb_01 chain=1 classes=32 xmls=32 exit=1 secs=446 free-before=>=3200
+22:34:06 done MAIN pb_03 chain=1 classes=32 xmls=32 exit=0 secs=117 free-before=>=3200
+22:34:06 CHAIN-DONE MAIN 1
+22:34:06 ALL-DONE MAIN

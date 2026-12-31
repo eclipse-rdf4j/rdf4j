@@ -212,7 +212,8 @@ class LmdbNativePackedFtreePhysicalRowsQuoteTest {
 					Term.unbound(), ContextConstraint.UNRESTRICTED, false, 2D);
 			MaskedFilter[] filters = filtered ? new MaskedFilter[] {
 					new MaskedFilter(new ValueSetFilter(source, 1,
-							Arrays.stream(CHILDREN).flatMapToLong(Arrays::stream).toArray()), 1L << 1) }
+							Arrays.stream(CHILDREN).flatMapToLong(Arrays::stream).toArray(), null, true, false),
+							1L << 1) }
 					: new MaskedFilter[0];
 			MultiJoinPlan join = new MultiJoinPlan(new PatternPlan[] { seed, edge(0, EDGE, 1, 6D) }, filters);
 			plan = LmdbNativePackedFtree.Planner.plan(join, row, new int[] { 0, 1 });

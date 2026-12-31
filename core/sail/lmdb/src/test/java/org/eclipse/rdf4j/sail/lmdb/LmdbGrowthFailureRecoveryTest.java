@@ -262,9 +262,9 @@ class LmdbGrowthFailureRecoveryTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchEnabled) throws IOException, SailException {
-			return new LmdbSailStore(directory, properties, config, false,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(directory, properties, config,
 					(dir, props, cfg) -> valueStore = new FaultyValueStore(dir, props, cfg),
 					(dir, props, cfg, values) -> tripleStore = new FaultyTripleStore(dir, props, cfg, values));
 		}

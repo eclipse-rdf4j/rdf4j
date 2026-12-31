@@ -1,0 +1,1 @@
+S0 proof: TupleExprs sha256 54522b6cd75f492c2bcff72981329600045c0fd9194a75007c6f45761bf16cea; model compile line from clean S0 install (round4 rr1-S0-install.log): rdf4j-queryalgebra-model classes 135;rdf4j-queryalgebra-model test-classes 52;; b03-S0 run (13:09 round4) used jars from the clean m-S0 install, so not rerun

@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -44,8 +45,10 @@ import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryParseOptions;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQuery;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
+import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
@@ -53,6 +56,7 @@ import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.LmdbIndexOrder;
+import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.OrderElem;
 import org.eclipse.rdf4j.query.algebra.Projection;
@@ -67,6 +71,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.query.impl.SimpleDataset;
 import org.eclipse.rdf4j.repository.Repository;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
@@ -308,6 +313,18 @@ class LmdbStableIndexFilterSafetyTest {
 		stableIndexKeepsRows("SELECT ?a ?c ?x WHERE { " + OPTIONAL_BODY + " }", true);
 	}
 
+	/** The EXISTS names ?c only as a column of its VALUES. The plain query says which rows each pair removes. */
+	@ParameterizedTest
+	@CsvSource({ "false, NOT EXISTS", "true, NOT EXISTS", "false, EXISTS", "true, EXISTS" })
+	void stableIndexKeepsRowsUnderExistsOverValues(boolean nativeEnabled, String exists) {
+		StringBuilder pairs = new StringBuilder();
+		for (int a = 0; a < 40; a++) {
+			pairs.append("(<urn:c0> <urn:a").append(a).append(">) ");
+		}
+		stableIndexKeepsRows("SELECT ?a ?b ?c WHERE { ?b " + Q + " ?c . ?a " + P + " ?b FILTER " + exists
+				+ " { VALUES (?c ?a) { " + pairs + "} } }", nativeEnabled);
+	}
+
 	private void stableIndexKeepsRows(String plainQuery, boolean nativeEnabled) {
 		String orderedQuery = plainQuery + " ORDER BY STABLE_INDEX(?a)";
 		Repository memory = memory();
@@ -397,6 +414,35 @@ class LmdbStableIndexFilterSafetyTest {
 		LmdbStableOrderPlanner planner = new LmdbStableOrderPlanner(orderedSource());
 		assertThat(planner.isBlockedByPushedFilter(join, "a")).isTrue();
 		assertThat(planner.plan(join, "a")).isEmpty();
+	}
+
+	@Test
+	void swapRefusedWhenExistsReadsColumnOfOtherSide() {
+		Filter moved = new Filter(pattern("a", "urn:p", "b"), new Not(new Exists(values("c", "a"))));
+		moved.setRequiredInputBindingNames(Set.of("c"));
+		Join join = new Join(pattern("b", "urn:q", "c"), moved);
+
+		LmdbStableOrderPlanner planner = new LmdbStableOrderPlanner(orderedSource());
+		assertThat(planner.isBlockedByPushedFilter(join, "a")).isTrue();
+		assertThat(planner.plan(join, "a")).isEmpty();
+	}
+
+	@Test
+	void swapAllowedWhenExistsReadsOnlyGuaranteedLocalColumns() {
+		Filter moved = new Filter(pattern("a", "urn:p", "b"), new Not(new Exists(values("b", "a"))));
+		Join join = new Join(pattern("b", "urn:q", "c"), moved);
+
+		LmdbStableOrderPlanner planner = new LmdbStableOrderPlanner(orderedSource());
+		assertThat(planner.isBlockedByPushedFilter(join, "a")).isFalse();
+		assertThat(planner.plan(join, "a")).isPresent();
+	}
+
+	private static BindingSetAssignment values(String first, String second) {
+		BindingSetAssignment values = new BindingSetAssignment();
+		values.setBindingNames(new LinkedHashSet<>(List.of(first, second)));
+		values.setBindingSets(List.of(
+				new ListBindingSet(List.of(first, second), VF.createIRI("urn:x"), VF.createIRI("urn:a0"))));
+		return values;
 	}
 
 	@Test

@@ -184,6 +184,20 @@ public class ZeroLengthPathIterationTest {
 	}
 
 	@Test
+	public void recordsZeroLengthPathExplorationTelemetry() {
+		Var subjectVar = Var.of("x");
+		Var objVar = Var.of("y");
+		ZeroLengthPath node = new ZeroLengthPath(subjectVar.clone(), objVar.clone());
+		node.setRuntimeTelemetryEnabled(true);
+		try (ZeroLengthPathIteration zlp = new ZeroLengthPathIteration(evaluator, node, subjectVar, objVar, null, null,
+				null, new MapBindingSet(), new QueryEvaluationContext.Minimal(null))) {
+			assertNotNull(zlp.getNextElement());
+		}
+		assertTrue(node.getLongMetricActual(ZeroLengthPathIteration.ZERO_LENGTH_CANDIDATE_ROWS_ACTUAL) > 0L);
+		assertTrue(node.getLongMetricActual(ZeroLengthPathIteration.ZERO_LENGTH_RETURNED_ROWS_ACTUAL) > 0L);
+	}
+
+	@Test
 	public void testContextBindingCanShareEndpointVariable() {
 		Model m = new LinkedHashModel();
 		m.add(RDF.ALT, RDF.TYPE, RDFS.CLASS, RDF.ALT);

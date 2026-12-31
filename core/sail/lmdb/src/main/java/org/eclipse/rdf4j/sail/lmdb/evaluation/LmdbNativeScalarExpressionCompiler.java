@@ -27,6 +27,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy.LangTagCase;
 import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
 import org.eclipse.rdf4j.query.algebra.Coalesce;
@@ -48,6 +49,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.string.Replace;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.text.ILike;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryOperands;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
@@ -62,6 +64,8 @@ final class LmdbNativeScalarExpressionCompiler {
 	private final NativeLmdbQuerySource source;
 	private final LmdbNativeValueCodec codec;
 	private final LmdbNativeSlotResolver slots;
+	/** Whether the query compares values in the strict mode. */
+	private final boolean strictCompare;
 	private final long assuredMask;
 	/**
 	 * Whether VOLATILE library functions (RAND/UUID/STRUUID) may compile here. Only the computed-BIND copy path sets
@@ -121,19 +125,21 @@ final class LmdbNativeScalarExpressionCompiler {
 	LmdbNativeScalarExpressionCompiler(NativeLmdbQuerySource source, LmdbNativeValueCodec codec,
 			LmdbNativeSlotResolver slots, long assuredMask, boolean allowVolatile, boolean scopedEvaluation,
 			QueryEvaluationContext compileContext) {
-		this(source, codec, slots, assuredMask, allowVolatile, scopedEvaluation, compileContext, null, null, null,
-				null);
+		this(source, codec, slots, true, assuredMask, allowVolatile, scopedEvaluation, compileContext, null, null,
+				null, null);
 	}
 
 	LmdbNativeScalarExpressionCompiler(NativeLmdbQuerySource source, LmdbNativeValueCodec codec,
-			LmdbNativeSlotResolver slots, long assuredMask, boolean allowVolatile, boolean scopedEvaluation,
-			QueryEvaluationContext compileContext, Function<ValueExpr, LmdbNativeCompiledValue> childValueCompiler,
+			LmdbNativeSlotResolver slots, boolean strictCompare, long assuredMask, boolean allowVolatile,
+			boolean scopedEvaluation, QueryEvaluationContext compileContext,
+			Function<ValueExpr, LmdbNativeCompiledValue> childValueCompiler,
 			Function<ValueExpr, LmdbNativeCompiledString> childStringCompiler,
 			Function<FunctionCall, CompiledLength> childLengthCompiler,
 			Supplier<LmdbNativeScalarInvocation.Compiler> invocationCompiler) {
 		this.source = source;
 		this.codec = codec;
 		this.slots = slots;
+		this.strictCompare = strictCompare;
 		this.assuredMask = assuredMask;
 		this.allowVolatile = allowVolatile;
 		this.scopedEvaluation = scopedEvaluation;
@@ -425,7 +431,8 @@ final class LmdbNativeScalarExpressionCompiler {
 				}
 			}
 		}
-		LmdbNativeFunctionLibrary.FunctionEvaluator evaluator = entry.evaluator;
+		LmdbNativeFunctionLibrary.FunctionEvaluator evaluator = entry.ordersValues() ? entry.evaluator(valueOrder())
+				: entry.evaluator;
 		if (args.size() == 1 && entry.uri.startsWith(XSD.NAMESPACE)) {
 			CoreDatatype.XSD target = CoreDatatype.fromString(entry.uri).asXSDDatatypeOrNull();
 			if (target != null && (target.isNumericDatatype() || target == CoreDatatype.XSD.BOOLEAN)) {
@@ -461,6 +468,14 @@ final class LmdbNativeScalarExpressionCompiler {
 			}
 		}
 		return compileLibraryArguments(args, evaluator);
+	}
+
+	/** The order in which ORDER BY, MIN and MAX of this query compare values. */
+	private ValueComparator valueOrder() {
+		QueryExecutionPolicy policy = source == null ? null : source.queryExecutionPolicy();
+		ValueComparator order = new ValueComparator(policy == null ? QueryExecutionPolicy.DEFAULT : policy);
+		order.setStrict(strictCompare);
+		return order;
 	}
 
 	private LmdbNativeCompiledValue compileLibraryArguments(List<ValueExpr> args,

@@ -13,12 +13,16 @@ package org.eclipse.rdf4j.http.server;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.ServerSocket;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.URL;
 import java.nio.file.Files;
 import java.util.EnumSet;
+import java.util.Enumeration;
 import java.util.Map;
+import java.util.Properties;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -84,9 +88,7 @@ public class TestServer {
 		SERVER_URL = serverUrl;
 		REPOSITORY_URL = Protocol.getRepositoryLocation(serverUrl, TEST_REPO_ID);
 
-		File testClasses = new File(
-				URI.create(TestServer.class.getProtectionDomain().getCodeSource().getLocation().toExternalForm()));
-		File webappDir = new File(testClasses.getParentFile(), "rdf4j-server");
+		String webappDir = resolveWebappDirectory();
 		logger.debug("build path: {}", webappDir);
 
 		jetty = new Server();
@@ -100,65 +102,13 @@ public class TestServer {
 		WebAppClassLoading.addProtectedClasses(jetty, "org.slf4j.", "ch.qos.logback.");
 		webapp.setContextPath(RDF4J_CONTEXT);
 		// warPath configured in pom.xml maven-war-plugin configuration
-		webapp.setWar(webappDir.getAbsolutePath());
+		webapp.setWar(webappDir);
 		if (Boolean.getBoolean("rdf4j.testserver.logRequests")) {
 			webapp.addFilter(RequestDebugFilter.class, "/*", EnumSet.of(DispatcherType.REQUEST));
 		}
 		jetty.setHandler(webapp);
 
 		manager = RemoteRepositoryManager.getInstance(serverUrl);
-	}
-
-	void includeTestClassesInWebapp() throws URISyntaxException {
-		File testClasses = new File(TestServer.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-		webapp.setExtraClasspath(testClasses.getAbsolutePath());
-	}
-
-	LongSupplier replayAcceptedCounter(String repositoryId) throws ReflectiveOperationException {
-		return growthCounter(repositoryId, "replayAcceptedCounter");
-	}
-
-	LongSupplier replayRequestedCounter(String repositoryId) throws ReflectiveOperationException {
-		return growthCounter(repositoryId, "replayRequestedCounter");
-	}
-
-	LongSupplier tripleStoreResizeCounter(String repositoryId) throws ReflectiveOperationException {
-		return growthCounter(repositoryId, "tripleStoreResizeCounter");
-	}
-
-	LongSupplier valueStoreResizeCounter(String repositoryId) throws ReflectiveOperationException {
-		return growthCounter(repositoryId, "valueStoreResizeCounter");
-	}
-
-	Supplier<String> growthMetricsSnapshot(String repositoryId) throws ReflectiveOperationException {
-		return growthSnapshot(repositoryId, "growthMetricsSnapshot");
-	}
-
-	private LongSupplier growthCounter(String repositoryId, String counterMethod) throws ReflectiveOperationException {
-		Object dispatcherContext = webapp.getServletContext().getAttribute(DISPATCHER_CONTEXT_ATTRIBUTE);
-		Object serverManager = dispatcherContext.getClass()
-				.getMethod("getBean", String.class)
-				.invoke(dispatcherContext, "rdf4jRepositoryManager");
-		Object repository = serverManager.getClass()
-				.getMethod("getRepository", String.class)
-				.invoke(serverManager, repositoryId);
-		// Public calls bridge the webapp classloader; the fixture reads diagnostics beside its LMDB classes.
-		Class<?> support = webapp.getClassLoader().loadClass("org.eclipse.rdf4j.sail.lmdb.LmdbGrowthTestSupport");
-		return (LongSupplier) support.getMethod(counterMethod, Object.class).invoke(null, repository);
-	}
-
-	@SuppressWarnings("unchecked")
-	private Supplier<String> growthSnapshot(String repositoryId, String snapshotMethod)
-			throws ReflectiveOperationException {
-		Object dispatcherContext = webapp.getServletContext().getAttribute(DISPATCHER_CONTEXT_ATTRIBUTE);
-		Object serverManager = dispatcherContext.getClass()
-				.getMethod("getBean", String.class)
-				.invoke(dispatcherContext, "rdf4jRepositoryManager");
-		Object repository = serverManager.getClass()
-				.getMethod("getRepository", String.class)
-				.invoke(serverManager, repositoryId);
-		Class<?> support = webapp.getClassLoader().loadClass("org.eclipse.rdf4j.sail.lmdb.LmdbGrowthTestSupport");
-		return (Supplier<String>) support.getMethod(snapshotMethod, Object.class).invoke(null, repository);
 	}
 
 	private File dataDir;
@@ -334,6 +284,28 @@ public class TestServer {
 		manager.addRepositoryConfig(repConfig);
 	}
 
+	private static String resolveWebappDirectory() throws IOException {
+		String configured = System.getProperty("testserver.webapp.dir");
+		if (configured != null && !configured.isBlank()) {
+			return configured;
+		}
+		// An empty test-resource placeholder can precede the Maven-generated project properties on the classpath.
+		Enumeration<URL> resources = TestServer.class.getClassLoader().getResources("maven-config.properties");
+		while (resources.hasMoreElements()) {
+			Properties properties = new Properties();
+			try (InputStream input = resources.nextElement().openStream()) {
+				properties.load(input);
+			}
+			configured = properties.getProperty("testserver.webapp.dir");
+			if (configured != null && !configured.isBlank()) {
+				return configured;
+			}
+		}
+		File testClasses = new File(
+				URI.create(TestServer.class.getProtectionDomain().getCodeSource().getLocation().toExternalForm()));
+		return new File(testClasses.getParentFile(), "rdf4j-server").getAbsolutePath();
+	}
+
 	private static int allocatePortAbove32768() throws IOException {
 		for (int attempt = 0; attempt < PORT_ALLOCATION_ATTEMPTS; attempt++) {
 			try (ServerSocket socket = new ServerSocket(0)) {
@@ -344,5 +316,57 @@ public class TestServer {
 			}
 		}
 		throw new IOException("Unable to allocate random test port above " + MIN_TEST_PORT);
+	}
+
+	void includeTestClassesInWebapp() throws URISyntaxException {
+		File testClasses = new File(TestServer.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+		webapp.setExtraClasspath(testClasses.getAbsolutePath());
+	}
+
+	LongSupplier replayAcceptedCounter(String repositoryId) throws ReflectiveOperationException {
+		return growthCounter(repositoryId, "replayAcceptedCounter");
+	}
+
+	LongSupplier replayRequestedCounter(String repositoryId) throws ReflectiveOperationException {
+		return growthCounter(repositoryId, "replayRequestedCounter");
+	}
+
+	LongSupplier tripleStoreResizeCounter(String repositoryId) throws ReflectiveOperationException {
+		return growthCounter(repositoryId, "tripleStoreResizeCounter");
+	}
+
+	LongSupplier valueStoreResizeCounter(String repositoryId) throws ReflectiveOperationException {
+		return growthCounter(repositoryId, "valueStoreResizeCounter");
+	}
+
+	Supplier<String> growthMetricsSnapshot(String repositoryId) throws ReflectiveOperationException {
+		return growthSnapshot(repositoryId, "growthMetricsSnapshot");
+	}
+
+	private LongSupplier growthCounter(String repositoryId, String counterMethod) throws ReflectiveOperationException {
+		Object dispatcherContext = webapp.getServletContext().getAttribute(DISPATCHER_CONTEXT_ATTRIBUTE);
+		Object serverManager = dispatcherContext.getClass()
+				.getMethod("getBean", String.class)
+				.invoke(dispatcherContext, "rdf4jRepositoryManager");
+		Object repository = serverManager.getClass()
+				.getMethod("getRepository", String.class)
+				.invoke(serverManager, repositoryId);
+		// Public calls bridge the webapp classloader; the fixture reads diagnostics beside its LMDB classes.
+		Class<?> support = webapp.getClassLoader().loadClass("org.eclipse.rdf4j.sail.lmdb.LmdbGrowthTestSupport");
+		return (LongSupplier) support.getMethod(counterMethod, Object.class).invoke(null, repository);
+	}
+
+	@SuppressWarnings("unchecked")
+	private Supplier<String> growthSnapshot(String repositoryId, String snapshotMethod)
+			throws ReflectiveOperationException {
+		Object dispatcherContext = webapp.getServletContext().getAttribute(DISPATCHER_CONTEXT_ATTRIBUTE);
+		Object serverManager = dispatcherContext.getClass()
+				.getMethod("getBean", String.class)
+				.invoke(dispatcherContext, "rdf4jRepositoryManager");
+		Object repository = serverManager.getClass()
+				.getMethod("getRepository", String.class)
+				.invoke(serverManager, repositoryId);
+		Class<?> support = webapp.getClassLoader().loadClass("org.eclipse.rdf4j.sail.lmdb.LmdbGrowthTestSupport");
+		return (Supplier<String>) support.getMethod(snapshotMethod, Object.class).invoke(null, repository);
 	}
 }

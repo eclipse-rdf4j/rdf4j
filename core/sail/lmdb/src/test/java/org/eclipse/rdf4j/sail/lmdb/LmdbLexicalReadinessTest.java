@@ -46,9 +46,9 @@ class LmdbLexicalReadinessTest {
 				.setDirectAdjacencyMaxBytes(256L << 20);
 		return new LmdbStore(directory, settings) {
 			@Override
-			LmdbSailStore createBackingStore(File data, StoreProperties properties, LmdbStoreConfig config,
-					boolean sketches) throws IOException {
-				return new LmdbSailStore(data, properties, config, sketches,
+			LmdbSailStore createBackingStore(File data, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException {
+				return new LmdbSailStore(data, properties, config,
 						(dir, props, options) -> {
 							var values = new ValueStore(dir, props, options);
 							values.beforeLexicalWorkerForTest = () -> {

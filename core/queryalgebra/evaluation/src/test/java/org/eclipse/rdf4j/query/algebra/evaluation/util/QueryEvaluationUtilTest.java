@@ -33,6 +33,8 @@ import java.util.Optional;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 
+import javax.xml.datatype.DatatypeConstants;
+import javax.xml.datatype.Duration;
 import javax.xml.datatype.XMLGregorianCalendar;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -40,6 +42,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.algebra.Compare;
@@ -529,6 +532,53 @@ public class QueryEvaluationUtilTest {
 		assertCompareException(arg1yearMonthDuration, arg2yearMonthDuration, LT);
 		assertCompareTrue(arg1yearMonthDuration, arg2yearMonthDuration, LT, false);
 		assertCompareException(arg1yearMonthDuration, arg2unknown, LT);
+	}
+
+	/** {@link Duration#compare(Duration)} rejects a field above {@link Integer#MAX_VALUE}. */
+	@Test
+	public void testCompareVeryLargeDurationsExtended() {
+		Literal day = f.createLiteral("P1D", XSD.DURATION);
+		Literal large = f.createLiteral("P3000000000Y", XSD.DURATION);
+		Literal larger = f.createLiteral("P3000000001Y", XSD.DURATION);
+		Literal largeInMonths = f.createLiteral("P36000000000M", XSD.DURATION);
+
+		assertCompareTrue(day, large, LT, false);
+		assertCompareFalse(large, day, LT, false);
+		assertCompareTrue(large, larger, LT, false);
+		assertCompareFalse(large, larger, EQ, false);
+		assertCompareTrue(large, largeInMonths, EQ, false);
+		assertEquals(QueryEvaluationUtility.Result._true,
+				QueryEvaluationUtility.compareLiterals(day, large, LT, false));
+		assertEquals(QueryEvaluationUtility.Result._true,
+				QueryEvaluationUtility.compareLiterals(large, largeInMonths, EQ, false));
+	}
+
+	/** Two durations are only comparable when XML Schema orders them. */
+	@Test
+	public void testCompareDurationsExtendedFollowsXmlSchema() {
+		List<Literal> durations = Stream.of("PT0S", "P27D", "P28D", "P29D", "P30D", "PT720H0.001S", "P31D", "P32D",
+				"P1M", "-P1M", "-P28D", "-P30D", "-P31D", "P59D", "P62D", "P2M", "P4M", "P121D", "P1Y", "P12M", "P365D",
+				"P366D", "P1M1D", "P1460D", "P1461D", "P4Y", "P400Y", "P146097D", "-P1700Y")
+				.map(label -> f.createLiteral(label, XSD.DURATION))
+				.toList();
+		for (Literal left : durations) {
+			for (Literal right : durations) {
+				int order = XMLDatatypeUtil.parseDuration(left.getLabel())
+						.compare(XMLDatatypeUtil.parseDuration(right.getLabel()));
+				if (order == DatatypeConstants.INDETERMINATE) {
+					assertCompareException(left, right, LT, false);
+				} else if (order == DatatypeConstants.LESSER) {
+					assertCompareTrue(left, right, LT, false);
+				} else {
+					assertCompareFalse(left, right, LT, false);
+				}
+				QueryEvaluationUtility.Result result = QueryEvaluationUtility.compareLiterals(left, right, LT, false);
+				assertEquals(order == DatatypeConstants.INDETERMINATE
+						? QueryEvaluationUtility.Result.incompatibleValueExpression
+						: QueryEvaluationUtility.Result.fromBoolean(order == DatatypeConstants.LESSER), result,
+						() -> left + " < " + right);
+			}
+		}
 	}
 
 	/**

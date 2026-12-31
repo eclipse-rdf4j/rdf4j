@@ -166,7 +166,7 @@ class LmdbNativeReplayWorkerContextTest {
 		var strategy = new LmdbNativeEvaluationStrategy(source, null, null, 0L, new EvaluationStatistics(), false);
 		var pattern = new StatementPattern(new Var("s"), new Var("p"), new Var("o"));
 		var hosted = new GenericRootPlan(pattern, new QueryEvaluationContext.Minimal((Dataset) null), strategy, null,
-				"generic test");
+				"generic test", strategy);
 		try (var outer = owner.activateNative();
 				var result = hosted.evaluate(EmptyBindingSet.getInstance())) {
 			assertThat(result.hasNext()).isFalse();

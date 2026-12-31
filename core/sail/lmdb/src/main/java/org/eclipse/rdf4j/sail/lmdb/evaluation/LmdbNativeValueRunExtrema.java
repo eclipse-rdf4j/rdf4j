@@ -34,6 +34,7 @@ record LmdbNativeValueRunExtrema(long predicate, long keys) {
 
 	static final String PATH = "adjacencyExtrema";
 	static final int SERIAL_LIMIT = 4096;
+	private static final long PROBE_BYTES = 65536L + 4096L;
 
 	static LmdbNativeValueRunExtrema prepare(SlotPlan input, AggregateSpec[] aggregates, RowState row) {
 		var domain = fullDomain(input, aggregates, row);
@@ -56,6 +57,53 @@ record LmdbNativeValueRunExtrema(long predicate, long keys) {
 		return keys > 0 ? new LmdbNativeValueRunExtrema(pattern.p.constant, keys) : null;
 	}
 
+	/**
+	 * The input of an extrema reduction with an exact value domain replaced by its original pattern, when the domain
+	 * holds every key of the predicate plane in this snapshot. The planner anchors a pattern on such a domain, which
+	 * hides that the reduction reads the whole plane. Any other input is returned unchanged.
+	 */
+	static SlotPlan wholePlane(SlotPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
+		if (input instanceof ExtensionPlan extension) {
+			var plane = wholePlane(extension.arg, aggregates, row);
+			return plane == extension.arg ? input : new ExtensionPlan(plane, extension.copies);
+		}
+		if (!(input instanceof MultiValuePatternPlan domain) || !domain.membershipEquivalent
+				|| aggregates.length == 0 || !unrestricted(domain.fallback)
+				|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
+			return input;
+		}
+		for (var aggregate : aggregates) {
+			if (aggregate.kind != AggKind.MIN && aggregate.kind != AggKind.MAX) {
+				return input;
+			}
+		}
+		var pattern = domain.fallback;
+		boolean bySubject = pattern.s.hasSlot() && domain.constrainedSlot == pattern.s.slot;
+		if (!bySubject && domain.constrainedSlot != pattern.o.slot || row.source
+				.adjacencyKeyDomainCardinality(pattern.p.constant, bySubject)
+				.orElse(-1L) != domain.constants.length) {
+			return input;
+		}
+		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(PROBE_BYTES)) {
+			if (memory == null) {
+				return input;
+			}
+			try (var probe = row.source.newProbe(row.cursorCancellation());
+					var view = probe.adjacency(pattern.p.constant, bySubject)) {
+				if (!LmdbNativeDistinctRootCount.eligible(view) || view.keyCount() != domain.constants.length) {
+					return input;
+				}
+				// The constants are distinct, so finding each of them leaves no key outside the domain.
+				for (long key : domain.constants) {
+					if (view.find(key) <= 0) {
+						return input;
+					}
+				}
+				return pattern;
+			}
+		}
+	}
+
 	static boolean unrestricted(PatternPlan pattern) {
 		return pattern.range == null && unrestrictedExceptRange(pattern);
 	}
@@ -64,7 +112,7 @@ record LmdbNativeValueRunExtrema(long predicate, long keys) {
 		if (pattern.namedContextScope || pattern.contexts.isFixed() || pattern.c.isConstant()
 				|| pattern.c.hasSlot() || !pattern.p.isConstant() || pattern.p.constant <= 0 || pattern.p.hasSlot()
 				|| pattern.s.isConstant() || pattern.o.isConstant() || !pattern.o.hasSlot()
-				|| pattern.hasRepeatedSlot()) {
+				|| pattern.hasRepeatedSlot() || pattern.hasFieldEqualities() || pattern.hasEntryDependentFields()) {
 			return false;
 		}
 		return true;
@@ -82,7 +130,7 @@ record LmdbNativeValueRunExtrema(long predicate, long keys) {
 	List<BindingSet> execute(RowState row, AggregateSpec[] aggregates) throws IOException {
 		// Reserve the same serial probe and view allowance as a structural count. No per-key state survives.
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
-				.reserveIfAvailable(65536L + 4096L)) {
+				.reserveIfAvailable(PROBE_BYTES)) {
 			return memory == null ? null : reduce(row, aggregates);
 		}
 	}

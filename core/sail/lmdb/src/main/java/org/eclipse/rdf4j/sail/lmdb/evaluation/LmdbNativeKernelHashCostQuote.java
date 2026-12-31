@@ -244,7 +244,7 @@ final class LmdbNativeKernelHashCostQuote {
 		LmdbNativeCostVector producer = probeVector(plan, row, rowFeature, probeRows, outputRows);
 		boolean adjacencyRoot = plan.probe.range == null && plan.probe.s.hasSlot() && !plan.probe.s.isConstant()
 				&& plan.probe.o.hasSlot() && !plan.probe.o.isConstant();
-		LmdbNativeAccessFacts facts = adjacencyRoot ? LmdbNativeAccessFacts.forPattern(plan.probe, row.source) : null;
+		LmdbNativeAccessFacts facts = adjacencyRoot ? LmdbNativeAccessFacts.forRow(plan.probe, row) : null;
 		if (facts != null && facts.quote(plan.probe.physicalMask(0L))
 				.selectedSource() == LmdbNativeAccessFacts.Source.ADJACENCY) {
 			// KeyWindowView positions a fresh cursor for every window. This raw adjacency feature is pure
@@ -385,7 +385,7 @@ final class LmdbNativeKernelHashCostQuote {
 		long mask = row.boundMask();
 		double prefixRows = 1D;
 		LmdbNativeWork.RowBounds prefixBounds = LmdbNativeWork.RowBounds.ONE;
-		for (SlotPlan child : input.derivedPlanForLowering(row, mask).order) {
+		for (SlotPlan child : input.derivedPlanForLowering(row, mask, false).order) {
 			PatternPlan pattern = (PatternPlan) child;
 			double rows = LmdbNativeCostVectors.rows(pattern, row, mask);
 			if (!finite(rows)) {
@@ -404,7 +404,7 @@ final class LmdbNativeKernelHashCostQuote {
 	}
 
 	private static LmdbNativeCostVector scanPattern(PatternPlan pattern, RowState row, long mask, Feature rowFeature) {
-		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(pattern, row.source);
+		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forRow(pattern, row);
 		double rows = LmdbNativeCostVectors.rows(pattern, row, mask);
 		if (facts == null || !finite(rows)) {
 			return LmdbNativeCostVectors.unbounded();

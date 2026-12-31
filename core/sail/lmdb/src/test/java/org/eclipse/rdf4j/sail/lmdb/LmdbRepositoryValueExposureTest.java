@@ -130,6 +130,23 @@ class LmdbRepositoryValueExposureTest {
 		}
 	}
 
+	@Test
+	void rawSailTupleResultsRemainLazy(@TempDir File directory) {
+		seed(directory, 1);
+		LmdbStore store = newStore(directory);
+		store.init();
+		TupleExpr expression = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, SELECT, null).getTupleExpr();
+		try (NotifyingSailConnection connection = store.getConnection();
+				CloseableIteration<? extends BindingSet> result = connection.evaluate(expression, null,
+						EmptyBindingSet.getInstance(), false)) {
+			assertTrue(result.hasNext());
+			assertLazy(result.next().getValue("value"));
+			assertFalse(result.hasNext());
+		} finally {
+			store.shutDown();
+		}
+	}
+
 	@ParameterizedTest
 	@EnumSource(Route.class)
 	void repositoryRoutesExposeReadyValuesThroughWrapperStack(Route route, @TempDir File directory) {
@@ -938,23 +955,40 @@ class LmdbRepositoryValueExposureTest {
 		seed(directory, 1);
 		LmdbStore store = newStore(directory);
 		SailRepository repository = new SailRepository(store);
-		repository.init();
-		try (RepositoryConnection connection = repository.getConnection()) {
-			Value retained;
-			try (RepositoryResult<Statement> rows = connection.getStatements(SUBJECT, PREDICATE, null, false)) {
-				assertTrue(rows.hasNext());
-				retained = rows.next().getObject();
+		try {
+			repository.init();
+			// The start-up scan of the predicate domains holds a pinned snapshot of its own. The assertions below are
+			// about every reader of the store, so they only speak of the repository source once that scan has ended.
+			LmdbGcTestMaintenance.awaitPostReady(store);
+			try (RepositoryConnection connection = repository.getConnection()) {
+				assertNoPinnedReader(store, "no reader may be pinned before the source is read");
+				Value retained;
+				try (RepositoryResult<Statement> rows = connection.getStatements(SUBJECT, PREDICATE, null, false)) {
+					assertTrue(rows.hasNext());
+					TripleStore triples = store.getBackingStore().getTripleStore();
+					assertEquals(triples.getDataRevision(), triples.getTxnManager().minPinnedSnapshotRevision(),
+							"the open source pins the snapshot that it has to release");
+					retained = rows.next().getObject();
+					assertDeepReady(retained);
+					assertUnpromoted(retained);
+					assertFalse(rows.hasNext());
+				}
+				assertNoPinnedReader(store, "closing the result releases its snapshot without a later publication");
+				connection.clear();
+				assertNoPinnedReader(store, "the retained value must not pin a snapshot across the clear");
 				assertDeepReady(retained);
-				assertUnpromoted(retained);
-				assertFalse(rows.hasNext());
 			}
-			connection.clear();
-			assertEquals(Long.MAX_VALUE,
-					store.getBackingStore().getTripleStore().getTxnManager().minPinnedSnapshotRevision());
-			assertDeepReady(retained);
 		} finally {
 			repository.shutDown();
 		}
+	}
+
+	private static void assertNoPinnedReader(LmdbStore store, String expectation) {
+		LmdbSailStore backingStore = store.getBackingStore();
+		TripleStore triples = backingStore.getTripleStore();
+		assertEquals(Long.MAX_VALUE, triples.getTxnManager().minPinnedSnapshotRevision(),
+				() -> expectation + "; dataRevision=" + triples.getDataRevision() + ", postReadyMaintenance="
+						+ backingStore.postReadyMaintenanceStatus());
 	}
 
 	private static void assertUnpromoted(Value value) {

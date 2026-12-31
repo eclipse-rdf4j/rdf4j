@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.model.Literal;
@@ -57,6 +58,7 @@ class LmdbNativeIndexedAggregateTest {
 				connection.add(first, first, first);
 				connection.add(second, second, second);
 				connection.commit();
+				awaitStartupPublication(store);
 			}
 			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
 				NativeLmdbQuerySource source = (NativeLmdbQuerySource) dataset;
@@ -122,6 +124,7 @@ class LmdbNativeIndexedAggregateTest {
 					}
 				}
 				connection.commit();
+				awaitStartupPublication(store);
 				var query = connection.prepareTupleQuery("SELECT ?p (COUNT(*) AS ?c) WHERE { ?s ?p ?o } GROUP BY ?p");
 				((SailQuery) query).setLmdbResultCacheRequested(false);
 				Explanation telemetry = query.explain(Explanation.Level.Telemetry);
@@ -178,6 +181,7 @@ class LmdbNativeIndexedAggregateTest {
 							values.createIRI("urn:index-query:p"), values.createLiteral(index));
 				}
 				connection.commit();
+				awaitStartupPublication(store);
 				var query = connection.prepareTupleQuery("SELECT (" + aggregate + " AS ?c) WHERE { "
 						+ "?s <urn:index-query:p> ?o }");
 				((SailQuery) query).setLmdbResultCacheRequested(false);
@@ -211,6 +215,7 @@ class LmdbNativeIndexedAggregateTest {
 							values.createLiteral(index));
 				}
 				connection.commit();
+				awaitStartupPublication(store);
 			}
 			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
 				NativeLmdbQuerySource source = (NativeLmdbQuerySource) dataset;
@@ -287,6 +292,15 @@ class LmdbNativeIndexedAggregateTest {
 		assertThat(work.get("mdb_cursor_get")).isLessThan(8192L);
 	}
 
+	/**
+	 * The store publishes its deferred term domains after the first commit, on its own thread and in commits of its
+	 * own. A snapshot opened in between is older than both committed meta pages, and the exact page reads then leave it
+	 * to the ordinary cursor.
+	 */
+	private static void awaitStartupPublication(LmdbStore store) throws Exception {
+		LmdbTestUtil.awaitPostReadyInitialization(store, 60, TimeUnit.SECONDS);
+	}
+
 	private Map<String, Long> sourceWork(String name, String indexes, int runSize, boolean grouped) throws Exception {
 		return sourceWork(name, indexes, runSize, grouped, true);
 	}
@@ -314,6 +328,7 @@ class LmdbNativeIndexedAggregateTest {
 					connection.add(values.createIRI("urn:index-count:s:" + index), second, values.createLiteral(index));
 				}
 				connection.commit();
+				awaitStartupPublication(store);
 			}
 			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
 				NativeLmdbQuerySource source = (NativeLmdbQuerySource) dataset;

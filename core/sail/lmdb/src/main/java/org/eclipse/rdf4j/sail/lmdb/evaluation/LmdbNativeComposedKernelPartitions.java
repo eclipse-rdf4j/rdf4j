@@ -1106,7 +1106,8 @@ final class LmdbNativeComposedKernelPartitions {
 			long[] quad = LmdbNativeKernelPartitions.rootScanQuad(
 					rootScan, bindings, row);
 			var partitions = row.source.planRootScanPartitions(quad[0], quad[1], quad[2], quad[3],
-					LmdbNativeParallelPipelines.rangePartitionTarget(workers, estimatedWork));
+					LmdbNativeParallelPipelines.rangePartitionTarget(workers, estimatedWork),
+					bindings.scanSites[rootScan.scan].selectedAccess());
 			if (partitions != null && partitions.length >= 2) {
 				for (var partition : partitions) {
 					work.add(new Morsel(kernel, Kind.SCAN, rootScan.scan, 0, 0, partition));

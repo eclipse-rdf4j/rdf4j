@@ -211,14 +211,16 @@ public class CustomAggregateFunctionEvaluationTest {
 
 	@Test
 	public void testCustomFunction_VarianceWithDistinct() {
+		// Groups are returned in implementation-defined order; ORDER BY ?s makes the expected row order part of
+		// the query instead of relying on the hash order of the grouping collections.
 		String query = "select (<" + new PopulationVarianceAggregateFactory().getIri()
 				+ ">(distinct ?o) as ?m) ?s where { \n"
-				+ "\t ?s ?p ?o . } group by ?s ";
+				+ "\t ?s ?p ?o . } group by ?s order by ?s ";
 		try (RepositoryConnection conn = rep.getConnection()) {
 			try (TupleQueryResult result = conn.prepareTupleQuery(query).evaluate()) {
 				assertThat(result.stream())
 						.extracting(row -> lexicalValue(row, "s"), row -> lexicalValue(row, "m"))
-						.containsExactlyInAnyOrder(
+						.containsExactly(
 								tuple("http://example/book1", "0.002500019073522708"),
 								tuple("http://example/book2", "0.0"),
 								tuple("http://example/book3", "0.0"),
@@ -233,15 +235,17 @@ public class CustomAggregateFunctionEvaluationTest {
 
 	@Test
 	public void testCustomFunction_VarianceWithDistinct_WithStdv() {
+		// Groups are returned in implementation-defined order; ORDER BY ?s makes the expected row order part of
+		// the query instead of relying on the hash order of the grouping collections.
 		String query = "select (<" + new PopulationVarianceAggregateFactory().getIri() + ">(distinct ?o) as ?m) (<"
 				+ new StandardDeviationAggregateFactory().getIri() + ">(?o) as ?n) ?s where { \n"
-				+ "\t ?s ?p ?o . } group by ?s ";
+				+ "\t ?s ?p ?o . } group by ?s order by ?s ";
 		try (RepositoryConnection conn = rep.getConnection()) {
 			try (TupleQueryResult result = conn.prepareTupleQuery(query).evaluate()) {
 				assertThat(result.stream())
 						.extracting(row -> lexicalValue(row, "s"), row -> lexicalValue(row, "m"),
 								row -> lexicalValue(row, "n"))
-						.containsExactlyInAnyOrder(
+						.containsExactly(
 								tuple("http://example/book1", "0.002500019073522708", "0.057735247160611895"),
 								tuple("http://example/book2", "0.0", "0.0"),
 								tuple("http://example/book3", "0.0", "0.0"),
@@ -256,13 +260,15 @@ public class CustomAggregateFunctionEvaluationTest {
 
 	@Test
 	public void testCustomFunction_SumWithDistinct() {
+		// Groups are returned in implementation-defined order; ORDER BY ?s makes the expected row order part of
+		// the query instead of relying on the hash order of the grouping collections.
 		String query = "select (<" + functionFactory.getIri() + ">(distinct ?o) as ?m) ?s where { \n"
-				+ "\t ?s <urn:n> ?o . } group by ?s ";
+				+ "\t ?s <urn:n> ?o . } group by ?s order by ?s ";
 		try (RepositoryConnection conn = rep.getConnection()) {
 			try (TupleQueryResult result = conn.prepareTupleQuery(query).evaluate()) {
 				assertThat(result.stream())
 						.extracting(row -> lexicalValue(row, "s"), row -> lexicalValue(row, "m"))
-						.containsExactlyInAnyOrder(
+						.containsExactly(
 								tuple("http://example/book1", "12.5"),
 								tuple("http://example/book2", "6"),
 								tuple("http://example/book3", "12.5"),
@@ -290,14 +296,16 @@ public class CustomAggregateFunctionEvaluationTest {
 
 	@Test
 	public void testCustomFunction_MultipleSumWithDistinct() {
+		// Groups are returned in implementation-defined order; ORDER BY ?s makes the expected row order part of
+		// the query instead of relying on the hash order of the grouping collections.
 		String query = "select (<" + functionFactory.getIri() + ">(distinct ?o) as ?m) (sum(?o) as ?sa) ?s where { \n"
-				+ "\t?s ?p ?o . filter(?o > 0) } group by ?s";
+				+ "\t?s ?p ?o . filter(?o > 0) } group by ?s order by ?s";
 		try (RepositoryConnection conn = rep.getConnection()) {
 			try (TupleQueryResult result = conn.prepareTupleQuery(query).evaluate()) {
 				assertThat(result.stream())
 						.extracting(row -> lexicalValue(row, "s"), row -> lexicalValue(row, "m"),
 								row -> lexicalValue(row, "sa"))
-						.containsExactlyInAnyOrder(
+						.containsExactly(
 								tuple("http://example/book1", "25.1", "37.6"),
 								tuple("http://example/book2", "6", "6"),
 								tuple("http://example/book3", "12.5", "12.5"),

@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import java.io.IOException;
+import java.io.StringWriter;
 import java.util.function.Function;
 
 import org.eclipse.rdf4j.model.Literal;
@@ -59,8 +60,24 @@ public class NTriplesUtilTest {
 	}
 
 	@Test
+	public void preservesNumericAndShortLiteralEscapesForBothAppendablePaths() throws IOException {
+		String input = "\0plain\u0007\u000B\u001F\u007F￾￿tail\n\"\\\t\b\f\r";
+		String suffix = "tail\\n\\\"\\\\\\t\\b\\f\\r";
+		for (boolean escapeUnicode : new boolean[] { true, false }) {
+			String expected = (escapeUnicode ? "\\u0000plain\\u0007\\u000B\\u001F\\u007F\\uFFFE\\uFFFF"
+					: "\0plain\u0007\u000B\u001F\u007F￾￿") + suffix;
+			StringBuilder builder = new StringBuilder();
+			StringWriter writer = new StringWriter();
+			NTriplesUtil.escapeString(input, builder, escapeUnicode);
+			NTriplesUtil.escapeString(input, writer, escapeUnicode);
+			assertEquals(expected, builder.toString());
+			assertEquals(expected, writer.toString());
+		}
+	}
+
+	@Test
 	public void testAppendSupplementaryUnicodeCharacter() throws Exception {
-		String supplementaryCharacter = "\uD840\uDC00";
+		String supplementaryCharacter = "𠀀";
 		NTriplesUtil.escapeString(supplementaryCharacter, appendable, true);
 		assertEquals(supplementaryCharacter, appendable.toString());
 	}

@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -28,9 +29,16 @@ import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
+import org.eclipse.rdf4j.query.algebra.Difference;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.Service;
+import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.MinusQueryEvaluationStep;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 
@@ -68,6 +76,7 @@ final class GenericEvalPlan implements SlotPlan {
 	static final int MEMO_MAX_KEYS = 256;
 
 	final GenericSubplanDescriptor descriptor;
+	final Difference materializedDifference;
 	final String nodeName;
 	final int[] outSlots;
 	final String[] outNames;
@@ -81,18 +90,26 @@ final class GenericEvalPlan implements SlotPlan {
 	final LmdbNativeEvaluationStrategy strategy;
 	final QueryEvaluationContext compileContext;
 	private final boolean serviceJoinOperand;
+	/** Whether the island is part of an EXISTS body, whose current row is substituted and is no request input. */
+	private final boolean substitutedEntry;
+	/** Whether the terms of that row have to be put in the place of the variables of the island's operands. */
+	private final boolean substitutedOperands;
+	/** The structural context for each set of names that a row has supplied. */
+	private final Map<Set<String>, QueryEvaluationContext> substitutedContexts = new ConcurrentHashMap<>();
 
 	GenericEvalPlan(GenericSubplanDescriptor descriptor, String nodeName, int[] outSlots, String[] outNames,
 			java.util.Set<String> varNames, LmdbNativeEvaluationStrategy strategy,
 			QueryEvaluationContext compileContext) {
-		this(descriptor, nodeName, outSlots, outNames, varNames, strategy, compileContext, false);
+		this(descriptor, nodeName, outSlots, outNames, varNames, strategy, compileContext, false, false);
 	}
 
 	GenericEvalPlan(GenericSubplanDescriptor descriptor, String nodeName, int[] outSlots, String[] outNames,
 			java.util.Set<String> varNames, LmdbNativeEvaluationStrategy strategy,
 			QueryEvaluationContext compileContext,
-			boolean serviceJoinOperand) {
+			boolean serviceJoinOperand, boolean substitutedEntry) {
 		this.descriptor = descriptor;
+		this.materializedDifference = descriptor.pinnedExpr() instanceof Difference difference
+				&& MinusQueryEvaluationStep.materializationSelected(difference) ? difference : null;
 		this.nodeName = nodeName;
 		this.outSlots = outSlots;
 		this.outNames = outNames;
@@ -105,11 +122,19 @@ final class GenericEvalPlan implements SlotPlan {
 		this.strategy = strategy;
 		this.compileContext = compileContext;
 		this.serviceJoinOperand = serviceJoinOperand;
+		this.substitutedEntry = substitutedEntry;
+		this.substitutedOperands = substitutedEntry && hasOperands(descriptor.pinnedExpr());
 	}
 
 	@Override
 	public long producedMask() {
 		return producedMask;
+	}
+
+	@Override
+	public double estimateRows(RowState row, long boundMask) {
+		double rows = materializedDifference == null ? Double.NaN : materializedDifference.getResultSizeEstimate();
+		return rows >= 0D && Double.isFinite(rows) ? rows : Double.NaN;
 	}
 
 	@Override
@@ -119,6 +144,14 @@ final class GenericEvalPlan implements SlotPlan {
 		IslandEvaluationState prepared;
 		try (SyntheticValueSource.EvaluationScope ignored = SyntheticValueSource.attachEvaluation(row.source)) {
 			prepared = execution.genericStep(descriptor, () -> new IslandEvaluationState(prepare(execution)));
+		}
+		if (materializedDifference != null) {
+			// The selected operator owns its bounded right build, spill and cancellation. Stream its left output
+			// directly: caching the whole output here would add a second, unbounded materialization.
+			try (SyntheticValueSource.EvaluationScope ignored = SyntheticValueSource.attachEvaluation(row.source)) {
+				LmdbNativeExplain.recordExecutionPath(materializedDifference, "materialized-minus/compatibility");
+				return new IslandCursor(this, row, prepared.evaluate(materializedInput(row), row.source), null);
+			}
 		}
 		QueryBindingSet input;
 		try (SyntheticValueSource.EvaluationScope ignored = SyntheticValueSource.attachEvaluation(row.source)) {
@@ -245,14 +278,42 @@ final class GenericEvalPlan implements SlotPlan {
 	}
 
 	private QueryEvaluationStep prepare(NativeExecutionContext execution) {
+		if (substitutedOperands) {
+			// Every probe of a native EXISTS has an execution of its own, so this step serves one row.
+			BindingSet terms = NativeEntryBindings.entryTerms(execution.entryFrame());
+			if (!terms.isEmpty()) {
+				QueryEvaluationContext substituted = execution.genericContext(substitutedContext(terms), strategy);
+				return descriptor.precompileSubstituted(strategy, terms,
+						copy -> materializedDifference != null ? strategy.genericPrecompile(copy, substituted)
+								: strategy.precompile(copy, substituted));
+			}
+		}
 		QueryEvaluationContext scoped = execution
 				.genericContext(compileContext, strategy);
+		if (materializedDifference != null) {
+			return descriptor.genericPrecompileCopy(strategy, scoped);
+		}
 		// M-A2 nested roots: strategy.precompile lets the native compiler claim the island body where its shape is
 		// supported (e.g. a subquery Projection becomes a nested native row root with its own private slot layout
 		// and value catalog; cross-authority ids are re-imported by value at write-back). Unsupported bodies fall
 		// through to generic preparation inside the same call; the island's write-back contract is identical either
 		// way, and interior recursion keeps claiming fragments exactly as the generic host does.
 		return descriptor.precompile(strategy, scoped);
+	}
+
+	/** The context keeps only the names of the terms, and an execution keeps a view of each context it is given. */
+	private QueryEvaluationContext substitutedContext(BindingSet terms) {
+		return substitutedContexts.computeIfAbsent(Set.copyOf(terms.getBindingNames()),
+				names -> QueryEvaluationContext.withSubstitutionBindings(compileContext, terms));
+	}
+
+	/**
+	 * Whether the island consists of operators that evaluate operands of their own. A single pattern, path, block or
+	 * function call reads the row it gets as input, and a SERVICE sends its own text.
+	 */
+	private static boolean hasOperands(QueryModelNode expression) {
+		return expression instanceof BinaryTupleOperator
+				|| expression instanceof UnaryTupleOperator && !(expression instanceof Service);
 	}
 
 	/**
@@ -262,6 +323,8 @@ final class GenericEvalPlan implements SlotPlan {
 	 */
 	private QueryBindingSet snapshotInput(RowState row) {
 		QueryBindingSet input = new QueryBindingSet(row.base);
+		QueryBindingSet siblings = substitutedEntry && !BindingSetOrigin.isTrackedInput(input) ? new QueryBindingSet()
+				: null;
 		long extra = row.boundMask() & ~row.baseBindingMask;
 		String[] slotNames = row.layout.slotNames();
 		while (extra != 0L) {
@@ -270,9 +333,43 @@ final class GenericEvalPlan implements SlotPlan {
 			Value value = row.source.lazyValue(row.slots[slot], row.layout.positionMask(slot));
 			if (value != null) {
 				input.setBinding(slotNames[slot], value);
+				if (siblings != null && (row.lexicalInputMask & 1L << slot) == 0L) {
+					siblings.setBinding(slotNames[slot], value);
+				}
 			}
 		}
+		if (siblings != null && !input.isEmpty()) {
+			// The names of the substituted row keep an unknown origin, as in withoutRequestAuthority.
+			BindingSetOrigin.set(input, BindingSetOrigin.of(BindingSetOrigin.requestInput(siblings)));
+		}
 		return input;
+	}
+
+	/**
+	 * The island is prepared as a tree of its own, and the entry of such a tree takes a mapping of untracked origin for
+	 * the request's input, which every sub-select may read. The row that an EXISTS substitutes is no such input: a
+	 * sub-select that does not project one of its names has a different variable of that name.
+	 */
+	private BindingSet withoutRequestAuthority(BindingSet input) {
+		return !substitutedEntry || input.isEmpty() || BindingSetOrigin.isTrackedInput(input) ? input
+				: BindingSetOrigin.with(input, BindingSetOrigin.of(input));
+	}
+
+	private BindingSet materializedInput(RowState row) {
+		// Sibling rows join the completed MINUS output in IslandCursor. Only the query entry and an explicit
+		// LATERAL/EXISTS frame substitute bindings into the operands, even if a sibling uses the same name.
+		long extra = row.lexicalInputMask & row.boundMask() & ~row.baseBindingMask;
+		if (extra == 0L) {
+			return withoutRequestAuthority(NativeEntryBindings.snapshot(row.base));
+		}
+		QueryBindingSet input = NativeEntryBindings.copyValues(row.base);
+		while (extra != 0L) {
+			int slot = Long.numberOfTrailingZeros(extra);
+			extra &= extra - 1;
+			String name = row.layout.slotName(slot);
+			input.setBinding(name, row.view.getValue(name));
+		}
+		return withoutRequestAuthority(input);
 	}
 
 	long idOfOrIntern(RowState row, Value value, int targetSlot) {
@@ -516,11 +613,25 @@ final class DrainGuardPlan implements SlotPlan {
 	final SlotPlan delegate;
 	final SlotPlan drained;
 	final Trigger trigger;
+	/**
+	 * Slots that must be bound where the guard is entered for the operand to be drained. A SERVICE whose endpoint the
+	 * absent driver row would have supplied is not reachable without that row, but it is when the entry supplies it.
+	 */
+	final long requiredEntryMask;
 
 	DrainGuardPlan(SlotPlan delegate, SlotPlan drained, Trigger trigger) {
+		this(delegate, drained, trigger, 0L);
+	}
+
+	DrainGuardPlan(SlotPlan delegate, SlotPlan drained, Trigger trigger, long requiredEntryMask) {
 		this.delegate = delegate;
 		this.drained = drained;
 		this.trigger = trigger;
+		this.requiredEntryMask = requiredEntryMask;
+	}
+
+	DrainGuardPlan withOperands(SlotPlan delegate, SlotPlan drained) {
+		return new DrainGuardPlan(delegate, drained, trigger, requiredEntryMask);
 	}
 
 	@Override
@@ -543,6 +654,9 @@ final class DrainGuardPlan implements SlotPlan {
 	DrainCost drainCost(RowState row, long mask) {
 		double rows = LmdbNativeCostVectors.rows(delegate, row, mask);
 		LmdbNativeWork.RowBounds bounds = LmdbNativeCostVectors.rowBounds(delegate, row, mask);
+		if ((requiredEntryMask & ~mask) != 0L) {
+			return new DrainCost(mask, 0D, new LmdbNativeWork.RowBounds(0D, 0D));
+		}
 		return switch (trigger) {
 		case BEFORE_FIRST_PULL -> new DrainCost(mask, 1D, LmdbNativeWork.RowBounds.ONE);
 		case AFTER_FIRST_ROW -> new DrainCost(mask | delegate.producedMask(),
@@ -562,6 +676,7 @@ final class DrainGuardPlan implements SlotPlan {
 	@Override
 	public RowCursor open(RowState row) throws IOException {
 		int entryMark = row.mark();
+		boolean drainable = (requiredEntryMask & ~row.boundMask()) == 0L;
 		RowCursor delegateCursor = delegate.open(row);
 		return new FactorizedRowCursor() {
 			private boolean first = true;
@@ -575,10 +690,13 @@ final class DrainGuardPlan implements SlotPlan {
 				if (row.cancellation.isCancellationRequested()) {
 					return false;
 				}
-				if (trigger == Trigger.BEFORE_FIRST_PULL) {
+				if (trigger == Trigger.BEFORE_FIRST_PULL && drainable) {
 					drain(row);
 				}
 				boolean result = delegateCursor.next();
+				if (!drainable) {
+					return result;
+				}
 				if (trigger == Trigger.AFTER_FIRST_ROW && result) {
 					drain(row);
 				} else if (trigger == Trigger.ON_EMPTY && !result && !row.cancellation.isCancellationRequested()) {

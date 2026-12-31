@@ -188,8 +188,8 @@ class LmdbNativePackedFtreeQuoteTest {
 		StatsSource source = star(true);
 		RowState row = row(source);
 		MultiJoinPlan join = new MultiJoinPlan(new PatternPlan[] { edge(S, P1, A, 9_000D), edge(S, P2, B, 9_000D) },
-				new MaskedFilter[] { new MaskedFilter(new ValueSetFilter(source, S, new long[] { 11L, 12L }),
-						1L << S) });
+				new MaskedFilter[] { new MaskedFilter(new ValueSetFilter(source, S, new long[] { 11L, 12L }, null,
+						true, false), 1L << S) });
 		LmdbNativePackedFtree.Plan plan = LmdbNativePackedFtree.Planner.plan(join, row, new int[] { S, A, B });
 		assertThat(plan).isNotNull();
 		assertThat(plan.root.slot).isEqualTo(S);

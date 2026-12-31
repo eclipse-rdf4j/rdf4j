@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.Objects;
@@ -21,6 +22,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.AbstractBindingSet;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -30,18 +32,24 @@ import org.eclipse.rdf4j.sail.lmdb.model.RdfTermKey;
  * Immutable invocation input. Native ids are optional proofs tied to one exact term space, never permissions to intern
  * arbitrary external terms. The resolved values and GRAPH provenance remain usable after that space closes.
  */
-final class NativeEntryBindings extends AbstractBindingSet implements GraphFrameBindings.Carrier {
+final class NativeEntryBindings extends AbstractBindingSet implements GraphFrameBindings.Carrier,
+		BindingSetOrigin.ReadOnlyCarrier {
 
 	private static final long serialVersionUID = 1L;
 
 	private final QueryBindingSet values;
 	private final Object idSpace;
 	private final Map<String, Long> nativeIds;
+	/** The names whose value an EXISTS around this frame puts in the place of the variable: a term of the query. */
+	private final Set<String> entryTerms;
 
-	private NativeEntryBindings(BindingSet values, Object idSpace, Map<String, Long> nativeIds) {
-		this.values = copyValues(values);
+	/** @param values owned by the new frame */
+	private NativeEntryBindings(QueryBindingSet values, Object idSpace, Map<String, Long> nativeIds,
+			Set<String> entryTerms) {
+		this.values = values;
 		this.idSpace = idSpace;
 		this.nativeIds = Map.copyOf(nativeIds);
+		this.entryTerms = Set.copyOf(entryTerms);
 	}
 
 	static BindingSet snapshot(BindingSet bindings) {
@@ -62,23 +70,124 @@ final class NativeEntryBindings extends AbstractBindingSet implements GraphFrame
 					}
 				}
 			}
+			Set<String> terms = new HashSet<>();
 			for (String name : bindings.getBindingNames()) {
 				if (nativeBindings.hasNativeId(name)) {
 					ids.put(name, nativeBindings.nativeId(name));
 				}
+				if (nativeBindings.holdsEntryTerm(name)) {
+					terms.add(name);
+				}
 			}
-			return new NativeEntryBindings(bindings, nativeBindings.nativeIdSpace(), ids);
+			return new NativeEntryBindings(copyValues(bindings), nativeBindings.nativeIdSpace(), ids, terms);
 		}
 		return copyValues(bindings);
+	}
+
+	/** The row that an EXISTS substitutes into its body: each value of it is a term there. */
+	static BindingSet substitutedRow(RowBindingSetView row) {
+		NativeEntryBindings entry = (NativeEntryBindings) snapshot(row);
+		Set<String> terms = new HashSet<>();
+		for (String name : entry.values.getBindingNames()) {
+			if (entry.values.getValue(name) != null) {
+				terms.add(name);
+			}
+		}
+		return new NativeEntryBindings(entry.values, entry.idSpace, entry.nativeIds, terms);
+	}
+
+	/**
+	 * The frame of an evaluation inside another one. An ordinary operator between the two hands over a mapping that
+	 * does not tell where a value comes from. The names of the enclosing frame keep their meaning in it.
+	 */
+	static BindingSet nestedFrame(BindingSet enclosing, BindingSet input) {
+		BindingSet frame = snapshot(input);
+		if (input instanceof NativeEntryBindings || !(enclosing instanceof NativeEntryBindings outer)
+				|| outer.entryTerms.isEmpty()) {
+			return frame;
+		}
+		Set<String> terms = outer.unchangedTerms(frame);
+		if (terms.isEmpty()) {
+			return frame;
+		}
+		if (frame instanceof NativeEntryBindings entry) {
+			terms.addAll(entry.entryTerms);
+			return new NativeEntryBindings(entry.values, entry.idSpace, entry.nativeIds, terms);
+		}
+		return new NativeEntryBindings((QueryBindingSet) frame, null, Map.of(), terms);
+	}
+
+	private Set<String> unchangedTerms(BindingSet changed) {
+		Set<String> terms = new HashSet<>();
+		for (String name : entryTerms) {
+			if (changed.hasBinding(name) && sameSpelling(values.getValue(name), changed.getValue(name))) {
+				terms.add(name);
+			}
+		}
+		return terms;
+	}
+
+	/**
+	 * Whether the evaluation that runs on this thread has the value of the name from the row around an EXISTS, for
+	 * ordinary operators in its body.
+	 */
+	static boolean suppliesTerm(String name, BindingSet bindings) {
+		SyntheticValueSource active = SyntheticValueSource.activeEvaluation();
+		return active != null && active.executionContext() != null
+				&& active.executionContext().entryFrame() instanceof NativeEntryBindings frame
+				&& frame.isEntryTerm(name)
+				&& bindings.hasBinding(name) && sameSpelling(frame.getValue(name), bindings.getValue(name));
+	}
+
+	/** The values of a frame that an EXISTS around it puts in the place of the variables of its body. */
+	static BindingSet entryTerms(BindingSet frame) {
+		if (!(frame instanceof NativeEntryBindings entry) || entry.entryTerms.isEmpty()) {
+			return EmptyBindingSet.getInstance();
+		}
+		if (entry.entryTerms.containsAll(entry.values.getBindingNames())) {
+			return entry;
+		}
+		QueryBindingSet terms = new QueryBindingSet(entry.entryTerms.size());
+		for (String name : entry.entryTerms) {
+			terms.setBinding(name, entry.values.getValue(name));
+		}
+		return terms;
+	}
+
+	/** Whether an EXISTS puts the value of this name in the place of the variable. */
+	boolean isEntryTerm(String name) {
+		return entryTerms.contains(name);
+	}
+
+	/** The slots of {@code bound} that hold a term which an EXISTS puts in the place of a variable. */
+	static long entryTermMask(NativeLmdbQuerySource source, NativeSlotLayout layout, long bound) {
+		NativeExecutionContext execution = source instanceof SyntheticValueSource synthetic
+				? synthetic.executionContext()
+				: null;
+		if (execution == null || !(execution.entryFrame() instanceof NativeEntryBindings frame)
+				|| frame.entryTerms.isEmpty()) {
+			return 0L;
+		}
+		long terms = 0L;
+		for (long remaining = bound; remaining != 0L; remaining &= remaining - 1L) {
+			int slot = Long.numberOfTrailingZeros(remaining);
+			if (frame.isEntryTerm(layout.slotName(slot))) {
+				terms |= 1L << slot;
+			}
+		}
+		return terms;
 	}
 
 	/** Copies the input domain as well as its Values: a null marker must keep shadowing an older inherited value. */
 	static QueryBindingSet copyValues(BindingSet bindings) {
 		QueryBindingSet copy = new QueryBindingSet(bindings.size());
 		for (String name : bindings.getBindingNames()) {
-			copy.setBinding(name, bindings.getValue(name));
+			if (bindings.hasBinding(name)) {
+				copy.setBinding(name, bindings.getValue(name));
+			}
 		}
 		copy.setGraphFrameBindings(GraphFrameBindings.from(bindings));
+		BindingSetOrigin.copy(bindings, copy);
 		return copy;
 	}
 
@@ -86,7 +195,7 @@ final class NativeEntryBindings extends AbstractBindingSet implements GraphFrame
 		return original == changed || original != null && RdfTermKey.of(original).matches(changed);
 	}
 
-	/** Retains proofs only for values left unchanged by an input-frame/GRAPH transformation. */
+	/** Retains proofs and terms only for values left unchanged by an input-frame/GRAPH transformation. */
 	static BindingSet preserve(BindingSet original, BindingSet changed) {
 		if (!(original instanceof NativeEntryBindings) && !(original instanceof RowBindingSetView)) {
 			return changed;
@@ -105,7 +214,7 @@ final class NativeEntryBindings extends AbstractBindingSet implements GraphFrame
 				ids.put(id.getKey(), id.getValue());
 			}
 		}
-		return new NativeEntryBindings(changed, entry.idSpace, ids);
+		return new NativeEntryBindings(copyValues(changed), entry.idSpace, ids, entry.unchangedTerms(changed));
 	}
 
 	/** Transfers only explicitly supplied frame parameters; other sibling names never enter the selected input. */
@@ -113,7 +222,11 @@ final class NativeEntryBindings extends AbstractBindingSet implements GraphFrame
 			String[] sourceNames, String[] parameterNames) {
 		NativeEntryBindings row = (NativeEntryBindings) snapshot(current);
 		Map<String, Long> ids = new HashMap<>();
+		Set<String> terms = new HashSet<>();
 		BindingSet inherited = snapshot(original);
+		if (inherited instanceof NativeEntryBindings entry) {
+			terms.addAll(entry.unchangedTerms(changed));
+		}
 		if (inherited instanceof NativeEntryBindings entry && entry.idSpace == row.idSpace) {
 			for (Map.Entry<String, Long> id : entry.nativeIds.entrySet()) {
 				if (changed.hasBinding(id.getKey())
@@ -123,18 +236,34 @@ final class NativeEntryBindings extends AbstractBindingSet implements GraphFrame
 			}
 		}
 		for (int i = 0; i < sourceNames.length; i++) {
+			// A parameter takes its value, and with it the origin of that value, from the current row.
+			if (row.isEntryTerm(sourceNames[i]) && changed.getValue(parameterNames[i]) != null) {
+				terms.add(parameterNames[i]);
+			} else {
+				terms.remove(parameterNames[i]);
+			}
 			Long id = row.nativeIds.get(sourceNames[i]);
 			if (id != null && changed.hasBinding(parameterNames[i])
 					&& sameSpelling(row.getValue(sourceNames[i]), changed.getValue(parameterNames[i]))) {
 				ids.put(parameterNames[i], id);
 			}
 		}
-		return new NativeEntryBindings(changed, row.idSpace, ids);
+		return new NativeEntryBindings(copyValues(changed), row.idSpace, ids, terms);
 	}
 
 	long nativeId(String name, NativeLmdbQuerySource source) {
 		return idSpace == source.idSpace() ? nativeIds.getOrDefault(name, NativeLmdbQuerySource.UNKNOWN_ID)
 				: NativeLmdbQuerySource.UNKNOWN_ID;
+	}
+
+	@Override
+	public BindingSetOrigin getBindingSetOrigin() {
+		return BindingSetOrigin.of(values);
+	}
+
+	@Override
+	public boolean isBindingSetOriginTracked() {
+		return BindingSetOrigin.isTrackedInput(values);
 	}
 
 	@Override

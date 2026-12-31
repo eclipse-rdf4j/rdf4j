@@ -1,0 +1,241 @@
+{
+ "g2r": [
+  [
+   [
+    "LmdbEstimatorPublicationAdmissionTest",
+    "borrowedParentAdmissionDefersOnContentionAndRemainsUsable(Path)"
+   ],
+   "org.eclipse.rdf4j.sail.SailException: LMDB store transaction active"
+  ],
+  [
+   [
+    "LmdbEstimatorPublicationAdmissionTest",
+    "synchronousFreshSourceReleasesAdmissionAfterPostAdmissionGuardMiss(Path)"
+   ],
+   "The fresh source caller did not wait for paired reader admission: fresh-estimator-source-post-admission-retry state=TERMINATED"
+  ],
+  [
+   [
+    "LmdbGenericActualSourceFilterAdmissionTest",
+    "validCompiledKeysStillRequireEveryFilterOpenToExhaust(IncompleteAggregate)[4]"
+   ],
+   "Expecting value to be true but was false"
+  ],
+  [
+   [
+    "LmdbGenericPreboundLearnedFilterCompositionTest",
+    "incompleteFailedOrStaleRealGenericPlanDoesNotTrain(Stop)[2]"
+   ],
+   "actual unmodified OFF source needs a FILTER-only contract"
+  ],
+  [
+   [
+    "LmdbLazyNamespaceTest",
+    "lossOfAPublishedNativeEmptyNamespaceSnapshotStillFencesPublication"
+   ],
+   "java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b1/tmp/ff-M-pb_04/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-1122763"
+  ],
+  [
+   [
+    "LmdbNativeDistinctDemandQuoteTest",
+    "aParsedTwoPatternJoinReachesTheSameDistinctDemandMismatch(String)[2]"
+   ],
+   "[parsed DISTINCT OFFSET 1 LIMIT 1 reaches nestedLoop, but the distinct-key budget does not bound its raw input] "
+  ],
+  [
+   [
+    "LmdbNativeKernelDeclineCensusTest",
+    "noThemeQueryDeclinesTheKernel"
+   ],
+   "[theme queries that failed to execute] "
+  ],
+  [
+   [
+    "LmdbPhysicalReadCompositionTest",
+    "physicalCostCurrentnessDeclinesOldOwnerWithoutReplacingItsSnapshot(File)"
+   ],
+   "expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "LmdbPhysicalReadCompositionTest",
+    "physicalCostCurrentnessPreservesClosedOwnerFailure(File)"
+   ],
+   "expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "LmdbPhysicalReadCompositionTest",
+    "physicalCostCurrentnessRejectsAnOpenPublicationDespiteActiveDatasetCurrentness(String, File)[2]"
+   ],
+   "a stable current owner qualifies physical metadata ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "LmdbPredicateObjectDomainIndexTest",
+    "rebuildsDegradedGuaranteeOnRestartAfterPotentiallyRestoringDelete(File)"
+   ],
+   "Expected UNRESTRICTED to contain NUMBER ==> expected: <true> but was: <false>"
+  ],
+  [
+   [
+    "LmdbTypeMatrixTest",
+    "typeMatrixPostGroupNowUsesFreshEvaluationScope"
+   ],
+   "bootstrap method initialization exception"
+  ]
+ ],
+ "r2g": [
+  [
+   "LmdbBlankNodePreCacheReservationTest",
+   "originalFixedIdentityIsReservedBeforeColdOrHotNativeOptimization(boolean, Path)[2]"
+  ],
+  [
+   "LmdbDeferredDelegateCloseTest",
+   "everyQueuedDelegateClosesAndPreservesFailureOrder(Drain, Path)[11]"
+  ],
+  [
+   "LmdbEstimatorPublicationAdmissionTest",
+   "capturedLiveViewRemainsBorrowableAfterItsAttemptCloses(Path)"
+  ],
+  [
+   "LmdbEstimatorPublicationAdmissionTest",
+   "singletonCapturedContextBorrowsParentViewAcrossNestedScope(Path)"
+  ],
+  [
+   "LmdbFrontierStoreLifecycleTest",
+   "corruptFrontierManifestIsRemovedRebuiltAndThenReused(Path)"
+  ],
+  [
+   "LmdbFrontierStoreLifecycleTest",
+   "offModeMutationForcesFreshBaseWhenAuthoritativeModeReturns(Path)"
+  ],
+  [
+   "LmdbGenericFilterFactorReadContextTest",
+   "actualDetachedSnapshotRetainsItsOwnExplicitConsumerIdentity"
+  ],
+  [
+   "LmdbNativeFactorizedRangeParityTest",
+   "aFactorizedRootRetainsItsRangeWithoutDisablingPlainKeys(boolean)[1]"
+  ],
+  [
+   "LmdbNativeFilterAttemptCompletionTest",
+   "directParallelRowWorkerCanInitiateCloseDuringActivePull"
+  ],
+  [
+   "LmdbNativeInferredTypeCountTest",
+   "defaultPlannerCountsTypesAcrossBothStatementPlanes(boolean)[1]"
+  ],
+  [
+   "LmdbNativeInferredTypeCountTest",
+   "defaultPlannerCountsTypesAcrossBothStatementPlanes(boolean)[2]"
+  ],
+  [
+   "LmdbNativeKernelRowsPrimaryContractTest",
+   "actualLiveProbeDeadlineKeepsItsControlIdentityWhenCleanupSucceeds"
+  ],
+  [
+   "LmdbNativeWorkerLifecycleTest",
+   "workerLifecycleCompletesWithoutStrandingItsOwner(Lifecycle)[2]"
+  ],
+  [
+   "LmdbNoneStreamingIngestionTest",
+   "admittedPeerPublishesWhileNoOpNamespaceOwnerGrows(NamespaceNoOp, Path)[2]"
+  ],
+  [
+   "LmdbNoneStreamingIngestionTest",
+   "publicNoneCapacityRecoveryFailureRejectsContinuationAndPreservesPrefix(Path)"
+  ],
+  [
+   "LmdbParallelPrefixRunGroupsTest",
+   "skewedPredicateCountsSurviveRawBoundarySplits"
+  ],
+  [
+   "LmdbRdfTermDomainStartupCapacityTest",
+   "noGrowFailureCannotRetainWitnessAfterAnOwnedDictionaryCommit(Path)"
+  ],
+  [
+   "LmdbRetirementPairedReaderAdmissionTest",
+   "dictionaryPressureReleasesStatementReaderBeforeWaiting(boolean, Path)[2]"
+  ],
+  [
+   "LmdbSailStoreCloseTest",
+   "closeDrainsRunningScheduledPersistBeforeClosingEstimator(File)"
+  ],
+  [
+   "ParallelismBenchmarkTest",
+   "selectorsReturnStableDigestsAndExposeEngagement"
+  ],
+  [
+   "Pr5951ReviewProbeTest",
+   "relativeNestedBackupDestinationIsRejectedBeforeCopying(Path)"
+  ]
+ ],
+ "new_red": [
+  [
+   [
+    "LmdbNativeIndexedCountParityTest",
+    "scalarCountAndComposedQueriesMatchGenericEvaluation(String, Case, boolean)[219]"
+   ],
+   "[native-adjacency/named-star must offer its structurally eligible candidate] "
+  ],
+  [
+   [
+    "LmdbNativeIndexedCountParityTest",
+    "scalarCountAndComposedQueriesMatchGenericEvaluation(String, Case, boolean)[220]"
+   ],
+   "[native-adjacency/named-star must offer its structurally eligible candidate] "
+  ],
+  [
+   [
+    "LmdbNativeIndexedCountParityTest",
+    "scalarCountAndComposedQueriesMatchGenericEvaluation(String, Case, boolean)[47]"
+   ],
+   "[native-indexes/named-star must offer its structurally eligible candidate] "
+  ],
+  [
+   [
+    "LmdbNativeIndexedCountParityTest",
+    "scalarCountAndComposedQueriesMatchGenericEvaluation(String, Case, boolean)[48]"
+   ],
+   "[native-indexes/named-star must offer its structurally eligible candidate] "
+  ],
+  [
+   [
+    "LmdbStoreMultiRepoTest",
+    "testRandomLoadManyRepositoriesInParallel"
+   ],
+   "java.lang.AssertionError"
+  ]
+ ],
+ "gone": [
+  [
+   "FastNTriplesParserRegressionTest",
+   "acceptsCompleteVersionDirectivesAndRejectsMalformedOnesLikeRio"
+  ],
+  [
+   "FastNTriplesParserRegressionTest",
+   "acceptsRdf11ColonLabelsInEveryPositionAndDocumentScope"
+  ],
+  [
+   "FastNTriplesParserTest",
+   "acceptsTheHighestUnicodeCodePoint"
+  ],
+  [
+   "LmdbBulkParserRegressionTest",
+   "scopesRdf11ColonBlankNodesIndependentlyAcrossParallelFiles"
+  ],
+  [
+   "LmdbBulkParserRegressionTest",
+   "validatesVersionDirectivesAtTheBulkLoaderBoundaryLikeRio"
+  ],
+  [
+   "LmdbNativeIndexedCountParityTest",
+   "initializationError"
+  ],
+  [
+   "NativeSealedComputedBindProjectionTest",
+   "aFromDatasetKeepsBagAndOriginFacts"
+  ]
+ ]
+}

@@ -29,7 +29,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.Compare;
+import org.eclipse.rdf4j.query.algebra.ListMemberOperator;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
@@ -55,6 +57,7 @@ class LmdbNativeComparisonCompilerTest {
 		QueryValueEvaluationStep generic = bindings -> SimpleValueFactory.getInstance().createLiteral(false);
 
 		when(strategy.getQueryEvaluationMode()).thenReturn(QueryEvaluationMode.STRICT);
+		when(strategy.getQueryExecutionPolicy()).thenReturn(QueryExecutionPolicy.DEFAULT);
 		when(strategy.precompile(any(ValueExpr.class), any(QueryEvaluationContext.class))).thenReturn(generic);
 		when(source.nativeValueCodec()).thenReturn(codec);
 		when(source.idOf(any(Value.class))).thenAnswer(invocation -> LmdbNativeValueCodec
@@ -144,6 +147,19 @@ class LmdbNativeComparisonCompilerTest {
 				new ValueConstant(SimpleValueFactory.getInstance().createLiteral(10)), Compare.CompareOp.LT));
 
 		assertThat(filter).isInstanceOf(CachedCompareFilter.class);
+	}
+
+	@Test
+	void membershipWithAnAbsentConstantStaysAnIdFilter() {
+		var vf = SimpleValueFactory.getInstance();
+		Value absent = vf.createIRI("urn:absent");
+		assertThat(compiler.idOf(absent)).as("the IRI has no id").isEqualTo(LmdbNativeAggregateCompiler.UNKNOWN);
+		ListMemberOperator list = new ListMemberOperator();
+		list.addArgument(new Var("a"));
+		list.addArgument(new ValueConstant(vf.createLiteral(10)));
+		list.addArgument(new ValueConstant(absent));
+
+		assertThat(compiler.compileListMember(list)).isInstanceOf(ValueSetFilter.class);
 	}
 
 	@Test
@@ -326,7 +342,7 @@ class LmdbNativeComparisonCompilerTest {
 		SyntheticValueSource compiledSource = new SyntheticValueSource(store, PlanValueCatalog.EMPTY);
 		Value seven = SimpleValueFactory.getInstance().createLiteral(7);
 		ValueSetFilter filter = new ValueSetFilter(compiledSource, 0,
-				new long[] { LmdbNativeAggregateCompiler.UNKNOWN }, new Value[] { seven });
+				new long[] { LmdbNativeAggregateCompiler.UNKNOWN }, new Value[] { seven }, true, false);
 
 		SyntheticValueSource firstEvaluation = compiledSource.forEvaluation();
 		SyntheticValueSource secondEvaluation = compiledSource.forEvaluation();

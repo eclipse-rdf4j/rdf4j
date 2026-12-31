@@ -1,0 +1,10 @@
+-------------------------------------------------------------------------------
+Test set: org.eclipse.rdf4j.query.algebra.helpers.TupleExprsTest
+-------------------------------------------------------------------------------
+Tests run: 26, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.124 s <<< FAILURE! -- in org.eclipse.rdf4j.query.algebra.helpers.TupleExprsTest
+org.eclipse.rdf4j.query.algebra.helpers.TupleExprsTest.constantVarSubclassWithAValueIsKnownLikeAPlainConstantVar -- Time elapsed: 0.005 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: 
+
+Expecting value to be true but was false
+	at org.eclipse.rdf4j.query.algebra.helpers.TupleExprsTest.constantVarSubclassWithAValueIsKnownLikeAPlainConstantVar(TupleExprsTest.java:370)
+

@@ -131,6 +131,8 @@ class LmdbCommitAtomicityTest {
 		LmdbStoreConfig config = autogrowConfig();
 		LmdbStore store = new LmdbStore(dataDir.toFile(), config);
 		store.init();
+		// The start-up worker commits on its own after init(); the commit count below must see only this test.
+		LmdbTestUtil.awaitPostReadyInitialization(store, 30, java.util.concurrent.TimeUnit.SECONDS);
 		List<Statement> attempted = new ArrayList<>();
 		for (int i = 0; i < GROWTH_ROWS; i++) {
 			attempted.add(statement("success", i));
@@ -158,6 +160,8 @@ class LmdbCommitAtomicityTest {
 		LmdbStoreConfig config = autogrowConfig();
 		LmdbStore store = new LmdbStore(dataDir.toFile(), config);
 		store.init();
+		// The start-up worker commits on its own after init(); the commit count below must see only this test.
+		LmdbTestUtil.awaitPostReadyInitialization(store, 30, java.util.concurrent.TimeUnit.SECONDS);
 		AtomicInteger physicalCommitCount = new AtomicInteger();
 		Throwable commitFailure;
 		try {

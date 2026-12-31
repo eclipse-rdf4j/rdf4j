@@ -31,6 +31,11 @@ final class NativeResultTopK implements AutoCloseable {
 	private final KernelRuntime.AggregateMemory memory;
 	private final NativeTopKRdfSpill spill;
 	private final IdentityHashMap<Value, Boolean> ownedTerms = new IdentityHashMap<>();
+	private final NativeTopKSelection.ContentTies ties;
+	/** The entry under admission, whose row is not yet its payload. */
+	private NativeTopKSelection.Entry<NativeResultRow> pendingEntry;
+	private NativeResultRow pendingRow;
+	private Supplier<NativeResultRow> pendingRender;
 	private NativeTopKSelection<NativeResultRow> selection;
 	private long retainedPayload;
 	private long inputRows;
@@ -38,7 +43,9 @@ final class NativeResultTopK implements AutoCloseable {
 	private boolean closed;
 
 	private NativeResultTopK(SyntheticValueSource source, NativeCancellationToken cancellation,
-			KernelRuntime.AggregateMemory memory, int capacity, boolean[] ascending, ValueComparator comparator) {
+			KernelRuntime.AggregateMemory memory, int capacity, boolean[] ascending, ValueComparator comparator,
+			NativeTopKSelection.ContentTies ties) {
+		this.ties = ties;
 		this.capacity = capacity;
 		this.ascending = ascending.clone();
 		this.comparator = comparator;
@@ -51,12 +58,19 @@ final class NativeResultTopK implements AutoCloseable {
 	static NativeResultTopK tryCreate(SyntheticValueSource source, NativeCancellationToken cancellation,
 			LmdbQueryMemoryManager.QueryLedger ledger, int capacity, boolean[] ascending, ValueComparator comparator,
 			String memoryOwner) {
+		return tryCreate(source, cancellation, ledger, capacity, ascending, comparator, null, memoryOwner);
+	}
+
+	/** @param ties orders rows that tie on every key by their contents; null keeps their arrival order */
+	static NativeResultTopK tryCreate(SyntheticValueSource source, NativeCancellationToken cancellation,
+			LmdbQueryMemoryManager.QueryLedger ledger, int capacity, boolean[] ascending, ValueComparator comparator,
+			NativeTopKSelection.ContentTies ties, String memoryOwner) {
 		var memory = KernelRuntime.AggregateMemory.forLedger(ledger, memoryOwner);
 		try {
 			long spillEntry = NativeTopKRdfSpill.ENTRY_BYTES + (long) Long.BYTES * ascending.length;
 			long fixed = NativeTopKSelection.fixedBytes(capacity, ascending.length, spillEntry);
 			if (memory.tryReserve(Math.addExact(fixed, NativeTopKRdfSpill.WORKSPACE_BYTES))) {
-				return new NativeResultTopK(source, cancellation, memory, capacity, ascending, comparator);
+				return new NativeResultTopK(source, cancellation, memory, capacity, ascending, comparator, ties);
 			}
 		} catch (RuntimeException | Error failure) {
 			KernelRuntime.rethrowCloseFailureIfNotPrimary(KernelRuntime.closeResource(memory, failure), failure);
@@ -80,8 +94,7 @@ final class NativeResultTopK implements AutoCloseable {
 	synchronized void add(NativeResultRow row, String[] columns, long rootOrdinal, long localOrdinal) {
 		checkMutable();
 		prepareKeys(row, columns);
-		pollAdmission();
-		retain(row, null, selection.admit(rootOrdinal, localOrdinal));
+		admitPrepared(row, null, rootOrdinal, localOrdinal);
 	}
 
 	private void prepareKeys(NativeResultRow row, String[] columns) {
@@ -104,19 +117,55 @@ final class NativeResultTopK implements AutoCloseable {
 
 	synchronized void admit(NativeResultRow row, long rootOrdinal, long localOrdinal) {
 		checkMutable();
-		pollAdmission();
-		retain(row, null, selection.admit(rootOrdinal, localOrdinal));
+		admitPrepared(row, null, rootOrdinal, localOrdinal);
 	}
 
 	synchronized void admitRendered(Supplier<NativeResultRow> render, long rootOrdinal, long localOrdinal) {
 		checkMutable();
-		pollAdmission();
-		retain(null, render, selection.admit(rootOrdinal, localOrdinal));
+		admitPrepared(null, render, rootOrdinal, localOrdinal);
 	}
 
 	private void admitPrepared(NativeResultRow row, Supplier<NativeResultRow> render) {
 		pollAdmission();
-		retain(row, render, selection.admit());
+		pending(row, render);
+		retain(selection.admit());
+	}
+
+	private void admitPrepared(NativeResultRow row, Supplier<NativeResultRow> render, long rootOrdinal,
+			long localOrdinal) {
+		pollAdmission();
+		pending(row, render);
+		retain(selection.admit(rootOrdinal, localOrdinal));
+	}
+
+	private void pending(NativeResultRow row, Supplier<NativeResultRow> render) {
+		pendingEntry = selection.candidate();
+		pendingRow = row;
+		pendingRender = render;
+	}
+
+	/** A rendered row is produced at most once per admission: by the first tie that reads it, or on retention. */
+	private NativeResultRow pendingRow() {
+		if (pendingRow == null) {
+			pendingRow = pendingRender.get();
+		}
+		return pendingRow;
+	}
+
+	private int compareTied(NativeTopKSelection.Entry<NativeResultRow> left,
+			NativeTopKSelection.Entry<NativeResultRow> right) {
+		return ties.contents().compare(content(left), content(right));
+	}
+
+	private BindingSet content(NativeTopKSelection.Entry<NativeResultRow> entry) {
+		if (entry != pendingEntry && entry.spilled != null) {
+			// A spilled row stays on disk: its content is read for this comparison only.
+			return ties.content(entry.spilled.bindings());
+		}
+		if (entry.tieContent == null) {
+			entry.tieContent = ties.content((entry == pendingEntry ? pendingRow() : entry.payload).toBindingSet());
+		}
+		return entry.tieContent;
 	}
 
 	private void pollAdmission() {
@@ -124,13 +173,13 @@ final class NativeResultTopK implements AutoCloseable {
 		inputRows++;
 	}
 
-	private void retain(NativeResultRow row, Supplier<NativeResultRow> render,
-			NativeTopKSelection.Entry<NativeResultRow> admitted) {
+	private void retain(NativeTopKSelection.Entry<NativeResultRow> admitted) {
+		NativeResultRow row = admitted == null ? null : pendingRow();
+		pendingEntry = null;
+		pendingRow = null;
+		pendingRender = null;
 		if (admitted == null) {
 			return;
-		}
-		if (render != null) {
-			row = render.get();
 		}
 		long bytes = retainedBytes(row, admitted);
 		long evicted = selection.releaseEvictedPayload();
@@ -209,7 +258,8 @@ final class NativeResultTopK implements AutoCloseable {
 	}
 
 	private NativeTopKSelection<NativeResultRow> newSelection() {
-		return new NativeTopKSelection<>(capacity, ascending, comparator, null, cancellation::check);
+		return new NativeTopKSelection<>(capacity, ascending, comparator, null, cancellation::check,
+				ties == null ? null : this::compareTied);
 	}
 
 	static boolean ranked(List<BindingSet> rows) {

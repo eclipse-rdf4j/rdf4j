@@ -149,13 +149,16 @@ class QueryJoinOptimizerAdversarialTest {
 		Field guaranteedOutput = bindingInfo.getClass().getDeclaredField("guaranteedOutput");
 		guaranteedOutput.setAccessible(true);
 
-		// The public algebra contract exposes the inner path variables for a positive-length path. This test is a
-		// non-reproduction guard for the corresponding connectedness input; the zero-length case is covered separately.
+		// The public algebra contract exposes the inner path variables for a positive-length path, so they may be
+		// output. Only the endpoints are guaranteed: PathIteration rewrites the path expression for every expansion
+		// step
+		// (see QueryAlgebraBindingAnalysis, ArbitraryLengthPath), so an inner variable is not proven to survive under
+		// its original name in every row. The zero-length case is covered separately.
 		assertThat(path.getBindingNames()).containsExactlyInAnyOrder("start", "path", "intermediate", "end");
 		assertThat(mayOutput.get(bindingInfo)).as("positive-length paths may expose inner bindings")
 				.isEqualTo(Set.of("start", "path", "intermediate", "end"));
-		assertThat(guaranteedOutput.get(bindingInfo)).as("positive-length paths guarantee inner bindings")
-				.isEqualTo(Set.of("start", "path", "intermediate", "end"));
+		assertThat(guaranteedOutput.get(bindingInfo)).as("positive-length paths guarantee only their endpoints")
+				.isEqualTo(Set.of("start", "end"));
 
 		ListTripleSource source = new ListTripleSource(List.of(
 				VF.createStatement(VF.createIRI("urn:s"), VF.createIRI("urn:path"), VF.createIRI("urn:i"))));

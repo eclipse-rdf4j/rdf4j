@@ -13,11 +13,16 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.IOException;
+import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicInteger;
+
 import org.eclipse.rdf4j.sail.lmdb.evaluation.DrainGuardPlan.Trigger;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePlanExecutionProfile.Mode;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbNativeDrainGuardCostTest {
 
@@ -70,6 +75,46 @@ class LmdbNativeDrainGuardCostTest {
 			if (trigger == Trigger.ON_EMPTY) {
 				assertThat(quote.high(Feature.SCANNED_ROW)).isGreaterThanOrEqualTo(1_000D);
 			}
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	/** An operand that only the absent driver row makes reachable is neither opened nor priced without the binding. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void anOperandThatNeedsAnEntryBindingIsDrainedOnlyWithIt(boolean bound) throws IOException {
+		RowState row = LmdbNativeCostVectorsTest.row(100_000L);
+		try {
+			AtomicInteger opens = new AtomicInteger();
+			SlotPlan drained = new SlotPlan() {
+				@Override
+				public RowCursor open(RowState input) throws IOException {
+					opens.incrementAndGet();
+					return EmptyPlan.INSTANCE.open(input);
+				}
+
+				@Override
+				public long producedMask() {
+					return 0L;
+				}
+
+				@Override
+				public double estimateRows(RowState input, long mask) {
+					return 0D;
+				}
+			};
+			Arrays.fill(row.slots, NativeLmdbQuerySource.UNKNOWN_ID);
+			if (bound) {
+				assertThat(row.bind(0, 11L)).isTrue();
+			}
+			DrainGuardPlan guard = new DrainGuardPlan(EmptyPlan.INSTANCE, drained, Trigger.ON_EMPTY, 1L)
+					.withOperands(EmptyPlan.INSTANCE, drained);
+			assertThat(guard.drainCost(row, row.boundMask()).opens()).isEqualTo(bound ? 1D : 0D);
+			try (RowCursor rows = guard.open(row)) {
+				assertThat(rows.next()).isFalse();
+			}
+			assertThat(opens).hasValue(bound ? 1 : 0);
 		} finally {
 			row.memoryScope.close();
 		}

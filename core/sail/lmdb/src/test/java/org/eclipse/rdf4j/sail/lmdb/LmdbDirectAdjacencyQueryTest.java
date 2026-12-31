@@ -47,6 +47,7 @@ import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
@@ -63,6 +64,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMetrics.FallbackReason;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
+import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.JoinDispatchTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.KernelExecutionTestAccess;
@@ -79,6 +81,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 
@@ -159,6 +162,8 @@ class LmdbDirectAdjacencyQueryTest {
 	private LmdbSailStore backing;
 	private LmdbDirectAdjacencyStore direct;
 	private Map<String, String> previousSystemProperties;
+	/** Set before {@link #openStore} to keep published overlays; see {@link #openPreferStoreKeepingOverlays()}. */
+	private boolean keepPublishedOverlays;
 
 	// resolved raw ids
 	private long s1;
@@ -221,6 +226,10 @@ class LmdbDirectAdjacencyQueryTest {
 		sail = storeFactory.apply(config);
 		repo = new SailRepository(sail);
 		repo.init();
+		if (keepPublishedOverlays) {
+			// Before the first commit, so that no publication of the fixture data is folded into the base.
+			sail.getBackingStore().directAdjacencyStore().eagerFoldingForTest(false);
+		}
 		try (RepositoryConnection conn = repo.getConnection()) {
 			conn.add(S1, P1, O1);
 			conn.add(S1, P1, O2, G1);
@@ -443,6 +452,18 @@ class LmdbDirectAdjacencyQueryTest {
 	}
 
 	private void openPreferStore() throws IOException {
+		openStore(DirectAdjacencyMode.PREFER, null, null);
+	}
+
+	/**
+	 * Opens the store the way these tests expect it: every commit stays a published overlay generation. With the
+	 * default eager folding the small fixture is folded into the base at once, the planner then proves a missing edge
+	 * or an empty predicate itself (packed-predicate-range-empty, via the subject-domain proof that needs a base
+	 * without visible overlays), and the pattern never reaches the compile-time exact-empty proof that the tests below
+	 * assert.
+	 */
+	private void openPreferStoreKeepingOverlays() throws IOException {
+		keepPublishedOverlays = true;
 		openStore(DirectAdjacencyMode.PREFER, null, null);
 	}
 
@@ -1331,7 +1352,12 @@ class LmdbDirectAdjacencyQueryTest {
 		try {
 			openPreferStore();
 
-			List<String> messages = appender.list.stream()
+			// The applier thread can still log while this thread reads; an append holds the appender's monitor.
+			List<ILoggingEvent> events;
+			synchronized (appender) {
+				events = List.copyOf(appender.list);
+			}
+			List<String> messages = events.stream()
 					.map(ILoggingEvent::getFormattedMessage)
 					.toList();
 			assertThat(messages).anyMatch(message -> message.contains("Creating in-memory adjacency structures"));
@@ -1673,8 +1699,12 @@ class LmdbDirectAdjacencyQueryTest {
 	}
 
 	@Test
-	void datasetConstructorClosesTxnWhenAdjacencyAcquireFails() throws IOException {
-		openPreferStore();
+	void datasetConstructorClosesTxnWhenAdjacencyAcquireFails() throws IOException, InterruptedException {
+		// The comparison below counts every reader of the store. The Frontier statistics open readers of their own, at
+		// the end of the start-up and again some time after a commit, so they are off.
+		openStore("spoc,posc", DirectAdjacencyMode.PREFER, null, null,
+				config -> new LmdbStore(dataDir, config.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)));
+		LmdbTestUtil.awaitBackgroundMaintenance(sail, 30L, TimeUnit.SECONDS);
 		RuntimeException acquireFailure = new IllegalStateException("synthetic adjacency acquisition failure");
 		TxnManager txnManager = backing.getTripleStore().getTxnManager();
 		int availableReadersBefore = txnManager.availableReadTxnSlots(1_024, 0);
@@ -1974,6 +2004,8 @@ class LmdbDirectAdjacencyQueryTest {
 	@Test
 	void admittedWorkerBindsCommittedAdjacencyDuringUncommittedWrite() throws Exception {
 		openPreferStore();
+		long checkpoints = backing.noneIngestionMetrics().checkpoints();
+		var removed = new CountDownLatch(1);
 		var releaseWriter = new CountDownLatch(1);
 		try (var executor = Executors.newSingleThreadExecutor()) {
 			Future<?> writer = null;
@@ -1982,28 +2014,39 @@ class LmdbDirectAdjacencyQueryTest {
 				writer = executor.submit(() -> {
 					try (var connection = (SailRepositoryConnection) repo.getConnection()) {
 						connection.begin(IsolationLevels.NONE);
-						connection.remove(S1, P1, O1);
+						try {
+							// NONE writes this into the open native transaction at once. A flush would commit it.
+							connection.remove(S1, P1, O1);
+						} finally {
+							removed.countDown();
+						}
 						assertThat(releaseWriter.await(10, TimeUnit.SECONDS)).isTrue();
 						connection.rollback();
 					}
 					return null;
 				});
-				long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-				while (!direct.writeTransactionBlocksAdjacency()) {
-					assertThat(System.nanoTime()).as("the writer must dirty the store before the worker binds")
-							.isLessThan(deadline);
-					Thread.onSpinWait();
-				}
+				assertThat(removed.await(30, TimeUnit.SECONDS)).as("the writer finished its removal").isTrue();
+				assertThat(direct.writeTransactionBlocksAdjacency())
+						.as("the writer must dirty the store before the worker binds")
+						.isTrue();
 				try (var worker = source.newProbe();
 						var adjacency = worker.adjacency(p1, true)) {
 					assertThat(adjacency).as("the worker still owns the original committed snapshot").isNotNull();
 					assertThat(adjacency.size(adjacency.find(s1))).isEqualTo(2);
 				}
+				assertThat(direct.writeTransactionBlocksAdjacency()).as("the writer stayed dirty").isTrue();
+				assertThat(backing.noneIngestionMetrics().checkpoints()).as("the writer committed nothing")
+						.isEqualTo(checkpoints);
 			} finally {
 				releaseWriter.countDown();
 				if (writer != null) {
 					writer.get(10, TimeUnit.SECONDS);
 				}
+			}
+			try (var dataset = dataset()) {
+				assertSameRows(dataset.rows(s1, p1, -1, -1), List.of(
+						new long[] { s1, p1, o1, 0 },
+						new long[] { s1, p1, o2, g1 }));
 			}
 		}
 		assertThat(direct.snapshotMetrics().activeViews).isZero();
@@ -2216,8 +2259,8 @@ class LmdbDirectAdjacencyQueryTest {
 					.isGreaterThan(hitsBeforePredicate);
 
 			assertThat(dataset.source.count(-1, -1, -1, -1)).isEqualTo(5);
-			assertThat(dataset.dataset.getStatementCount(null, null, null, G1)).isEqualTo(1);
-			assertThat(dataset.dataset.getStatementCount(null, P1, null, (Resource) null)).isEqualTo(2);
+			assertThat(dataset.dataset.getStatementCount((Resource) null, null, null, G1)).isEqualTo(1);
+			assertThat(dataset.dataset.getStatementCount((Resource) null, P1, null, (Resource) null)).isEqualTo(2);
 		}
 	}
 
@@ -2427,13 +2470,22 @@ class LmdbDirectAdjacencyQueryTest {
 
 		LmdbPrefixRunPlan.resetMetrics();
 		long hitsBefore = direct.snapshotMetrics().lookupHits;
-		assertThat(queryRows("SELECT DISTINCT ?s WHERE { ?s <" + P1 + "> ?o }", "s"))
+		// The key domain is under test. For three rows a scan of the edges and a count of the run lengths are cheaper.
+		assertThat(queryRowsVia("SELECT DISTINCT ?s WHERE { ?s <" + P1 + "> ?o }", "prefixRun", "s"))
 				.containsExactly(S1.stringValue(), s3Value.stringValue());
-		assertThat(queryRows("SELECT ?s (COUNT(?o) AS ?degree) WHERE { ?s <" + P1
-				+ "> ?o } GROUP BY ?s", "s", "degree"))
+		assertThat(queryRowsVia("SELECT ?s (COUNT(?o) AS ?degree) WHERE { ?s <" + P1
+				+ "> ?o } GROUP BY ?s", "adjacencyAggregate", "s", "degree"))
 						.containsExactly(S1.stringValue() + "=2", s3Value.stringValue() + "=1");
 		assertThat(LmdbPrefixRunPlan.OPENED.get()).isGreaterThan(0);
 		assertThat(direct.snapshotMetrics().lookupHits).isGreaterThan(hitsBefore);
+
+		assertThat(queryRows("SELECT DISTINCT ?s WHERE { ?s <" + P1 + "> ?o }", "s"))
+				.as("the route the engine selects itself")
+				.containsExactly(S1.stringValue(), s3Value.stringValue());
+		assertThat(queryRows("SELECT ?s (COUNT(?o) AS ?degree) WHERE { ?s <" + P1 + "> ?o } GROUP BY ?s", "s",
+				"degree"))
+						.as("the route the engine selects itself")
+						.containsExactly(S1.stringValue() + "=2", s3Value.stringValue() + "=1");
 	}
 
 	@Test
@@ -2510,7 +2562,9 @@ class LmdbDirectAdjacencyQueryTest {
 	void fixedPredicateBidirectionalAggregateMatrixUsesAdjacency() throws IOException {
 		System.setProperty(LmdbDirectAdjacencyStore.SCAN_AGGREGATES_PROPERTY, "true");
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
-		openPreferStore();
+		// The aggregate must run over adjacency runs; a base folded at once lets the planner drive the two-subject
+		// domain value by value instead, and whether the fold has happened when the query is planned is a race.
+		openPreferStoreKeepingOverlays();
 		try (RepositoryConnection connection = repo.getConnection()) {
 			connection.add(S1, P1, O1, G2);
 		}
@@ -2826,7 +2880,9 @@ class LmdbDirectAdjacencyQueryTest {
 	@Test
 	void adjacencyAggregateCountChannelCrossProductMatchesGenericEvaluation() throws IOException {
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
-		openPreferStore();
+		// The aggregate must run over adjacency runs; a base folded at once lets the planner drive the two-subject
+		// domain value by value instead, and whether the fold has happened when the query is planned is a race.
+		openPreferStoreKeepingOverlays();
 		try (RepositoryConnection connection = repo.getConnection()) {
 			connection.add(S1, P1, O1, G2);
 		}
@@ -2982,7 +3038,7 @@ class LmdbDirectAdjacencyQueryTest {
 	void flaggedEmptyPlaneCountUsesExactZeroWithoutScanningLmdb() throws IOException {
 		System.setProperty(LmdbDirectAdjacencyStore.SCAN_AGGREGATES_PROPERTY, "true");
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
-		openPreferStore();
+		openPreferStoreKeepingOverlays();
 		try (RepositoryConnection connection = repo.getConnection()) {
 			connection.remove(S1, P2, O1);
 		}
@@ -3013,7 +3069,7 @@ class LmdbDirectAdjacencyQueryTest {
 		System.setProperty(LmdbDirectAdjacencyStore.SCAN_AGGREGATES_PROPERTY, "true");
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 		System.setProperty(EXACT_EMPTY_PRUNING_PROPERTY, "true");
-		openPreferStore();
+		openPreferStoreKeepingOverlays();
 		removeAllStatementsForPredicate(P2);
 
 		long prunesBefore = JoinDispatchTestAccess.exactEmptyPrunes();
@@ -3031,7 +3087,7 @@ class LmdbDirectAdjacencyQueryTest {
 		System.setProperty(LmdbDirectAdjacencyStore.SCAN_AGGREGATES_PROPERTY, "true");
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
 		System.setProperty(EXACT_EMPTY_PRUNING_PROPERTY, "true");
-		openPreferStore();
+		openPreferStoreKeepingOverlays();
 		removeAllStatementsForPredicate(P2);
 
 		long prunesBefore = JoinDispatchTestAccess.exactEmptyPrunes();
@@ -3741,15 +3797,69 @@ class LmdbDirectAdjacencyQueryTest {
 	@Test
 	void flaggedExactEmptyPruningKillsJoinSubtreeBeforeExecution() throws IOException {
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
-		openPreferStore();
+		System.setProperty(EXACT_EMPTY_PRUNING_PROPERTY, "true");
+		openPreferStoreKeepingOverlays();
+		// Both predicates have O1 as an object. Only the missing edge at S2 proves the first pattern empty.
+		String query = "SELECT ?x ?y WHERE { <%s> <%s> ?x . ?y <%s> ?x }";
+		assertThat(queryRows(query.formatted(S1, P2, P1), "x", "y"))
+				.containsExactly(O1 + "=" + S1, O1 + "=" + S2);
+		String missingEdge = query.formatted(S2, P2, P1);
 		long prunesBefore = JoinDispatchTestAccess.exactEmptyPrunes();
-		// s2 has no p3 edges: the adjacency NOT_FOUND proof must fold the whole join to an empty plan
-		List<String> rows = queryRows("SELECT ?x ?y WHERE { <" + S2 + "> <" + P3 + "> ?x . ?x <" + P1 + "> ?y }",
-				"x", "y");
-		assertThat(rows).isEmpty();
+		assertThat(queryRows(missingEdge, "x", "y")).isEmpty();
 		assertThat(JoinDispatchTestAccess.exactEmptyPrunes())
 				.as("the compile-time NOT_FOUND proof must prune the pattern before execution")
 				.isGreaterThan(prunesBefore);
+		try (RepositoryConnection connection = repo.getConnection()) {
+			GenericPlanNode plan = connection.prepareTupleQuery(missingEdge)
+					.explain(Explanation.Level.Telemetry)
+					.toGenericPlanNode();
+			assertThat(plan.getPhysicalPlanPrelude()).contains("NO_STATEMENT_ACCESS_REACHED");
+		}
+	}
+
+	@Test
+	void foldedBaseLetsThePlannerProveAMissingEdgeBeforeCompilation() throws IOException {
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		System.setProperty(EXACT_EMPTY_PRUNING_PROPERTY, "true");
+		openPreferStore();
+		// A rebuilt base has no visible overlay, so the subject-domain proof can answer for the planner.
+		assertThat(direct.rebuildNowForTest()).isTrue();
+		awaitDirectAdjacencyReady();
+		String missingEdge = "SELECT ?x ?y WHERE { <%s> <%s> ?x . ?y <%s> ?x }".formatted(S2, P2, P1);
+		long prunesBefore = JoinDispatchTestAccess.exactEmptyPrunes();
+		assertThat(queryRows(missingEdge, "x", "y")).isEmpty();
+		assertThat(JoinDispatchTestAccess.exactEmptyPrunes())
+				.as("the planner already replaced the pattern by an empty set, so compilation has nothing to prune")
+				.isEqualTo(prunesBefore);
+		try (RepositoryConnection connection = repo.getConnection()) {
+			GenericPlanNode plan = connection.prepareTupleQuery(missingEdge)
+					.explain(Explanation.Level.Telemetry)
+					.toGenericPlanNode();
+			assertThat(plan.getStringMetricPlanned("optimizer.cascadesProofs"))
+					.contains("packed-predicate-range-empty");
+			assertThat(plan.getPhysicalPlanPrelude()).contains("NO_STATEMENT_ACCESS_REACHED");
+		}
+	}
+
+	@Test
+	void literalOnlyPredicateRangePrunesJoinBeforeStatementAccess() throws IOException {
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		openPreferStoreKeepingOverlays();
+		String query = "SELECT ?x ?y WHERE { <" + S2 + "> <" + P3 + "> ?x . ?x <" + P1 + "> ?y }";
+		assertThat(queryRows(query, "x", "y")).isEmpty();
+		try (RepositoryConnection connection = repo.getConnection()) {
+			GenericPlanNode plan = connection.prepareTupleQuery(query)
+					.explain(Explanation.Level.Telemetry)
+					.toGenericPlanNode();
+			assertThat(plan.getStringMetricPlanned("optimizer.cascadesProofs"))
+					.contains("packed-predicate-range-empty");
+			assertThat(plan.getPlans()).extracting(GenericPlanNode::getType).contains("EmptySet");
+			assertThat(plan.getPhysicalPlanPrelude()).contains("NO_STATEMENT_ACCESS_REACHED");
+
+			// An IRI in P3's range can now bind the subject of the second pattern on the next snapshot.
+			connection.add(S2, P3, S1);
+			assertThat(queryRows(connection, query, "x", "y")).containsExactly(S1 + "=" + O1, S1 + "=" + O2);
+		}
 	}
 
 	@Test
@@ -4279,15 +4389,53 @@ class LmdbDirectAdjacencyQueryTest {
 	}
 
 	@ParameterizedTest
+	@EnumSource(DirectAdjacencyCoverage.class)
+	void publicRepositoryGetStatementsShadowComparesBoundShapesAcrossContextScopes(
+			DirectAdjacencyCoverage coverage) throws IOException {
+		System.setProperty(LmdbDirectAdjacencyOptions.SHADOW_SAMPLE_EVERY_PROPERTY, "1");
+		openStore(DirectAdjacencyMode.SHADOW, coverage,
+				coverage == DirectAdjacencyCoverage.SELECTED ? List.of(P1) : null);
+		List<Long> comparisonsByQuery = new ArrayList<>();
+		try (RepositoryConnection connection = repo.getConnection()) {
+			comparisonsByQuery.add(assertRepositoryShadowRows(connection, S1, P1, null,
+					List.of(F.createStatement(S1, P1, O1), F.createStatement(S1, P1, O2, G1))));
+			comparisonsByQuery.add(assertRepositoryShadowRows(connection, null, P1, O1,
+					List.of(F.createStatement(S1, P1, O1), F.createStatement(S2, P1, O1))));
+			comparisonsByQuery.add(assertRepositoryShadowRows(connection, S1, P1, null,
+					List.of(F.createStatement(S1, P1, O2, G1)), G1));
+			comparisonsByQuery.add(assertRepositoryShadowRows(connection, S1, P1, null,
+					List.of(F.createStatement(S1, P1, O1)), (Resource) null));
+		}
+
+		LmdbAdjacencyMetrics.Snapshot metrics = direct.snapshotMetrics();
+		assertThat(comparisonsByQuery)
+				.as("FULL and SELECTED public getStatements paths compare each bound-node result against LMDB")
+				.allSatisfy(comparisons -> assertThat(comparisons).isPositive());
+		assertThat(metrics.shadowMismatches).isZero();
+		assertThat(metrics.lookupHits).isZero();
+	}
+
+	private long assertRepositoryShadowRows(RepositoryConnection connection, Resource subject, IRI predicate,
+			Value object, List<Statement> expected, Resource... contexts) {
+		long comparisonsBefore = direct.snapshotMetrics().shadowComparisons;
+		List<Statement> actual = new ArrayList<>();
+		try (var statements = connection.getStatements(subject, predicate, object, contexts)) {
+			statements.forEachRemaining(actual::add);
+		}
+		assertThat(actual).containsExactlyElementsOf(expected);
+		return direct.snapshotMetrics().shadowComparisons - comparisonsBefore;
+	}
+
+	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void shadowComparisonPollsDeadlineOnAuthoritativeScan(boolean boundPredicate) throws IOException {
 		System.setProperty(LmdbDirectAdjacencyOptions.SHADOW_SAMPLE_EVERY_PROPERTY, "1");
 		ThreadLocal<Runnable> afterAuthoritativeOpen = new ThreadLocal<>();
 		openStore("spoc,posc", DirectAdjacencyMode.SHADOW, null, null, config -> new LmdbStore(dataDir, config) {
 			@Override
-			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig settings,
-					boolean sketches) throws IOException {
-				return new LmdbSailStore(directory, properties, settings, sketches, ValueStore::new,
+			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig settings)
+					throws IOException {
+				return new LmdbSailStore(directory, properties, settings, ValueStore::new,
 						(tripleDir, tripleProperties, tripleSettings, values) -> new TripleStore(tripleDir,
 								tripleProperties, tripleSettings, values) {
 							@Override

@@ -1,0 +1,8 @@
+semaphores 2000
+2026-11-13 16:13:30 start core
+core rc=1
+2026-11-13 16:15:46 end core
+2026-11-13 16:15:46 start lmdb
+lmdb rc=1
+2026-11-13 16:22:18 end lmdb
+DONE

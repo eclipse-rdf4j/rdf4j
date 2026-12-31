@@ -57,7 +57,8 @@ class LmdbNativePrimitiveMarkJoinTest {
 		try (var scope = LmdbRuntimeProperties.forEvaluation().activateNative()) {
 			System.setProperty(key, "false");
 			assertThat(filter.openFactors(state)).isNull();
-			var knownReads = new FilterPlan(input, new ValueSetFilter(state.source, 0, new long[] { 1L }), 1L);
+			var knownReads = new FilterPlan(input,
+					new ValueSetFilter(state.source, 0, new long[] { 1L }, null, true, false), 1L);
 			assertThat(knownReads.groupedReadMask()).isEqualTo(1L);
 			assertThat(knownReads.openFactors(state)).isNull();
 			System.setProperty(key, "true");

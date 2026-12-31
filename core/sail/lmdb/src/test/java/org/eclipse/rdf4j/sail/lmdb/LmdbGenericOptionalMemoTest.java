@@ -163,7 +163,9 @@ class LmdbGenericOptionalMemoTest {
 			var key = vf.createIRI("urn:key");
 			var root = vf.createIRI("urn:root");
 			int keyCount = 12;
-			int valuesPerKey = 1_200;
+			// Since 437fd596ea a captured row is charged for its carrier, value array and name set, so a run only fits
+			// the per-run cell budget up to a smaller row count; 700 rows still exceed what the pool keeps for 12 keys.
+			int valuesPerKey = 700;
 			connection.begin(IsolationLevels.NONE);
 			for (int i = 0; i < keyCount; i++) {
 				var right = vf.createIRI("urn:right:" + i);

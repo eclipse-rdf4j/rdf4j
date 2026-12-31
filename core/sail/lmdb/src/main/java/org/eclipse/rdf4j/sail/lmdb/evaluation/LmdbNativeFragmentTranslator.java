@@ -126,7 +126,7 @@ final class LmdbNativeFragmentTranslator {
 				FragmentNode left = idOperand(sameTerm.getLeftArg());
 				FragmentNode right = left == null ? null : idOperand(sameTerm.getRightArg());
 				// term identity, never Compare EQ: EQ's numeric axis calls "1"^^xsd:int and "1"^^xsd:long equal,
-				// which sameTerm must reject — the SameTerm node decides by id identity alone
+				// which sameTerm must reject. The SameTerm node decides by id and escapes for terms of the query
 				return right == null ? null : new FragmentNode.SameTerm(left, right);
 			}
 			if (expr instanceof Compare compare) {

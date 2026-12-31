@@ -89,7 +89,11 @@ public class FedXService extends AbstractQueryModelNode implements TupleExpr, Bo
 
 	@Override
 	public FedXService clone() {
-		return (FedXService) super.clone();
+		FedXService clone = (FedXService) super.clone();
+		// a copy is made to put the values of one row into it, which must not reach the SERVICE of the original
+		clone.expr = expr.clone();
+		clone.expr.setParentNode(clone);
+		return clone;
 	}
 
 	@Override

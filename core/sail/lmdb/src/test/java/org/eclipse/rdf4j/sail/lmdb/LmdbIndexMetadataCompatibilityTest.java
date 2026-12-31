@@ -19,6 +19,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
@@ -126,11 +129,15 @@ class LmdbIndexMetadataCompatibilityTest {
 			LmdbStore store = new LmdbStore(directory.toFile(), config(null).setTripleIndexes(indexes));
 			SailRepository repository = new SailRepository(store);
 			repository.init();
+			TripleStore triples = store.getBackingStore().getTripleStore();
+			// Native transaction IDs in the order the store reached them, for the message of the last assertion.
+			Map<String, Long> transactions = new LinkedHashMap<>();
 			try (var connection = repository.getConnection()) {
 				if (add) {
 					connection.begin();
 					connection.add(expected);
 					connection.commit();
+					transactions.put("after the explicit commit", triples.lastTransactionId());
 					Set<Statement> inferred = new HashSet<>();
 					try (var sink = store.getSailStore().getInferredSailSource().sink(IsolationLevels.NONE)) {
 						for (Statement statement : expected) {
@@ -141,6 +148,7 @@ class LmdbIndexMetadataCompatibilityTest {
 						}
 						sink.flush();
 					}
+					transactions.put("after the inferred flush", triples.lastTransactionId());
 					expected.addAll(inferred);
 					add = false;
 				}
@@ -148,13 +156,23 @@ class LmdbIndexMetadataCompatibilityTest {
 					assertEquals(expected, QueryResults.asSet(rows));
 				}
 				assertTrue(store.awaitIndexRebuild(20, TimeUnit.SECONDS), store.getStartupStatus().toString());
+				transactions.put("after the index rebuild", triples.lastTransactionId());
 			} finally {
 				repository.shutDown();
 			}
+			// The last commit the store made itself, -1 when it does not track the IDs of its commits.
+			transactions.put("last own commit at close", triples.trustedClosedTransactionId());
+			Map<String, Long> complete = new LinkedHashMap<>();
 			for (String spec : indexes.split(",")) {
-				assertEquals(8, LmdbCompatibilityFixtures.nativeTripleEntryCount(directory, spec + spec));
-				assertEquals(8, LmdbCompatibilityFixtures.nativeTripleEntryCount(directory, spec + spec + "-inf"));
+				complete.put(spec + spec, 8L);
+				complete.put(spec + spec + "-inf", 8L);
 			}
+			var counts = LmdbCompatibilityFixtures.nativeTripleCounts(directory, List.copyOf(complete.keySet()));
+			// All indexes of one snapshot in one comparison. The transaction IDs tell a snapshot that is older than the
+			// last commit from an index that lost its rows.
+			assertEquals(complete, counts.entries(), "native entries after a clean close with the indexes " + indexes
+					+ "; counted in transaction " + counts.transaction() + ", last transaction of the environment "
+					+ counts.lastTransaction() + ", store transactions " + transactions);
 		}
 	}
 
@@ -181,13 +199,21 @@ class LmdbIndexMetadataCompatibilityTest {
 			connection.commit();
 			termId = ((ValueStore) repository.getValueFactory()).getId(term);
 			assertTrue(termId != LmdbValue.UNKNOWN_ID);
-			try (var snapshot = store.getBackingStore().getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
+		}
+		var snapshot = store.getBackingStore().getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT);
+		try {
+			try (var connection = repository.getConnection()) {
 				connection.begin(IsolationLevels.SNAPSHOT_READ);
 				connection.remove(subject, predicate, term);
 				connection.commit();
-				assertEquals(1, QueryResults.asList(snapshot.getStatements(subject, predicate, term)).size());
 			}
+			assertEquals(1, QueryResults.asList(snapshot.getStatements(subject, predicate, term)).size());
+			// Shut down while the snapshot still pins the old revision. Releasing the last pinning reader first would
+			// wake the durable retirement drain, which races the shutdown and may reclaim the term this test retires.
+			repository.shutDown();
 		} finally {
+			snapshot.close();
+			// idempotent; reached early only when an assertion above failed
 			repository.shutDown();
 		}
 		assertTrue(LmdbCompatibilityFixtures.nativeGet(directory, "retired_ids",

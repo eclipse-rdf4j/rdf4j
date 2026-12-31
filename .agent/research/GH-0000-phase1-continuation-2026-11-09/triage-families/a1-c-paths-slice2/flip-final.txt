@@ -1,0 +1,29 @@
+G2R LmdbNativeKernelRowsPrimaryContractTest#actualLiveProbeDeadlineKeepsItsControlIdentityWhenCleanupSucceeds R0=['RED', 'green'] R1=['green', 'green'] not stable
+R2G NativeSealedPathProjectionTest#admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(String, String)[13 R0=['RED', 'RED'] R1=['green', 'green'] STABLE R2G
+R2G NativeSealedPathProjectionTest#admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(String, String)[8] R0=['RED', 'RED'] R1=['green', 'green'] STABLE R2G
+R2G NativeSealedPathProjectionTest#admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(String, String)[15 R0=['RED', 'RED'] R1=['green', 'green'] STABLE R2G
+R2G LmdbNativePropertyPathTest#allPairsAlternationSeedsFromTheUnionOfAdjacencyKeyDomains R0=['RED', 'RED'] R1=['green', 'green'] STABLE R2G
+R2G LmdbNativePropertyPathTest#alternationPathRunsNatively R0=['RED', 'RED'] R1=['green', 'green'] STABLE R2G
+R2G NativeSealedPathProjectionTest#aClosedPairKeepsBagAndRowProvenance(String, String, int)[4] R0=['RED', 'RED'] R1=['green', 'green'] STABLE R2G
+R2G NativeSealedPathProjectionTest#aClosedPairKeepsBagAndRowProvenance(String, String, int)[3] R0=['RED', 'RED'] R1=['green', 'green'] STABLE R2G
+R2G NativeSealedPathProjectionTest#admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(String, String)[10 R0=['RED', 'RED'] R1=['green', 'green'] STABLE R2G
+R2G NativeSealedPathProjectionTest#admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(String, String)[11 R0=['RED', 'RED'] R1=['green', 'green'] STABLE R2G
+R2G NativeSealedPathProjectionTest#admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(String, String)[9] R0=['RED', 'RED'] R1=['green', 'green'] STABLE R2G
+R2G NativeSealedPathProjectionTest#admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(String, String)[14 R0=['RED', 'RED'] R1=['green', 'green'] STABLE R2G
+R2G NativeSealedPathProjectionTest#admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(String, String)[16 R0=['RED', 'RED'] R1=['green', 'green'] STABLE R2G
+R2G LmdbNativePropertyPathTest#inverseAlternationAndZeroLengthRunNatively R0=['RED', 'RED'] R1=['green', 'green'] STABLE R2G
+R2G NativeSealedPathProjectionTest#admittedShapesMatchTheOrdinaryEvaluatorAndExecuteSealed(String, String)[12 R0=['RED', 'RED'] R1=['green', 'green'] STABLE R2G
+R2G LmdbParallelPrefixRunGroupsTest#outDegreeCountsMatchOnLargerRandomDataset R0=['RED', 'green'] R1=['RED', 'green'] not stable
+G2R TripleStoreRetirementNativeFailureTest#failedLivenessReadCannotCommitRetirement(FailurePoint, int, Path)[ R0=['green', 'green'] R1=['green', 'green'] not stable
+G2R TripleStoreRetirementNativeFailureTest#failedLivenessReadCannotCommitRetirement(FailurePoint, int, Path)[ R0=['green', 'green'] R1=['green', 'green'] not stable
+R2G LmdbNativeKernelDeclineCensusTest#pharmaQ11RetainsTheRequiredSemanticNestedLoopFallback R0=['RED', 'RED'] R1=['RED', 'RED'] not stable
+G2R LmdbEstimatorPublicationAdmissionTest#capturedLiveViewRemainsBorrowableAfterItsAttemptCloses(Path) R0=['green', 'RED'] R1=[] partial reruns (R0 2, R1 0)
+G2R LmdbDeferredDelegateCloseTest#everyQueuedDelegateClosesAndPreservesFailureOrder(Drain, Path)[12] R0=['green', 'green'] R1=[] partial reruns (R0 2, R1 0)
+G2R LmdbEstimatorPublicationAdmissionTest#borrowedParentAdmissionDefersOnContentionAndRemainsUsable(Path) R0=['green', 'RED'] R1=[] partial reruns (R0 2, R1 0)
+G2R LmdbExplicitRetirementAdmissionTest#explicitRecoveryReservesReaderBeforePublicationAndNativeWriter(boolea R0=['green', 'green'] R1=[] partial reruns (R0 2, R1 0)
+G2R LmdbDeferredDelegateCloseTest#everyQueuedDelegateClosesAndPreservesFailureOrder(Drain, Path)[11] R0=['RED', 'green'] R1=[] partial reruns (R0 2, R1 0)
+G2R LmdbDeferredDelegateCloseTest#everyQueuedDelegateClosesAndPreservesFailureOrder(Drain, Path)[8] R0=['green', 'green'] R1=[] partial reruns (R0 2, R1 0)
+G2R LmdbEstimatorPublicationAdmissionTest#capturedParentSurvivesEstimatorDelegateFailureAndSupportsLaterLooku R0=['green', 'green'] R1=[] partial reruns (R0 2, R1 0)
+G2R LmdbBlankNodePreCacheReservationTest#originalFixedIdentityIsReservedBeforeColdOrHotNativeOptimization(boo R0=['RED', 'green'] R1=[] partial reruns (R0 2, R1 0)
+R2G LmdbDeferredDelegateCloseTest#everyQueuedDelegateClosesAndPreservesFailureOrder(Drain, Path)[10] R0=['RED', 'green'] R1=[] partial reruns (R0 2, R1 0)
+R2G LmdbEstimatorPublicationAdmissionTest#singletonCapturedContextBorrowsParentViewAcrossNestedScope(Path) R0=['green', 'green'] R1=[] partial reruns (R0 2, R1 0)

@@ -16,6 +16,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
@@ -77,7 +79,9 @@ final class LmdbNativePageFilterCursorTest {
 		when(pages.fiberContextCount(0, 0)).thenReturn(2L);
 		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
 		layout.freeze(List.of("s", "o"));
-		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		var evaluation = new SyntheticValueSource(source, PlanValueCatalog.EMPTY).forEvaluation();
+		var context = evaluation.executionContext();
+		var row = new RowState(evaluation, layout, EmptyBindingSet.getInstance());
 		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
 		var pattern = new PatternPlan(Term.slot(0), Term.constant(11L), Term.slot(1), Term.unbound(),
 				ContextConstraint.UNRESTRICTED, false, 6D);
@@ -136,7 +140,14 @@ final class LmdbNativePageFilterCursorTest {
 		case "join", "batchClose" -> List.of(101L, 101L);
 		default -> List.of(101L, 101L, 102L, 102L);
 		});
-		verify(stats).recordFilterOutcome(algebra, stoppedEarly ? 2L : 4L, 2L);
+		// The outcome is published once the root has decided whether the filter saw its whole input.
+		verifyNoInteractions(stats);
+		context.filterRootExhausted();
+		context.close();
+		verify(stats).recordFilterOutcome(algebra, stoppedEarly
+				? EvaluationStatistics.FilterOutcomeObservation.incomplete(2L, 2L, "native-filter-input-incomplete")
+				: EvaluationStatistics.FilterOutcomeObservation.completed(4L, 2L));
+		verifyNoMoreInteractions(stats);
 		verify(pages).close();
 		verify(view).close();
 		verify(probe).close();

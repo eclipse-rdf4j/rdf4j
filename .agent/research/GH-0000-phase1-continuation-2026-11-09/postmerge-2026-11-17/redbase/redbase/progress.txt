@@ -1,0 +1,10 @@
+2026-11-13 16:28:38 start batch-aa semaphores=2000 load=10.32 14.58 12.51
+batch-aa rc=1
+2026-11-13 16:39:56 end batch-aa
+2026-11-13 16:39:56 start batch-ab semaphores=2000 load=17.75 15.57 13.49
+batch-ab rc=1
+2026-11-13 16:51:40 end batch-ab
+2026-11-13 16:51:40 start batch-ac semaphores=2000 load=8.65 11.57 12.86
+batch-ac rc=1
+2026-11-13 16:57:54 end batch-ac
+DONE

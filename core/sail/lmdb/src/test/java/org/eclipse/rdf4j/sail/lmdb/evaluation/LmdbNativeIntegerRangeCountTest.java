@@ -17,17 +17,24 @@ import java.io.File;
 import java.math.BigInteger;
 import java.util.List;
 
+import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
+import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
+/** Planning is priced by work instead of the clock, so that a cold JVM finds the same range proofs as a warm one. */
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "60000")
 class LmdbNativeIntegerRangeCountTest {
 	@Test
 	void pushedRangeUsesPhysicalQuadRanks(@TempDir File dir) {
@@ -38,6 +45,64 @@ class LmdbNativeIntegerRangeCountTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.native.rangePushdown", value = "false")
 	void residualRangeUsesPhysicalQuadRanks(@TempDir File dir) {
 		check(dir, false);
+	}
+
+	/** The planner answers bounds outside the stored domain itself, so no rank and every rank are counted here. */
+	@Test
+	void physicalCountCoversNoRankAndEveryRank(@TempDir File dir) throws Exception {
+		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		try (var con = repo.getConnection()) {
+			var vf = con.getValueFactory();
+			var p = vf.createIRI("http://schema.org/version");
+			long first = 2147880627L;
+			long last = first + 4095;
+			con.begin();
+			for (int i = 0; i < 4096; i++) {
+				var s = vf.createIRI("urn:s:" + i);
+				var o = vf.createLiteral(BigInteger.valueOf(first + i));
+				con.add(s, p, o);
+				if (i % 2 == 0) {
+					con.add(s, p, o, vf.createIRI("urn:g"));
+				}
+			}
+			con.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+				var source = (NativeLmdbQuerySource) dataset;
+				long predicate = source.idOf(store.getValueFactory().createIRI(p.stringValue()));
+				try (var probe = source.newProbe(); var view = probe.adjacency(predicate, false)) {
+					var none = new NativeAdjacency.ObjectRangeCounts(0, 0);
+					var all = new NativeAdjacency.ObjectRangeCounts(4096, 6144);
+					assertThat(count(view, predicate, CompareOp.GE, 2325672138L)).isEqualTo(none);
+					assertThat(count(view, predicate, CompareOp.GT, last)).isEqualTo(none);
+					assertThat(count(view, predicate, CompareOp.LT, first)).isEqualTo(none);
+					assertThat(count(view, predicate, CompareOp.LE, -12)).isEqualTo(none);
+					assertThat(count(view, predicate, CompareOp.GE, -12)).isEqualTo(all);
+					assertThat(count(view, predicate, CompareOp.GE, first)).isEqualTo(all);
+					assertThat(count(view, predicate, CompareOp.LE, last)).isEqualTo(all);
+					assertThat(count(view, predicate, CompareOp.LT, 2325672138L)).isEqualTo(all);
+					// One rank inside either end: the first value is in two graphs, the last in one.
+					assertThat(count(view, predicate, CompareOp.GT, first))
+							.isEqualTo(new NativeAdjacency.ObjectRangeCounts(4095, 6142));
+					assertThat(count(view, predicate, CompareOp.LT, last))
+							.isEqualTo(new NativeAdjacency.ObjectRangeCounts(4095, 6143));
+				}
+			}
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	private static NativeAdjacency.ObjectRangeCounts count(NativeAdjacency view, long predicate, CompareOp operator,
+			long bound) {
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(predicate), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 6144D);
+		return view.objectRangeCounts(LmdbNativeAggregatePatternCompiler.orderedIntegerRange("posc", pattern,
+				TripleIndex.OBJ_IDX, operator, bound));
 	}
 
 	private void check(File dir, boolean pushed) {
@@ -67,8 +132,16 @@ class LmdbNativeIntegerRangeCountTest {
 			check(con, query.replace("?o >=", "?o <"), 3072, true);
 			check(con, query.replace("?o >=", "?o <="), 3074, true);
 			check(con, query.replace("?o >= 2147882675", "2147882675 <= ?o"), 3072, true);
-			check(con, query.replace("2147882675", "2325672138"), 0, true);
-			check(con, query.replace("2147882675", "-12"), 6144, true);
+			// The planner proves from the stored object domain that no value reaches this bound.
+			String beyond = query.replace("2147882675", "2325672138");
+			check(con, beyond, 0, false);
+			assertThat(con.prepareTupleQuery(beyond).explain(Explanation.Level.Telemetry).toString())
+					.contains("rule=packed-predicate-range-empty");
+			// Every stored value is above this bound, so the planner drops the filter and no range is left to count.
+			String below = query.replace("2147882675", "-12");
+			check(con, below, 6144, false);
+			assertThat(con.prepareTupleQuery(below).explain(Explanation.Level.Telemetry).toString())
+					.contains("rule=packed-predicate-range-tautology");
 			// An ill-typed bound is a FILTER error, even if BigInteger can read its digits.
 			String typedQuery = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> " + query;
 			for (String invalid : List.of("\"２147882675\"^^xsd:integer", "\"2147882675\"^^xsd:byte")) {

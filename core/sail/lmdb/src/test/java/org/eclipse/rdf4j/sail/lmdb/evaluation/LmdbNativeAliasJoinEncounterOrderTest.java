@@ -20,6 +20,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,15 +36,19 @@ import java.util.regex.Pattern;
 import org.assertj.core.api.SoftAssertions;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.Query;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.algebra.Group;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
@@ -51,7 +56,9 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.query.parser.sparql.aggregate.AggregateCollector;
 import org.eclipse.rdf4j.query.parser.sparql.aggregate.AggregateFunction;
@@ -63,7 +70,10 @@ import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
+import org.eclipse.rdf4j.sail.helpers.SlowQueryContextHolder;
+import org.eclipse.rdf4j.sail.lmdb.LmdbFrontierTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -93,6 +103,8 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 	private static final String ORDERED_AGGREGATE_IRI = EX + "aggregate#orderedEncounter";
 	private static final String SEQUENCE_FUNCTION_IRI = EX + "function#sequence";
 	private static final String STRATEGY_EVENT = "org.eclipse.rdf4j.lmdb.NativeStrategyDecision";
+	private static final String AGGREGATE_EXECUTION_EVENT = "org.eclipse.rdf4j.lmdb.NativeAggregateExecution";
+	private static final String KERNEL_FALLBACK_EVENT = "org.eclipse.rdf4j.lmdb.NativeKernelFallback";
 	private static final List<String> SOURCE_ORDER = List.of("A1", "A2", "B1", "B2");
 	private static final List<String> ORIGINAL_JOIN_NO_ADJACENCY_ORDER = List.of("B1", "B2", "A1", "A2");
 	private static final List<String> CORRELATED_NATIVE_ORDER = List.of(EX + "red", EX + "blue", EX + "red",
@@ -209,6 +221,15 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 		softly.assertAll();
 	}
 
+	/*
+	 * The two correlated tests below execute a HAND-BUILT correlated alias-join plan. The compiler now keeps
+	 * FILTER(?value = ?wanted) above the AliasJoin (Filter(AliasJoin(...))), so no query reaches the arm in which the
+	 * right fragment itself reads a left-frame value (inverted == null). The right-driven contract of that query form
+	 * is pinned by uncorrelatedAliasJoinCapturesRightDrivenOnceAndKeepsOriginalOrderForOrderedAggregates. Here the
+	 * compiled plan is taken from the same query and the filter is moved into the right fragment exactly as
+	 * correlatedAliasPlanPreservesOrderAndOccupiedEntryGuards does, then the plan is executed through the production
+	 * NativeGroupStep / NativeRowsStep with the same forced routes.
+	 */
 	@Test
 	void correlatedMemoRetainsOrderedAndOccupiedEntryBoundaries() throws Exception {
 		String rowsQuery = correlatedAliasQuery("SELECT ?wanted ?value WHERE { ", " }");
@@ -227,7 +248,7 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 
 			for (String factorMode : List.of("disabled", "enabled")) {
 				System.setProperty(FACTOR_TRANSPORT_FLAG, "disabled".equals(factorMode) ? "false" : "true");
-				Observed unordered = evaluate(repository, rowsQuery, true, "nestedLoop");
+				Observed unordered = evaluateHandBuilt(repository, rowsQuery, "nestedLoop", Map.of());
 				writeEvidence("correlated-memo-unordered-adjacency-" + adjacency + "-factor-" + factorMode,
 						rowsQuery + "\nexpectedBag=" + expectedBag + "\nactualBag="
 								+ rowBag(unordered.rows(), "wanted", "value") + "\nfacetSourceOpens="
@@ -250,10 +271,8 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 				String expectedSequence = String.join(",", CORRELATED_NATIVE_ORDER);
 				for (String route : List.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE, "nestedLoop")) {
 					Observed ordered = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE.equals(route)
-							? withSynchronousJanino(() -> evaluateWithStrategyEvents(repository, orderedQuery,
-									"correlated-memo-ordered-adjacency-" + adjacency + "-factor-" + factorMode,
-									true, route))
-							: evaluate(repository, orderedQuery, true, route);
+							? withSynchronousJanino(() -> evaluateHandBuilt(repository, orderedQuery, route, Map.of()))
+							: evaluateHandBuilt(repository, orderedQuery, route, Map.of());
 					String actualSequence = ordered.rows().getFirst().getValue("sequence").stringValue();
 					writeEvidence("correlated-memo-ordered-adjacency-" + adjacency + "-route-" + route,
 							orderedQuery + "\ngenericSequence=" + genericSequence + "\noriginalNativeSequence="
@@ -288,9 +307,9 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 				}
 			}
 
-			Observed first = evaluateFirstAndClose(repository, rowsQuery, "nestedLoop");
+			Observed first = evaluateHandBuiltFirstRow(repository, rowsQuery, "nestedLoop");
 			assertThat(first.rows()).as("lazy correlated result yields its first row").hasSize(1);
-			Observed reopened = evaluate(repository, rowsQuery, true, "nestedLoop");
+			Observed reopened = evaluateHandBuilt(repository, rowsQuery, "nestedLoop", Map.of());
 			writeEvidence("correlated-memo-early-close-reopen-adjacency-" + adjacency,
 					rowsQuery + "\nexpectedBag=" + expectedBag + "\nreopenedBag="
 							+ rowBag(reopened.rows(), "wanted", "value") + "\nfacetSourceOpens="
@@ -309,7 +328,7 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 			assertThat(rowBag(genericOccupied.rows(), "wanted", "value"))
 					.as("binding the alias to its compatible source preserves the generic bag")
 					.isEqualTo(expectedBag);
-			Observed nativeOccupied = evaluate(repository, rowsQuery, true, "nestedLoop", occupied);
+			Observed nativeOccupied = evaluateHandBuilt(repository, rowsQuery, "nestedLoop", occupied);
 			writeEvidence("correlated-memo-occupied-entry-adjacency-" + adjacency,
 					rowsQuery + "\nexpectedBag=" + expectedBag + "\nactualBag="
 							+ rowBag(nativeOccupied.rows(), "wanted", "value") + "\nfacetSourceOpens="
@@ -327,7 +346,7 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 
 			Map<String, Value> conflict = Map.of("source", valueFactory.createIRI(EX, "conflicting-source"));
 			Observed genericConflict = evaluate(repository, rowsQuery, false, null, conflict);
-			Observed nativeConflict = evaluate(repository, rowsQuery, true, "nestedLoop", conflict);
+			Observed nativeConflict = evaluateHandBuilt(repository, rowsQuery, "nestedLoop", conflict);
 			softly.assertThat(genericConflict.rows())
 					.as("the conflicting entry binding has no generic results")
 					.isEmpty();
@@ -395,6 +414,80 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 		}
 	}
 
+	/**
+	 * Today's route for the alias join whose comparison is a filter above the join: the right fragment reads no value
+	 * of the left frame, so the planner offers the guarded right-driven alternative next to the original-order memo
+	 * ({@code NativeAliasJoinPlan:246-276} with {@code inverted != null}). The unordered rows take the right-driven
+	 * route and capture the right fragment once; an order-sensitive aggregate must keep the original encounter order
+	 * and opens the fragment once per left row on both aggregate routes. All of them return the ordinary evaluator's
+	 * result.
+	 */
+	@Test
+	void uncorrelatedAliasJoinCapturesRightDrivenOnceAndKeepsOriginalOrderForOrderedAggregates() throws Exception {
+		String rowsQuery = correlatedAliasQuery("SELECT ?wanted ?value WHERE { ", " }");
+		String orderedQuery = correlatedAliasQuery(
+				"SELECT (<" + ORDERED_AGGREGATE_IRI + ">( ?wanted ) AS ?sequence) WHERE { ", " }");
+		Map<String, Integer> expectedBag = Map.of(EX + "red|" + EX + "red", 5, EX + "blue|" + EX + "blue", 5);
+		String expectedSequence = String.join(",", CORRELATED_NATIVE_ORDER);
+		SoftAssertions softly = new SoftAssertions();
+		for (boolean adjacency : List.of(false, true)) {
+			SailRepository repository = openCorrelatedMemoRepository("alias-control-" + adjacency, adjacency);
+			Observed genericRows = evaluate(repository, rowsQuery, false, null);
+			softly.assertThat(rowBag(genericRows.rows(), "wanted", "value"))
+					.as("ordinary evaluator, adjacency=%s", adjacency)
+					.isEqualTo(expectedBag);
+			Observed unordered = evaluate(repository, rowsQuery, true, "nestedLoop");
+			softly.assertThat(rowBag(unordered.rows(), "wanted", "value"))
+					.as("native rows equal the ordinary evaluator, adjacency=%s", adjacency)
+					.isEqualTo(expectedBag);
+			softly.assertThat(unordered.telemetry())
+					.as("the right-driven alternative is available and the filter sits above the alias join, adjacency=%s",
+							adjacency)
+					.contains("nativeInvocationsActual=1", "nativeExecutionPath=nestedLoop", "AliasJoin(original=Join(",
+							"guardedRightDriven=Join(", "originalOrderMemo=CorrelatedFragmentMemo(")
+					.doesNotContain("<unavailable:correlated-input>");
+			softly.assertThat(correlatedFacetSourceOpens(unordered.telemetry()))
+					.as("the right-driven route captures the right fragment once, adjacency=%s", adjacency)
+					.isEqualTo(1L);
+
+			Observed genericOrdered = evaluate(repository, orderedQuery, false, null);
+			softly.assertThat(genericOrdered.rows().getFirst().getValue("sequence").stringValue())
+					.as("ordinary evaluator encounter order, adjacency=%s", adjacency)
+					.isEqualTo(expectedSequence);
+			for (String route : List.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE, "nestedLoop")) {
+				Observed ordered = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE.equals(route)
+						? evaluateForcedIrAggregate(repository, orderedQuery)
+						: evaluate(repository, orderedQuery, true, route);
+				softly.assertThat(ordered.rows())
+						.as("one scalar row, adjacency=%s, route=%s", adjacency, route)
+						.hasSize(1);
+				softly.assertThat(ordered.rows().getFirst().getValue("sequence").stringValue())
+						.as("native encounter order equals the ordinary evaluator, adjacency=%s, route=%s", adjacency,
+								route)
+						.isEqualTo(expectedSequence);
+				softly.assertThat(ordered.telemetry())
+						.as("the same alias join plan with its original-order memo, adjacency=%s, route=%s", adjacency,
+								route)
+						.contains("nativeInvocationsActual=1", "guardedRightDriven=Join(",
+								"originalOrderMemo=CorrelatedFragmentMemo(")
+						.doesNotContain("<unavailable:correlated-input>");
+				if (LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE.equals(route)) {
+					softly.assertThat(ordered.telemetry()).contains("nativeExecutionPath=irAggregate");
+				} else {
+					softly.assertThat(ordered.telemetry())
+							.contains("nativeExecutionPath=aggState",
+									"strategy: SEQUENTIAL_FALLBACK[reason=CUSTOM_AGGREGATE_ORDER]");
+				}
+				softly.assertThat(correlatedFacetSourceOpens(ordered.telemetry()))
+						.as("an ordered aggregate opens the right fragment once per left row, adjacency=%s, route=%s",
+								adjacency, route)
+						// the generated kernel probes the aliased right pattern through one adjacency view
+						.isEqualTo(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE.equals(route) && adjacency ? 1L : 10L);
+			}
+		}
+		softly.assertAll();
+	}
+
 	@Test
 	void correlatedAliasOriginalNativeAggregateControl() throws Exception {
 		String query = correlatedAliasQuery(
@@ -409,8 +502,8 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 			String routeSequence = null;
 			for (String route : List.of(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE, "nestedLoop")) {
 				Observed nativeResult = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE.equals(route)
-						? evaluateForcedIrAggregate(repository, query)
-						: evaluate(repository, query, true, route);
+						? withSynchronousJanino(() -> evaluateHandBuilt(repository, query, route, Map.of()))
+						: evaluateHandBuilt(repository, query, route, Map.of());
 				String sequence = nativeResult.rows().getFirst().getValue("sequence").stringValue();
 				long sourceOpens = correlatedFacetSourceOpens(nativeResult.telemetry());
 				writeEvidence("correlated-original-plan-adjacency-" + adjacency + "-route-" + route,
@@ -579,6 +672,11 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 				assertThat(extension.arg).as("the two branches remain an explicit ordered UNION")
 						.isInstanceOf(OrderedUnionPlan.class);
 			}
+			SlotPlan unorderedLeft = sourceAlias.original.left;
+			assertThat(unorderedLeft.producedMask()).isEqualTo(orderedAlias.original.left.producedMask());
+			assertThat(orderedAlias.clonePlan(unorderedLeft, orderedAlias.original.right))
+					.as("an unordered UNION with the same bound slots loses the ordered alias proof")
+					.isExactlyInstanceOf(JoinPlan.class);
 			assertThat(orderedAlias.inverted).as("ordered execution disables only the inverted alternative").isNull();
 			assertThat(orderedAlias.originalDrivingOrder)
 					.as("ordered execution records its validated original-driving mode")
@@ -947,9 +1045,12 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 							+ generic.rows() + "\ngenericCallbacks=" + generic.aggregateCallbacks() + "\n");
 			softly.assertThat(generic.rows()).as("generic weighted custom aggregate produces one row").hasSize(1);
 			if (!generic.rows().isEmpty()) {
-				softly.assertThat(generic.rows().getFirst().getValue("sequence").stringValue())
-						.as("the independent generic aggregate preserves every replica in source order")
-						.isEqualTo(expectedSequence);
+				// SPARQL leaves the order in which a group's solutions reach an aggregate to the join order, and the
+				// optimizer may legitimately pick either 4-row pattern first (cold and feedback-informed plans differ).
+				// The logical bag is exact; the exact sequence is pinned below only for the test-built physical table.
+				softly.assertThat(encounterBag(generic.rows().getFirst().getValue("sequence").stringValue()))
+						.as("the independent generic aggregate sees every replica of every input exactly once")
+						.isEqualTo(encounterBag(expectedSequence));
 				softly.assertThat(generic.rows().getFirst().getValue("distinctReplicas").stringValue())
 						.as("the two replica terms remain DISTINCT")
 						.isEqualTo("2");
@@ -1024,9 +1125,12 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 					.as("automatic weighted custom aggregate returns one exact row, adjacency=%s", adjacency)
 					.hasSize(1);
 			if (!automatic.rows().isEmpty()) {
-				softly.assertThat(aggregateResultRows(automatic.rows()))
-						.as("automatic adaptation preserves the exact custom and DISTINCT output")
-						.containsExactly(expectedSequence + "|2");
+				softly.assertThat(encounterBag(automatic.rows().getFirst().getValue("sequence").stringValue()))
+						.as("automatic adaptation preserves the exact custom logical bag")
+						.isEqualTo(encounterBag(expectedSequence));
+				softly.assertThat(automatic.rows().getFirst().getValue("distinctReplicas").stringValue())
+						.as("automatic adaptation preserves the exact DISTINCT output")
+						.isEqualTo("2");
 			}
 			softly.assertThat(automatic.aggregateCallbacks())
 					.as("speculation and fallback cannot duplicate third-party custom callbacks, adjacency=%s",
@@ -1094,9 +1198,15 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 								+ "functionInvocationsAtEvaluate=" + observed.functionInvocations() + "\n"
 								+ "functionInvocationsAfterExplain=" + FUNCTION_INVOCATIONS.get() + "\ntelemetry:\n"
 								+ observed.telemetry());
+				// A body with a volatile function is query-scope state: the sealed projection proof refuses it
+				// (NativeSealedProjection.Refusal.EVALUATION_SCOPED, 437fd596ea) and the projection boundary prepares
+				// it
+				// again in every evaluation with the ordinary evaluator, whatever strategy is requested.
 				softly.assertThat(observed.telemetry())
-						.as("the volatile BIND must execute in the native nested-loop route")
-						.contains("nativeInvocationsActual=1", "nativeExecutionPath=nestedLoop");
+						.as("the volatile BIND is refused by the sealed proof and runs under the projection boundary")
+						.contains("NativeProjection(arg=EvaluationScopedSubtree(Extension))",
+								"nativeSealedProjectionRefusal=EVALUATION_SCOPED",
+								"nativeExecutionPath=nativeProjectionBoundary");
 				softly.assertThat(observed.functionInvocations())
 						.as("one volatile call per emitted solution")
 						.isEqualTo(4);
@@ -1131,9 +1241,13 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 						query + "\nexpected=" + expectedPairs + "\nactual=" + actualPairs + "\n"
 								+ "functionInvocationsAtEvaluate=" + full.functionInvocations() + "\ntelemetry:\n"
 								+ full.telemetry());
+				// Same refusal as in volatileBindAboveAliasJoinPreservesInvocationMappingAcrossFactorModes: the forced
+				// batch strategy never reaches a body that the projection boundary evaluates itself.
 				softly.assertThat(full.telemetry())
-						.as("the volatile query must execute the forced batch route")
-						.contains("nativeExecutionPath=batch");
+						.as("the volatile query is refused by the sealed proof and runs under the projection boundary")
+						.contains("NativeProjection(arg=EvaluationScopedSubtree(Extension))",
+								"nativeSealedProjectionRefusal=EVALUATION_SCOPED",
+								"nativeExecutionPath=nativeProjectionBoundary");
 				softly.assertThat(actualPairs)
 						.as("forced batch preserves encounter mapping, adjacency=%s, factor transport=%s",
 								adjacency, factorMode)
@@ -1238,7 +1352,25 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 							.as(((LmdbStore) repository.getSail()).getDirectAdjacencyReadinessDescription())
 							.isTrue();
 		}
+		settle(repository);
 		return repository;
+	}
+
+	/**
+	 * Every plan this class compares is chosen from statistics. The store builds them in the background after the first
+	 * commits, so a query that follows the load is planned against whichever state it finds. The statistics are
+	 * therefore settled before the first query, and every store in this class is planned the same way.
+	 */
+	private static void settle(SailRepository repository) throws InterruptedException {
+		LmdbStore store = (LmdbStore) repository.getSail();
+		try {
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 60, TimeUnit.SECONDS);
+		} catch (IOException failure) {
+			throw new IllegalStateException(failure);
+		}
+		assertThat(LmdbFrontierTestAccess.settle(store, 60, TimeUnit.SECONDS))
+				.as("the Frontier statistics are published for the loaded data")
+				.isTrue();
 	}
 
 	private SailRepository openCorrelatedMemoRepository(String name, boolean adjacency) throws InterruptedException {
@@ -1263,6 +1395,7 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 							.as(((LmdbStore) repository.getSail()).getDirectAdjacencyReadinessDescription())
 							.isTrue();
 		}
+		settle(repository);
 		return repository;
 	}
 
@@ -1353,6 +1486,8 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 		Observed observed;
 		try (Recording recording = new Recording()) {
 			recording.enable(STRATEGY_EVENT).withThreshold(Duration.ZERO);
+			recording.enable(AGGREGATE_EXECUTION_EVENT).withThreshold(Duration.ZERO);
+			recording.enable(KERNEL_FALLBACK_EVENT).withThreshold(Duration.ZERO);
 			recording.start();
 			try {
 				observed = evaluate(repository, queryText, nativeEnabled, forcedStrategy);
@@ -1363,10 +1498,12 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 				recording.dump(recordingPath);
 			}
 		}
+		// Every decision of every run in the recording, in time order, with the price and its provenance: the rows of
+		// the first run come from a different execution than the telemetry, which explain() produces by running again.
 		List<String> events = RecordingFile.readAllEvents(recordingPath)
 				.stream()
-				.filter(event -> STRATEGY_EVENT.equals(event.getEventType().getName()))
-				.filter(event -> event.getString("decisionPoint").startsWith("GROUP BY dispatch"))
+				.filter(event -> !STRATEGY_EVENT.equals(event.getEventType().getName())
+						|| event.getString("decisionPoint").startsWith("GROUP BY dispatch"))
 				.map(LmdbNativeAliasJoinEncounterOrderTest::renderStrategyEvent)
 				.toList();
 		Files.writeString(directory.resolve("strategy-events.txt"), String.join("\n", events));
@@ -1374,10 +1511,18 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 	}
 
 	private static String renderStrategyEvent(RecordedEvent event) {
+		if (!STRATEGY_EVENT.equals(event.getEventType().getName())) {
+			return event.getEventType().getName().substring("org.eclipse.rdf4j.lmdb.".length()) + " " + event;
+		}
 		return "decisionId=" + event.getLong("decisionId")
+				+ ", round=" + event.getInt("rankingRound")
 				+ ", decisionPoint=" + event.getString("decisionPoint")
-				+ ", candidate=" + event.getString("candidate")
+				+ ", mode=" + event.getString("mode")
+				+ ", candidate=" + event.getString("candidate") + event.getString("variant")
 				+ ", winner=" + event.getBoolean("winner")
+				+ ", admitted=" + event.getBoolean("admitted")
+				+ ", expectedNanos=" + event.getDouble("expectedNanos")
+				+ ", provenance=" + event.getString("provenance")
 				+ ", reason=" + event.getString("reason")
 				+ ", declineReason=" + event.getString("declineReason")
 				+ ", eliminatedBy=" + event.getString("eliminatedBy");
@@ -1387,6 +1532,281 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 		return PREFIX + select + "?source ?rarePredicate ?gate . FILTER(?gate = \"admit\") "
 				+ "?source ex:choice ?wanted . BIND(?source AS ?focus) "
 				+ "?focus ex:correlatedFacet ?value . FILTER(?value = ?wanted)" + suffix;
+	}
+
+	/**
+	 * Executes the correlated candidate built from the query's compiled plan; telemetry is read from the plan owner.
+	 */
+	private static Observed evaluateHandBuilt(SailRepository repository, String queryText, String forcedRoute,
+			Map<String, Value> bindings) throws Exception {
+		return runHandBuilt(repository, queryText, forcedRoute, bindings, false);
+	}
+
+	private static Observed evaluateHandBuiltFirstRow(SailRepository repository, String queryText,
+			String forcedRoute) throws Exception {
+		return runHandBuilt(repository, queryText, forcedRoute, Map.of(), true);
+	}
+
+	private static Observed runHandBuilt(SailRepository repository, String queryText, String forcedRoute,
+			Map<String, Value> bindings, boolean firstRowOnly) throws Exception {
+		TupleExpr parsed = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, queryText, null).getTupleExpr();
+		parsed.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				node.setRuntimeTelemetryEnabled(true);
+				super.meetNode(node);
+			}
+		});
+		Group group = findGroup(parsed);
+		TupleExpr root = group != null ? group : parsed;
+		SlowQueryContextHolder.SlowQueryContext previousContext = SlowQueryContextHolder.set(queryText,
+				Query.QueryType.TUPLE, forcedRoute);
+		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
+			LmdbNativeEvaluationStrategy strategy = new LmdbNativeEvaluationStrategy(
+					new SailDatasetTripleTermSource(repository.getValueFactory(), dataset), null, null, 0L,
+					new EvaluationStatistics(), false);
+			LmdbNativeAggregateCompiler.CompileOutcome outcome = LmdbNativeAggregateCompiler.compileRoot(root,
+					new QueryEvaluationContext.Minimal((Dataset) null), strategy, (NativeLmdbQuerySource) dataset);
+			assertThat(outcome.isSupported()).as("the correlated query compiles natively").isTrue();
+			MapBindingSet input = new MapBindingSet();
+			bindings.forEach(input::addBinding);
+			// The BIND target makes every root a guarded one; the hand-built step replaces the step behind the guard.
+			assertThat(outcome.step()).isInstanceOf(NativeBindingAssignmentGuardStep.class);
+			NativeBindingAssignmentGuardStep guard = (NativeBindingAssignmentGuardStep) outcome.step();
+			assertThat(guard.occupied(input)).as("the guard runs its native step for this input").isFalse();
+			QueryEvaluationStep nativeStep = guard.compiledNativeStep();
+			QueryEvaluationStep step;
+			TupleExpr owner;
+			String executedPlan;
+			if (nativeStep instanceof NativeGroupStep compiled) {
+				SlotPlan candidate = correlatedCandidate(compiled.arg);
+				executedPlan = LmdbNativeExplain.describe(candidate, compiled.layout);
+				step = new NativeGroupStep(compiled.source, candidate, compiled.layout,
+						compiled.groupSlots, compiled.aggregates, compiled.strictCompare, compiled.strategy,
+						compiled.originalExpr, compiled.context, Set.of(compiled.optionalOnlyNames),
+						compiled.prefixPattern, compiled.prefixRunPlan, compiled.prefixCountRunRows,
+						compiled.prefixDistinctRuns, compiled.prefixRunFilter, compiled.prefixRootKindFilter,
+						compiled.prefixMinRunCount, compiled.existsIntersection, compiled.havingCondition);
+				owner = compiled.originalExpr;
+			} else {
+				assertThat(nativeStep).as("a rows query compiles to a rows step")
+						.isInstanceOf(NativeRowsStep.class);
+				NativeRowsStep compiled = (NativeRowsStep) nativeStep;
+				SlotPlan candidate = correlatedCandidate(compiled.arg);
+				executedPlan = LmdbNativeExplain.describe(candidate, compiled.layout);
+				step = compiled.withArg(candidate);
+				owner = compiled.originalExpr;
+			}
+			List<BindingSet> rows = new ArrayList<>();
+			CloseableIteration<BindingSet> iteration = step.evaluate(input);
+			try {
+				while (iteration.hasNext()) {
+					rows.add(detached(iteration.next()));
+					if (firstRowOnly) {
+						break;
+					}
+				}
+			} finally {
+				iteration.close();
+			}
+			String telemetry = firstRowOnly ? "closed after first row"
+					: telemetryOf(owner, parsed, group) + "executedPlan: " + executedPlan;
+			return new Observed(rows, telemetry, FUNCTION_INVOCATIONS.get(), AGGREGATE_CALLBACKS.get());
+		} finally {
+			SlowQueryContextHolder.restore(previousContext);
+		}
+	}
+
+	/** Resolves lazy store values while the read view is open, so rows can be inspected after it closes. */
+	private static BindingSet detached(BindingSet row) {
+		MapBindingSet copy = new MapBindingSet();
+		ValueFactory factory = SimpleValueFactory.getInstance();
+		for (Binding binding : row) {
+			Value value = binding.getValue();
+			if (value.isIRI()) {
+				value = factory.createIRI(value.stringValue());
+			} else if (value.isLiteral()) {
+				Literal literal = (Literal) value;
+				value = literal.getLanguage().isPresent()
+						? factory.createLiteral(literal.getLabel(), literal.getLanguage().get())
+						: factory.createLiteral(literal.getLabel(), literal.getDatatype());
+			}
+			copy.addBinding(binding.getName(), value);
+		}
+		return copy;
+	}
+
+	/** The executed-plan text and the two counters that explain() prints, read from the plan owner's metrics. */
+	private static String telemetryOf(TupleExpr owner, TupleExpr parsed, Group group) {
+		StringBuilder text = new StringBuilder();
+		for (TupleExpr candidate : Arrays.asList(owner, group, parsed)) {
+			if (candidate == null) {
+				continue;
+			}
+			String plan = candidate.getStringMetricActual(TelemetryMetricNames.RUNTIME_PHYSICAL_PLAN);
+			if (plan != null) {
+				text.append(plan).append('\n');
+				text.append("nativeInvocationsActual=")
+						.append(candidate.getLongMetricActual("nativeInvocationsActual"))
+						.append('\n');
+				text.append("nativeExecutionPath=")
+						.append(candidate.getStringMetricActual("nativeExecutionPath"))
+						.append('\n');
+				break;
+			}
+		}
+		return text.toString();
+	}
+
+	/** The compiled plan with its outer equality filter moved into the right fragment (the correlated arm). */
+	private static SlotPlan correlatedCandidate(SlotPlan compiled) {
+		assertThat(compiled).as("the compiler retains the outer repeatable equality filter")
+				.isInstanceOf(FilterPlan.class);
+		FilterPlan outerFilter = (FilterPlan) compiled;
+		assertThat(outerFilter.arg).as("the compiled input contains the alias join")
+				.isInstanceOf(NativeAliasJoinPlan.class);
+		NativeAliasJoinPlan compiledAlias = (NativeAliasJoinPlan) outerFilter.arg;
+		SlotPlan correlatedRight = new FilterPlan(compiledAlias.original.right, outerFilter.filter,
+				outerFilter.filterMask, outerFilter.termKindFilter);
+		SlotPlan candidate = NativeAliasJoinPlan.create(compiledAlias.original.left, correlatedRight);
+		assertThat(candidate).as("correlated memo remains behind the guarded alias-selection boundary")
+				.isInstanceOf(NativeAliasJoinPlan.class);
+		assertThat(((NativeAliasJoinPlan) candidate).inverted)
+				.as("externally correlated reads have no reversed alternative")
+				.isNull();
+		return candidate;
+	}
+
+	/*
+	 * Assignment aliases (BIND(?x AS ?y)) in the kernel: the target is assured only when the source is a pattern
+	 * subject of the pipeline; every other source keeps the conservative maybe-null marking. Each case compares the
+	 * native engine (adjacency off and on) with the generic evaluator and with a MemoryStore.
+	 */
+	private static final String ASSIGNMENT_ALIAS_FLAG = "rdf4j.lmdb.native.kernel.assuredAssignmentAlias";
+
+	private static void addAssignmentData(SailRepository repository) {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory f = connection.getValueFactory();
+			IRI p = f.createIRI(EX, "p"), q = f.createIRI(EX, "q"), opt = f.createIRI(EX, "opt");
+			for (int i = 1; i <= 3; i++) {
+				connection.add(f.createIRI(EX, "s" + i), p, f.createIRI(EX, "o" + i));
+			}
+			connection.add(f.createIRI(EX, "s1"), q, f.createLiteral("q1"));
+			connection.add(f.createIRI(EX, "s2"), q, f.createLiteral("q2"));
+			connection.add(f.createIRI(EX, "s1"), opt, f.createIRI(EX, "x1"));
+			connection.add(f.createIRI(EX, "s2"), opt, f.createIRI(EX, "x2"));
+			connection.add(f.createIRI(EX, "x1"), q, f.createLiteral("xq"));
+		}
+	}
+
+	private static Map<String, Integer> bagOf(List<BindingSet> rows, String... names) {
+		Map<String, Integer> bag = new HashMap<>();
+		for (BindingSet row : rows) {
+			StringBuilder key = new StringBuilder();
+			for (String name : names) {
+				Value value = row.getValue(name);
+				key.append(name).append('=').append(value == null ? "<unbound>" : value.stringValue()).append(';');
+			}
+			bag.merge(key.toString(), 1, Integer::sum);
+		}
+		return bag;
+	}
+
+	private static List<BindingSet> memoryRows(SailRepository memory, String query, Map<String, Value> bindings) {
+		try (SailRepositoryConnection connection = memory.getConnection()) {
+			org.eclipse.rdf4j.query.TupleQuery tuple = connection.prepareTupleQuery(query);
+			bindings.forEach(tuple::setBinding);
+			try (TupleQueryResult result = tuple.evaluate()) {
+				return QueryResults.asList(result);
+			}
+		}
+	}
+
+	private void assertAssignmentAliasParity(String query, Map<String, Value> bindings, String... names)
+			throws Exception {
+		SailRepository memory = new SailRepository(new org.eclipse.rdf4j.sail.memory.MemoryStore());
+		memory.init();
+		try {
+			addAssignmentData(memory);
+			Map<String, Integer> oracle = bagOf(memoryRows(memory, query, bindings), names);
+			SoftAssertions softly = new SoftAssertions();
+			for (boolean adjacency : List.of(false, true)) {
+				SailRepository repository = openRepository(
+						"assignment-alias-" + adjacency + "-" + query.hashCode() + "-" + bindings.hashCode(),
+						adjacency);
+				addAssignmentData(repository);
+				settle(repository);
+				softly.assertThat(bagOf(evaluate(repository, query, false, null, bindings).rows(), names))
+						.as("generic LMDB equals MemoryStore, adjacency=%s", adjacency)
+						.isEqualTo(oracle);
+				for (String route : java.util.Arrays.asList(null, "nestedLoop")) {
+					for (String refined : List.of("true", "false")) {
+						System.setProperty(ASSIGNMENT_ALIAS_FLAG, refined);
+						try {
+							softly.assertThat(bagOf(evaluate(repository, query, true, route, bindings).rows(), names))
+									.as("native equals MemoryStore, adjacency=%s, route=%s, refinement=%s", adjacency,
+											route, refined)
+									.isEqualTo(oracle);
+						} finally {
+							System.clearProperty(ASSIGNMENT_ALIAS_FLAG);
+						}
+					}
+				}
+			}
+			softly.assertAll();
+		} finally {
+			memory.shutDown();
+		}
+	}
+
+	@Test
+	void assignmentAliasOfPatternSubjectKeysFollowingPattern() throws Exception {
+		assertAssignmentAliasParity(PREFIX + "SELECT ?s ?alias ?v WHERE { ?s ex:p ?o . BIND(?s AS ?alias) "
+				+ "?alias ex:q ?v }", Map.of(), "s", "alias", "v");
+	}
+
+	@Test
+	void assignmentAliasOfNullableOptionalSourceKeepsUnboundRows() throws Exception {
+		assertAssignmentAliasParity(PREFIX + "SELECT ?s ?alias ?v WHERE { ?s ex:p ?o . OPTIONAL { ?s ex:opt ?x } "
+				+ "BIND(?x AS ?alias) OPTIONAL { ?alias ex:q ?v } }", Map.of(), "s", "alias", "v");
+	}
+
+	@Test
+	void assignmentAliasWithTargetBoundByRequestIsCompatibleOrEmpty() throws Exception {
+		String query = PREFIX + "SELECT ?s ?alias ?v WHERE { ?s ex:p ?o . BIND(?s AS ?alias) ?alias ex:q ?v }";
+		ValueFactory f = SimpleValueFactory.getInstance();
+		assertAssignmentAliasParity(query, Map.of("alias", f.createIRI(EX, "s1")), "s", "alias", "v");
+		assertAssignmentAliasParity(query, Map.of("alias", f.createIRI(EX, "other")), "s", "alias", "v");
+	}
+
+	@Test
+	void assignmentAliasOfUnboundVariableLeavesTargetUnbound() throws Exception {
+		assertAssignmentAliasParity(PREFIX + "SELECT ?s ?alias ?v WHERE { ?s ex:p ?o . BIND(?never AS ?alias) "
+				+ "?alias ex:q ?v }", Map.of(), "s", "alias", "v");
+	}
+
+	/** The refined marking lets the generated kernel capture the keyed pattern through an adjacency view. */
+	@Test
+	void assuredAssignmentAliasUsesTheAdjacencyViewInTheGeneratedKernel() throws Exception {
+		String query = PREFIX + "SELECT (<" + ORDERED_AGGREGATE_IRI + ">( ?wanted ) AS ?sequence) WHERE { "
+				+ "?source ?rarePredicate ?gate . FILTER(?gate = \"admit\") ?source ex:choice ?wanted . "
+				+ "BIND(?source AS ?focus) ?focus ex:correlatedFacet ?value }";
+		SailRepository repository = openCorrelatedMemoRepository("assured-alias-adjacency", true);
+		String generic = evaluate(repository, query, false, null).rows()
+				.getFirst()
+				.getValue("sequence")
+				.stringValue();
+		Observed refined = evaluateForcedIrAggregate(repository, query);
+		assertThat(refined.rows().getFirst().getValue("sequence").stringValue()).isEqualTo(generic);
+		assertThat(refined.telemetry()).contains("irAggregate.adjacency[1]");
+		System.setProperty(ASSIGNMENT_ALIAS_FLAG, "false");
+		try {
+			Observed blanket = evaluateForcedIrAggregate(repository, query);
+			assertThat(blanket.rows().getFirst().getValue("sequence").stringValue()).isEqualTo(generic);
+			assertThat(blanket.telemetry()).doesNotContain("irAggregate.adjacency[1]");
+		} finally {
+			System.clearProperty(ASSIGNMENT_ALIAS_FLAG);
+		}
 	}
 
 	private static Map<String, Integer> rowBag(List<BindingSet> rows, String first, String second) {
@@ -1562,6 +1982,11 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 		public long producedMask() {
 			return delegate.producedMask();
 		}
+	}
+
+	/** The multiset of encountered values; an order-sensitive reducer's sequence sorted for a bag comparison. */
+	private static List<String> encounterBag(String sequence) {
+		return Arrays.stream(sequence.split(",")).sorted().toList();
 	}
 
 	private static List<String> aggregateResultRows(List<BindingSet> rows) {

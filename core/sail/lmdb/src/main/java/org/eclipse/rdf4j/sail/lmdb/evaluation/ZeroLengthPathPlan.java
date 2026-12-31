@@ -27,17 +27,18 @@ import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 
 /**
  * M-F1: native standalone {@code ZeroLengthPath}. A query-term constant or true substitution permits store-free
- * identity; an ordinary runtime-bound variable must also occur as a subject or object in the active graph scope. With
- * both endpoints bound, identity additionally requires that the two ids denote the same RDF term (id equality, else
- * materialized {@link Value#equals}); both-free enumerates the distinct nodes occurring as subject or object of a
- * statement in the active graph scope — never the whole dictionary — deduplicating by <em>term</em>. The
- * default-enabled native-ID producer uses exact retained node domains, or ID-only statement dedup, only when the stored
- * dictionary proves that IDs uniquely identify RDF terms. Legacy dictionaries and explicit disable retain ID pre-dedup
- * followed by a Value set, so legacy spellings of one langString term yield one node. Consumer-visible rows remain
- * ordinary native ID rows; no surrounding aggregate, projection or join shape is recognized. Unbound graph variables
- * are declined at compile time (recorded: the generic arm's node-level dedup binds the graph from the first statement
- * mentioning the node, which the per-(graph, node) spec reading contradicts — the native engine abstains from codifying
- * either).
+ * identity, and so does a value that the row around an EXISTS supplies ({@link RowState#entryTermMask}, and
+ * {@link PathEnds} for the exception); an ordinary runtime-bound variable must also occur as a subject or object in the
+ * active graph scope. With both endpoints bound, identity additionally requires that the two ids denote the same RDF
+ * term (id equality, else materialized {@link Value#equals}); both-free enumerates the distinct nodes occurring as
+ * subject or object of a statement in the active graph scope — never the whole dictionary — deduplicating by
+ * <em>term</em>. The default-enabled native-ID producer uses exact retained node domains, or ID-only statement dedup,
+ * only when the stored dictionary proves that IDs uniquely identify RDF terms. Legacy dictionaries and explicit disable
+ * retain ID pre-dedup followed by a Value set, so legacy spellings of one langString term yield one node.
+ * Consumer-visible rows remain ordinary native ID rows; no surrounding aggregate, projection or join shape is
+ * recognized. Unbound graph variables are declined at compile time (recorded: the generic arm's node-level dedup binds
+ * the graph from the first statement mentioning the node, which the per-(graph, node) spec reading contradicts — the
+ * native engine abstains from codifying either).
  */
 @Experimental
 final class ZeroLengthPathPlan implements SlotPlan {
@@ -63,9 +64,7 @@ final class ZeroLengthPathPlan implements SlotPlan {
 	 */
 	final long[] ctxIds;
 	private final long producedMask;
-	private final boolean constantEndpoint;
-	private final boolean subjectSubstitution;
-	private final boolean objectSubstitution;
+	private final PathEnds ends;
 	private final boolean rejectExplicitNullEndpoints;
 
 	ZeroLengthPathPlan(int subjSlot, long subjConst, int objSlot, long objConst, long[] ctxIds) {
@@ -81,9 +80,13 @@ final class ZeroLengthPathPlan implements SlotPlan {
 	ZeroLengthPathPlan(int subjSlot, long subjConst, int objSlot, long objConst, long[] ctxIds,
 			boolean constantEndpoint, boolean subjectSubstitution, boolean objectSubstitution,
 			boolean rejectExplicitNullEndpoints) {
-		this.constantEndpoint = constantEndpoint;
-		this.subjectSubstitution = subjectSubstitution;
-		this.objectSubstitution = objectSubstitution;
+		this(subjSlot, subjConst, objSlot, objConst, ctxIds,
+				PathEnds.of(constantEndpoint, subjectSubstitution, objectSubstitution), rejectExplicitNullEndpoints);
+	}
+
+	ZeroLengthPathPlan(int subjSlot, long subjConst, int objSlot, long objConst, long[] ctxIds, PathEnds ends,
+			boolean rejectExplicitNullEndpoints) {
+		this.ends = ends;
 		this.rejectExplicitNullEndpoints = rejectExplicitNullEndpoints;
 		this.subjSlot = subjSlot;
 		this.subjConst = subjConst;
@@ -145,16 +148,24 @@ final class ZeroLengthPathPlan implements SlotPlan {
 
 	/**
 	 * Whether a bound endpoint relates to itself. Ordinary Join bindings restrict a variable domain; they do not turn
-	 * variables into query constants, so the term must also occur as a node in {@code contexts}.
+	 * variables into query constants, so the term must also occur as a node in {@code contexts}, which is as
+	 * {@link #ctxIds}: a path can learn its graph only when it is opened. A value that an EXISTS around the path has
+	 * put in the place of the variable follows the rule of {@link PathEnds}.
 	 */
 	boolean admitsIdentity(RowState row, boolean subjectBound, boolean objectBound, long identity, long[] contexts)
 			throws IOException {
-		return !requiresNodeMembership(subjectBound, objectBound) || isGraphNode(row, identity, contexts);
+		return ends.matchThemselves(subjectBound, objectBound, subjectBound && isEntryTerm(row, subjSlot),
+				objectBound && isEntryTerm(row, objSlot)) || isGraphNode(row, identity, contexts);
 	}
 
-	private boolean isGraphNode(RowState row, long identity, long[] ctxIds) throws IOException {
+	/** Whether the slot holds a value that an EXISTS around the path has put in the place of the variable. */
+	private boolean isEntryTerm(RowState row, int slot) {
+		return ends.inExistsBody() && slot >= 0 && (row.entryTermMask & 1L << slot) != 0L;
+	}
+
+	private boolean isGraphNode(RowState row, long identity, long[] contexts) throws IOException {
 		row.cancellation.check();
-		if (ctxIds != null && ctxIds.length == 0) {
+		if (contexts != null && contexts.length == 0) {
 			return false;
 		}
 		NativeLmdbQuerySource stored = row.source;
@@ -170,11 +181,11 @@ final class ZeroLengthPathPlan implements SlotPlan {
 			if (storedId == UNKNOWN) {
 				return false;
 			}
-			if (ctxIds == null) {
+			if (contexts == null) {
 				return hasNode(row, storedId, UNKNOWN);
 			}
 			int tick = 0;
-			for (long ctx : ctxIds) {
+			for (long ctx : contexts) {
 				LmdbNativeProbeDeadline.poll(++tick);
 				row.cancellation.poll(tick);
 				if (hasNode(row, storedId, ctx)) {
@@ -189,13 +200,13 @@ final class ZeroLengthPathPlan implements SlotPlan {
 			return false;
 		}
 		try (NativeLmdbQuerySource.NativeProbe probe = row.source.newProbe(row.cursorCancellation())) {
-			int contexts = ctxIds == null ? 1 : ctxIds.length;
+			int scopes = contexts == null ? 1 : contexts.length;
 			int tick = 0;
-			for (int context = 0; context < contexts; context++) {
+			for (int context = 0; context < scopes; context++) {
 				LmdbNativeProbeDeadline.poll(++tick);
 				row.cancellation.poll(tick);
 				try (RecordIterator records = probe.open(UNKNOWN, UNKNOWN, UNKNOWN,
-						ctxIds == null ? UNKNOWN : ctxIds[context])) {
+						contexts == null ? UNKNOWN : contexts[context])) {
 					long[] record;
 					while ((record = records.next()) != null) {
 						LmdbNativeProbeDeadline.poll(++tick);
@@ -270,9 +281,7 @@ final class ZeroLengthPathPlan implements SlotPlan {
 	}
 
 	boolean requiresNodeMembership(boolean subjectBound, boolean objectBound) {
-		return !constantEndpoint
-				&& !(subjectSubstitution && subjectBound)
-				&& !(objectSubstitution && objectBound);
+		return !ends.matchThemselves(subjectBound, objectBound, false, false);
 	}
 
 	private boolean boundEndpoint(long boundMask) {
@@ -284,6 +293,51 @@ final class ZeroLengthPathPlan implements SlotPlan {
 	@Override
 	public long producedMask() {
 		return producedMask;
+	}
+}
+
+/**
+ * What the algebra says about the two ends of a path. It decides whether a bound end matches itself in zero steps
+ * because it is a term of the query, or only as a node of the searched graph. The rule is that of the ordinary
+ * evaluator ({@code ZeroLengthPathIteration} and {@code PathIteration.evaluateZeroLength}): a written constant and a
+ * substituted value are terms. EXISTS substitutes the row around it into its body, but in a {@code *} path between two
+ * named variables that both have a value, such a term must be a node of the graph if the other end has its value from
+ * the body itself.
+ *
+ * @param constant           whether an end is written as a term, or needs no test because a pattern of the same graph
+ *                           binds it to a node
+ * @param subjectSubstituted whether the evaluation context names the subject as a substitution
+ * @param objectSubstituted  the same for the object
+ * @param subjectCorrelated  whether the context has the subject from the row around an EXISTS
+ * @param objectCorrelated   the same for the object
+ * @param inExistsBody       whether the row around a native EXISTS can supply the ends ({@link RowState#entryTermMask})
+ * @param namedClosure       whether the path is a {@code *} path between two named variables
+ */
+@Experimental
+record PathEnds(boolean constant, boolean subjectSubstituted, boolean objectSubstituted, boolean subjectCorrelated,
+		boolean objectCorrelated, boolean inExistsBody, boolean namedClosure) {
+
+	/** The ends of a path outside an EXISTS. */
+	static PathEnds of(boolean constant, boolean subjectSubstituted, boolean objectSubstituted) {
+		return new PathEnds(constant, subjectSubstituted, objectSubstituted, false, false, false, false);
+	}
+
+	/**
+	 * Whether a bound end, or two equal ones, match without a look at the graph.
+	 *
+	 * @param subjectEntry whether the row around a native EXISTS has bound the subject
+	 * @param objectEntry  the same for the object
+	 */
+	boolean matchThemselves(boolean subjectBound, boolean objectBound, boolean subjectEntry, boolean objectEntry) {
+		if (constant) {
+			return true;
+		}
+		boolean subjectTerm = subjectBound && (subjectSubstituted || subjectEntry);
+		boolean objectTerm = objectBound && (objectSubstituted || objectEntry);
+		if (namedClosure && subjectBound && objectBound && subjectTerm != objectTerm) {
+			return subjectTerm ? !subjectCorrelated && !subjectEntry : !objectCorrelated && !objectEntry;
+		}
+		return subjectTerm || objectTerm;
 	}
 }
 
@@ -343,7 +397,8 @@ final class ZeroLengthIdentityCursor implements RowCursor {
 final class ZeroLengthNodeCursor implements RowCursor {
 	private final RowState row;
 	private final ZeroLengthPathPlan plan;
-	private final LongHashSet seenIds = new LongHashSet(256);
+	private final PathTraversalMemory memory;
+	private final PathNodeSet seenIds;
 	private final HashSet<Value> seenTerms;
 	private NativeLmdbQuerySource.NativeProbe probe;
 	private RecordIterator statements;
@@ -356,6 +411,8 @@ final class ZeroLengthNodeCursor implements RowCursor {
 	ZeroLengthNodeCursor(RowState row, ZeroLengthPathPlan plan, boolean canonicalNodes) {
 		this.row = row;
 		this.plan = plan;
+		this.memory = new PathTraversalMemory(row);
+		this.seenIds = new PathNodeSet(memory);
 		this.seenTerms = canonicalNodes ? null : new HashSet<>();
 	}
 
@@ -440,6 +497,7 @@ final class ZeroLengthNodeCursor implements RowCursor {
 	@Override
 	public void close() {
 		release();
+		memory.close();
 		if (statements != null) {
 			statements.close();
 			statements = null;

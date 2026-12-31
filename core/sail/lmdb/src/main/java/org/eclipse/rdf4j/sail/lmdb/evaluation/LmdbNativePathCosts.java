@@ -199,7 +199,7 @@ final class LmdbNativePathCosts {
 		return result.build();
 	}
 
-	/** GeneralPathEvaluation eagerly runs its arbitrary step through native cursors in every enclosing tier. */
+	/** A complete search. GeneralPathEvaluation runs its arbitrary step through native cursors in every tier. */
 	static LmdbNativeCostVector generalBody(GeneralPathPlan path, RowState row, long mask) {
 		return generalBody(path, row, mask, mask);
 	}
@@ -238,7 +238,7 @@ final class LmdbNativePathCosts {
 		body = body.plus(uncertain(Feature.MEMBERSHIP_TEST, multiply(2D,
 				multiply(expansions, Double.isFinite(expansionRows) ? expansionRows : frontier))));
 		if (bothFree) {
-			// collectStarts evaluates the complete step once, before any per-start BFS.
+			// The complete step is evaluated once more for the start nodes.
 			body = body.plus(LmdbNativeCostVectors.repeated(
 					LmdbNativePlanExecutionProfile.profile(path.step, row, stepMask, stepAssured, Mode.SEQUENTIAL),
 					graphs, RowBounds.UNKNOWN));

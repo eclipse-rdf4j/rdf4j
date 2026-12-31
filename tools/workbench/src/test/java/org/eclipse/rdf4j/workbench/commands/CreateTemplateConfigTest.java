@@ -101,12 +101,12 @@ class CreateTemplateConfigTest {
 	}
 
 	@Test
-	void lmdbTemplateRepositoryDefaultOmitsSketchEstimatorEnabled() throws IOException {
+	void lmdbTemplateIgnoresAnObsoleteSubmittedSketchSetting() throws IOException {
 		CreateTemplateConfig template = CreateTemplateConfig.load("lmdb");
 		Map<String, String> values = defaultTemplateValues(template);
 		values.put("Repository ID", "lmdb-auto");
 		values.put("Repository title", "LMDB auto");
-		values.put("Sketch estimator enabled", "__workbench_unset__");
+		values.put("Sketch estimator enabled", "true");
 
 		Model model = template.bind(values);
 		assertThat(model.contains(null, VF.createIRI("http://rdf4j.org/config/sail/lmdb#sketchEstimatorEnabled"), null))
@@ -114,6 +114,36 @@ class CreateTemplateConfigTest {
 		assertThat(
 				model.contains(null, VF.createIRI("http://rdf4j.org/config/sail/lmdb#optimizerSamplingEnabled"), null))
 						.isTrue();
+	}
+
+	@Test
+	void lmdbTemplateExposesPredicateGuaranteeControls() throws IOException {
+		CreateTemplateConfig template = CreateTemplateConfig.load("lmdb");
+
+		assertThat(field(template, "Predicate guarantee index").getControl())
+				.isEqualTo(CreateTemplateConfig.FieldControl.RADIO);
+		assertThat(field(template, "Predicate guarantee rebuild on startup").getControl())
+				.isEqualTo(CreateTemplateConfig.FieldControl.RADIO);
+		assertThat(field(template, "Predicate guarantee excluded predicates").getSize()).isEqualTo(80);
+
+		Map<String, String> values = defaultTemplateValues(template);
+		values.put("Repository ID", "lmdb-predicate-guarantee");
+		values.put("Repository title", "LMDB predicate guarantee");
+		values.put("Predicate guarantee index", "false");
+		values.put("Predicate guarantee rebuild on startup", "false");
+		values.put("Predicate guarantee excluded predicates",
+				"http://example.com/private, http://example.com/volatile");
+
+		Model model = template.bind(values);
+
+		String lmdb = "http://rdf4j.org/config/sail/lmdb#";
+		assertThat(model.contains(null, VF.createIRI(lmdb, "predicateGuaranteeIndexEnabled"), VF.createLiteral(false)))
+				.isTrue();
+		assertThat(
+				model.contains(null, VF.createIRI(lmdb, "predicateGuaranteeIndexAutoRebuild"), VF.createLiteral(false)))
+						.isTrue();
+		assertThat(model.contains(null, VF.createIRI(lmdb, "predicateGuaranteeExcludedPredicates"),
+				VF.createLiteral("http://example.com/private, http://example.com/volatile"))).isTrue();
 	}
 
 	@Test

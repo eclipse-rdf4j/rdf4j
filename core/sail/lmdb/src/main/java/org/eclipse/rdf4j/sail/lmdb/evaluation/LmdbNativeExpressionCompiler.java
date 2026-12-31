@@ -129,9 +129,9 @@ public final class LmdbNativeExpressionCompiler {
 		this.source = source;
 		this.codec = codec;
 		this.slots = slots;
-		this.scalar = new LmdbNativeScalarExpressionCompiler(source, codec, slots, assuredMask, allowVolatile,
-				scopedEvaluation, compileContext, this::compileValue, this::compileString, this::compileLength,
-				() -> invocationCompiler);
+		this.scalar = new LmdbNativeScalarExpressionCompiler(source, codec, slots, strictCompare, assuredMask,
+				allowVolatile, scopedEvaluation, compileContext, this::compileValue, this::compileString,
+				this::compileLength, () -> invocationCompiler);
 		this.strictCompare = strictCompare;
 		this.assuredMask = assuredMask;
 		this.inlineResultsAvailable = codec.inlinesLiterals();
@@ -490,9 +490,6 @@ public final class LmdbNativeExpressionCompiler {
 			});
 		}
 		if (expr instanceof If branch) {
-			if (!LmdbNativeAggregateFilterCompiler.cannotProduceError(branch.getCondition())) {
-				return null;
-			}
 			LmdbNativeCompiledTruth condition = compileTruth(branch.getCondition());
 			LmdbNativeCompiledTruth result = compileTruth(branch.getResult());
 			LmdbNativeCompiledTruth alternative = compileTruth(branch.getAlternative());
@@ -625,8 +622,24 @@ public final class LmdbNativeExpressionCompiler {
 				return l.equals(r) ? TRUE : FALSE;
 			});
 		}
+		return compileTermIdentity(left, LmdbNativeScalarExpressionCompiler.constantOperand(sameTerm.getLeftArg()),
+				right, LmdbNativeScalarExpressionCompiler.constantOperand(sameTerm.getRightArg()));
+	}
+
+	/**
+	 * Equal ids name one term. Different ids name different terms only when both belong to the store: a term that the
+	 * query produced itself (BIND, VALUES) has an id of its own, and a constant that the store does not hold has none.
+	 * Those are compared by value.
+	 */
+	private LmdbNativeCompiledTruth compileTermIdentity(LmdbNativeCompiledId left, Value leftConstant,
+			LmdbNativeCompiledId right, Value rightConstant) {
+		if (leftConstant != null && rightConstant != null) {
+			LmdbNativeTruth result = leftConstant.equals(rightConstant) ? TRUE : FALSE;
+			return truth(0L, row -> result);
+		}
 		boolean checkLeft = mayBeUnbound(left.requiredMask);
 		boolean checkRight = mayBeUnbound(right.requiredMask);
+		boolean storeIdsDecide = differsFromOtherStoreIds(leftConstant) && differsFromOtherStoreIds(rightConstant);
 		return truth(left.requiredMask | right.requiredMask, row -> {
 			long l = left.evaluator.eval(row);
 			long r = right.evaluator.eval(row);
@@ -637,8 +650,38 @@ public final class LmdbNativeExpressionCompiler {
 			if (checkRight && (r == NativeLmdbQuerySource.UNKNOWN_ID || r == 0L)) {
 				return ERROR;
 			}
-			return l == r ? TRUE : FALSE;
+			if (l == r) {
+				return TRUE;
+			}
+			NativeTermAuthority authority = row.termAuthority();
+			if (storeIdsDecide && (leftConstant != null || storedId(l, authority))
+					&& (rightConstant != null || storedId(r, authority))) {
+				return FALSE;
+			}
+			Value leftValue = leftConstant != null ? leftConstant : termOf(l, authority);
+			Value rightValue = rightConstant != null ? rightConstant : termOf(r, authority);
+			if (leftValue == null || rightValue == null) {
+				return ERROR;
+			}
+			return leftValue.equals(rightValue) ? TRUE : FALSE;
 		});
+	}
+
+	/**
+	 * Whether a stored term with another id than the constant, which may have none, is never the same term. Only a
+	 * dictionary that keeps several spellings of one language tag breaks this.
+	 */
+	private boolean differsFromOtherStoreIds(Value constant) {
+		return constant == null || LmdbNativeAggregatePlannerBase.termSafeAbsenceProof(constant)
+				|| source.hasCanonicalIds();
+	}
+
+	private static boolean storedId(long id, NativeTermAuthority authority) {
+		return authority == null || authority.kind(id) == NativeIdKind.STORE;
+	}
+
+	private Value termOf(long id, NativeTermAuthority authority) {
+		return authority == null ? source.lazyValue(id) : authority.valueOf(id);
 	}
 
 	private LmdbNativeCompiledTruth compileCompare(Compare compare) {
@@ -1403,9 +1446,6 @@ public final class LmdbNativeExpressionCompiler {
 
 	private LmdbNativeCompiledValue compileValueExpression(ValueExpr expr) {
 		if (expr instanceof If branch) {
-			if (!LmdbNativeAggregateFilterCompiler.cannotProduceError(branch.getCondition())) {
-				return null;
-			}
 			LmdbNativeCompiledTruth condition = compileTruth(branch.getCondition());
 			LmdbNativeCompiledValue result = compileValue(branch.getResult());
 			LmdbNativeCompiledValue alternative = compileValue(branch.getAlternative());

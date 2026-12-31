@@ -77,7 +77,9 @@ class LmdbNativeKernelGroupedDistinctTest {
 			fixture(connection);
 			String query = PREFIX + "?award " + RETAINED + HOUSE;
 			GenericPlanNode plan = explain(connection, query, strategy);
-			assertThat(executionPath(plan)).isEqualTo(strategy);
+			// The projection boundary is the outermost route; the selected kernel serves the argument under it.
+			assertThat(executionPath(plan)).isEqualTo("nativeProjectionBoundary");
+			assertThat(servedBy(plan, strategy)).as("the selected kernel ran under the boundary").isTrue();
 
 			List<BindingSet> nativeRows = rows(connection, query, strategy);
 			assertThat(nativeRows).hasSize(9).containsExactlyInAnyOrderElementsOf(genericRows(connection, query));
@@ -85,6 +87,7 @@ class LmdbNativeKernelGroupedDistinctTest {
 			assertThat(rows(connection, query + "OFFSET 2 LIMIT 4", strategy))
 					.containsExactlyElementsOf(nativeRows.subList(2, 6));
 
+			// The nullable columns seal the projection, and the row step under it removes the duplicates itself.
 			assertThat(metric(plan, "nativeDistinctPartitionWidth")).isEqualTo(1);
 			assertThat(metric(plan, "nativeDistinctPeakKeys")).isEqualTo(4);
 		} finally {
@@ -100,9 +103,12 @@ class LmdbNativeKernelGroupedDistinctTest {
 			fixture(connection);
 			String query = PREFIX + RETAINED + HOUSE;
 			GenericPlanNode plan = explain(connection, query, strategy);
-			assertThat(executionPath(plan)).isEqualTo(strategy);
+			// The projection boundary is the outermost route; the selected kernel serves the argument under it.
+			assertThat(executionPath(plan)).isEqualTo("nativeProjectionBoundary");
+			assertThat(servedBy(plan, strategy)).as("the selected kernel ran under the boundary").isTrue();
 			assertThat(rows(connection, query, strategy)).hasSize(5)
 					.containsExactlyInAnyOrderElementsOf(genericRows(connection, query));
+			// The nullable columns seal the projection, and the row step under it removes the duplicates itself.
 			assertThat(metric(plan, "nativeDistinctPartitionWidth")).isZero();
 			assertThat(metric(plan, "nativeDistinctPeakKeys")).isEqualTo(5);
 		} finally {
@@ -187,6 +193,21 @@ class LmdbNativeKernelGroupedDistinctTest {
 			}
 		}
 		return null;
+	}
+
+	private static boolean servedBy(GenericPlanNode node, String path) {
+		String actual = node.getStringMetricActual("nativeExecutionPath");
+		if (actual != null && actual.equals(path)) {
+			return true;
+		}
+		if (node.getPlans() != null) {
+			for (GenericPlanNode child : node.getPlans()) {
+				if (servedBy(child, path)) {
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	private static long metric(GenericPlanNode node, String name) {

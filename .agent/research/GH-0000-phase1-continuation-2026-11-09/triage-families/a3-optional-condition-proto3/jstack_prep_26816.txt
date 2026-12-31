@@ -1,0 +1,423 @@
+2026-11-17 00:39:50
+Full thread dump OpenJDK 64-Bit Server VM (27.0.1+9 mixed mode, sharing)
+                 JDK version: OpenJDK Runtime Environment Zulu27.30+107-CA (27.0.1+9) (build 27.0.1+9)
+
+Threads class SMR info:
+_java_thread_list=0x00000007fb6da500, length=19, elements={
+0x0000000100d19300, 0x00000007ff110800, 0x00000007ff110000, 0x00000007ff111000,
+0x00000007ff111800, 0x00000007ff112000, 0x00000007ff112800, 0x00000007ff113000,
+0x00000007ff154000, 0x00000007ff156800, 0x00000008005ca000, 0x00000008005ca800,
+0x0000000800760800, 0x0000000803c1a000, 0x0000000803a2c000, 0x0000000801df0000,
+0x000000080534c000, 0x000000080534e000, 0x0000000800c8e000
+}
+
+"main" #3 [5123] prio=5 os_prio=31 cpu=61802.24ms elapsed=966.81s tid=0x0000000100d19300 nid=5123 waiting on condition  [0x000000016fa4d000]
+   java.lang.Thread.State: WAITING (parking)
+	at jdk.internal.misc.Unsafe.park(java.base@27.0.1/Native Method)
+	- parking to wait for  <0x00000003d6c00000> (a org.eclipse.rdf4j.sail.lmdb.bulk.BulkTaskScheduler$TrackedTask)
+	at java.util.concurrent.locks.LockSupport.park(java.base@27.0.1/LockSupport.java:223)
+	at java.util.concurrent.FutureTask.awaitDone(java.base@27.0.1/FutureTask.java:513)
+	at java.util.concurrent.FutureTask.get(java.base@27.0.1/FutureTask.java:192)
+	at org.eclipse.rdf4j.sail.lmdb.bulk.BulkTaskScheduler.runOrdered(BulkTaskScheduler.java:696)
+	at org.eclipse.rdf4j.sail.lmdb.bulk.ValueStoreBulkRecords.finishTupleSorters(ValueStoreBulkRecords.java:247)
+	at org.eclipse.rdf4j.sail.lmdb.bulk.ValueStoreBulkRecords.build(ValueStoreBulkRecords.java:150)
+	at org.eclipse.rdf4j.sail.lmdb.bulk.ValueStoreBulkRecords.build(ValueStoreBulkRecords.java:56)
+	at org.eclipse.rdf4j.sail.lmdb.bulk.LmdbBulkLoaderEngine.load(LmdbBulkLoaderEngine.java:195)
+	at org.eclipse.rdf4j.sail.lmdb.bulk.LmdbBulkLoaderEngine.load(LmdbBulkLoaderEngine.java:41)
+	at org.eclipse.rdf4j.sail.lmdb.bulk.LmdbBulkLoader.load(LmdbBulkLoader.java:163)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbPreparedBulkStoreTest.load(LmdbPreparedBulkStoreTest.java:1160)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbPreparedBulkStoreTest.defaultCapacityAllowsTenPercentAppendsWithoutGrowth(LmdbPreparedBulkStoreTest.java:215)
+	at java.lang.invoke.LambdaForm$DMH/0x000003ff0185c000.invokeVirtual(java.base@27.0.1/LambdaForm$DMH)
+	at java.lang.invoke.LambdaForm$MH/0x000003ff019b0800.invoke(java.base@27.0.1/LambdaForm$MH)
+	at java.lang.invoke.Invokers$Holder.invokeExact_MT(java.base@27.0.1/Invokers$Holder)
+	at jdk.internal.reflect.DirectMethodHandleAccessor.invokeImpl(java.base@27.0.1/DirectMethodHandleAccessor.java:155)
+	at jdk.internal.reflect.DirectMethodHandleAccessor.invoke(java.base@27.0.1/DirectMethodHandleAccessor.java:104)
+	at java.lang.reflect.Method.invoke(java.base@27.0.1/Method.java:583)
+	at org.junit.platform.commons.util.ReflectionUtils.invokeMethod(ReflectionUtils.java:700)
+	at org.junit.platform.commons.support.ReflectionSupport.invokeMethod(ReflectionSupport.java:528)
+	at org.junit.jupiter.engine.support.MethodReflectionUtils.invoke(MethodReflectionUtils.java:53)
+	at org.junit.jupiter.engine.execution.MethodInvocation.proceed(MethodInvocation.java:61)
+	at org.junit.jupiter.engine.execution.InvocationInterceptorChain$ValidatingInvocation.proceed(InvocationInterceptorChain.java:124)
+	at org.junit.jupiter.engine.extension.SameThreadTimeoutInvocation.proceed(SameThreadTimeoutInvocation.java:51)
+	at org.junit.jupiter.engine.extension.TimeoutExtension.intercept(TimeoutExtension.java:163)
+	at org.junit.jupiter.engine.extension.TimeoutExtension.interceptTestableMethod(TimeoutExtension.java:148)
+	at org.junit.jupiter.engine.extension.TimeoutExtension.interceptTestTemplateMethod(TimeoutExtension.java:94)
+	at org.junit.jupiter.engine.descriptor.TestTemplateInvocationTestDescriptor$$Lambda/0x000003ff0184b000.apply(Unknown Source)
+	at org.junit.jupiter.engine.execution.InterceptingExecutableInvoker$ReflectiveInterceptorCall.lambda$ofVoidMethod$0(InterceptingExecutableInvoker.java:124)
+	at org.junit.jupiter.engine.execution.InterceptingExecutableInvoker$ReflectiveInterceptorCall$$Lambda/0x000003ff01235400.apply(Unknown Source)
+	at org.junit.jupiter.engine.execution.InterceptingExecutableInvoker.lambda$invoke$0(InterceptingExecutableInvoker.java:105)
+	at org.junit.jupiter.engine.execution.InterceptingExecutableInvoker$$Lambda/0x000003ff01236000.apply(Unknown Source)
+	at org.junit.jupiter.engine.execution.InvocationInterceptorChain$InterceptedInvocation.proceed(InvocationInterceptorChain.java:99)
+	at org.junit.jupiter.engine.execution.InvocationInterceptorChain.proceed(InvocationInterceptorChain.java:66)
+	at org.junit.jupiter.engine.execution.InvocationInterceptorChain.chainAndInvoke(InvocationInterceptorChain.java:47)
+	at org.junit.jupiter.engine.execution.InvocationInterceptorChain.invoke(InvocationInterceptorChain.java:39)
+	at org.junit.jupiter.engine.execution.InterceptingExecutableInvoker.invoke(InterceptingExecutableInvoker.java:104)
+	at org.junit.jupiter.engine.execution.InterceptingExecutableInvoker.invoke(InterceptingExecutableInvoker.java:98)
+	at org.junit.jupiter.engine.execution.InterceptingExecutableInvoker.invokeVoid(InterceptingExecutableInvoker.java:71)
+	at org.junit.jupiter.engine.descriptor.TestMethodTestDescriptor.lambda$invokeTestMethod$0(TestMethodTestDescriptor.java:219)
+	at org.junit.jupiter.engine.descriptor.TestMethodTestDescriptor$$Lambda/0x000003ff01234c00.execute(Unknown Source)
+	at org.junit.platform.engine.support.hierarchical.ThrowableCollector.execute(ThrowableCollector.java:74)
+	at org.junit.jupiter.engine.descriptor.TestMethodTestDescriptor.invokeTestMethod(TestMethodTestDescriptor.java:215)
+	at org.junit.jupiter.engine.descriptor.TestMethodTestDescriptor.execute(TestMethodTestDescriptor.java:157)
+	at org.junit.jupiter.engine.descriptor.TestMethodTestDescriptor.execute(TestMethodTestDescriptor.java:70)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask.lambda$executeRecursively$2(NodeTestTask.java:176)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask$$Lambda/0x000003ff01205c00.execute(Unknown Source)
+	at org.junit.platform.engine.support.hierarchical.ThrowableCollector.execute(ThrowableCollector.java:74)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask.lambda$executeRecursively$1(NodeTestTask.java:166)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask$$Lambda/0x000003ff01205800.invoke(Unknown Source)
+	at org.junit.platform.engine.support.hierarchical.Node.around(Node.java:139)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask.lambda$executeRecursively$0(NodeTestTask.java:164)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask$$Lambda/0x000003ff01205000.execute(Unknown Source)
+	at org.junit.platform.engine.support.hierarchical.ThrowableCollector.execute(ThrowableCollector.java:74)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask.executeRecursively(NodeTestTask.java:163)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask.execute(NodeTestTask.java:116)
+	at org.junit.platform.engine.support.hierarchical.SameThreadHierarchicalTestExecutorService.submit(SameThreadHierarchicalTestExecutorService.java:36)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask$DefaultDynamicTestExecutor.execute(NodeTestTask.java:268)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask$DefaultDynamicTestExecutor.execute(NodeTestTask.java:246)
+	at org.junit.jupiter.engine.descriptor.TemplateExecutor.execute(TemplateExecutor.java:96)
+	at org.junit.jupiter.engine.descriptor.TemplateExecutor.lambda$executeForProvider$1(TemplateExecutor.java:59)
+	at org.junit.jupiter.engine.descriptor.TemplateExecutor$$Lambda/0x000003ff0184e800.accept(Unknown Source)
+	at java.util.Optional.ifPresent(java.base@27.0.1/Optional.java:182)
+	at org.junit.jupiter.engine.descriptor.TemplateExecutor.lambda$executeForProvider$0(TemplateExecutor.java:59)
+	at org.junit.jupiter.engine.descriptor.TemplateExecutor$$Lambda/0x000003ff01841c00.accept(Unknown Source)
+	at java.util.stream.ForEachOps$ForEachOp$OfRef.accept(java.base@27.0.1/ForEachOps.java:186)
+	at java.util.stream.ReferencePipeline$3$1.accept(java.base@27.0.1/ReferencePipeline.java:214)
+	at java.util.stream.ForEachOps$ForEachOp$OfRef.accept(java.base@27.0.1/ForEachOps.java:186)
+	at java.util.stream.ForEachOps$ForEachOp$OfRef.accept(java.base@27.0.1/ForEachOps.java:186)
+	at java.util.stream.ReferencePipeline$3$1.accept(java.base@27.0.1/ReferencePipeline.java:214)
+	at java.util.Spliterators$ArraySpliterator.forEachRemaining(java.base@27.0.1/Spliterators.java:1024)
+	at java.util.stream.AbstractPipeline.copyInto(java.base@27.0.1/AbstractPipeline.java:570)
+	at java.util.stream.AbstractPipeline.wrapAndCopyInto(java.base@27.0.1/AbstractPipeline.java:560)
+	at java.util.stream.ForEachOps$ForEachOp.evaluateSequential(java.base@27.0.1/ForEachOps.java:153)
+	at java.util.stream.ForEachOps$ForEachOp$OfRef.evaluateSequential(java.base@27.0.1/ForEachOps.java:176)
+	at java.util.stream.AbstractPipeline.evaluate(java.base@27.0.1/AbstractPipeline.java:265)
+	at java.util.stream.ReferencePipeline.forEach(java.base@27.0.1/ReferencePipeline.java:632)
+	at java.util.stream.ReferencePipeline$7$1FlatMap.accept(java.base@27.0.1/ReferencePipeline.java:293)
+	at java.util.ArrayList$ArrayListSpliterator.forEachRemaining(java.base@27.0.1/ArrayList.java:1724)
+	at java.util.stream.AbstractPipeline.copyInto(java.base@27.0.1/AbstractPipeline.java:570)
+	at java.util.stream.AbstractPipeline.wrapAndCopyInto(java.base@27.0.1/AbstractPipeline.java:560)
+	at java.util.stream.ForEachOps$ForEachOp.evaluateSequential(java.base@27.0.1/ForEachOps.java:153)
+	at java.util.stream.ForEachOps$ForEachOp$OfRef.evaluateSequential(java.base@27.0.1/ForEachOps.java:176)
+	at java.util.stream.AbstractPipeline.evaluate(java.base@27.0.1/AbstractPipeline.java:265)
+	at java.util.stream.ReferencePipeline.forEach(java.base@27.0.1/ReferencePipeline.java:632)
+	at java.util.stream.ReferencePipeline$7$1FlatMap.accept(java.base@27.0.1/ReferencePipeline.java:293)
+	at java.util.stream.ReferencePipeline$3$1.accept(java.base@27.0.1/ReferencePipeline.java:214)
+	at java.util.stream.ReferencePipeline$3$1.accept(java.base@27.0.1/ReferencePipeline.java:214)
+	at java.util.stream.ReferencePipeline$3$1.accept(java.base@27.0.1/ReferencePipeline.java:214)
+	at java.util.Collections$2.tryAdvance(java.base@27.0.1/Collections.java:5189)
+	at java.util.Collections$2.forEachRemaining(java.base@27.0.1/Collections.java:5197)
+	at java.util.stream.AbstractPipeline.copyInto(java.base@27.0.1/AbstractPipeline.java:570)
+	at java.util.stream.AbstractPipeline.wrapAndCopyInto(java.base@27.0.1/AbstractPipeline.java:560)
+	at java.util.stream.ForEachOps$ForEachOp.evaluateSequential(java.base@27.0.1/ForEachOps.java:153)
+	at java.util.stream.ForEachOps$ForEachOp$OfRef.evaluateSequential(java.base@27.0.1/ForEachOps.java:176)
+	at java.util.stream.AbstractPipeline.evaluate(java.base@27.0.1/AbstractPipeline.java:265)
+	at java.util.stream.ReferencePipeline.forEach(java.base@27.0.1/ReferencePipeline.java:632)
+	at org.junit.jupiter.engine.descriptor.TemplateExecutor.executeForProvider(TemplateExecutor.java:57)
+	at org.junit.jupiter.engine.descriptor.TemplateExecutor.execute(TemplateExecutor.java:46)
+	at org.junit.jupiter.engine.descriptor.TestTemplateTestDescriptor.execute(TestTemplateTestDescriptor.java:112)
+	at org.junit.jupiter.engine.descriptor.TestTemplateTestDescriptor.execute(TestTemplateTestDescriptor.java:40)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask.lambda$executeRecursively$2(NodeTestTask.java:176)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask$$Lambda/0x000003ff01205c00.execute(Unknown Source)
+	at org.junit.platform.engine.support.hierarchical.ThrowableCollector.execute(ThrowableCollector.java:74)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask.lambda$executeRecursively$1(NodeTestTask.java:166)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask$$Lambda/0x000003ff01205800.invoke(Unknown Source)
+	at org.junit.platform.engine.support.hierarchical.Node.around(Node.java:139)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask.lambda$executeRecursively$0(NodeTestTask.java:164)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask$$Lambda/0x000003ff01205000.execute(Unknown Source)
+	at org.junit.platform.engine.support.hierarchical.ThrowableCollector.execute(ThrowableCollector.java:74)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask.executeRecursively(NodeTestTask.java:163)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask.execute(NodeTestTask.java:116)
+	at org.junit.platform.engine.support.hierarchical.SameThreadHierarchicalTestExecutorService$$Lambda/0x000003ff01207000.accept(Unknown Source)
+	at java.util.ArrayList.forEach(java.base@27.0.1/ArrayList.java:1612)
+	at org.junit.platform.engine.support.hierarchical.SameThreadHierarchicalTestExecutorService.invokeAll(SameThreadHierarchicalTestExecutorService.java:42)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask.lambda$executeRecursively$2(NodeTestTask.java:180)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask$$Lambda/0x000003ff01205c00.execute(Unknown Source)
+	at org.junit.platform.engine.support.hierarchical.ThrowableCollector.execute(ThrowableCollector.java:74)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask.lambda$executeRecursively$1(NodeTestTask.java:166)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask$$Lambda/0x000003ff01205800.invoke(Unknown Source)
+	at org.junit.platform.engine.support.hierarchical.Node.around(Node.java:139)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask.lambda$executeRecursively$0(NodeTestTask.java:164)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask$$Lambda/0x000003ff01205000.execute(Unknown Source)
+	at org.junit.platform.engine.support.hierarchical.ThrowableCollector.execute(ThrowableCollector.java:74)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask.executeRecursively(NodeTestTask.java:163)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask.execute(NodeTestTask.java:116)
+	at org.junit.platform.engine.support.hierarchical.SameThreadHierarchicalTestExecutorService$$Lambda/0x000003ff01207000.accept(Unknown Source)
+	at java.util.ArrayList.forEach(java.base@27.0.1/ArrayList.java:1612)
+	at org.junit.platform.engine.support.hierarchical.SameThreadHierarchicalTestExecutorService.invokeAll(SameThreadHierarchicalTestExecutorService.java:42)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask.lambda$executeRecursively$2(NodeTestTask.java:180)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask$$Lambda/0x000003ff01205c00.execute(Unknown Source)
+	at org.junit.platform.engine.support.hierarchical.ThrowableCollector.execute(ThrowableCollector.java:74)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask.lambda$executeRecursively$1(NodeTestTask.java:166)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask$$Lambda/0x000003ff01205800.invoke(Unknown Source)
+	at org.junit.platform.engine.support.hierarchical.Node.around(Node.java:139)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask.lambda$executeRecursively$0(NodeTestTask.java:164)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask$$Lambda/0x000003ff01205000.execute(Unknown Source)
+	at org.junit.platform.engine.support.hierarchical.ThrowableCollector.execute(ThrowableCollector.java:74)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask.executeRecursively(NodeTestTask.java:163)
+	at org.junit.platform.engine.support.hierarchical.NodeTestTask.execute(NodeTestTask.java:116)
+	at org.junit.platform.engine.support.hierarchical.SameThreadHierarchicalTestExecutorService.submit(SameThreadHierarchicalTestExecutorService.java:36)
+	at org.junit.platform.engine.support.hierarchical.HierarchicalTestExecutor.execute(HierarchicalTestExecutor.java:52)
+	at org.junit.platform.engine.support.hierarchical.HierarchicalTestEngine.execute(HierarchicalTestEngine.java:58)
+	at org.junit.platform.launcher.core.EngineExecutionOrchestrator.executeEngine(EngineExecutionOrchestrator.java:256)
+	at org.junit.platform.launcher.core.EngineExecutionOrchestrator.failOrExecuteEngine(EngineExecutionOrchestrator.java:228)
+	at org.junit.platform.launcher.core.EngineExecutionOrchestrator.execute(EngineExecutionOrchestrator.java:189)
+	at org.junit.platform.launcher.core.EngineExecutionOrchestrator.execute(EngineExecutionOrchestrator.java:109)
+	at org.junit.platform.launcher.core.EngineExecutionOrchestrator.lambda$execute$0(EngineExecutionOrchestrator.java:66)
+	at org.junit.platform.launcher.core.EngineExecutionOrchestrator$$Lambda/0x000003ff011d8400.accept(Unknown Source)
+	at org.junit.platform.launcher.core.EngineExecutionOrchestrator.withInterceptedStreams(EngineExecutionOrchestrator.java:168)
+	at org.junit.platform.launcher.core.EngineExecutionOrchestrator.execute(EngineExecutionOrchestrator.java:65)
+	at org.junit.platform.launcher.core.DefaultLauncher.execute(DefaultLauncher.java:137)
+	at org.junit.platform.launcher.core.DefaultLauncher.execute(DefaultLauncher.java:126)
+	at org.junit.platform.launcher.core.DelegatingLauncher.execute(DelegatingLauncher.java:71)
+	at org.junit.platform.launcher.core.InterceptingLauncher.lambda$execute$2(InterceptingLauncher.java:66)
+	at org.junit.platform.launcher.core.InterceptingLauncher$$Lambda/0x000003ff010a8c00.proceed(Unknown Source)
+	at org.junit.platform.launcher.core.ClasspathAlignmentCheckingLauncherInterceptor.intercept(ClasspathAlignmentCheckingLauncherInterceptor.java:25)
+	at org.junit.platform.launcher.core.InterceptingLauncher.execute(InterceptingLauncher.java:65)
+	at org.junit.platform.launcher.core.DelegatingLauncher.execute(DelegatingLauncher.java:71)
+	at java.lang.invoke.LambdaForm$DMH/0x000003ff010ad800.invokeInterface(java.base@27.0.1/LambdaForm$DMH)
+	at java.lang.invoke.LambdaForm$MH/0x000003ff010ae400.invoke(java.base@27.0.1/LambdaForm$MH)
+	at java.lang.invoke.Invokers$Holder.invokeExact_MT(java.base@27.0.1/Invokers$Holder)
+	at jdk.internal.reflect.DirectMethodHandleAccessor.invokeImpl(java.base@27.0.1/DirectMethodHandleAccessor.java:155)
+	at jdk.internal.reflect.DirectMethodHandleAccessor.invoke(java.base@27.0.1/DirectMethodHandleAccessor.java:104)
+	at java.lang.reflect.Method.invoke(java.base@27.0.1/Method.java:583)
+	at org.apache.maven.surefire.api.util.ReflectionUtils.invokeMethodWithArray(ReflectionUtils.java:125)
+	at org.apache.maven.surefire.junitplatform.LauncherAdapter.executeWithCancellationToken(LauncherAdapter.java:68)
+	at org.apache.maven.surefire.junitplatform.LauncherAdapter.execute(LauncherAdapter.java:54)
+	at org.apache.maven.surefire.junitplatform.JUnitPlatformProvider.lambda$execute$1(JUnitPlatformProvider.java:338)
+	at org.apache.maven.surefire.junitplatform.JUnitPlatformProvider$$Lambda/0x000003ff010a2000.accept(Unknown Source)
+	at java.util.Iterator.forEachRemaining(java.base@27.0.1/Iterator.java:133)
+	at org.apache.maven.surefire.junitplatform.JUnitPlatformProvider.execute(JUnitPlatformProvider.java:336)
+	at org.apache.maven.surefire.junitplatform.JUnitPlatformProvider.invokeAllTests(JUnitPlatformProvider.java:304)
+	at org.apache.maven.surefire.junitplatform.JUnitPlatformProvider.invoke(JUnitPlatformProvider.java:245)
+	at org.apache.maven.surefire.booter.ForkedBooter.runSuitesInProcess(ForkedBooter.java:409)
+	at org.apache.maven.surefire.booter.ForkedBooter.execute(ForkedBooter.java:190)
+	at org.apache.maven.surefire.booter.ForkedBooter.run(ForkedBooter.java:547)
+	at org.apache.maven.surefire.booter.ForkedBooter.main(ForkedBooter.java:535)
+
+"Reference Handler" #14 [30467] daemon prio=10 os_prio=31 cpu=15.91ms elapsed=966.81s tid=0x00000007ff110800 nid=30467 waiting on condition  [0x00000001709be000]
+   java.lang.Thread.State: RUNNABLE
+	at java.lang.ref.Reference.waitForReferencePendingList(java.base@27.0.1/Native Method)
+	at java.lang.ref.Reference.processPendingReferences(java.base@27.0.1/Reference.java:240)
+	at java.lang.ref.Reference$ReferenceHandler.run(java.base@27.0.1/Reference.java:202)
+
+"Finalizer" #15 [30211] daemon prio=8 os_prio=31 cpu=23.56ms elapsed=966.81s tid=0x00000007ff110000 nid=30211 in Object.wait()  [0x0000000170bca000]
+   java.lang.Thread.State: WAITING (on object monitor)
+	at java.lang.Object.wait0(java.base@27.0.1/Native Method)
+	- waiting on <no object reference available>
+	at java.lang.Object.wait(java.base@27.0.1/Object.java:391)
+	at java.lang.Object.wait(java.base@27.0.1/Object.java:353)
+	at java.lang.ref.ReferenceQueue.remove0(java.base@27.0.1/ReferenceQueue.java:136)
+	at java.lang.ref.ReferenceQueue.remove(java.base@27.0.1/ReferenceQueue.java:214)
+	- locked <0x00000003c000e130> (a java.lang.Object)
+	at java.lang.ref.Finalizer$FinalizerThread.run(java.base@27.0.1/Finalizer.java:165)
+
+"Signal Dispatcher" #16 [25091] daemon prio=9 os_prio=31 cpu=0.20ms elapsed=966.81s tid=0x00000007ff111000 nid=25091 waiting on condition  [0x0000000000000000]
+   java.lang.Thread.State: RUNNABLE
+
+"Service Thread" #17 [25603] daemon prio=9 os_prio=31 cpu=54.92ms elapsed=966.81s tid=0x00000007ff111800 nid=25603 runnable  [0x0000000000000000]
+   java.lang.Thread.State: RUNNABLE
+
+"Monitor Deflation Thread" #18 [29443] daemon prio=9 os_prio=31 cpu=28.73ms elapsed=966.81s tid=0x00000007ff112000 nid=29443 runnable  [0x0000000000000000]
+   java.lang.Thread.State: RUNNABLE
+
+"C2 CompilerThread0" #19 [25859] daemon prio=9 os_prio=31 cpu=9054.02ms elapsed=966.81s tid=0x00000007ff112800 nid=25859 waiting on condition  [0x0000000000000000]
+   java.lang.Thread.State: RUNNABLE
+   No compile task
+
+"C1 CompilerThread0" #27 [28675] daemon prio=9 os_prio=31 cpu=954.65ms elapsed=966.81s tid=0x00000007ff113000 nid=28675 waiting on condition  [0x0000000000000000]
+   java.lang.Thread.State: RUNNABLE
+   No compile task
+
+"Common-Cleaner" #31 [26115] daemon prio=8 os_prio=31 cpu=0.56ms elapsed=966.79s tid=0x00000007ff154000 nid=26115 in Object.wait()  [0x0000000171a1e000]
+   java.lang.Thread.State: TIMED_WAITING (on object monitor)
+	at java.lang.Object.wait0(java.base@27.0.1/Native Method)
+	- waiting on <no object reference available>
+	at java.lang.Object.wait(java.base@27.0.1/Object.java:391)
+	at java.lang.ref.ReferenceQueue.remove0(java.base@27.0.1/ReferenceQueue.java:122)
+	at java.lang.ref.ReferenceQueue.remove(java.base@27.0.1/ReferenceQueue.java:200)
+	- locked <0x00000003c000e3e8> (a java.lang.Object)
+	at jdk.internal.ref.CleanerImpl.run(java.base@27.0.1/CleanerImpl.java:146)
+	at java.lang.Thread.runWith(java.base@27.0.1/Thread.java:1540)
+	at java.lang.Thread.run(java.base@27.0.1/Thread.java:1527)
+	at jdk.internal.misc.InnocuousThread.run(java.base@27.0.1/InnocuousThread.java:148)
+
+"Notification Thread" #36 [33539] daemon prio=9 os_prio=31 cpu=127.28ms elapsed=966.75s tid=0x00000007ff156800 nid=33539 runnable  [0x0000000000000000]
+   java.lang.Thread.State: RUNNABLE
+
+"surefire-forkedjvm-stream-flusher" #37 [34563] daemon prio=5 os_prio=31 cpu=279.62ms elapsed=966.72s tid=0x00000008005ca000 nid=34563 waiting on condition  [0x0000000172c8a000]
+   java.lang.Thread.State: TIMED_WAITING (parking)
+	at jdk.internal.misc.Unsafe.park(java.base@27.0.1/Native Method)
+	- parking to wait for  <0x00000003c0728830> (a java.util.concurrent.locks.AbstractQueuedSynchronizer$ConditionObject)
+	at java.util.concurrent.locks.LockSupport.parkNanos(java.base@27.0.1/LockSupport.java:271)
+	at java.util.concurrent.locks.AbstractQueuedSynchronizer$ConditionObject.awaitNanos(java.base@27.0.1/AbstractQueuedSynchronizer.java:1804)
+	at java.util.concurrent.ScheduledThreadPoolExecutor$DelayedWorkQueue.take(java.base@27.0.1/ScheduledThreadPoolExecutor.java:1166)
+	at java.util.concurrent.ScheduledThreadPoolExecutor$DelayedWorkQueue.take(java.base@27.0.1/ScheduledThreadPoolExecutor.java:883)
+	at java.util.concurrent.ThreadPoolExecutor.getTask(java.base@27.0.1/ThreadPoolExecutor.java:1016)
+	at java.util.concurrent.ThreadPoolExecutor.runWorker(java.base@27.0.1/ThreadPoolExecutor.java:1076)
+	at java.util.concurrent.ThreadPoolExecutor$Worker.run(java.base@27.0.1/ThreadPoolExecutor.java:614)
+	at java.lang.Thread.runWith(java.base@27.0.1/Thread.java:1540)
+	at java.lang.Thread.run(java.base@27.0.1/Thread.java:1527)
+
+"surefire-forkedjvm-command-thread" #39 [34819] daemon prio=5 os_prio=31 cpu=18.16ms elapsed=966.72s tid=0x00000008005ca800 nid=34819 runnable  [0x0000000172e96000]
+   java.lang.Thread.State: RUNNABLE
+	at java.io.FileInputStream.readBytes(java.base@27.0.1/Native Method)
+	at java.io.FileInputStream.read(java.base@27.0.1/FileInputStream.java:281)
+	at java.lang.System$In.read(java.base@27.0.1/System.java:1871)
+	at java.io.BufferedInputStream.read1(java.base@27.0.1/BufferedInputStream.java:328)
+	at java.io.BufferedInputStream.read(java.base@27.0.1/BufferedInputStream.java:388)
+	- locked <0x00000003c01e8468> (a java.io.BufferedInputStream)
+	at java.io.BufferedInputStream.fill(java.base@27.0.1/BufferedInputStream.java:289)
+	at java.io.BufferedInputStream.read1(java.base@27.0.1/BufferedInputStream.java:330)
+	at java.io.BufferedInputStream.read(java.base@27.0.1/BufferedInputStream.java:388)
+	- locked <0x00000003c0728ba8> (a java.io.BufferedInputStream)
+	at org.apache.maven.surefire.api.util.internal.Channels$3.readImpl(Channels.java:169)
+	at org.apache.maven.surefire.api.util.internal.AbstractNoninterruptibleReadableChannel.read(AbstractNoninterruptibleReadableChannel.java:50)
+	at org.apache.maven.surefire.api.stream.AbstractStreamDecoder.read(AbstractStreamDecoder.java:439)
+	at org.apache.maven.surefire.api.stream.AbstractStreamDecoder.read(AbstractStreamDecoder.java:430)
+	at org.apache.maven.surefire.api.stream.AbstractStreamDecoder.readMessageType(AbstractStreamDecoder.java:119)
+	at org.apache.maven.surefire.booter.stream.CommandDecoder.decode(CommandDecoder.java:74)
+	at org.apache.maven.surefire.booter.spi.CommandChannelDecoder.decode(CommandChannelDecoder.java:60)
+	at org.apache.maven.surefire.booter.CommandReader$CommandRunnable.run(CommandReader.java:290)
+	at java.lang.Thread.runWith(java.base@27.0.1/Thread.java:1540)
+	at java.lang.Thread.run(java.base@27.0.1/Thread.java:1527)
+
+"junit-jupiter-timeout-watcher" #45 [36611] prio=10 os_prio=31 cpu=0.47ms elapsed=966.45s tid=0x0000000800760800 nid=36611 waiting on condition  [0x0000000173cea000]
+   java.lang.Thread.State: TIMED_WAITING (parking)
+	at jdk.internal.misc.Unsafe.park(java.base@27.0.1/Native Method)
+	- parking to wait for  <0x00000003c03fe5a0> (a java.util.concurrent.locks.AbstractQueuedSynchronizer$ConditionObject)
+	at java.util.concurrent.locks.LockSupport.parkNanos(java.base@27.0.1/LockSupport.java:271)
+	at java.util.concurrent.locks.AbstractQueuedSynchronizer$ConditionObject.awaitNanos(java.base@27.0.1/AbstractQueuedSynchronizer.java:1804)
+	at java.util.concurrent.ScheduledThreadPoolExecutor$DelayedWorkQueue.take(java.base@27.0.1/ScheduledThreadPoolExecutor.java:1166)
+	at java.util.concurrent.ScheduledThreadPoolExecutor$DelayedWorkQueue.take(java.base@27.0.1/ScheduledThreadPoolExecutor.java:883)
+	at java.util.concurrent.ThreadPoolExecutor.getTask(java.base@27.0.1/ThreadPoolExecutor.java:1016)
+	at java.util.concurrent.ThreadPoolExecutor.runWorker(java.base@27.0.1/ThreadPoolExecutor.java:1076)
+	at java.util.concurrent.ThreadPoolExecutor$Worker.run(java.base@27.0.1/ThreadPoolExecutor.java:614)
+	at java.lang.Thread.runWith(java.base@27.0.1/Thread.java:1540)
+	at java.lang.Thread.run(java.base@27.0.1/Thread.java:1527)
+
+"InnocuousThread-1" #54 [64771] daemon prio=5 os_prio=31 cpu=1.78ms elapsed=963.27s tid=0x0000000803c1a000 nid=64771 in Object.wait()  [0x0000000175162000]
+   java.lang.Thread.State: WAITING (on object monitor)
+	at java.lang.Object.wait0(java.base@27.0.1/Native Method)
+	- waiting on <no object reference available>
+	at java.lang.Object.wait(java.base@27.0.1/Object.java:391)
+	at java.lang.Object.wait(java.base@27.0.1/Object.java:353)
+	at java.lang.ref.ReferenceQueue.remove0(java.base@27.0.1/ReferenceQueue.java:136)
+	at java.lang.ref.ReferenceQueue.remove(java.base@27.0.1/ReferenceQueue.java:214)
+	- locked <0x00000003c03feda0> (a java.lang.Object)
+	at java.nio.BufferCleaner$CleaningRunnable.run(java.base@27.0.1/BufferCleaner.java:212)
+	at java.lang.Thread.runWith(java.base@27.0.1/Thread.java:1540)
+	at java.lang.Thread.run(java.base@27.0.1/Thread.java:1527)
+	at jdk.internal.misc.InnocuousThread.run(java.base@27.0.1/InnocuousThread.java:148)
+
+"VirtualThread-unblocker" #60 [44043] daemon prio=5 os_prio=31 cpu=0.28ms elapsed=959.94s tid=0x0000000803a2c000 nid=44043 runnable  [0x0000000174f56000]
+   java.lang.Thread.State: RUNNABLE
+	at java.lang.VirtualThread.takeVirtualThreadListToUnblock(java.base@27.0.1/Native Method)
+	at java.lang.VirtualThread.unblockVirtualThreads(java.base@27.0.1/VirtualThread.java:1417)
+	at java.lang.VirtualThread$$Lambda/0x000003ff01768c00.run(java.base@27.0.1/Unknown Source)
+	at java.lang.Thread.runWith(java.base@27.0.1/Thread.java:1540)
+	at java.lang.Thread.run(java.base@27.0.1/Thread.java:1527)
+	at jdk.internal.misc.InnocuousThread.run(java.base@27.0.1/InnocuousThread.java:148)
+
+"Cleaner-0" #80 [23683] daemon prio=8 os_prio=31 cpu=0.58ms elapsed=944.49s tid=0x0000000801df0000 nid=23683 in Object.wait()  [0x0000000171812000]
+   java.lang.Thread.State: TIMED_WAITING (on object monitor)
+	at java.lang.Object.wait0(java.base@27.0.1/Native Method)
+	- waiting on <no object reference available>
+	at java.lang.Object.wait(java.base@27.0.1/Object.java:391)
+	at java.lang.ref.ReferenceQueue.remove0(java.base@27.0.1/ReferenceQueue.java:122)
+	at java.lang.ref.ReferenceQueue.remove(java.base@27.0.1/ReferenceQueue.java:200)
+	- locked <0x00000003c1602af0> (a java.lang.Object)
+	at jdk.internal.ref.CleanerImpl.run(java.base@27.0.1/CleanerImpl.java:146)
+	at java.lang.Thread.runWith(java.base@27.0.1/Thread.java:1540)
+	at java.lang.Thread.run(java.base@27.0.1/Thread.java:1527)
+	at jdk.internal.misc.InnocuousThread.run(java.base@27.0.1/InnocuousThread.java:148)
+
+"lmdb-bulk-progress" #672 [47811] daemon prio=5 os_prio=31 cpu=214.53ms elapsed=410.78s tid=0x000000080534c000 nid=47811 waiting on condition  [0x0000000172872000]
+   java.lang.Thread.State: TIMED_WAITING (parking)
+	at jdk.internal.misc.Unsafe.park(java.base@27.0.1/Native Method)
+	- parking to wait for  <0x00000003c0a1f6e8> (a java.util.concurrent.locks.AbstractQueuedSynchronizer$ConditionObject)
+	at java.util.concurrent.locks.LockSupport.parkNanos(java.base@27.0.1/LockSupport.java:271)
+	at java.util.concurrent.locks.AbstractQueuedSynchronizer$ConditionObject.awaitNanos(java.base@27.0.1/AbstractQueuedSynchronizer.java:1804)
+	at java.util.concurrent.ScheduledThreadPoolExecutor$DelayedWorkQueue.take(java.base@27.0.1/ScheduledThreadPoolExecutor.java:1166)
+	at java.util.concurrent.ScheduledThreadPoolExecutor$DelayedWorkQueue.take(java.base@27.0.1/ScheduledThreadPoolExecutor.java:883)
+	at java.util.concurrent.ThreadPoolExecutor.getTask(java.base@27.0.1/ThreadPoolExecutor.java:1016)
+	at java.util.concurrent.ThreadPoolExecutor.runWorker(java.base@27.0.1/ThreadPoolExecutor.java:1076)
+	at java.util.concurrent.ThreadPoolExecutor$Worker.run(java.base@27.0.1/ThreadPoolExecutor.java:614)
+	at java.lang.Thread.runWith(java.base@27.0.1/Thread.java:1540)
+	at java.lang.Thread.run(java.base@27.0.1/Thread.java:1527)
+
+"rdf4j-bulk-load-38" #673 [61983] daemon prio=5 os_prio=31 cpu=13693.07ms elapsed=409.40s tid=0x000000080534e000 nid=61983 runnable  [0x0000000172a7e000]
+   java.lang.Thread.State: RUNNABLE
+	at sun.nio.fs.UnixNativeDispatcher.open0(java.base@27.0.1/Native Method)
+	at sun.nio.fs.UnixNativeDispatcher.open(java.base@27.0.1/UnixNativeDispatcher.java:70)
+	at sun.nio.fs.UnixChannelFactory.open(java.base@27.0.1/UnixChannelFactory.java:242)
+	at sun.nio.fs.UnixChannelFactory.newFileChannel(java.base@27.0.1/UnixChannelFactory.java:132)
+	at sun.nio.fs.UnixChannelFactory.newFileChannel(java.base@27.0.1/UnixChannelFactory.java:145)
+	at sun.nio.fs.UnixFileSystemProvider.newFileChannel(java.base@27.0.1/UnixFileSystemProvider.java:212)
+	at sun.nio.fs.UnixFileSystemProvider.newByteChannel(java.base@27.0.1/UnixFileSystemProvider.java:245)
+	at java.nio.file.Files.newByteChannel(java.base@27.0.1/Files.java:357)
+	at java.nio.file.Files.createFile(java.base@27.0.1/Files.java:610)
+	at java.nio.file.TempFileHelper.create(java.base@27.0.1/TempFileHelper.java:132)
+	at java.nio.file.TempFileHelper.createTempFile(java.base@27.0.1/TempFileHelper.java:150)
+	at java.nio.file.Files.createTempFile(java.base@27.0.1/Files.java:803)
+	at org.eclipse.rdf4j.sail.lmdb.bulk.ExternalLongTupleSorter.reduceRuns(ExternalLongTupleSorter.java:935)
+	at org.eclipse.rdf4j.sail.lmdb.bulk.ExternalLongTupleSorter.finish(ExternalLongTupleSorter.java:448)
+	at org.eclipse.rdf4j.sail.lmdb.bulk.ValueStoreBulkRecords.lambda$finishTupleSorters$0(ValueStoreBulkRecords.java:244)
+	at org.eclipse.rdf4j.sail.lmdb.bulk.ValueStoreBulkRecords$$Lambda/0x000003ff01302c00.call(Unknown Source)
+	at java.util.concurrent.FutureTask.run(java.base@27.0.1/FutureTask.java:330)
+	at org.eclipse.rdf4j.sail.lmdb.bulk.BulkTaskScheduler$TrackedTask.run(BulkTaskScheduler.java:2256)
+	at java.util.concurrent.ThreadPoolExecutor.runWorker(java.base@27.0.1/ThreadPoolExecutor.java:1090)
+	at java.util.concurrent.ThreadPoolExecutor$Worker.run(java.base@27.0.1/ThreadPoolExecutor.java:614)
+	at org.eclipse.rdf4j.sail.lmdb.bulk.BulkTaskScheduler.lambda$new$1(BulkTaskScheduler.java:500)
+	at org.eclipse.rdf4j.sail.lmdb.bulk.BulkTaskScheduler$$Lambda/0x000003ff01297800.run(Unknown Source)
+	at java.lang.Thread.runWith(java.base@27.0.1/Thread.java:1540)
+	at java.lang.Thread.run(java.base@27.0.1/Thread.java:1527)
+
+"Attach Listener" #674 [37179] daemon prio=9 os_prio=31 cpu=0.57ms elapsed=0.12s tid=0x0000000800c8e000 nid=37179 waiting on condition  [0x0000000000000000]
+   java.lang.Thread.State: RUNNABLE
+
+"G1 Conc#1" os_prio=31 cpu=848.91ms elapsed=962.65s tid=0x0000000803c58000 nid=37899 runnable  
+
+"G1 Conc#2" os_prio=31 cpu=855.91ms elapsed=962.65s tid=0x0000000803c58400 nid=65295 runnable  
+
+"GC Thread#12" os_prio=31 cpu=231.35ms elapsed=964.18s tid=0x0000000803819800 nid=38403 runnable  
+
+"GC Thread#11" os_prio=31 cpu=245.88ms elapsed=964.18s tid=0x0000000803819400 nid=37379 runnable  
+
+"GC Thread#10" os_prio=31 cpu=229.24ms elapsed=964.18s tid=0x0000000803819000 nid=38915 runnable  
+
+"GC Thread#9" os_prio=31 cpu=242.03ms elapsed=964.18s tid=0x0000000803818c00 nid=39427 runnable  
+
+"GC Thread#8" os_prio=31 cpu=242.78ms elapsed=964.18s tid=0x0000000803818800 nid=39943 runnable  
+
+"GC Thread#7" os_prio=31 cpu=210.43ms elapsed=964.18s tid=0x0000000803818400 nid=40199 runnable  
+
+"GC Thread#6" os_prio=31 cpu=245.13ms elapsed=966.53s tid=0x00000008006e7800 nid=36099 runnable  
+
+"GC Thread#5" os_prio=31 cpu=239.17ms elapsed=966.58s tid=0x0000000800696c00 nid=35587 runnable  
+
+"GC Thread#4" os_prio=31 cpu=245.82ms elapsed=966.63s tid=0x0000000800682c00 nid=40707 runnable  
+
+"GC Thread#3" os_prio=31 cpu=233.44ms elapsed=966.69s tid=0x0000000801dbe000 nid=41475 runnable  
+
+"GC Thread#2" os_prio=31 cpu=241.53ms elapsed=966.78s tid=0x00000007ff17fc00 nid=42755 runnable  
+
+"GC Thread#1" os_prio=31 cpu=232.09ms elapsed=966.78s tid=0x00000007ff17f400 nid=43267 runnable  
+
+"G1 Conc#0" os_prio=31 cpu=853.92ms elapsed=966.78s tid=0x00000007ff17f000 nid=33027 runnable  
+
+"G1 Main Marker" os_prio=31 cpu=18.64ms elapsed=966.78s tid=0x00000007ff17ec00 nid=26883 runnable  
+
+"VM Thread" os_prio=31 cpu=538.14ms elapsed=966.82s tid=0x00000007ff0fd800 nid=18435 runnable  
+
+"VM Periodic Task Thread" os_prio=31 cpu=7.65ms elapsed=966.82s tid=0x00000007ff0fe000 nid=16647 waiting on condition  
+
+"G1 Service" os_prio=31 cpu=254.55ms elapsed=966.82s tid=0x00000007ff0f8500 nid=16387 runnable  
+
+"G1 Refinement Workers#0" os_prio=31 cpu=0.06ms elapsed=966.82s tid=0x00000007ff0fc000 nid=13059 runnable  
+
+"G1 Refine Control" os_prio=31 cpu=152.00ms elapsed=966.82s tid=0x00000007ff0f8000 nid=13827 runnable  
+
+"GC Thread#0" os_prio=31 cpu=200.88ms elapsed=966.82s tid=0x0000000100d223f0 nid=14339 runnable  
+
+JNI global refs: 48, weak refs: 0
+

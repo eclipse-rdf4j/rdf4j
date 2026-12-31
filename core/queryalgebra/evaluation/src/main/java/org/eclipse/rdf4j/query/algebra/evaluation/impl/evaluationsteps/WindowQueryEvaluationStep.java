@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
+import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -95,7 +96,10 @@ public final class WindowQueryEvaluationStep implements QueryEvaluationStep {
 	private final BlankNodeAllocationScope allocation;
 	private final Object solutionBoundary = new Object();
 	private final ValueFactory vf;
-	private final Comparator<Value> valueComparator;
+	/** Decides which partition keys are the same. Numerically equal keys share a partition. */
+	private final ValueComparator partitionComparator = new ValueComparator();
+	/** Orders window keys and MIN/MAX candidates exactly as the query's own ORDER BY, MIN and MAX do. */
+	private final ValueComparator orderComparator;
 	private final List<Spec> specs = new ArrayList<>();
 	private final boolean streamingRanks;
 	private final List<Navigation> navigation;
@@ -144,8 +148,10 @@ public final class WindowQueryEvaluationStep implements QueryEvaluationStep {
 		this.context = context;
 		this.allocation = context.getBlankNodeAllocationScope();
 		this.vf = vf;
-		Comparator<Value> comparator = context.getComparator();
-		this.valueComparator = comparator != null ? comparator : new ValueComparator();
+		// Not context.getComparator(): that is the physical order of the store's statement scans. It can be insertion
+		// order, and it can reject a computed value.
+		this.orderComparator = new ValueComparator(strategy.getQueryExecutionPolicy());
+		this.orderComparator.setStrict(strategy.getQueryEvaluationMode() == QueryEvaluationMode.STRICT);
 		for (WindowElem element : window.getElements()) {
 			WindowFunctionCall call = element.getOperator();
 			Kind kind = kind(call.getURI());
@@ -201,7 +207,7 @@ public final class WindowQueryEvaluationStep implements QueryEvaluationStep {
 								.allMatch(computation -> computation.kind == Kind.ROW_NUMBER
 										|| computation.kind == Kind.RANK || computation.kind == Kind.DENSE_RANK));
 		navigation = canStream && !streamingRanks ? navigation(window) : List.of();
-		contiguousPartitionKey = canStream && !streamingRanks && navigation.isEmpty() && comparator == null
+		contiguousPartitionKey = canStream && !streamingRanks && navigation.isEmpty()
 				? contiguousPartitionKey(window)
 				: null;
 	}
@@ -245,7 +251,7 @@ public final class WindowQueryEvaluationStep implements QueryEvaluationStep {
 	private QueryValueEvaluationStep[] contiguousPartitionKey(Window window) {
 		if (!(window.getArg() instanceof Order order) || specs.isEmpty()
 				|| !(arg instanceof OrderQueryEvaluationStep sorted)
-				|| !sorted.hasSameKeyOrdering(order, context, valueComparator)) {
+				|| !sorted.hasSameKeyOrdering(order, context, partitionComparator)) {
 			return null;
 		}
 		Spec first = specs.getFirst();
@@ -566,7 +572,7 @@ public final class WindowQueryEvaluationStep implements QueryEvaluationStep {
 			Value[] key = pendingKey;
 			do {
 				partition.add(pending);
-			} while (pull() && compareKeys(key, pendingKey, null) == 0);
+			} while (pull() && comparePartitionKeys(key, pendingKey) == 0);
 			for (Spec spec : specs) {
 				if (isCancellationRequested()) {
 					return null;
@@ -651,7 +657,7 @@ public final class WindowQueryEvaluationStep implements QueryEvaluationStep {
 			this.spec = spec;
 			needsRowNumber = spec.computations.stream().anyMatch(computation -> computation.kind == Kind.ROW_NUMBER);
 			rowsByPartition = needsRowNumber && spec.partitionSteps.length > 0
-					? new TreeMap<>((left, right) -> compareKeys(left, right, null))
+					? new TreeMap<>(WindowQueryEvaluationStep.this::comparePartitionKeys)
 					: null;
 		}
 
@@ -712,14 +718,14 @@ public final class WindowQueryEvaluationStep implements QueryEvaluationStep {
 		for (int i = 0; i < n; i++) {
 			order[i] = i;
 		}
-		Comparator<Integer> partitionComparator = (a, b) -> compareKeys(partitionKeys[a], partitionKeys[b], null);
+		Comparator<Integer> byPartition = (a, b) -> comparePartitionKeys(partitionKeys[a], partitionKeys[b]);
 		if (partitionKeys != null || orderKeys != null) {
 			Arrays.sort(order, (a, b) -> {
-				int c = partitionKeys == null ? 0 : partitionComparator.compare(a, b);
+				int c = partitionKeys == null ? 0 : byPartition.compare(a, b);
 				if (c != 0 || orderKeys == null) {
 					return c;
 				}
-				return compareKeys(orderKeys[a], orderKeys[b], spec.ascending);
+				return compareOrderKeys(orderKeys[a], orderKeys[b], spec.ascending);
 			});
 		}
 		// peer groups: rows with equal order keys within a partition
@@ -728,7 +734,7 @@ public final class WindowQueryEvaluationStep implements QueryEvaluationStep {
 		int start = 0;
 		while (start < n) {
 			int end = start + 1;
-			while (end < n && (partitionKeys == null || partitionComparator.compare(order[start], order[end]) == 0)) {
+			while (end < n && (partitionKeys == null || byPartition.compare(order[start], order[end]) == 0)) {
 				end++;
 			}
 			// [start, end) is one partition
@@ -736,7 +742,7 @@ public final class WindowQueryEvaluationStep implements QueryEvaluationStep {
 			while (ps < end) {
 				int pe = ps + 1;
 				while (pe < end && (orderKeys == null
-						|| compareKeys(orderKeys[order[ps]], orderKeys[order[pe]], spec.ascending) == 0)) {
+						|| compareOrderKeys(orderKeys[order[ps]], orderKeys[order[pe]], spec.ascending) == 0)) {
 					pe++;
 				}
 				for (int i = ps; i < pe; i++) {
@@ -752,14 +758,21 @@ public final class WindowQueryEvaluationStep implements QueryEvaluationStep {
 		}
 	}
 
-	private int compareKeys(Value[] a, Value[] b, boolean[] ascending) {
-		if (a == null || b == null) {
-			return 0;
-		}
+	private int comparePartitionKeys(Value[] a, Value[] b) {
 		for (int i = 0; i < a.length; i++) {
-			int c = valueComparator.compare(a[i], b[i]);
+			int c = partitionComparator.compare(a[i], b[i]);
 			if (c != 0) {
-				return ascending == null || ascending[i] ? c : -c;
+				return c;
+			}
+		}
+		return 0;
+	}
+
+	private int compareOrderKeys(Value[] a, Value[] b, boolean[] ascending) {
+		for (int i = 0; i < a.length; i++) {
+			int c = orderComparator.compare(a[i], b[i]);
+			if (c != 0) {
+				return ascending[i] ? c : -c;
 			}
 		}
 		return 0;
@@ -1075,7 +1088,7 @@ public final class WindowQueryEvaluationStep implements QueryEvaluationStep {
 				value = candidate;
 				return;
 			}
-			int c = valueComparator.compare(candidate, value);
+			int c = orderComparator.compare(candidate, value);
 			if (min ? c < 0 : c > 0) {
 				value = candidate;
 			}

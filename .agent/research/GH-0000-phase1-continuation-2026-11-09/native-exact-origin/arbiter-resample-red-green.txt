@@ -1,0 +1,14 @@
+Command: runtest.sh R LmdbStatementAccessArbiterTest (re-sampling tests, before the change)
+[ERROR] Tests run: 18, Failures: 4, Errors: 0, Skipped: 0, Time elapsed: 0.092 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.LmdbStatementAccessArbiterTest
+	at org.eclipse.rdf4j.sail.lmdb.LmdbStatementAccessArbiterTest.theWinnerOfATieIsNotChargedForTheLosersSamples(LmdbStatementAccessArbiterTest.java:363)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbStatementAccessArbiterTest.samplingAgainWithoutACompletedScanKeepsTheOldSamplesAndItsBound(LmdbStatementAccessArbiterTest.java:354)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbStatementAccessArbiterTest.aCandidateThatLostIsSampledAgainAndWinsOnceItIsFaster(LmdbStatementAccessArbiterTest.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbStatementAccessArbiterTest.aCandidateThatKeepsLosingIsSampledAgainAtDoublingDistances(LmdbStatementAccessArbiterTest.java:341)
+[ERROR]   LmdbStatementAccessArbiterTest.aCandidateThatKeepsLosingIsSampledAgainAtDoublingDistances:341 
+[ERROR]   LmdbStatementAccessArbiterTest.aCandidateThatLostIsSampledAgainAndWinsOnceItIsFaster:325 
+[ERROR]   LmdbStatementAccessArbiterTest.samplingAgainWithoutACompletedScanKeepsTheOldSamplesAndItsBound:354 
+[ERROR]   LmdbStatementAccessArbiterTest.theWinnerOfATieIsNotChargedForTheLosersSamples:363 
+[ERROR] Tests run: 18, Failures: 4, Errors: 0, Skipped: 0
+
+After the change:
+After the change: 18 tests in LmdbStatementAccessArbiterTest green (combined run 232301: no new red; LmdbNativeAliasJoinEncounterOrderTest flaky case red once, green on rerun, adjacency=false).

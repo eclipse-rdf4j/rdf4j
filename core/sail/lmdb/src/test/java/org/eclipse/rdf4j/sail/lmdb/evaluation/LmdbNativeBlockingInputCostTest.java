@@ -22,28 +22,58 @@ import static org.mockito.Mockito.when;
 import java.lang.reflect.Method;
 
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbNativeBlockingInputCostTest {
 
-	@Test
-	void generalPathMaterializationCompletesBeforeItsFirstOutput() throws Exception {
+	/**
+	 * A search from one end hands out each of its 100 rows as it finds it. Between two bound ends the only row can be
+	 * the last thing the search finds, and a longer minimum length walks its first levels completely.
+	 */
+	@ParameterizedTest
+	@CsvSource({ "-1, 1, 10010, 100.1", "21, 1, 10010, 10010", "-1, 2, 20010, 20010" })
+	void aGeneralPathPaysBeforeItsFirstOutputOnlyWhatThatOutputNeeds(long object, long minLength, double scans,
+			double firstRowScans) throws Exception {
 		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
 		when(source.estimate(anyLong(), anyLong(), anyLong(), anyLong())).thenReturn(1_000D);
 		RowState row = LmdbNativeFactorizedQuoteTest.row(source);
 		try {
 			SlotPlan step = mock(SlotPlan.class);
-			when(step.estimateRows(same(row), anyLong())).thenReturn(1D);
+			when(step.estimateRows(same(row), anyLong())).thenReturn(100D);
 			when(step.estimateWork(same(row), anyLong())).thenReturn(LmdbNativeWork.exact(10D));
 			GeneralPathPlan plan = new GeneralPathPlan(step, 0, 1, -1, 11L,
-					2, LmdbNativeAggregateCompiler.UNKNOWN, 1L, null);
+					2, object, minLength, null);
 			LmdbNativeCostQuote quote = quote(plan, row);
-			assertThat(quote.total().expected(Feature.SCANNED_ROW)).isEqualTo(10_010D);
-			assertThat(quote.forSlice(1D).expected(Feature.SCANNED_ROW)).isEqualTo(10_010D);
+			assertThat(quote.total().expected(Feature.SCANNED_ROW)).isEqualTo(scans);
+			assertThat(quote.forSlice(1D).expected(Feature.SCANNED_ROW)).isCloseTo(firstRowScans, within(1e-9));
 			assertThat(quote.forSlice(1D).expected(Feature.INTERPRETED_ROW))
 					.isCloseTo(LmdbNativePlanExecutionProfile.GENERIC_ROW_PREMIUM, within(1e-12));
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	/**
+	 * The step of a path can block itself. It is open once for the ends, and once more for the starts when both ends of
+	 * the path are free.
+	 */
+	@ParameterizedTest
+	@CsvSource({ "11, 1, 10000", "-1, 1, 20000", "11, 0, 0", "-1, 0, 0" })
+	void aGeneralPathPassesOnWhatItsStepDoesBeforeItsFirstOutput(long subject, long minLength, double scans)
+			throws Exception {
+		RowState row = LmdbNativeCostVectorsTest.row(100_000L);
+		try {
+			NativeSubqueryPlan right = mock(NativeSubqueryPlan.class);
+			when(right.independentOfOuterRow()).thenReturn(true);
+			when(right.outputRowLimit()).thenReturn(-1L);
+			when(right.estimateRows(same(row), anyLong())).thenReturn(1D);
+			when(right.estimateWork(same(row), anyLong())).thenReturn(LmdbNativeWork.exact(10_000D));
+			SlotPlan step = new MinusPlan(values(1_000), right, 0L);
+			GeneralPathPlan plan = new GeneralPathPlan(step, 3, 4, subject < 0L ? 1 : -1, subject, 2,
+					LmdbNativeAggregateCompiler.UNKNOWN, minLength, null);
+			assertThat(quote(plan, row).startup().expected(Feature.SCANNED_ROW)).isEqualTo(scans);
 		} finally {
 			row.memoryScope.close();
 		}

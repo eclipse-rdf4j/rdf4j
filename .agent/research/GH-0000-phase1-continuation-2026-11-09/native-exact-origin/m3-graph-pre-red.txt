@@ -1,0 +1,9 @@
+-------------------------------------------------------------------------------
+Test set: org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedShapeMatrixTest
+-------------------------------------------------------------------------------
+Tests run: 110, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 28.84 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedShapeMatrixTest
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedShapeMatrixTest.everyShapeKeepsItsPinnedAdmission -- Time elapsed: 0.945 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: sealed admission differs from lmdb-native/sealed-shape-matrix.tsv; re-run with -Drdf4j.lmdb.sealedShapeMatrix.update=true to rewrite the fixture, then review the diff ==> expected: <[]> but was: <[pinned: filter: nested group scope	sealed	 | actual: filter: nested group scope	refused	SCOPE_CHANGE:Filter, pinned: graph: constant	sealed	 | actual: graph: constant	refused	SCOPE_CHANGE:StatementPattern, pinned: graph: variable	sealed	 | actual: graph: variable	refused	FOREIGN_ORIGIN, pinned: graph: constant beside optional	sealed	 | actual: graph: constant beside optional	refused	SCOPE_CHANGE:StatementPattern, pinned: graph: variable around optional	sealed	 | actual: graph: variable around optional	refused	NODE_CLASS:Graph, pinned: graph: variable inside optional	sealed	 | actual: graph: variable inside optional	refused	FOREIGN_ORIGIN, pinned: graph: one variable over two groups	sealed	 | actual: graph: one variable over two groups	refused	FOREIGN_ORIGIN]>
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1210)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedShapeMatrixTest.everyShapeKeepsItsPinnedAdmission(NativeSealedShapeMatrixTest.java:351)
+

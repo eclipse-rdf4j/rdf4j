@@ -385,6 +385,7 @@ final class LmdbAdjacencyPlaneStatistics {
 	static final class PredicateDomain {
 		private final long[] predicates;
 		private final NodeProfile[] profiles = new NodeProfile[PLANE_COUNT];
+		private final long[] keysByPlane = new long[PLANE_COUNT];
 
 		private PredicateDomain(long[] predicates, long[] quadCounts, long[] keyCounts) {
 			this.predicates = predicates;
@@ -400,6 +401,7 @@ final class LmdbAdjacencyPlaneStatistics {
 				quads[plane] += quadCounts[i];
 				pairs[plane] += keyCounts[i];
 				largest[plane] = Math.max(largest[plane], keyCounts[i]);
+				keysByPlane[plane] += Math.min(keyCounts[i], Long.MAX_VALUE - keysByPlane[plane]);
 			}
 			for (int plane = 0; plane < PLANE_COUNT; plane++) {
 				if (quads[plane] == 0D) {
@@ -443,6 +445,23 @@ final class LmdbAdjacencyPlaneStatistics {
 
 	int summaryLevelCount() {
 		return summaryLevels.length;
+	}
+
+	/** The flat directory scan bounds each plane's active groups. Delta compaction has separate physical work. */
+	int flatPredicateDirectorySize() {
+		return summaryLevels.length == 0 ? basePredicates.length : -1;
+	}
+
+	/** A root shared by several predicates occurs once in each such plane's physical root headers. */
+	long flatRootHeaders(boolean outgoing, boolean explicit) {
+		return summaryLevels.length == 0 ? predicateDomain.keysByPlane[LmdbAdjacencyPlane.of(outgoing, explicit)]
+				: -1L;
+	}
+
+	/** A weighted row reducer can visit one key per predicate in either direction. */
+	long flatReducerVisitsFloor(boolean explicit) {
+		return summaryLevels.length == 0 ? Math.min(predicateDomain.keysByPlane[LmdbAdjacencyPlane.of(true, explicit)],
+				predicateDomain.keysByPlane[LmdbAdjacencyPlane.of(false, explicit)]) : -1;
 	}
 
 	private static Update[] trimLevels(Update[] levels) {

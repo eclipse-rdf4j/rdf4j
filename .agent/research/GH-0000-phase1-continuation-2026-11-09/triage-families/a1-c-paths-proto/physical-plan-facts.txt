@@ -1,0 +1,8 @@
+Printed from completeRows (copy only, since removed) during run P1a, one line per distinct PathPlan:
+`<c> :p+ ?o`  : steps=1 zeroLength=false namedScope=false ctx[slot=-1,const=-1,bindConstant=false,readOnly=false,preserve=false] contexts=UNRESTRICTED subjSlot=1 subjConst=386 objSlot=0 objConst=-1 produced=0b11 assuredMask=0 step.pred=1666 subjPos=0 objPos=2
+`?s :p+ <d>`  : steps=1 zeroLength=false ... contexts=UNRESTRICTED subjSlot=0 subjConst=-1 objSlot=1 objConst=898 produced=0b11 assuredMask=0
+`?s :p+ ?o`   : steps=1 zeroLength=false ... contexts=UNRESTRICTED subjSlot=0 subjConst=-1 objSlot=1 objConst=-1 produced=0b11 assuredMask=0
+`<c> :p+ ?o . ?o :q ?v` / `?s :q ?v . ?s :p+ ?o`: PathPlan produced=0b101 (endpoint slots 0 and 2) assuredMask=0
+`<c> :p+ <d>` : subjSlot=0 subjConst=386 objSlot=1 objConst=898 produced=0b11 assuredMask=0   (constant endpoints still get a slot)
+FROM <g> (refused after the fix): contexts=[258] (ContextConstraint fixed), otherwise identical.
+SlotPlan.assuredMask(PathPlan) = 0 in every case (assuredMaskUncached has no PathPlan branch -> returns 0L).

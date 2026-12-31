@@ -244,8 +244,13 @@ public class LmdbNativeLateralDifferentialTest {
 			assertThat(result.multiset()).as("arm=%s", result.arm()).isEqualTo(expected);
 		}
 		oracle.assertRoute(Arm.LMDB_PRODUCTION, query, Explanation.Level.Optimized,
+				// A LATERAL scope change is a decided refusal of the sealed projection proof: the projection boundary
+				// stays and the ordinary evaluator runs the LATERAL over native leaf plans.
 				evidence -> assertThat(evidence.rendered())
-						.contains("plannedExecutionEngine=lmdb-native", "NativeRows", "NativeSubquery"));
+						.contains("plannedExecutionEngine=lmdb-native",
+								"nativeSealedProjectionRefusal=SCOPE_CHANGE:Lateral", "NativeProjection(arg=",
+								"NativeRows")
+						.doesNotContain("NativeSubquery"));
 	}
 
 	@Test
@@ -301,8 +306,13 @@ public class LmdbNativeLateralDifferentialTest {
 				new CanonicalBinding("r", new CanonicalIri(EX + "r2")),
 				new CanonicalBinding("s", new CanonicalIri(EX + "s1")))), 1L);
 		oracle.assertRoute(Arm.LMDB_PRODUCTION, query, Explanation.Level.Optimized,
+				// A LATERAL scope change is a decided refusal of the sealed projection proof: the projection boundary
+				// stays and the ordinary evaluator runs the LATERAL over native leaf plans.
 				evidence -> assertThat(evidence.rendered())
-						.contains("plannedExecutionEngine=lmdb-native", "NativeRows", "NativeSubquery"));
+						.contains("plannedExecutionEngine=lmdb-native",
+								"nativeSealedProjectionRefusal=SCOPE_CHANGE:Lateral", "NativeProjection(arg=",
+								"NativeRows")
+						.doesNotContain("NativeSubquery"));
 		for (EvaluationResult result : oracle.assertEquivalent(query, ResultOrder.UNORDERED).values()) {
 			assertThat(result.failure()).as("arm=%s must successfully parse and evaluate", result.arm()).isNull();
 			assertThat(result.multiset()).as("arm=%s", result.arm()).isEqualTo(expected);
@@ -388,19 +398,24 @@ public class LmdbNativeLateralDifferentialTest {
 
 	@Test
 	public void killSwitchRestoresIslandRoute() {
-		String query = PREFIX + "SELECT * WHERE { ?a ex:knows ?b . LATERAL { ?b ex:name ?n } }";
-		EvaluationResult withNative = oracle.evaluate(Arm.LMDB_PRODUCTION, query);
-		String previous = System.getProperty("rdf4j.lmdb.nativeLateral.enabled");
-		System.setProperty("rdf4j.lmdb.nativeLateral.enabled", "false");
-		try {
-			EvaluationResult withIsland = oracle.evaluate(Arm.LMDB_PRODUCTION, query);
-			assertThat(withIsland.failure()).isNull();
-			assertThat(withIsland.multiset()).isEqualTo(withNative.multiset());
-		} finally {
-			if (previous == null) {
-				System.clearProperty("rdf4j.lmdb.nativeLateral.enabled");
-			} else {
-				System.setProperty("rdf4j.lmdb.nativeLateral.enabled", previous);
+		for (String query : List.of(
+				PREFIX + "SELECT * WHERE { ?a ex:knows ?b . LATERAL { ?b ex:name ?n } }",
+				PREFIX + "SELECT * WHERE { { ?a ex:knows ?b . LATERAL { ?b ex:name ?n } } UNION { ?a ex:name ?n } }",
+				PREFIX + "SELECT * WHERE { ?a ex:name ?n . OPTIONAL { ?a ex:knows ?b . LATERAL { ?b ex:score ?t . FILTER(?t > 20) } } }")) {
+			EvaluationResult withNative = oracle.evaluate(Arm.LMDB_PRODUCTION, query);
+			assertThat(withNative.failure()).isNull();
+			String previous = System.getProperty("rdf4j.lmdb.nativeLateral.enabled");
+			System.setProperty("rdf4j.lmdb.nativeLateral.enabled", "false");
+			try {
+				EvaluationResult withIsland = oracle.evaluate(Arm.LMDB_PRODUCTION, query);
+				assertThat(withIsland.failure()).isNull();
+				assertThat(withIsland.multiset()).isEqualTo(withNative.multiset());
+			} finally {
+				if (previous == null) {
+					System.clearProperty("rdf4j.lmdb.nativeLateral.enabled");
+				} else {
+					System.setProperty("rdf4j.lmdb.nativeLateral.enabled", previous);
+				}
 			}
 		}
 	}

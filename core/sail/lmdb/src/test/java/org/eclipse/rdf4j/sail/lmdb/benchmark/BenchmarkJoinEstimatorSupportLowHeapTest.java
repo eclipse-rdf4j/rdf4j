@@ -34,7 +34,7 @@ import org.junit.jupiter.api.io.TempDir;
 class BenchmarkJoinEstimatorSupportLowHeapTest {
 
 	@Test
-	void awaitEstimatorReadySkipsDisabledEstimator(@TempDir File dataDir) throws Exception {
+	void benchmarkFixtureCanPrepareReadyFrontierWithinSmallHeap(@TempDir File dataDir) throws Exception {
 		ProcessResult result = runLowHeapProbe(dataDir);
 
 		assertEquals(0, result.exitCode, result.output);
@@ -87,7 +87,7 @@ class BenchmarkJoinEstimatorSupportLowHeapTest {
 
 		public static void main(String[] args) throws Exception {
 			File dataDir = new File(args[0]);
-			LmdbStore store = new LmdbStore(dataDir, ConfigUtil.createConfig().setSketchEstimatorEnabled(false));
+			LmdbStore store = new LmdbStore(dataDir, ConfigUtil.createConfig());
 			SailRepository repository = new SailRepository(store);
 			repository.init();
 			try {
@@ -96,8 +96,7 @@ class BenchmarkJoinEstimatorSupportLowHeapTest {
 					throw new AssertionError("Probe must run with less than 2 GiB max heap");
 				}
 
-				BenchmarkJoinEstimatorSupport.awaitEstimatorReady(store, "low heap benchmark wait", 1,
-						TimeUnit.MILLISECONDS);
+				BenchmarkJoinEstimatorSupport.requireFrontierReady(store, "low heap benchmark wait");
 				System.out.println("LOW_HEAP_BENCHMARK_WAIT_OK");
 			} finally {
 				repository.shutDown();

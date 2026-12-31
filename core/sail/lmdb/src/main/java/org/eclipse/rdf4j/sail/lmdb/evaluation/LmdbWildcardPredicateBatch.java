@@ -94,16 +94,43 @@ final class LmdbWildcardPredicateBatch {
 
 	static LmdbNativeStrategyProposal<BatchCursor> propose(MultiJoinPlan join, RowState row,
 			int capacity, boolean distinct, int[] sourceSlots, int[] orderSlots) {
-		Shape shape = Shape.match(join, row,
-				LmdbWildcardPhysicalDemand.projection(distinct, sourceSlots, orderSlots));
+		return propose(join, row, capacity, LmdbWildcardPhysicalDemand.projection(distinct, sourceSlots, orderSlots));
+	}
+
+	static LmdbNativeStrategyProposal<BatchCursor> proposePayload(MultiJoinPlan join, RowState row, int capacity) {
+		return enabled() && NativeBatch.enabled()
+				? propose(join, row, capacity, LmdbWildcardPhysicalDemand.expanded(join.producedMask()))
+				: null;
+	}
+
+	private static LmdbNativeStrategyProposal<BatchCursor> propose(MultiJoinPlan join, RowState row, int capacity,
+			LmdbWildcardPhysicalDemand demand) {
+		Shape shape = Shape.match(join, row, demand);
 		if (shape == null) {
 			return null;
 		}
+		return proposal(shape, join, row, capacity);
+	}
+
+	/** A fixed subject or object can expose a complete payload batch without a join prefix. */
+	static LmdbNativeStrategyProposal<BatchCursor> proposePayload(PatternPlan pattern, RowState row, int capacity) {
+		return proposePayload(SlotPlan.singleton(), pattern, row, capacity);
+	}
+
+	static LmdbNativeStrategyProposal<BatchCursor> proposePayload(SlotPlan prefix, PatternPlan pattern,
+			RowState row, int capacity) {
+		Shape shape = payloadShape(prefix, pattern, row);
+		return shape == null ? null : proposal(shape, prefix == SlotPlan.singleton() ? pattern : null, row, capacity);
+	}
+
+	private static LmdbNativeStrategyProposal<BatchCursor> proposal(Shape shape, SlotPlan joined, RowState row,
+			int capacity) {
 		ShapeCost cost = shapeCost(shape, row);
 		LmdbNativeWork work = estimatePhysicalWork(shape, row, false, null);
 		String strategy = shape.demand == Demand.PAYLOAD ? STRATEGY : REDUCED_STRATEGY;
-		double rows = cost == null ? LmdbNativeWork.rowsOut(join, row, row.boundMask()) : cost.outputRows();
-		return new LmdbNativeStrategyProposal<>(() -> shape.open(row, capacity), work,
+		double rows = cost != null ? cost.outputRows()
+				: joined == null ? Double.NaN : LmdbNativeWork.rowsOut(joined, row, row.boundMask());
+		return new LmdbNativeStrategyProposal<>(filters -> shape.borrow(filters).open(row, capacity), work,
 				LmdbNativeWork.ZERO, rows, strategy, () -> {
 				}).withPlanningWork(estimatePhysicalWork(shape, row, true, cost))
 						.withOptionalCostQuote(cost == null ? null : cost.quote(capacity));
@@ -146,6 +173,56 @@ final class LmdbWildcardPredicateBatch {
 		}
 	}
 
+	/** Detached forecasts only admit a complete bounded catalog. A worker still acquires its cursor and memory live. */
+	record PlanningAccess(boolean outgoing, Demand demand, long predicates, double mean, String prefix,
+			double prefixRows, double delivered, LmdbNativeCostVector work) implements java.io.Serializable {
+	}
+
+	static PlanningAccess planningAccess(MultiJoinPlan join, RowState row, int[] keys, AggregateSpec[] specs,
+			java.util.function.LongPredicate reserve) {
+		if (!NativeBatch.enabled() || !enabled() || row.boundMask() != 0L || !row.base.isEmpty()
+				|| row.encounterOrderRequired || !row.source.mayHaveWildcardViews()
+				|| join.filters.length != 0
+				|| specs != null && (!supportsWeights(specs) || Arrays.stream(specs).anyMatch(spec -> spec.distinct))) {
+			return null;
+		}
+		Shape shape = specs == null
+				? Shape.match(join, row, LmdbWildcardPhysicalDemand.expanded(join.producedMask()))
+				: weightedAggregateShape(join, row, keys, specs);
+		if (shape == null || shape.suffix != null || shape.scanAll || shape.adaptiveDirection
+				|| !(shape.prefix instanceof PatternPlan prefix)
+				|| !Double.isFinite(prefix.staticEstimate) || prefix.staticEstimate < 0d
+				|| !prefix.p.isConstant() || prefix.hasFieldEqualities() || prefix.hasRepeatedSlot()
+				|| prefix.range != null || prefix.statementOrder != null || shape.wildcard.hasRepeatedSlot()) {
+			return null;
+		}
+		var directory = row.source.predicateDirectoryWork();
+		if (directory == null || !Double.isFinite(directory.directoryRows())) {
+			return null;
+		}
+		// A flat directory performs two binary searches per predicate for its directional node profile.
+		long entries = (long) Math.ceil(directory.directoryRows());
+		long depth = Long.SIZE - Long.numberOfLeadingZeros(Math.max(1L, entries));
+		if (entries > (Long.MAX_VALUE - 8L) / (2L * depth + 2L)
+				|| !reserve.test(8L + entries * (2L * depth + 2L))) {
+			return null;
+		}
+		var predicates = row.source.predicateDomainCardinality();
+		var mean = shape.demand == Demand.PAYLOAD ? row.source.meanNodeDegree(shape.bySubject)
+				: row.source.meanNodePredicates(shape.bySubject);
+		if (predicates.isEmpty() || mean.isEmpty() || !Double.isFinite(mean.getAsDouble()) || mean.getAsDouble() < 0d
+				|| predicates.getAsLong() > entries) {
+			return null;
+		}
+		var cost = shapeCost(shape, row, null, prefix.staticEstimate, predicates.getAsLong(), mean.getAsDouble());
+		if (cost == null) {
+			return null;
+		}
+		return new PlanningAccess(shape.bySubject, shape.demand, predicates.getAsLong(), mean.getAsDouble(),
+				LmdbCyclicRowProgram.order(new SlotPlan[] { prefix }, row), prefix.staticEstimate, cost.edgeRows(),
+				cost.vector());
+	}
+
 	/**
 	 * Price the prefix as it opens, including earlier wildcard stages. A lane with a bound predicate probes only its
 	 * own plane. An unconstrained lane can reach every plane. The rest of the work follows the delivered statements or
@@ -179,7 +256,6 @@ final class LmdbWildcardPredicateBatch {
 		long inputMask = boundMask | SlotPlan.assuredMask(shape.prefix);
 		boolean predicateBound = (inputMask & (1L << shape.predicateSlot)) != 0L;
 		double perNode;
-		double outputRows;
 		switch (shape.demand) {
 		case PAYLOAD -> {
 			OptionalDouble degree = payloadFanOut(shape, row, inputMask, predicateBound);
@@ -187,23 +263,31 @@ final class LmdbWildcardPredicateBatch {
 				return null;
 			}
 			perNode = degree.getAsDouble();
-			outputRows = prefixRows * perNode;
 		}
 		case PAIR_PRESENCE, PAIR_MULTIPLICITY -> {
 			perNode = predicateBound ? 1D : row.source.meanNodePredicates(shape.bySubject).orElse(1D);
-			outputRows = prefixRows * perNode;
 		}
 		case PREDICATE_ANY -> {
 			perNode = 1D;
-			outputRows = Math.min(prefixRows, predicates.getAsLong());
 		}
 		case NODE_ANY -> {
 			perNode = 1D;
-			outputRows = prefixRows;
 		}
 		default -> throw new IllegalStateException("unknown demand " + shape.demand);
 		}
+		return shapeCost(shape, row, batchedPrefix, prefixRows, predicates.getAsLong(), perNode);
+	}
+
+	private static ShapeCost shapeCost(Shape shape, RowState row, ShapeCost batchedPrefix, double prefixRows,
+			long predicates, double perNode) {
+		long boundMask = row.boundMask();
+		long inputMask = boundMask | SlotPlan.assuredMask(shape.prefix);
+		boolean predicateBound = (inputMask & (1L << shape.predicateSlot)) != 0L;
 		double delivered = prefixRows * perNode;
+		double outputRows = shape.demand == Demand.PREDICATE_ANY ? Math.min(prefixRows, predicates) : delivered;
+		if (!Double.isFinite(delivered) || !Double.isFinite(prefixRows * predicates)) {
+			return null;
+		}
 		LmdbNativeCostVector prefixWork = batchedPrefix == null
 				? LmdbNativePlanExecutionProfile.profile(shape.prefix, row, boundMask,
 						LmdbNativePlanExecutionProfile.Mode.BATCH)
@@ -212,7 +296,7 @@ final class LmdbWildcardPredicateBatch {
 		LmdbNativeWork.RowBounds deliveredBounds = new LmdbNativeWork.RowBounds(0D,
 				LmdbNativeCostVector.upperMultiply(inputBounds.high(),
 						LmdbNativeCostVectors.rowBounds(shape.wildcard, row, inputMask).high()));
-		double planes = predicateBound ? 1D : predicates.getAsLong();
+		double planes = predicateBound ? 1D : predicates;
 		// Repeated input lanes can share a lookup. Fan-out statistics set expectations, not work proofs.
 		LmdbNativeCostVector streaming = prefixWork
 				.plus(LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.HASH_PROBE, prefixRows * planes,
@@ -326,16 +410,12 @@ final class LmdbWildcardPredicateBatch {
 	}
 
 	static boolean handlesDistinct(BatchCursor cursor) {
-		while (cursor instanceof FilterBatchCursor filter) {
-			cursor = filter.arg;
-		}
+		cursor = producer(cursor);
 		return cursor instanceof PredicateAnyCursor || cursor instanceof PredicateDomainCursor;
 	}
 
 	static boolean isWildcardBatch(BatchCursor cursor) {
-		while (cursor instanceof FilterBatchCursor filter) {
-			cursor = filter.arg;
-		}
+		cursor = producer(cursor);
 		return cursor instanceof PredicateDomainCursor || cursor instanceof PredicateMajorPresenceCursor
 				|| cursor instanceof PredicateMajorMultiplicityCursor
 				|| cursor instanceof PredicateMajorPayloadCursor payload && payload.fixed == null
@@ -344,12 +424,28 @@ final class LmdbWildcardPredicateBatch {
 				|| cursor instanceof PayloadCursor;
 	}
 
+	private static BatchCursor producer(BatchCursor cursor) {
+		while (true) {
+			if (cursor instanceof FilterBatchCursor filter) {
+				cursor = filter.arg;
+			} else if (cursor instanceof MultiJoinPlan.SelectedBatch selected) {
+				cursor = selected.selection.value();
+			} else {
+				return cursor;
+			}
+		}
+	}
+
 	static boolean observesSubjectPrefix(BatchCursor cursor) {
 		return cursor instanceof PredicateMajorPayloadCursor payload && payload.fixed == null && payload.shape.bySubject
 				&& !filtersRoots(cursor);
 	}
 
 	static boolean filtersRoots(BatchCursor cursor) {
+		if (cursor instanceof MultiJoinPlan.SelectedBatch selected) {
+			BatchCursor chosen = selected.selection.value();
+			return chosen instanceof FilterBatchCursor || filtersRoots(chosen);
+		}
 		return cursor instanceof LmdbNativePageFilterCursor
 				|| cursor instanceof PredicateMajorPayloadCursor payload && payload.scan != null
 						&& payload.scan.rootFilters() > 0;
@@ -496,6 +592,24 @@ final class LmdbWildcardPredicateBatch {
 	}
 
 	/**
+	 * As {@link #asRows}, with the first batch filled now. {@code cursor} is closed and {@code row} is as it was when
+	 * that fill fails.
+	 */
+	static RowCursor asRowsAhead(BatchCursor cursor, RowState row, int capacity) throws IOException {
+		RowCursor rows = asRows(cursor, row, capacity);
+		if (rows == null) {
+			return null;
+		}
+		try {
+			((BatchRowCursor) rows).fillFirst();
+			return rows;
+		} catch (IOException | RuntimeException | Error failure) {
+			KernelRuntime.rethrowCloseFailureIfNotPrimary(KernelRuntime.closeResource(rows, failure), failure);
+			throw failure;
+		}
+	}
+
+	/**
 	 * General PAYLOAD entry point for a wildcard statement pattern at any batch-capable algebra boundary. Reduced
 	 * demands are selected by consumers with stronger proofs; this method is deliberately bag-preserving and therefore
 	 * safe below FILTER, UNION, subquery, and other wrappers which simply delegate {@link SlotPlan#openBatch}.
@@ -548,7 +662,13 @@ final class LmdbWildcardPredicateBatch {
 	/** Opens one wildcard pattern as a composable stage over an arbitrary batch-capable prefix. */
 	static BatchCursor tryOpenPayload(SlotPlan prefix, PatternPlan pattern, RowState row, int capacity)
 			throws IOException {
-		if (!payloadBatchCandidate(prefix, pattern, row.boundMask())) {
+		Shape shape = payloadShape(prefix, pattern, row);
+		return shape == null ? null : shape.open(row, capacity);
+	}
+
+	private static Shape payloadShape(SlotPlan prefix, PatternPlan pattern, RowState row) {
+		if (row.encounterOrderRequired || row.source == null || !row.source.mayHaveWildcardViews()
+				|| !payloadBatchCandidate(prefix, pattern, row.boundMask())) {
 			return null;
 		}
 		long available = row.boundMask() | SlotPlan.assuredMask(prefix);
@@ -558,10 +678,9 @@ final class LmdbWildcardPredicateBatch {
 		boolean bySubject = subjectAvailable || !objectAvailable;
 		Term root = bySubject ? pattern.s : pattern.o;
 		int nodeSlot = root.hasSlot() ? root.slot : -1;
-		Shape shape = new Shape(prefix, pattern, null, nodeSlot, pattern.p.slot, bySubject,
+		return new Shape(prefix, pattern, null, nodeSlot, pattern.p.slot, bySubject,
 				subjectAvailable && objectAvailable, scanAll,
 				new MaskedFilter[0], Demand.PAYLOAD);
-		return shape.open(row, capacity);
 	}
 
 	/** Ordinary OPTIONAL right arm over a batch-capable left side, including exact null-extension. */
@@ -589,6 +708,17 @@ final class LmdbWildcardPredicateBatch {
 		long preservedMask = left.producedMask() & ~visibleInputMask;
 		return tryOpenCorrelated(left, right, row, left.producedMask() | right.producedMask(), false,
 				visibleInputMask, preservedMask, capacity);
+	}
+
+	/**
+	 * For {@link SlotPlan#openBatch}, whose readers can take each row for one solution. {@code batches} comes from
+	 * {@link #tryOpenOptional} or {@link #tryOpenLateral} and has not been read.
+	 */
+	static BatchCursor expanded(BatchCursor batches) {
+		if (batches instanceof WeightedRowBatchCursor rows) {
+			rows.expanded = true;
+		}
+		return batches;
 	}
 
 	private static BatchCursor tryOpenCorrelated(SlotPlan left, PatternPlan right, RowState row, long liveMask,
@@ -840,7 +970,7 @@ final class LmdbWildcardPredicateBatch {
 
 	static boolean containsWildcard(SlotPlan plan) {
 		if (plan instanceof PatternPlan pattern) {
-			return pattern.p.hasSlot() && !pattern.p.isConstant();
+			return !pattern.hasEntryDependentFields() && pattern.p.hasSlot() && !pattern.p.isConstant();
 		}
 		if (plan instanceof MultiJoinPlan join) {
 			for (SlotPlan child : join.children) {
@@ -1115,7 +1245,7 @@ final class LmdbWildcardPredicateBatch {
 		private final LmdbFusedSipFactorizedRuntime.Session memory;
 		private final long claimedBytes;
 		private int index;
-		private int activePhysical = -1;
+		private final JoinWeightDelivery solutions = new JoinWeightDelivery();
 		private boolean closed;
 
 		private BatchRowCursor(BatchCursor cursor, RowState row, NativeBatch batch, long[] entrySlots,
@@ -1131,10 +1261,14 @@ final class LmdbWildcardPredicateBatch {
 		@Override
 		public boolean next() throws IOException {
 			while (!closed && !row.cancellation.isCancellationRequested()) {
+				if (solutions.repeat(row)) {
+					return true;
+				}
 				if (index < batch.selectedCount) {
-					activePhysical = batch.selection[index++];
-					batch.copyToRow(activePhysical, row.slots);
+					int physical = batch.selection[index++];
+					batch.copyToRow(physical, row.slots);
 					row.recomputeBoundMask();
+					solutions.emit(cursor instanceof WeightedBatchCursor weighted ? weighted.weight(physical) : 1L);
 					return true;
 				}
 				restoreEntryRow();
@@ -1148,9 +1282,7 @@ final class LmdbWildcardPredicateBatch {
 
 		@Override
 		public long multiplicity() {
-			return activePhysical >= 0 && cursor instanceof WeightedBatchCursor weighted
-					? weighted.weight(activePhysical)
-					: 1L;
+			return solutions.multiplicity();
 		}
 
 		@Override
@@ -1164,6 +1296,11 @@ final class LmdbWildcardPredicateBatch {
 					memory.release(claimedBytes);
 				}
 			}
+		}
+
+		private void fillFirst() throws IOException {
+			cursor.fill(batch);
+			restoreEntryRow();
 		}
 
 		private void restoreEntryRow() {
@@ -1763,7 +1900,7 @@ final class LmdbWildcardPredicateBatch {
 		private final long claimedBytes;
 		private int rowCount;
 		private int nextRow;
-		private long multiplicity = 1L;
+		private final JoinWeightDelivery solutions = new JoinWeightDelivery();
 		private MinusCursor scalarFallback;
 		private boolean closed;
 
@@ -1788,12 +1925,15 @@ final class LmdbWildcardPredicateBatch {
 		@Override
 		public boolean next() throws IOException {
 			while (!closed && !row.cancellation.isCancellationRequested()) {
+				if (solutions.repeat(row)) {
+					return true;
+				}
 				while (nextRow < rowCount) {
 					int physical = nextRow++;
 					if (survives[physical]) {
 						batch.copyToRow(physical, row.slots);
 						row.recomputeBoundMask();
-						multiplicity = weights[physical];
+						solutions.emit(weights[physical]);
 						return true;
 					}
 				}
@@ -1810,7 +1950,7 @@ final class LmdbWildcardPredicateBatch {
 			int count = 0;
 			while (count < batch.capacity && left.next()) {
 				batch.copyFromRow(row.slots, count);
-				weights[count] = left instanceof FactorizedRowCursor factorized ? factorized.multiplicity() : 1L;
+				weights[count] = JoinWeightDelivery.claim(left);
 				survives[count] = false;
 				count++;
 			}
@@ -1876,7 +2016,7 @@ final class LmdbWildcardPredicateBatch {
 
 		@Override
 		public long multiplicity() {
-			return multiplicity;
+			return solutions.multiplicity();
 		}
 
 		@Override
@@ -1931,6 +2071,18 @@ final class LmdbWildcardPredicateBatch {
 			this.scanAll = scanAll;
 			this.filters = filters;
 			this.demand = demand;
+		}
+
+		Shape borrow(NativeFilterLease lease) {
+			MaskedFilter[] owned = new MaskedFilter[filters.length];
+			for (int i = 0; i < owned.length; i++) {
+				MaskedFilter filter = filters[i];
+				owned[i] = new MaskedFilter(lease.borrow(filter.filter), filter.mask, filter.adaptive,
+						filter.plannedDepth);
+			}
+			return new Shape(lease.borrow(prefix), wildcard, suffix == null ? null : lease.borrow(suffix), nodeSlot,
+					predicateSlot, bySubject, adaptiveDirection,
+					scanAll, owned, demand);
 		}
 
 		static Shape match(MultiJoinPlan join, RowState row, LmdbWildcardPhysicalDemand physicalDemand) {
@@ -2008,6 +2160,10 @@ final class LmdbWildcardPredicateBatch {
 			};
 			if (cursor == null) {
 				return null;
+			}
+			if (wildcard.selectedAccess != null && wildcard.selectedAccess.isRuntimeTelemetryEnabled()) {
+				LmdbPhysicalExecutionReceipt.record(wildcard.selectedAccess, STRATEGY,
+						physical.bySubject ? "outgoingAdjacency" : "incomingAdjacency", null);
 			}
 			BatchCursor filtered = FilterBatchCursor.wrapAll(cursor, filters, row);
 			return suffix == null ? filtered : openSuffix(filtered, row, capacity);
@@ -2240,7 +2396,7 @@ final class LmdbWildcardPredicateBatch {
 		}
 
 		private static boolean isWildcardPredicate(PatternPlan pattern) {
-			return pattern.p.hasSlot() && !pattern.p.isConstant();
+			return !pattern.hasEntryDependentFields() && pattern.p.hasSlot() && !pattern.p.isConstant();
 		}
 
 		private static boolean batchEligible(PatternPlan pattern) {
@@ -2380,6 +2536,7 @@ final class LmdbWildcardPredicateBatch {
 			NativeLmdbQuerySource.ParallelSource[] sources = null;
 			Future<?>[] futures = new Future<?>[helpers];
 			AtomicInteger nextChunk = new AtomicInteger();
+			AtomicInteger participatingHelpers = new AtomicInteger();
 			AtomicReference<Throwable> failure = new AtomicReference<>();
 			LmdbFusedSipFactorizedRuntime.Session parentSession = LmdbFusedSipFactorizedRuntime.currentOrNull();
 			admission = WildcardParallelAdmission.ACTIVE_ROUND;
@@ -2396,7 +2553,9 @@ final class LmdbWildcardPredicateBatch {
 						try (var replayScope = replayContext.activate();
 								LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime
 										.inherit(parentSession)) {
-							processHelper(source, nextChunk, chunkCount);
+							if (processHelper(source, nextChunk, chunkCount)) {
+								participatingHelpers.incrementAndGet();
+							}
 						} catch (Throwable problem) {
 							failure.compareAndSet(null, problem);
 						}
@@ -2412,13 +2571,8 @@ final class LmdbWildcardPredicateBatch {
 					Arrays.fill(planeStates, UNKNOWN_PLANE);
 					return;
 				}
-				PARALLEL_ROUNDS.incrementAndGet();
-				HELPER_TASKS.addAndGet(helpers);
-				WORKERS.addAndGet(helpers);
 				prepared = true;
-				LAST_PARALLEL_DECLINE.set(null);
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "wildcardParallelRoundsActual", 1L);
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "wildcardParallelHelperTasksActual", helpers);
+				recordRound(participatingHelpers.get(), helpers);
 			} finally {
 				Throwable cleanup = closeSources(sources, null);
 				reservation.close();
@@ -2495,6 +2649,7 @@ final class LmdbWildcardPredicateBatch {
 			NativeLmdbQuerySource.NativeProbe coordinatorProbe = null;
 			NativeLmdbQuerySource.WildcardAdjacency coordinatorAdjacency = null;
 			Future<?>[] futures = new Future<?>[helpers];
+			AtomicInteger participatingHelpers = new AtomicInteger();
 			AtomicReference<Throwable> failure = new AtomicReference<>();
 			LmdbFusedSipFactorizedRuntime.Session parentSession = LmdbFusedSipFactorizedRuntime.currentOrNull();
 			admission = WildcardParallelAdmission.ACTIVE_ROUND;
@@ -2517,7 +2672,9 @@ final class LmdbWildcardPredicateBatch {
 						try (var replayScope = replayContext.activate();
 								LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime
 										.inherit(parentSession)) {
-							processDataHelper(source, round);
+							if (processDataHelper(source, round)) {
+								participatingHelpers.incrementAndGet();
+							}
 						} catch (Throwable problem) {
 							failure.compareAndSet(null, problem);
 						}
@@ -2532,16 +2689,12 @@ final class LmdbWildcardPredicateBatch {
 				if (row.cancellation.isCancellationRequested()) {
 					return false;
 				}
-				PARALLEL_ROUNDS.incrementAndGet();
-				HELPER_TASKS.addAndGet(helpers);
-				WORKERS.addAndGet(helpers);
-				LAST_PARALLEL_DECLINE.set(null);
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "wildcardParallelRoundsActual", 1L);
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "wildcardParallelHelperTasksActual", helpers);
-				if (operation == DataOperation.PAYLOAD) {
-					PARALLEL_PAYLOAD_ROUNDS.incrementAndGet();
-				} else {
-					PARALLEL_MULTIPLICITY_ROUNDS.incrementAndGet();
+				if (recordRound(participatingHelpers.get(), helpers)) {
+					if (operation == DataOperation.PAYLOAD) {
+						PARALLEL_PAYLOAD_ROUNDS.incrementAndGet();
+					} else {
+						PARALLEL_MULTIPLICITY_ROUNDS.incrementAndGet();
+					}
 				}
 				return true;
 			} catch (Throwable problem) {
@@ -2594,7 +2747,34 @@ final class LmdbWildcardPredicateBatch {
 					&& planeStates[predicateOrdinal] == REJECTED_PLANE;
 		}
 
-		private void processHelper(NativeLmdbQuerySource.ParallelSource source, AtomicInteger nextChunk,
+		/**
+		 * Counts a finished round and the helpers that shared its work, and returns whether there was one. The query
+		 * thread did the chunks of the helpers that had no view of the snapshot.
+		 */
+		private boolean recordRound(int participatingHelpers, int helpers) {
+			if (participatingHelpers < helpers) {
+				recordRoundDecline(DECLINE_SNAPSHOT_UNAVAILABLE, false);
+			} else {
+				LAST_PARALLEL_DECLINE.set(null);
+			}
+			if (participatingHelpers == 0) {
+				return false;
+			}
+			PARALLEL_ROUNDS.incrementAndGet();
+			HELPER_TASKS.addAndGet(participatingHelpers);
+			WORKERS.addAndGet(participatingHelpers);
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "wildcardParallelRoundsActual", 1L);
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "wildcardParallelHelperTasksActual",
+					participatingHelpers);
+			return true;
+		}
+
+		/**
+		 * Shares the chunks with the query thread. A writer that became dirty after the sources were opened keeps this
+		 * helper from binding its view. It then leaves before it takes a chunk, so that the query thread, whose view is
+		 * already bound, does all the work, and returns false.
+		 */
+		private boolean processHelper(NativeLmdbQuerySource.ParallelSource source, AtomicInteger nextChunk,
 				int chunkCount) throws IOException {
 			RowState workerRow = new RowState(source, row.layout, row.base, row.exactValuesMetrics, row.cancellation);
 			workerRow.parallelOwnership = RowState.ParallelOwnership.WILDCARD_HELPER;
@@ -2603,19 +2783,22 @@ final class LmdbWildcardPredicateBatch {
 			System.arraycopy(row.slots, 0, workerRow.slots, 0, row.slots.length);
 			workerRow.recomputeBoundMask();
 			workerRow.lexicalInputMask = row.lexicalInputMask;
+			workerRow.entryTermMask = row.entryTermMask;
 			workerRow.lexicalScopeDepth = row.lexicalScopeDepth;
 			workerRow.logicalSolutionIdentity = row.logicalSolutionIdentity;
 			workerRow.encounterOrderRequired = row.encounterOrderRequired;
 			try (NativeLmdbQuerySource.NativeProbe probe = source.newProbe();
 					NativeLmdbQuerySource.WildcardAdjacency adjacency = probe.wildcardAdjacency(shape.bySubject)) {
 				if (adjacency == null || adjacency.predicateCount() != predicateCount) {
-					throw new IOException("wildcard predicate snapshot unavailable");
+					return false;
 				}
 				processChunks(adjacency, workerRow, nextChunk, chunkCount, true);
+				return true;
 			}
 		}
 
-		private void processDataHelper(NativeLmdbQuerySource.ParallelSource source, DataRound round)
+		/** Leaves like {@link #processHelper} when it cannot bind its view. */
+		private boolean processDataHelper(NativeLmdbQuerySource.ParallelSource source, DataRound round)
 				throws IOException {
 			RowState workerRow = new RowState(source, row.layout, row.base, row.exactValuesMetrics, row.cancellation);
 			workerRow.parallelOwnership = RowState.ParallelOwnership.WILDCARD_HELPER;
@@ -2624,15 +2807,17 @@ final class LmdbWildcardPredicateBatch {
 			System.arraycopy(row.slots, 0, workerRow.slots, 0, row.slots.length);
 			workerRow.recomputeBoundMask();
 			workerRow.lexicalInputMask = row.lexicalInputMask;
+			workerRow.entryTermMask = row.entryTermMask;
 			workerRow.lexicalScopeDepth = row.lexicalScopeDepth;
 			workerRow.logicalSolutionIdentity = row.logicalSolutionIdentity;
 			workerRow.encounterOrderRequired = row.encounterOrderRequired;
 			try (NativeLmdbQuerySource.NativeProbe probe = source.newProbe();
 					NativeLmdbQuerySource.WildcardAdjacency adjacency = probe.wildcardAdjacency(shape.bySubject)) {
 				if (adjacency == null || adjacency.predicateCount() != predicateCount) {
-					throw new IOException("wildcard predicate snapshot unavailable");
+					return false;
 				}
 				processDataChunks(adjacency, workerRow, round, true);
+				return true;
 			}
 		}
 
@@ -3179,7 +3364,7 @@ final class LmdbWildcardPredicateBatch {
 		private final NativeLmdbQuerySource.NativeProbe probe;
 		private final NativeLmdbQuerySource.WildcardAdjacency adjacency;
 		private final NativeLmdbQuerySource.NativeAdjacency fixed;
-		private final LmdbNativeFilteredScan scan;
+		private LmdbNativeFilteredScan scan;
 		private final PredicateMajorParallelScan parallelScan;
 		private final long[] entrySlots;
 		private final int restrictedPredicateOrdinal;
@@ -3266,6 +3451,7 @@ final class LmdbWildcardPredicateBatch {
 										null, UNKNOWN, shape.wildcard.p.constant, UNKNOWN, UNKNOWN);
 					}
 				}
+				result.openRootFilters();
 				opened = true;
 				return result;
 			} catch (IOException | RuntimeException | Error failure) {
@@ -3366,6 +3552,29 @@ final class LmdbWildcardPredicateBatch {
 			return output;
 		}
 
+		private void openRootFilters() {
+			if (scan == null || scan.rootFilters() == 0) {
+				return;
+			}
+			var filters = new ArrayList<MaskedFilter>(scan.filters());
+			for (int i = 0; i < scan.rootFilters(); i++) {
+				MaskedFilter filter = filters.get(i);
+				filters.set(i, new MaskedFilter(filter.filter.open(row), filter.mask, filter.adaptive,
+						filter.plannedDepth));
+			}
+			scan = new LmdbNativeFilteredScan(scan.pattern(), filters, scan.bySubject(), scan.rootFilters(),
+					scan.run());
+		}
+
+		private void rootInputExhausted() {
+			if (scan == null || row.cancellation.isCancellationRequested()) {
+				return;
+			}
+			for (int i = 0; i < scan.rootFilters(); i++) {
+				scan.filters().get(i).filter.inputExhausted();
+			}
+		}
+
 		private long predicate() {
 			return fixed == null ? adjacency.predicateAt(adjacency.boundPredicateOrdinal()) : shape.wildcard.p.constant;
 		}
@@ -3389,6 +3598,7 @@ final class LmdbWildcardPredicateBatch {
 				}
 				closeKeys();
 				if (fixed != null || !openNextPredicate()) {
+					rootInputExhausted();
 					close();
 					return false;
 				}
@@ -5758,6 +5968,8 @@ final class LmdbWildcardPredicateBatch {
 		private final long claimedBytes;
 		private NativeBatch activeBatch;
 		private int activeRow = -1;
+		/** Copies a row that stands for several solutions as often, so that each row has weight 1. */
+		private boolean expanded;
 		private boolean closed;
 
 		private WeightedRowBatchCursor(RowCursor delegate, RowState row, int capacity,
@@ -5790,9 +6002,7 @@ final class LmdbWildcardPredicateBatch {
 			int count = 0;
 			while (count < batch.capacity && delegate.next()) {
 				batch.copyFromRow(row.slots, count);
-				weights[count] = delegate instanceof FactorizedRowCursor factorized
-						? factorized.multiplicity()
-						: 1L;
+				weights[count] = expanded ? 1L : JoinWeightDelivery.claim(delegate);
 				count++;
 			}
 			batch.finishRows(count);
@@ -5838,7 +6048,7 @@ final class LmdbWildcardPredicateBatch {
 		private final NativeBatch batch;
 		private final long[] entrySlots;
 		private int index;
-		private long multiplicity = 1L;
+		private final JoinWeightDelivery solutions = new JoinWeightDelivery();
 		private boolean closed;
 
 		private BatchFactorizedRowCursor(WeightedBatchCursor cursor, RowState row, int capacity) {
@@ -5851,11 +6061,14 @@ final class LmdbWildcardPredicateBatch {
 		@Override
 		public boolean next() throws IOException {
 			while (!closed && !row.cancellation.isCancellationRequested()) {
+				if (solutions.repeat(row)) {
+					return true;
+				}
 				if (index < batch.selectedCount) {
 					int physical = batch.selection[index++];
 					batch.copyToRow(physical, row.slots);
 					row.recomputeBoundMask();
-					multiplicity = cursor.weight(physical);
+					solutions.emit(cursor.weight(physical));
 					return true;
 				}
 				if (cursor.fill(batch) == 0) {
@@ -5868,7 +6081,7 @@ final class LmdbWildcardPredicateBatch {
 
 		@Override
 		public long multiplicity() {
-			return multiplicity;
+			return solutions.multiplicity();
 		}
 
 		@Override
@@ -5933,7 +6146,7 @@ final class LmdbWildcardPredicateBatch {
 		private int copiedIndex;
 		private int unmatchedIndex;
 		private int routedLineage;
-		private long multiplicity = 1L;
+		private final JoinWeightDelivery solutions = new JoinWeightDelivery();
 		private LmdbNodePredicateRoute route;
 		private boolean closed;
 
@@ -6053,6 +6266,9 @@ final class LmdbWildcardPredicateBatch {
 		@Override
 		public boolean next() throws IOException {
 			while (!closed && !row.cancellation.isCancellationRequested()) {
+				if (solutions.repeat(row)) {
+					return true;
+				}
 				if (rowCount == 0 && !loadLeftBatch()) {
 					return false;
 				}
@@ -6395,13 +6611,13 @@ final class LmdbWildcardPredicateBatch {
 				throw new IllegalStateException("qualified correlated wildcard row could not be rebound");
 			}
 			row.recomputeBoundMask();
-			multiplicity = leftWeights[physical];
+			solutions.emit(leftWeights[physical]);
 		}
 
 		private void emitLeft(int physical) {
 			leftBatch.copyToRow(physical, row.slots);
 			row.recomputeBoundMask();
-			multiplicity = leftWeights[physical];
+			solutions.emit(leftWeights[physical]);
 		}
 
 		private void emitMultiplicity(int physical, long predicate, long statementCount) {
@@ -6410,12 +6626,12 @@ final class LmdbWildcardPredicateBatch {
 				throw new IllegalStateException("qualified correlated wildcard predicate could not be rebound");
 			}
 			row.recomputeBoundMask();
-			multiplicity = Math.multiplyExact(leftWeights[physical], statementCount);
+			solutions.emit(Math.multiplyExact(leftWeights[physical], statementCount));
 		}
 
 		@Override
 		public long multiplicity() {
-			return multiplicity;
+			return solutions.multiplicity();
 		}
 
 		@Override
@@ -6480,7 +6696,7 @@ final class LmdbWildcardPredicateBatch {
 		private int copiedCount;
 		private int copiedIndex;
 		private boolean laneMatched;
-		private long multiplicity = 1L;
+		private final JoinWeightDelivery solutions = new JoinWeightDelivery();
 		private boolean closed;
 
 		private WeightedOptionalPatternCursor(FactorizedRowCursor left, PatternPlan right, RowState row,
@@ -6561,6 +6777,9 @@ final class LmdbWildcardPredicateBatch {
 		@Override
 		public boolean next() throws IOException {
 			while (!closed && !row.cancellation.isCancellationRequested()) {
+				if (solutions.repeat(row)) {
+					return true;
+				}
 				if (rowCount == 0 && !loadLeftBatch()) {
 					return false;
 				}
@@ -6653,13 +6872,13 @@ final class LmdbWildcardPredicateBatch {
 			bind(right.o, object, row.slots);
 			bind(right.c, context, row.slots);
 			row.recomputeBoundMask();
-			multiplicity = leftWeights[physical];
+			solutions.emit(leftWeights[physical]);
 		}
 
 		private void emitLeft(int physical) {
 			leftBatch.copyToRow(physical, row.slots);
 			row.recomputeBoundMask();
-			multiplicity = leftWeights[physical];
+			solutions.emit(leftWeights[physical]);
 		}
 
 		private void advanceLane() {
@@ -6677,7 +6896,7 @@ final class LmdbWildcardPredicateBatch {
 
 		@Override
 		public long multiplicity() {
-			return multiplicity;
+			return solutions.multiplicity();
 		}
 
 		@Override
@@ -6719,7 +6938,7 @@ final class LmdbWildcardPredicateBatch {
 			PRESENCE
 		}
 
-		private static final Round STOP = new Round(null, null, 0, 0, 0, null, null, 0L, 0, 0L, false, 0);
+		private static final Round STOP = new Round(null, null, 0, 0, 0, null, null, 0L, 0L, 0, 0L, false, 0);
 
 		private final Shape shape;
 		private final boolean bySubject;
@@ -7205,7 +7424,7 @@ final class LmdbWildcardPredicateBatch {
 			throwFailure(terminalFailure.get());
 			System.arraycopy(parentRow.slots, 0, coordinatorSlots, 0, coordinatorSlots.length);
 			Round round = new Round(operation, nodes, nodeCount, predicateFrom, predicateCount, retiredPredicates,
-					coordinatorSlots, parentRow.lexicalInputMask, parentRow.lexicalScopeDepth,
+					coordinatorSlots, parentRow.lexicalInputMask, parentRow.entryTermMask, parentRow.lexicalScopeDepth,
 					parentRow.logicalSolutionIdentity, parentRow.encounterOrderRequired, groupOffsets, inputRows,
 					physicalNodeCount, constraintBatch, payloadGeneration, workers.length);
 			if (operation == Operation.PAYLOAD && payloadRound != null
@@ -7543,6 +7762,7 @@ final class LmdbWildcardPredicateBatch {
 				System.arraycopy(round.rowSlots, 0, workerRow.slots, 0, workerRow.slots.length);
 				workerRow.recomputeBoundMask();
 				workerRow.lexicalInputMask = round.lexicalInputMask;
+				workerRow.entryTermMask = round.entryTermMask;
 				workerRow.lexicalScopeDepth = round.lexicalScopeDepth;
 				workerRow.logicalSolutionIdentity = round.logicalSolutionIdentity;
 				workerRow.encounterOrderRequired = round.encounterOrderRequired;
@@ -7962,6 +8182,7 @@ final class LmdbWildcardPredicateBatch {
 			final long[] retiredPredicates;
 			final long[] rowSlots;
 			final long lexicalInputMask;
+			final long entryTermMask;
 			final int lexicalScopeDepth;
 			final long logicalSolutionIdentity;
 			final boolean encounterOrderRequired;
@@ -7975,18 +8196,20 @@ final class LmdbWildcardPredicateBatch {
 			final CountDownLatch done;
 
 			Round(Operation operation, long[] nodes, int nodeCount, int predicateFrom, int predicateCount,
-					long[] retiredPredicates, long[] rowSlots, long lexicalInputMask, int lexicalScopeDepth,
-					long logicalSolutionIdentity, boolean encounterOrderRequired, int workers) {
+					long[] retiredPredicates, long[] rowSlots, long lexicalInputMask, long entryTermMask,
+					int lexicalScopeDepth, long logicalSolutionIdentity, boolean encounterOrderRequired, int workers) {
 				this(operation, nodes, nodeCount, predicateFrom, predicateCount, retiredPredicates, rowSlots,
-						lexicalInputMask, lexicalScopeDepth, logicalSolutionIdentity, encounterOrderRequired, null,
+						lexicalInputMask, entryTermMask, lexicalScopeDepth, logicalSolutionIdentity,
+						encounterOrderRequired, null,
 						null, 0,
 						null, 0L, workers);
 			}
 
 			Round(Operation operation, long[] nodes, int nodeCount, int predicateFrom, int predicateCount,
-					long[] retiredPredicates, long[] rowSlots, long lexicalInputMask, int lexicalScopeDepth,
-					long logicalSolutionIdentity, boolean encounterOrderRequired, int[] groupOffsets, int[] inputRows,
-					int physicalNodeCount, NativeBatch constraintBatch, long payloadGeneration, int workers) {
+					long[] retiredPredicates, long[] rowSlots, long lexicalInputMask, long entryTermMask,
+					int lexicalScopeDepth, long logicalSolutionIdentity, boolean encounterOrderRequired,
+					int[] groupOffsets, int[] inputRows, int physicalNodeCount, NativeBatch constraintBatch,
+					long payloadGeneration, int workers) {
 				this.operation = operation;
 				this.nodes = nodes;
 				this.nodeCount = nodeCount;
@@ -7995,6 +8218,7 @@ final class LmdbWildcardPredicateBatch {
 				this.retiredPredicates = retiredPredicates;
 				this.rowSlots = rowSlots;
 				this.lexicalInputMask = lexicalInputMask;
+				this.entryTermMask = entryTermMask;
 				this.lexicalScopeDepth = lexicalScopeDepth;
 				this.logicalSolutionIdentity = logicalSolutionIdentity;
 				this.encounterOrderRequired = encounterOrderRequired;
@@ -8408,18 +8632,21 @@ final class LmdbWildcardPredicateBatch {
 		if (!pattern.contexts.contains(context)) {
 			return false;
 		}
+		if (!PatternPlan.matchesFieldEqualities(pattern.s, pattern.p, pattern.o, pattern.c,
+				subject, predicate, object, context)) {
+			return false;
+		}
 		Term[] terms = { pattern.s, pattern.p, pattern.o, pattern.c };
 		long[] values = { subject, predicate, object, context };
 		for (int i = 0; i < terms.length; i++) {
 			Term term = terms[i];
-			if (term.isConstant() && term.constant != values[i]) {
-				return false;
-			}
-			if (term.hasSlot() && row.slots[term.slot] != UNKNOWN && row.slots[term.slot] != values[i]) {
+			long current = term.hasSlot() ? row.slots[term.slot] : UNKNOWN;
+			if (!term.matchesEntryField(current, values[i])) {
 				return false;
 			}
 			for (int j = 0; j < i; j++) {
 				if (term.hasSlot() && terms[j].hasSlot() && term.slot == terms[j].slot
+						&& !term.readOnly && !terms[j].readOnly && !term.preserveExisting && !terms[j].preserveExisting
 						&& values[i] != values[j]) {
 					return false;
 				}
@@ -8436,21 +8663,21 @@ final class LmdbWildcardPredicateBatch {
 		if (!pattern.contexts.contains(context)) {
 			return false;
 		}
+		if (!PatternPlan.matchesFieldEqualities(pattern.s, pattern.p, pattern.o, pattern.c,
+				subject, predicate, object, context)) {
+			return false;
+		}
 		Term[] terms = { pattern.s, pattern.p, pattern.o, pattern.c };
 		long[] values = { subject, predicate, object, context };
 		for (int i = 0; i < terms.length; i++) {
 			Term term = terms[i];
-			if (term.isConstant() && term.constant != values[i]) {
+			long current = term.hasSlot() ? batch.get(term.slot, physicalRow) : UNKNOWN;
+			if (!term.matchesEntryField(current, values[i])) {
 				return false;
-			}
-			if (term.hasSlot()) {
-				long current = batch.get(term.slot, physicalRow);
-				if (current != UNKNOWN && current != values[i]) {
-					return false;
-				}
 			}
 			for (int j = 0; j < i; j++) {
 				if (term.hasSlot() && terms[j].hasSlot() && term.slot == terms[j].slot
+						&& !term.readOnly && !terms[j].readOnly && !term.preserveExisting && !terms[j].preserveExisting
 						&& values[i] != values[j]) {
 					return false;
 				}
@@ -8468,21 +8695,22 @@ final class LmdbWildcardPredicateBatch {
 		if (!contexts.contains(context)) {
 			return false;
 		}
+		if (!PatternPlan.matchesFieldEqualities(s, p, o, c, subject, predicate, object, context)) {
+			return false;
+		}
 		Term[] terms = { s, p, o, c };
 		long[] values = { subject, predicate, object, context };
 		for (int i = 0; i < terms.length; i++) {
 			Term term = terms[i];
-			if (term.isConstant() && term.constant != values[i]) {
+			long current = term.hasSlot() && (allowedMask & 1L << term.slot) != 0L
+					? batch.get(term.slot, physicalRow)
+					: UNKNOWN;
+			if (!term.matchesEntryField(current, values[i])) {
 				return false;
-			}
-			if (term.hasSlot() && (allowedMask & 1L << term.slot) != 0L) {
-				long current = batch.get(term.slot, physicalRow);
-				if (current != UNKNOWN && current != values[i]) {
-					return false;
-				}
 			}
 			for (int j = 0; j < i; j++) {
 				if (term.hasSlot() && terms[j].hasSlot() && term.slot == terms[j].slot
+						&& !term.readOnly && !terms[j].readOnly && !term.preserveExisting && !terms[j].preserveExisting
 						&& values[i] != values[j]) {
 					return false;
 				}
@@ -8511,8 +8739,7 @@ final class LmdbWildcardPredicateBatch {
 	 */
 	private static long rootValue(Term term, NativeBatch batch, int physicalRow, long allowedMask) {
 		if (term.bindConstant && (allowedMask & 1L << term.slot) != 0L) {
-			long current = batch.get(term.slot, physicalRow);
-			if (current != UNKNOWN && current != term.constant) {
+			if (!term.matchesEntryField(batch.get(term.slot, physicalRow), term.constant)) {
 				return UNKNOWN;
 			}
 		}
@@ -8643,6 +8870,9 @@ final class LmdbWildcardPredicateBatch {
 	}
 
 	private static boolean bind(Term term, long value, NativeBatch target, int row) {
+		if (term.readOnly) {
+			return true;
+		}
 		if (term.isConstant() && term.constant != value) {
 			return false;
 		}
@@ -8651,13 +8881,16 @@ final class LmdbWildcardPredicateBatch {
 		}
 		long current = target.get(term.slot, row);
 		if (current != UNKNOWN) {
-			return current == value;
+			return term.preserveExisting ? current != 0L : current == value;
 		}
 		target.set(term.slot, row, value);
 		return true;
 	}
 
 	private static boolean bind(Term term, long value, long[] slots) {
+		if (term.readOnly) {
+			return true;
+		}
 		if (term.isConstant() && term.constant != value) {
 			return false;
 		}
@@ -8666,7 +8899,7 @@ final class LmdbWildcardPredicateBatch {
 		}
 		long current = slots[term.slot];
 		if (current != UNKNOWN) {
-			return current == value;
+			return term.preserveExisting ? current != 0L : current == value;
 		}
 		slots[term.slot] = value;
 		return true;

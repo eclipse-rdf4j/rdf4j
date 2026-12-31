@@ -1,0 +1,21 @@
+classes P0 296 P1 299 common 296
+cases P0 3685 P1 3685
+green->red 8 red->green 10 other (missing/skip) 0
+G2R LmdbPackedAutoDeterminismTest#autoModeWinnersAndCountersIgnoreConfiguredTimeout(File, File, File) | AUTO planning must report identical search counters run over run ==> expected: <LogicalExpressions=18 WorkUnits=70 PhysicalExpressions=20 Winners=31 Groups=16 > but was: <LogicalExpressions=18 WorkUni
+G2R LmdbMapGrowthReplayLifecycleTest#activePreResultParallelSortStopsOldAttemptAndReplaysAfterGrowth(Path) | timed out waiting for a started growth episode with admission closed" type="java.lang.AssertionError"><![CDATA[java.lang.AssertionError: timed out waiting for a started growth episode with admission c
+G2R LmdbPinnedFilterProbeSnapshotTest#sameInvocationNestingRestoresAfterCallbackFailure(File) | a closed planning scope must restore ordinary current admission ==> expected: <4> but was: <5>" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: a closed planni
+G2R LmdbLazyNamespaceTest#lossOfAPublishedNativeEmptyNamespaceSnapshotStillFencesPublication | java.lang.IllegalStateException: Unable to store properties to /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a1
+G2R LmdbGenericActualSourceFilterAdmissionTest#authoritativeFacadeRetainsItsPriorityOverGenuinelyRecordedOptionalEvidence |  Expecting value to be true but was false" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError:   Expecting value to be true but was false 	at org.eclipse.rdf4j.sai
+G2R LmdbGenericPreboundLearnedFilterCompositionTest#exhaustedRealGenericPlanTrainsTheSameStoresQualifiedEstimate | actual unmodified OFF source needs a FILTER-only contract" type="java.lang.AssertionError"><![CDATA[java.lang.AssertionError: actual unmodified OFF source needs a FILTER-only contract 	at org.eclipse.
+G2R LmdbInitialRunImportTest#namespacesCommittedBeforeTheFirstImportSurviveAnInterruptedImport | java.nio.file.NoSuchFileException: /private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a1/.mvnf/workspaces/triage-a1/
+G2R LmdbOwningTestStoreMetadataTest#initializedPairReopensWithTheSamePersistedCapabilitiesAndIds |  expected: [35, 76, 109, 100, 98, 83, 116, 111, 114, 101, 32, 109, 101, 116, 97, 45, 100, 97, 116, 97, 10, 35, 77, 111, 110, 32, 78, 111, 118, 32, 49, 54, 32, 49, 57, 58, 51, 49, 58, 52, 52, 32, 67, 6
+R2G LmdbNativeStreamingReadContextTest#successivePublicReadsReactivateWorkersBeforeCompletionOrGrowth(Route, Path)[1]
+R2G LmdbNativeStreamingReadContextTest#successivePublicReadsReactivateWorkersBeforeCompletionOrGrowth(Route, Path)[2]
+R2G LmdbNativeQueryExplanationTest#telemetryExplanationReportsPathSeedAndFrontierAdjacencyThatActuallyRan
+R2G LmdbGenericPreboundLearnedFilterCompositionTest#validCompiledKeysStillRequireEveryFilterOpenToExhaust(IncompleteAggregate)[6]
+R2G LmdbGenericPreboundLearnedFilterCompositionTest#incompleteFailedOrStaleRealGenericPlanDoesNotTrain(Stop)[2]
+R2G LmdbNativeQueryExplanationTest#telemetryExplanationReportsWhyPathAdjacencySeedsWereNotUsed
+R2G LmdbMapGrowthReplayLifecycleTest#sortKeyPreparationDoesNotCountReplacementCallbacksAsOldWork(Path)
+R2G LmdbGenericActualSourceFilterAdmissionTest#actualInferredPlaneDoesNotBorrowTheExplicitPlane
+R2G LmdbGenericPreboundLearnedFilterCompositionTest#validCompiledKeysStillRequireEveryFilterOpenToExhaust(IncompleteAggregate)[3]
+R2G LmdbNativeStreamingReadContextTest#successivePublicReadsReactivateWorkersBeforeCompletionOrGrowth(Route, Path)[3]

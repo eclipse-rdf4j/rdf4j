@@ -1,0 +1,9 @@
+-------------------------------------------------------------------------------
+Test set: org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedShapeMatrixTest
+-------------------------------------------------------------------------------
+Tests run: 105, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 85.37 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedShapeMatrixTest
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedShapeMatrixTest.everyShapeKeepsItsPinnedAdmission -- Time elapsed: 6.169 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: sealed admission differs from lmdb-native/sealed-shape-matrix.tsv; re-run with -Drdf4j.lmdb.sealedShapeMatrix.update=true to rewrite the fixture, then review the diff ==> expected: <[]> but was: <[pinned: exists with a correlated inner filter	sealed	 | actual: exists with a correlated inner filter	refused	CONDITION_NAME, pinned: not exists with a correlated inner filter beside optional	sealed	 | actual: not exists with a correlated inner filter beside optional	refused	CONDITION_NAME, pinned: minus	sealed	 | actual: minus	refused	NODE_CLASS:Difference, pinned: minus beside optional	sealed	 | actual: minus beside optional	refused	NODE_CLASS:Difference, pinned: minus with an inner filter	sealed	 | actual: minus with an inner filter	refused	NODE_CLASS:Difference, pinned: minus without a shared variable	sealed	 | actual: minus without a shared variable	refused	NODE_CLASS:Difference, pinned: minus sharing an optional variable	sealed	 | actual: minus sharing an optional variable	refused	NODE_CLASS:Difference]>
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1210)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedShapeMatrixTest.everyShapeKeepsItsPinnedAdmission(NativeSealedShapeMatrixTest.java:341)
+

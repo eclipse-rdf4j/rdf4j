@@ -34,7 +34,43 @@ import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 /** Translates a scalar filter on projected, guaranteed group values into the subquery's HAVING condition. */
 record NativeGroupedFilter(Projection projection, NativeValuePositionAnalysis positions) {
 
+	/** Whether {@link #push} moves this condition into the sub-select; decides without copying anything. */
+	static boolean applies(Projection projection, ValueExpr condition) {
+		return groupNames(projection, condition) != null;
+	}
+
 	static NativeGroupedFilter push(Projection projection, ValueExpr condition, LmdbNativeEvaluationStrategy strategy) {
+		Map<String, String> names = groupNames(projection, condition);
+		if (names == null) {
+			return null;
+		}
+		TupleExpr input = projection;
+		while (!(input instanceof Group)) {
+			input = ((UnaryTupleOperator) input).getArg();
+		}
+		Group group = (Group) input;
+		Projection copy = projection.clone();
+		NativeGraphFusion.linkLogicalOrigins(projection, copy);
+		var positions = strategy.copyValuePositions(projection, copy);
+		UnaryTupleOperator parent = copy;
+		while (!(parent.getArg() instanceof Group)) {
+			parent = (UnaryTupleOperator) parent.getArg();
+		}
+		ValueExpr guard = rename(condition, names);
+		if (parent instanceof Filter having) {
+			having.setCondition(new And(having.getCondition(), guard));
+			having.setConditionBindingScope(Filter.ConditionBindingScope.ALL);
+		} else {
+			var having = new Filter(parent.getArg(), guard);
+			having.setConditionBindingScope(Filter.ConditionBindingScope.ALL);
+			LmdbNativeExplain.bindLogicalOrigin(having, group);
+			parent.setArg(having);
+		}
+		return new NativeGroupedFilter(copy, positions);
+	}
+
+	/** The group-level name of every projected name the condition reads, or null when the filter cannot move. */
+	private static Map<String, String> groupNames(Projection projection, ValueExpr condition) {
 		var layers = new ArrayList<UnaryTupleOperator>();
 		TupleExpr input = projection;
 		while (input instanceof Projection || input instanceof Extension || input instanceof Filter) {
@@ -96,24 +132,7 @@ record NativeGroupedFilter(Projection projection, NativeValuePositionAnalysis po
 		if (used.stream().anyMatch(name -> names.get(name) == null)) {
 			return null;
 		}
-		Projection copy = projection.clone();
-		NativeGraphFusion.linkLogicalOrigins(projection, copy);
-		var positions = strategy.copyValuePositions(projection, copy);
-		UnaryTupleOperator parent = copy;
-		while (!(parent.getArg() instanceof Group)) {
-			parent = (UnaryTupleOperator) parent.getArg();
-		}
-		ValueExpr guard = rename(condition, names);
-		if (parent instanceof Filter having) {
-			having.setCondition(new And(having.getCondition(), guard));
-			having.setConditionBindingScope(Filter.ConditionBindingScope.ALL);
-		} else {
-			var having = new Filter(parent.getArg(), guard);
-			having.setConditionBindingScope(Filter.ConditionBindingScope.ALL);
-			LmdbNativeExplain.bindLogicalOrigin(having, group);
-			parent.setArg(having);
-		}
-		return new NativeGroupedFilter(copy, positions);
+		return names;
 	}
 
 	private static ValueExpr rename(ValueExpr condition, Map<String, String> names) {

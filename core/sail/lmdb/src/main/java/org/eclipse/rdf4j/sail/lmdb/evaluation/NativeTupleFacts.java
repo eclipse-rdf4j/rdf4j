@@ -16,16 +16,13 @@ import java.util.HashSet;
 import java.util.Set;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
-import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Now;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
-import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
-import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 
 /**
  * Semantic facts for one tuple-algebra subtree (M-A1c), computed from a <em>pinned</em> snapshot (a private clone with
@@ -59,14 +56,7 @@ final class NativeTupleFacts {
 	}
 
 	static NativeTupleFacts of(TupleExpr pinned) {
-		Set<String> observed = new HashSet<>(VarNameCollector.process(pinned));
-		pinned.visit(new AbstractQueryModelVisitor<RuntimeException>() {
-			@Override
-			public void meet(ExtensionElem node) {
-				observed.add(node.getName());
-				super.meet(node);
-			}
-		});
+		Set<String> observed = NativeObservedNames.of(pinned).names();
 		Set<String> produced = new HashSet<>(pinned.getBindingNames());
 		observed.addAll(produced);
 		boolean repeatable = QueryEvaluationUtility.isRepeatable(pinned);
@@ -102,7 +92,7 @@ final class NativeTupleFacts {
 		return detector.found;
 	}
 
-	/** Every variable name the subtree can observe: pattern/filter/expression variables plus extension targets. */
+	/** Every name the subtree can observe: its variables, BIND targets, VALUES columns and projected names. */
 	Set<String> observedNames() {
 		return observedNames;
 	}

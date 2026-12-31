@@ -46,6 +46,21 @@ final class NativeRowSeeder {
 	}
 
 	/**
+	 * Seeds a row of a native plan into a plan below it, which may have a term space of its own. Each value of such a
+	 * row has an id where the row comes from, so one that the store does not know gets an id here in the same way.
+	 */
+	static void seedRow(long[] slots, NativeSlotLayout layout, BindingSet row, SyntheticValueSource source) {
+		Arrays.fill(slots, UNKNOWN);
+		for (int slot = 0; slot < slots.length; slot++) {
+			long id = resolve(slot, layout, row, source);
+			String name = layout.slotNames()[slot];
+			slots[slot] = id == UNKNOWN && row.hasBinding(name)
+					? source.internComputedValue(row.getValue(name), layout.positionMask(slot))
+					: id;
+		}
+	}
+
+	/**
 	 * An unresolved incoming value declines this native entry; it does not prove the query has no solutions. Callers
 	 * select semantic evaluation before opening native cursors when this returns false.
 	 */

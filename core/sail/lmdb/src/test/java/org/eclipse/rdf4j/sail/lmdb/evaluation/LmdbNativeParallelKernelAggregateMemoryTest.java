@@ -48,6 +48,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.Group;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
@@ -57,6 +58,7 @@ import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -206,6 +208,14 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 				.as("the committed fixture must finish direct-adjacency construction before parallel admission; state=%s",
 						AdjacencyEngagementTestAccess.state(store))
 				.isTrue();
+		// The start-up worker (LmdbStore-PostReady) publishes term domains and plans statistics after init(); wait for
+		// it so every query below is planned against the same evidence. The scheduled Frontier delta publication
+		// (LmdbPlanningStatistics-Persist) commits only journal metadata, which no longer declines a parallel source.
+		try {
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 30, TimeUnit.SECONDS);
+		} catch (IOException | InterruptedException failure) {
+			throw new IllegalStateException(failure);
+		}
 	}
 
 	@AfterEach
@@ -1239,8 +1249,8 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 				});
 			}
 			NativeGroupIteration emitter = new NativeGroupIteration(source, SlotPlan.singleton(), layout, groups,
-					specs, false, base, null, null, false, explainTarget);
-			emitter.terminalResultHandoff = true;
+					specs, false, base, null, null, false, false, null, null, 0L, null, null, null, explainTarget,
+					null, null, true);
 			RowState row = new RowState(source, layout, base);
 			assertThat(emitter.initialize(row)).isTrue();
 
@@ -1317,23 +1327,47 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 			NativeGroupIteration emitter = new NativeGroupIteration(source, SlotPlan.singleton(), layout, new int[0],
 					new AggregateSpec[] { result.spec }, false, base, null, null, false, null);
 			RowState row = new RowState(source, layout, base);
-			assertThat(emitter.initialize(row)).isTrue();
+			Throwable primary = null;
+			try {
+				assertThat(emitter.initialize(row)).isTrue();
 
-			Aggregate terminal = new Aggregate(new int[0], new AggregateOutput[] { output }, null, OutputMods.none());
-			Kernel kernel = new Kernel(2, List.of(new EnumerateDomain(0, 0), new EnumerateDomain(1, 1)), terminal);
-			KernelGroupLayout groupLayout = new KernelGroupLayout(new int[0], new AggOut[] { result });
-			LmdbNativeKernelBindings bindings = new LmdbNativeKernelBindings(
-					new LmdbNativeKernelBindings.AdjacencyRequest[0], new long[0], new int[0],
-					new LmdbNativeKernelBindings.DomainRequest[0], new LmdbNativeKernelBindings.FilterHook[0],
-					new int[] { 0, 1 }, List.of(), groupLayout, true, distinctExpected);
-			LmdbNativeKernelLowering.Lowered lowered = new LmdbNativeKernelLowering.Lowered(kernel, bindings);
-			BoundDomains domains = new BoundDomains(new long[][] { roots, { sharedValueId } }, new int[] { 0, 0 },
-					new int[] { roots.length, 1 });
-			return LmdbNativeParallelKernelAggregate.tryEvaluate(lowered,
-					new NativeLmdbQuerySource.NativeAdjacency[0],
-					LmdbNativeKernelBindings.VariablePredicateViews.NONE, null, null, domains, SlotPlan.singleton(),
-					row,
-					emitter, null, LmdbNativeKernelInterpreter::forAggregate, workers);
+				Aggregate terminal = new Aggregate(new int[0], new AggregateOutput[] { output }, null,
+						OutputMods.none());
+				Kernel kernel = new Kernel(2, List.of(new EnumerateDomain(0, 0), new EnumerateDomain(1, 1)), terminal);
+				KernelGroupLayout groupLayout = new KernelGroupLayout(new int[0], new AggOut[] { result });
+				LmdbNativeKernelBindings bindings = new LmdbNativeKernelBindings(
+						new LmdbNativeKernelBindings.AdjacencyRequest[0], new long[0], new int[0],
+						new LmdbNativeKernelBindings.DomainRequest[0], new LmdbNativeKernelBindings.FilterHook[0],
+						new int[] { 0, 1 }, List.of(), groupLayout, true, distinctExpected);
+				LmdbNativeKernelLowering.Lowered lowered = new LmdbNativeKernelLowering.Lowered(kernel, bindings);
+				BoundDomains domains = new BoundDomains(new long[][] { roots, { sharedValueId } }, new int[] { 0, 0 },
+						new int[] { roots.length, 1 });
+				List<BindingSet> results = LmdbNativeParallelKernelAggregate.tryEvaluate(lowered,
+						new NativeLmdbQuerySource.NativeAdjacency[0],
+						LmdbNativeKernelBindings.VariablePredicateViews.NONE, null, null, domains, SlotPlan.singleton(),
+						row,
+						emitter, null, LmdbNativeKernelInterpreter::forAggregate, workers);
+				if (results == null) {
+					return null;
+				}
+				// The returned replay belongs to emitter/source. Consume it while its real ledger/producer owner is
+				// live, then detach these result values before this helper deliberately closes that owner.
+				List<BindingSet> detached = new ArrayList<>(results.size());
+				for (BindingSet produced : results) {
+					detached.add(new QueryBindingSet(produced));
+				}
+				return List.copyOf(detached);
+			} catch (RuntimeException | Error failure) {
+				primary = failure;
+				throw failure;
+			} finally {
+				Throwable failure = KernelRuntime.closeResource(emitter, primary);
+				failure = KernelRuntime.closeResource(emitter.aggContext::close, failure);
+				failure = KernelRuntime.closeResource(row::closeDecodedInputs, failure);
+				if (primary == null && failure != null) {
+					NativeContextClosingIteration.throwFailure(failure);
+				}
+			}
 		} finally {
 			source.executionContext().close();
 		}

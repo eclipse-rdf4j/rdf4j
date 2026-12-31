@@ -41,18 +41,18 @@ final class LmdbNativeSelector {
 	private LmdbNativeSelector() {
 	}
 
-	static <T> Ranking rank(List<LmdbNativeCandidate<T>> candidates, LmdbNativeStaticPrior prior,
+	static Ranking rank(List<? extends LmdbNativePricedStrategy> candidates, LmdbNativeStaticPrior prior,
 			double sliceRows) {
 		return rank(candidates, prior, sliceRows, false);
 	}
 
-	static <T> Ranking rank(List<LmdbNativeCandidate<T>> candidates, LmdbNativeStaticPrior prior,
+	static Ranking rank(List<? extends LmdbNativePricedStrategy> candidates, LmdbNativeStaticPrior prior,
 			double sliceRows, boolean distinctConsumer) {
 		return rank(candidates, prior, sliceRows, Math.max(2, LmdbNativeKernelExecution.parallelProposalWorkers()),
 				distinctConsumer);
 	}
 
-	static <T> Ranking rank(List<LmdbNativeCandidate<T>> candidates, LmdbNativeStaticPrior prior,
+	static Ranking rank(List<? extends LmdbNativePricedStrategy> candidates, LmdbNativeStaticPrior prior,
 			double sliceRows, int parallelWorkers) {
 		return rank(candidates, prior, sliceRows, parallelWorkers, false);
 	}
@@ -66,36 +66,37 @@ final class LmdbNativeSelector {
 		return distinctConsumer && sliceRows > 1D && !quote.distinct() ? -1D : sliceRows;
 	}
 
-	static <T> Ranking rank(List<LmdbNativeCandidate<T>> candidates, LmdbNativeStaticPrior prior,
+	static Ranking rank(List<? extends LmdbNativePricedStrategy> candidates, LmdbNativeStaticPrior prior,
 			double sliceRows, int parallelWorkers, boolean distinctConsumer) {
 		return rank(candidates, prior, sliceRows, parallelWorkers, distinctConsumer, null);
 	}
 
-	static <T> Ranking rank(List<LmdbNativeCandidate<T>> candidates, LmdbNativeStaticPrior prior,
+	static Ranking rank(List<? extends LmdbNativePricedStrategy> candidates, LmdbNativeStaticPrior prior,
 			double sliceRows, boolean distinctConsumer, LmdbNativeAdvisoryLearner.Scope advice) {
 		return rank(candidates, prior, sliceRows, Math.max(2, LmdbNativeKernelExecution.parallelProposalWorkers()),
 				distinctConsumer, advice);
 	}
 
-	static <T> Ranking rank(List<LmdbNativeCandidate<T>> candidates, LmdbNativeStaticPrior prior,
+	static Ranking rank(List<? extends LmdbNativePricedStrategy> candidates, LmdbNativeStaticPrior prior,
 			double sliceRows, int parallelWorkers, boolean distinctConsumer, LmdbNativeAdvisoryLearner.Scope advice) {
 		return rank(candidates, prior, sliceRows, parallelWorkers, distinctConsumer, advice, false, true);
 	}
 
-	static <T> Ranking rankPhysicalGroup(List<LmdbNativeCandidate<T>> candidates, LmdbNativeStaticPrior prior,
-			double sliceRows, boolean distinctConsumer, LmdbNativeAdvisoryLearner.Scope advice) {
+	static Ranking rankPhysicalGroup(List<? extends LmdbNativePricedStrategy> candidates,
+			LmdbNativeStaticPrior prior, double sliceRows, boolean distinctConsumer,
+			LmdbNativeAdvisoryLearner.Scope advice) {
 		return rank(candidates, prior, sliceRows, Math.max(2, LmdbNativeKernelExecution.parallelProposalWorkers()),
 				distinctConsumer, advice, true, false);
 	}
 
 	/** An eager GROUP compares producers of the same finalized answer, each with its own explicit output work. */
-	static <T> Ranking rankEagerGroup(List<LmdbNativeCandidate<T>> candidates, LmdbNativeStaticPrior prior,
+	static Ranking rankEagerGroup(List<? extends LmdbNativePricedStrategy> candidates, LmdbNativeStaticPrior prior,
 			double sliceRows, boolean distinctConsumer, LmdbNativeAdvisoryLearner.Scope advice) {
 		return rank(candidates, prior, sliceRows, Math.max(2, LmdbNativeKernelExecution.parallelProposalWorkers()),
 				distinctConsumer, advice, false, false);
 	}
 
-	private static <T> Ranking rank(List<LmdbNativeCandidate<T>> candidates, LmdbNativeStaticPrior prior,
+	private static Ranking rank(List<? extends LmdbNativePricedStrategy> candidates, LmdbNativeStaticPrior prior,
 			double sliceRows, int parallelWorkers, boolean distinctConsumer, LmdbNativeAdvisoryLearner.Scope advice,
 			boolean physicalGroup, boolean inferMaterialization) {
 		int n = candidates.size();
@@ -116,7 +117,7 @@ final class LmdbNativeSelector {
 				&& sharedUnknownPublication(candidates);
 		LmdbNativeCandidate.PhysicalEvidence bestEvidence = LmdbNativeCandidate.PhysicalEvidence.PARTIAL;
 		for (int i = 0; i < n; i++) {
-			LmdbNativeCandidate<T> candidate = candidates.get(i);
+			LmdbNativePricedStrategy candidate = candidates.get(i);
 			LmdbNativeCostVector vector = candidate.consumed(sliceRows, distinctConsumer, inferMaterialization);
 			// Leave the unknown adapter work in the physical quote. For a full drain, every candidate owes the
 			// same result materialization, so it cancels in the comparison if none bundles its own adapter.
@@ -146,6 +147,15 @@ final class LmdbNativeSelector {
 				nanos[i] = narrowed.nanos();
 				expected[i] = narrowed.expectedNanos();
 			}
+			if (candidate.inputObjective() >= 0d) {
+				// The child has a forecast in the memo. Its actual cost can exceed that forecast even when it is
+				// estimated to be zero. Only the local physical work supplies a proven floor to this comparison.
+				double sourceNanos = candidate.inputObjective()
+						* prior.coefficient(LmdbNativeCostVector.Feature.INTERPRETED_ROW);
+				expected[i] = Math.min(Double.MAX_VALUE, expected[i] + sourceNanos);
+				quotedExpected[i] = Math.min(Double.MAX_VALUE, quotedExpected[i] + sourceNanos);
+				nanos[i] = LmdbNativeWork.atLeast(nanos[i].low());
+			}
 			estimated[i] = estimatedInterval(expected[i], nanos[i], candidate.quote().inputSpread());
 			ordinary |= !candidates.get(i).lastResort();
 			if (physicalGroup && sliceRows < 0D && !candidate.lastResort()
@@ -158,7 +168,7 @@ final class LmdbNativeSelector {
 		double pricedStreamingSetup = Double.POSITIVE_INFINITY;
 		boolean boundedGroup = physicalGroup && sliceRows > 0D;
 		for (int i = 0; i < n; i++) {
-			LmdbNativeCandidate<T> candidate = candidates.get(i);
+			LmdbNativePricedStrategy candidate = candidates.get(i);
 			if (ordinary && candidate.lastResort()) {
 				eliminatedBy[i] = "Last resort: considered only when no ordinary candidate is admitted";
 			} else if (candidate.physical().compareTo(bestEvidence) < 0) {
@@ -304,7 +314,8 @@ final class LmdbNativeSelector {
 		return new Ranking(winner, nanos, expected, quotedExpected, eliminatedBy, reason, estimated);
 	}
 
-	private static boolean fullInputOnly(List<? extends LmdbNativeCandidate<?>> candidates, String[] eliminatedBy) {
+	private static boolean fullInputOnly(List<? extends LmdbNativePricedStrategy> candidates,
+			String[] eliminatedBy) {
 		for (int i = 0; i < candidates.size(); i++) {
 			if (eliminatedBy[i] == null
 					&& candidates.get(i).completion().boundary() != LmdbNativeCandidate.Boundary.FULL_INPUT) {
@@ -314,7 +325,7 @@ final class LmdbNativeSelector {
 		return true;
 	}
 
-	private static boolean sharedUnknownPublication(List<? extends LmdbNativeCandidate<?>> candidates) {
+	private static boolean sharedUnknownPublication(List<? extends LmdbNativePricedStrategy> candidates) {
 		for (var candidate : candidates) {
 			var quote = candidate.quote();
 			if (candidate.completion().boundary() != LmdbNativeCandidate.Boundary.ROW
@@ -326,7 +337,7 @@ final class LmdbNativeSelector {
 		return true;
 	}
 
-	private static boolean reversible(LmdbNativeCandidate<?> candidate, boolean boundedGroup) {
+	private static boolean reversible(LmdbNativePricedStrategy candidate, boolean boundedGroup) {
 		LmdbNativeCostVector startup = candidate.quote().startup();
 		var boundary = candidate.completion().boundary();
 		return (boundary == LmdbNativeCandidate.Boundary.ROW
@@ -336,7 +347,7 @@ final class LmdbNativeSelector {
 				&& startup.high(LmdbNativeCostVector.Feature.SORT_N_LOG2_N) == 0D;
 	}
 
-	private static void pruneForIncompletePrices(List<? extends LmdbNativeCandidate<?>> candidates,
+	private static void pruneForIncompletePrices(List<? extends LmdbNativePricedStrategy> candidates,
 			LmdbNativeStaticPrior prior, LmdbNativeWork[] consumed, String[] eliminatedBy, boolean boundedGroup) {
 		var startup = new LmdbNativeWork[candidates.size()];
 		double minimumCeiling = Double.POSITIVE_INFINITY;

@@ -1,0 +1,32 @@
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeExpressionSemanticsDivergenceTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeExpressionSemanticsDivergenceTest.java
+index e56e05bdc8..1684f4ef6f 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeExpressionSemanticsDivergenceTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeExpressionSemanticsDivergenceTest.java
+@@ -198,10 +198,12 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
+ 						.contains("plannedExecutionEngine=lmdb-native", "nativePhysicalPlan=NativeRows")
+ 						.contains("nativeExecutionPath=batch")
+ 						.containsPattern("nativeInvocationsActual=[1-9][0-9]*");
++				// A sealed projection wraps the native row plan: SealedProjection(NativeRows(...)).
+ 				if (query.contains("FILTER(")) {
+-					assertThat(telemetry).contains("nativePhysicalPlan=NativeRows(arg=Filter");
++					assertThat(telemetry).containsPattern("nativePhysicalPlan=(SealedProjection\\()?NativeRows\\(arg=Filter");
+ 				} else {
+-					assertThat(telemetry).contains("nativePhysicalPlan=NativeRows(arg=Extension");
++					assertThat(telemetry)
++							.containsPattern("nativePhysicalPlan=(SealedProjection\\()?NativeRows\\(arg=Extension");
+ 				}
+ 			} else {
+ 				assertThat(telemetry).doesNotContain("nativeInvocationsActual=");
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativePathPlannerTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativePathPlannerTest.java
+index 8980c3d45c..d4bf1cc235 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativePathPlannerTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativePathPlannerTest.java
+@@ -44,7 +44,7 @@ class LmdbNativePathPlannerTest {
+ 		planner.slot("x");
+ 		Var endpoint = Var.of("x");
+ 		StatementPattern step = new StatementPattern(endpoint.clone(),
+-				Var.of("p", SimpleValueFactory.getInstance().createIRI("http://example.com/p"), true),
++				Var.of("p", SimpleValueFactory.getInstance().createIRI("http://example.com/p"), true, true),
+ 				endpoint.clone());
+ 		ArbitraryLengthPath path = new ArbitraryLengthPath(endpoint.clone(), step, endpoint.clone(), 1L);
+ 

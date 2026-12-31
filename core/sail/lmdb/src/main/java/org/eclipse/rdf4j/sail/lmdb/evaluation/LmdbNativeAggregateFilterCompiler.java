@@ -47,6 +47,7 @@ import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Filter.ConditionBindingScope;
+import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Lang;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.ListMemberOperator;
@@ -72,10 +73,12 @@ import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
+import org.eclipse.rdf4j.sail.lmdb.LmdbValueIdFilter;
 
 @Experimental
 abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValuesCompiler {
 	QueryAlgebraBindingAnalysis lexicalBindingAnalysis;
+	boolean compilingLexicalExistsWitness;
 
 	/**
 	 * When set, {@link #compileExtensionCopies(Extension)} may compile a computed, non-inline BIND (e.g.
@@ -97,10 +100,10 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 	}
 
 	private NativeBooleanFilter compileDirectExists(Exists exists, ConditionBindingScope bindingScope) {
-		if (!(exists.getSubQuery() instanceof StatementPattern)) {
+		if (!(exists.getSubQuery() instanceof StatementPattern pattern)
+				|| !LmdbValueIdFilter.coveredByLiteralTest(pattern, null)) {
 			return null;
 		}
-		StatementPattern pattern = (StatementPattern) exists.getSubQuery();
 		Set<String> seen = new HashSet<>();
 		for (Var var : pattern.getVarList()) {
 			if (!var.hasValue() && !seen.add(var.getName())) {
@@ -116,12 +119,14 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		Term s = compileCorrelatedTerm(pattern.getSubjectVar(), NativePatternField.SUBJECT, bindingScope);
 		Term p = compileCorrelatedTerm(pattern.getPredicateVar(), NativePatternField.PREDICATE, bindingScope);
 		Term o = compileCorrelatedTerm(pattern.getObjectVar(), NativePatternField.OBJECT, bindingScope);
-		Term c = compileCorrelatedTerm(pattern.getContextVar(), NativePatternField.CONTEXT, bindingScope);
+		Term c = selectedContextTerm(pattern,
+				compileCorrelatedTerm(pattern.getContextVar(), NativePatternField.CONTEXT, bindingScope));
 		if (s == null || p == null || o == null || c == null) {
 			return null;
 		}
 		return new StatementPatternExistsFilter(source, s, p, o, c, contexts,
-				pattern.getScope() == Scope.NAMED_CONTEXTS);
+				pattern.getScope() == Scope.NAMED_CONTEXTS && !contexts.isFixed()
+						&& !(c.isConstant() && c.constant == NULL_CONTEXT_ID));
 	}
 
 	Term compileCorrelatedTerm(Var var, NativePatternField field) {
@@ -169,7 +174,8 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 			return null;
 		}
 		Set<String> rightOnly = rightOnlyBindingNames(leftJoin);
-		if (rightOnly.isEmpty() || !nullRejects(filter.getCondition(), nullExtendedNames(leftJoin, rightOnly))) {
+		if (rightOnly.isEmpty() || !nullRejects(filter.getCondition(), nullExtendedNames(leftJoin, rightOnly))
+				|| outerRowMayBind(rightOnly, filter)) {
 			return null;
 		}
 		TupleExpr leftArg = leftJoin.getLeftArg();
@@ -186,9 +192,9 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		try {
 			java.util.HashSet<String> required = new java.util.HashSet<>(previousRequired);
 			required.addAll(observedAcrossNames(leftArg, leftJoin.getRightArg()));
-			required.addAll(VarNameCollector.process(filter.getCondition()));
+			required.addAll(filterConditionInputNames(filter));
 			if (leftJoin.hasCondition()) {
-				required.addAll(VarNameCollector.process(leftJoin.getCondition()));
+				required.addAll(expressionInputNames(leftJoin.getCondition(), leftJoin));
 			}
 			for (Extension extension : hoisted) {
 				for (ExtensionElem elem : extension.getElements()) {
@@ -264,21 +270,22 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 
 	/**
 	 * Whether the extension's copies commute with the enclosing left join and filter: nothing in the optional side or
-	 * either condition may read a copy target, the optional side may not bind a source that is still unbound at the
-	 * extension, and every element must be the plain variable/constant copy shape that
-	 * {@link #compileExtensionCopies(Extension)} supports.
+	 * either condition may read a copy target, also not as a column of a VALUES in an EXISTS, and every element must be
+	 * the plain variable/constant copy shape that {@link #compileExtensionCopies(Extension)} supports. A copy whose
+	 * source the optional side can still bind stays below: there the source is unbound, and above the join it would
+	 * have a value.
 	 */
 	boolean extensionHoistableAbove(Extension extension, LeftJoin leftJoin, ValueExpr filterCondition) {
-		Set<String> optionalNames = leftJoin.getRightArg().getBindingNames();
-		Set<String> bound = extension.getArg().getAssuredBindingNames();
-		java.util.HashSet<String> referenced = new java.util.HashSet<>(optionalNames);
-		referenced.addAll(VarNameCollector.process(filterCondition));
-		if (leftJoin.hasCondition()) {
-			referenced.addAll(VarNameCollector.process(leftJoin.getCondition()));
+		java.util.HashSet<String> referenced = new java.util.HashSet<>(leftJoin.getRightArg().getBindingNames());
+		java.util.HashSet<String> boundLater = new java.util.HashSet<>(referenced);
+		boundLater.removeAll(extension.getArg().getAssuredBindingNames());
+		if (!collectExpressionReads(filterCondition, referenced)
+				|| leftJoin.hasCondition() && !collectExpressionReads(leftJoin.getCondition(), referenced)) {
+			return false;
 		}
 		for (ExtensionElem elem : extension.getElements()) {
 			if (referenced.contains(elem.getName()) || !(elem.getExpr() instanceof Var source)
-					|| optionalNames.contains(source.getName()) && !bound.contains(source.getName())) {
+					|| !source.hasValue() && boundLater.contains(source.getName())) {
 				return false;
 			}
 		}
@@ -429,6 +436,18 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		return mask;
 	}
 
+	/**
+	 * Whether the row around an EXISTS can bind one of the names, which the node in its body leaves unbound. The slots
+	 * of an enclosing native plan show which names it has. An ordinary EXISTS does not tell them in every case.
+	 */
+	private boolean outerRowMayBind(Set<String> names, TupleExpr node) {
+		if (compilingLexicalExistsWitness) {
+			return names.stream()
+					.anyMatch(name -> existingSlot(name) >= 0 || context.getSubstitutionBindingNames().contains(name));
+		}
+		return entrySubstituted(node);
+	}
+
 	SlotPlan compileFactorizedLeftJoinFilter(Filter filter, boolean duplicateInsensitive) {
 		if (!duplicateInsensitive || !(filter.getArg() instanceof LeftJoin)
 				|| !isNativeRepeatable(filter.getCondition())) {
@@ -441,7 +460,8 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		}
 		Set<String> rightNames = rightOnlyBindingNames(leftJoin);
 		if (rightNames.isEmpty() || !Collections.disjoint(rightNames, requiredAggregateNames)
-				|| !nullRejects(filter.getCondition(), nullExtendedNames(leftJoin, rightNames))) {
+				|| !nullRejects(filter.getCondition(), nullExtendedNames(leftJoin, rightNames))
+				|| outerRowMayBind(rightNames, filter)) {
 			return null;
 		}
 		SlotPlan left = compileTuple(leftJoin.getLeftArg(), true);
@@ -452,7 +472,7 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 			return null;
 		}
 		return SlotPlan.filter(left,
-				new ExistsFilter(SlotPlan.filter(right, condition, placeableFilterMask(filter.getCondition()))));
+				ExistsFilter.joins(SlotPlan.filter(right, condition, placeableFilterMask(filter.getCondition()))));
 	}
 
 	Set<String> rightOnlyBindingNames(LeftJoin leftJoin) {
@@ -559,11 +579,15 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 			boolean previousValueGuardsSupported = valueGuardsSupported;
 			valueGuardsSupported = false;
 			try {
+				SlotPlan emptyFiniteWitness = compileEmptyFiniteWitness(exists.getSubQuery());
+				if (emptyFiniteWitness != null) {
+					return new ExistsFilter(emptyFiniteWitness);
+				}
 				NativeBooleanFilter direct = compileDirectExists(exists);
 				if (direct != null) {
 					return direct;
 				}
-				SlotPlan subPlan = compileTuple(exists.getSubQuery(), false);
+				SlotPlan subPlan = compileExistsTuple(exists);
 				if (subPlan == null && LmdbRuntimeProperties.active().janinoDebug()) {
 					System.err.println("[exists-compile] decline: sub-plan " + exists.getSubQuery().getSignature());
 				}
@@ -711,19 +735,22 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 		}
 		// Preserve both the slot-aware reads and the evaluation source when semantic expressions re-enter native
 		// EXISTS.
-		return new NativeValueOutcomeBooleanFilter(descriptor.prepare(
-				() -> compileSemanticValue(strategy, descriptor.pinnedExpr(), slotAwareContext())),
+		return NativeValueOutcomeBooleanFilter.prepareShared(descriptor, strategy, slotAwareContext(), null,
 				genericReadMask(expr));
 	}
 
 	/** A pinned condition projection cannot be represented by raw slot reads or fragment-local correlation. */
 	NativeBooleanFilter compileProjectedFilter(Filter filter) {
-		ConditionBindingScope bindingScope = FilterBindingScope.resolve(filter);
-		NativeBooleanFilter nativeProjection = compileProjectedBoolean(filter.getCondition(), bindingScope);
+		return compileProjectedCondition(filter.getCondition(), FilterBindingScope.resolve(filter));
+	}
+
+	/** Compiles a condition that sees only the names of {@code bindingScope}, whatever else the row holds. */
+	NativeBooleanFilter compileProjectedCondition(ValueExpr condition, ConditionBindingScope bindingScope) {
+		NativeBooleanFilter nativeProjection = compileProjectedBoolean(condition, bindingScope);
 		if (nativeProjection != null) {
 			return nativeProjection;
 		}
-		GenericSubplanDescriptor descriptor = GenericSubplanDescriptor.create(filter.getCondition(), strategy);
+		GenericSubplanDescriptor descriptor = GenericSubplanDescriptor.create(condition, strategy);
 		LmdbNativeEvaluationStrategy compilingStrategy = strategy;
 		QueryEvaluationContext compileContext = context;
 		ValueExpr pinned = descriptor.pinnedExpr();
@@ -736,8 +763,8 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 					.prepare(() -> compileProjectedValue(compilingStrategy, pinned, compileContext, bindingScope));
 			return new NativeValueOutcomeBooleanFilter(descriptor, perEvaluation, fallback, -1L);
 		}
-		return new NativeValueOutcomeBooleanFilter(
-				compileProjectedValue(compilingStrategy, pinned, compileContext, bindingScope), -1L);
+		return NativeValueOutcomeBooleanFilter.prepareShared(descriptor, compilingStrategy, compileContext,
+				bindingScope, -1L);
 	}
 
 	/**
@@ -745,13 +772,18 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 	 */
 	@Override
 	Set<String> filterConditionInputNames(Filter filter) {
-		var reads = FilterBindingScope.conditionBindingReads(filter.getCondition());
+		return expressionInputNames(filter.getCondition(), filter.getArg());
+	}
+
+	@Override
+	Set<String> expressionInputNames(ValueExpr expression, TupleExpr input) {
+		var reads = FilterBindingScope.conditionBindingReads(expression);
 		if (reads.complete()) {
 			return reads.bindingNames();
 		}
 		HashSet<String> names = new HashSet<>(reads.bindingNames());
 		// Opaque expressions can inspect the complete row, including undeclared VALUES cells.
-		filter.getArg().visit(new AbstractQueryModelVisitor<RuntimeException>() {
+		input.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
 			protected void meetNode(QueryModelNode node) {
 				if (node instanceof TupleExpr tuple) {
@@ -768,6 +800,11 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 
 	private NativeBooleanFilter compileProjectedBoolean(ValueExpr expression, ConditionBindingScope bindingScope) {
 		if (expression instanceof Exists exists) {
+			SlotPlan emptyFiniteWitness = compileEmptyFiniteWitness(exists.getSubQuery());
+			if (emptyFiniteWitness != null) {
+				return new ExistsFilter(emptyFiniteWitness,
+						bindingScope.retainsAllBindings() ? null : bindingScope.bindingNames());
+			}
 			NativeBooleanFilter direct = compileDirectExists(exists, bindingScope);
 			if (direct != null) {
 				return direct;
@@ -775,7 +812,7 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 			boolean previousValueGuardsSupported = valueGuardsSupported;
 			valueGuardsSupported = false;
 			try {
-				SlotPlan subPlan = compileTuple(exists.getSubQuery(), false);
+				SlotPlan subPlan = compileExistsTuple(exists);
 				return subPlan != null && projectedNativeFrameSupported(subPlan)
 						? new ExistsFilter(subPlan,
 								bindingScope.retainsAllBindings() ? null : bindingScope.bindingNames())
@@ -796,6 +833,29 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 					: new BooleanCombinationFilter(left, right, expression instanceof And);
 		}
 		return null;
+	}
+
+	private SlotPlan compileExistsTuple(Exists exists) {
+		if (containsUnsafeWitnessScopeChange(exists.getSubQuery())) {
+			// The operands of this witness share one row, so a nested group would see what its sibling has bound.
+			return null;
+		}
+		GeneralPathPlan.markInExistsBody(exists.getSubQuery());
+		boolean previous = compilingLexicalExistsWitness;
+		compilingLexicalExistsWitness = true;
+		try {
+			return compileTuple(exists.getSubQuery(), false);
+		} finally {
+			compilingLexicalExistsWitness = previous;
+		}
+	}
+
+	/**
+	 * The direct EXISTS compiler can bypass tuple compilation for its single-pattern fast path. Run the exact finite
+	 * join proof first so an empty pure witness is visible to both direct and scoped EXISTS lowering.
+	 */
+	SlotPlan compileEmptyFiniteWitness(TupleExpr expr) {
+		return expr.getClass() == Join.class ? compileJoinWithAbsentFiniteValues((Join) expr) : null;
 	}
 
 	/**
@@ -1062,11 +1122,11 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 			} else {
 				return null;
 			}
-			long id = idOf(value);
-			if (id == UNKNOWN) {
-				return null;
-			}
-			accepted[acceptedSize] = id;
+			// A constant that the store does not hold keeps the UNKNOWN id and stays in the list. The filter decides a
+			// stored IRI or blank node by its id alone, so an absent resource costs no term read. An absent literal is
+			// compared by value: an equal number, boolean, date or language-tagged string can be stored in another
+			// spelling, and an absent term of any kind can still be produced by the query itself.
+			accepted[acceptedSize] = idOf(value);
 			acceptedValues[acceptedSize] = value;
 			acceptedSize++;
 		}
@@ -1077,7 +1137,7 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 				acceptedSize == accepted.length ? accepted : Arrays.copyOf(accepted, acceptedSize),
 				acceptedSize == acceptedValues.length ? acceptedValues
 						: Arrays.copyOf(acceptedValues, acceptedSize),
-				(assuredMask & 1L << slot) == 0L);
+				(assuredMask & 1L << slot) == 0L, true);
 	}
 
 	NativeBooleanFilter compileCompare(Compare compare) {

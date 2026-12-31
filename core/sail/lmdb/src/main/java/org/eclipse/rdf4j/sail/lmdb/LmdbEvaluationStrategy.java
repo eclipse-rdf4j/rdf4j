@@ -16,6 +16,7 @@ import java.io.IOException;
 import java.util.Optional;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -29,6 +30,7 @@ import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.Distinct;
+import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
@@ -41,15 +43,19 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizerPipeline;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.GraphQueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.PreparedRestrictionPlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionPlanProvider;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.PathIteration;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.GraphScopeOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ExternalValuePreparation;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
@@ -65,19 +71,23 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbIndexedDistinctCount;
  */
 @Experimental
 @InternalUseOnly
-final class LmdbEvaluationStrategy extends DefaultEvaluationStrategy {
+public class LmdbEvaluationStrategy extends DefaultEvaluationStrategy {
 
 	private static final String GRAPH_LOOKUP = "graphLookup";
 	private static final String NAMED_CONTEXT_SCAN = "namedContextScan";
 	private static final String CATALOG_ENUMERATION = "catalogEnumeration";
 
+	private QueryOptimizerPipeline optimizerPipeline;
+	private LmdbQueryOptimizerPipeline customPlanningScopeOwner;
+	private final EvaluationStatistics filterOutcomeStatistics;
 	private final LmdbSailDataset statementSource;
 	private final boolean pinnedStatementSource;
 
-	LmdbEvaluationStrategy(TripleSource tripleSource, Dataset dataset, FederatedServiceResolver serviceResolver,
+	public LmdbEvaluationStrategy(TripleSource tripleSource, Dataset dataset, FederatedServiceResolver serviceResolver,
 			long iterationCacheSyncTreshold, EvaluationStatistics evaluationStatistics, boolean trackResultSize) {
 		super(tripleSource, dataset, serviceResolver, iterationCacheSyncTreshold, evaluationStatistics,
 				trackResultSize);
+		this.filterOutcomeStatistics = evaluationStatistics;
 		this.statementSource = singleStatementSource(tripleSource);
 		this.pinnedStatementSource = statementSource != null && statementSource.canReplayStatementRows()
 				&& tripleSource instanceof SailDatasetTripleTermSource source && source.hasStableStatementRelation();
@@ -85,7 +95,7 @@ final class LmdbEvaluationStrategy extends DefaultEvaluationStrategy {
 
 	@Override
 	protected boolean usesStandardPreparation() {
-		return true;
+		return getClass() == LmdbEvaluationStrategy.class;
 	}
 
 	@Override
@@ -126,46 +136,140 @@ final class LmdbEvaluationStrategy extends DefaultEvaluationStrategy {
 		return PathIteration.prepare(this, path, context, true, pinnedStatementSource);
 	}
 
+	/** Binds backend statistics to the actual factory source before automatic planning is installed. */
+	public static void bindExecutionSnapshot(EvaluationStatistics statistics, TripleSource source) {
+		bindExecutionSnapshot(statistics, source, null);
+	}
+
+	public static void bindExecutionSnapshot(EvaluationStatistics statistics, TripleSource source, Dataset dataset) {
+		if (statistics instanceof LmdbEvaluationStatistics lmdbStatistics) {
+			lmdbStatistics.bindExecutionSource(source, dataset);
+		}
+	}
+
 	@Override
-	protected QueryEvaluationStep prepare(UnaryTupleOperator expr, QueryEvaluationContext context) {
+	public void setOptimizerPipeline(QueryOptimizerPipeline pipeline) {
+		super.setOptimizerPipeline(pipeline);
+		optimizerPipeline = pipeline;
+		customPlanningScopeOwner = pipeline instanceof LmdbQueryOptimizerPipeline || filterOutcomeStatistics == null
+				? null
+				: new LmdbQueryOptimizerPipeline(this, tripleSource, filterOutcomeStatistics);
+	}
+
+	@Override
+	public TupleExpr optimize(TupleExpr expr, EvaluationStatistics evaluationStatistics, BindingSet bindings) {
+		LmdbValueIdFilter.preserveEffectiveKinds(expr);
+		if (optimizerPipeline instanceof LmdbQueryOptimizerPipeline lmdbPipeline) {
+			return expr == null ? lmdbPipeline.optimize(null, dataset, bindings)
+					: optimizeWithBNodePreflight(expr, bindings,
+							() -> lmdbPipeline.optimize(expr, dataset, bindings));
+		}
+		return customPlanningScopeOwner == null ? super.optimize(expr, evaluationStatistics, bindings)
+				: customPlanningScopeOwner.withPlanningReadScope(dataset,
+						() -> super.optimize(expr, evaluationStatistics, bindings));
+	}
+
+	@Override
+	protected void prepareTupleCompilation(TupleExpr expr) {
+		LmdbValueIdFilter.preserveEffectiveKinds(expr);
+		super.prepareTupleCompilation(expr);
+	}
+
+	@Override
+	protected QueryEvaluationStep prepare(Filter filter, QueryEvaluationContext context) {
+		if (filterOutcomeStatistics instanceof LmdbEvaluationStatistics statistics) {
+			statistics.prepareFilterOutcome(filter, tripleSource, dataset);
+		}
+		return super.prepare(filter, context);
+	}
+
+	/** Native compilers share the generic preparation authority without manufacturing an AST tracking contract. */
+	protected final LmdbPreparedFilterOutcome prepareNativeFilterOutcome(Filter surface, Filter origin) {
+		return filterOutcomeStatistics instanceof LmdbEvaluationStatistics statistics
+				? statistics.prepareNativeFilterOutcome(surface, origin, tripleSource, dataset)
+				: null;
+	}
+
+	@Override
+	protected QueryEvaluationStep prepare(UnaryTupleOperator expression, QueryEvaluationContext context) {
+		if (expression.getClass() == Graph.class && expression instanceof Graph graph
+				&& graph.getArg().getClass() == StatementPattern.class
+				&& graph.getArg() instanceof StatementPattern body
+				&& LmdbDistinctRequirement.from(graph).isPresent()) {
+			// A point lookup that applies reads one index prefix once; the DISTINCT route enumerates the catalog
+			// (measured on the fixture of LmdbVariableGraphPointTest: 7 rows scanned and one open against 21 and
+			// three).
+			QueryEvaluationStep point = preparePointLookup(expression, context,
+					() -> prepareDistinctGraph(graph, body, context));
+			return point != null ? point : prepareDistinctGraph(graph, body, context);
+		}
+		QueryEvaluationStep point = preparePointLookup(expression, context, () -> super.prepare(expression, context));
+		return point != null ? point : super.prepare(expression, context);
+	}
+
+	private QueryEvaluationStep prepareDistinctGraph(Graph graph, StatementPattern body,
+			QueryEvaluationContext context) {
+		LmdbGraphDistinctQueryEvaluationStep.recordOrdinary(body);
+		var decorator = preparedStepDecorator(body);
+		QueryEvaluationStep ordinary = GraphQueryEvaluationStep.supply(graph, this, tripleSource, context,
+				(ignored, activeContext) -> RestrictionCompiler.decorate(super.prepare(body, activeContext),
+						decorator),
+				this::specializeGraphBodyRestriction);
+		PreparedRestrictionPlan restriction = RestrictionPlanProvider.find(ordinary);
+		var requirement = LmdbDistinctRequirement.from(graph);
+		if (optimizerPipeline instanceof LmdbQueryOptimizerPipeline pipeline && requirement.isPresent()
+				&& LmdbGraphDistinctQueryEvaluationStep.supports(graph, body, requirement.orElseThrow())) {
+			return RestrictionCompiler.attach(new LmdbGraphDistinctQueryEvaluationStep(graph, body,
+					requirement.orElseThrow(), context, pipeline,
+					(pattern, activeContext) -> decorator.apply(super.prepare(pattern, activeContext)), ordinary),
+					restriction);
+		}
+		return RestrictionCompiler.attach(bindings -> {
+			LmdbGraphDistinctQueryEvaluationStep.recordOrdinary(body);
+			return ordinary.evaluate(bindings);
+		}, restriction);
+	}
+
+	/** The named-context point lookup, or null when the GRAPH shape or the source does not admit it. */
+	private QueryEvaluationStep preparePointLookup(UnaryTupleOperator expr, QueryEvaluationContext context,
+			Supplier<QueryEvaluationStep> ordinarySupplier) {
 		if (!context.allowsDirectVariableReads() || !(expr instanceof Graph graph) || graph.getClass() != Graph.class
 				|| !(graph.getArg() instanceof StatementPattern body) || body.getClass() != StatementPattern.class
 				|| body.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS || body.getContextVar() != null
 				|| body.getStatementOrder() != null || context.getDataset() != null || context.getActiveGraph() != null
 				|| hasGraphAncestor(graph)) {
-			return super.prepare(expr, context);
+			return null;
 		}
 		Var name = graph.getGraphName();
 		if (!simpleUnboundEndpoint(name) || name.isAnonymous()) {
-			return super.prepare(expr, context);
+			return null;
 		}
 		// Cost gate, not semantics: a constant predicate with a constant endpoint bounds the named-context scan
 		// to one index prefix.
 		if (!body.getPredicateVar().isConstant()
 				|| !body.getSubjectVar().isConstant() && !body.getObjectVar().isConstant()) {
-			return super.prepare(expr, context);
+			return null;
 		}
 		for (Var var : body.getVarList()) {
 			if (var.getClass() != Var.class || var.hasApiInputOrigin() || var.getName().equals(name.getName())
 					|| var.hasValue() && (!var.isConstant() || !(var.getValue() instanceof IRI))) {
-				return super.prepare(expr, context);
+				return null;
 			}
 		}
 		if (statementSource == null || statementSource.mayHaveWildcardViews()) {
 			// Keep adjacency-enabled stores on their existing path.
-			return super.prepare(expr, context);
+			return null;
 		}
 		Runnable validate = fixedGraphBodyReuseValidator();
 		if (validate == null) {
-			return super.prepare(expr, context);
+			return null;
 		}
 		// The pinned LMDB catalog includes every non-null context of a matching statement. On a pure
 		// positive statement, an empty graph contributes no solutions. With an unbound selector, a single
 		// named-context lookup therefore produces the same bag as visiting every graph separately.
-		StatementPattern physical = new StatementPattern(StatementPattern.Scope.NAMED_CONTEXTS,
-				body.getSubjectVar().clone(), body.getPredicateVar().clone(), body.getObjectVar().clone(),
-				name.clone());
-		QueryEvaluationStep ordinary = super.prepare(expr, context);
+		StatementPattern physical = GraphScopeOptimizer.namedContextStatement(body, name, true,
+				LmdbValueIdFilter::copySemanticKinds);
+		QueryEvaluationStep ordinary = ordinarySupplier.get();
 		// Compiled once, on the snapshot this strategy pins, exactly like the generic step beside it. The
 		// validator only fails a stale snapshot; it never moves a prepared step onto a newer one. The lookup's
 		// row and time actuals are recorded on the visible body.
@@ -292,6 +396,10 @@ final class LmdbEvaluationStrategy extends DefaultEvaluationStrategy {
 
 	@Override
 	protected QueryEvaluationStep prepare(Distinct node, QueryEvaluationContext context) {
+		// A native or custom child may change order or require exact row origins.
+		if (!usesStandardPreparation()) {
+			return super.prepare(node, context);
+		}
 		QueryEvaluationStep indexed = LmdbIndexedDistinct.prepare(node, context, tripleSource,
 				() -> preparePartitionedDistinct(node, context));
 		return indexed == null ? preparePartitionedDistinct(node, context) : indexed;
@@ -299,6 +407,10 @@ final class LmdbEvaluationStrategy extends DefaultEvaluationStrategy {
 
 	@Override
 	protected QueryEvaluationStep prepare(Group node, QueryEvaluationContext context) {
+		// A native or custom child may change order or require exact row origins.
+		if (!usesStandardPreparation()) {
+			return super.prepare(node, context);
+		}
 		QueryEvaluationStep scalar = LmdbStatementCount.prepare(node, context, tripleSource,
 				() -> super.prepare(node, context));
 		if (scalar != null) {
@@ -317,7 +429,8 @@ final class LmdbEvaluationStrategy extends DefaultEvaluationStrategy {
 			return natural;
 		}
 		return partitionBinding == null ? prepareDistinct(node, context, child, null)
-				: LmdbPartitionedDistinctSteps.partitioned(child, partitionBinding, getCollectionFactory());
+				: distinctOutput(node,
+						LmdbPartitionedDistinctSteps.partitioned(child, partitionBinding, getCollectionFactory()));
 	}
 
 	private Optional<String> partitionBindingName(TupleExpr arg, Dataset dataset) {

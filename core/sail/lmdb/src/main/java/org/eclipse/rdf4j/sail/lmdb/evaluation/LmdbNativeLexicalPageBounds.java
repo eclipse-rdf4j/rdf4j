@@ -19,6 +19,7 @@ import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
  * Learn only while reducing plain strings. The five words encode winner IDs, UTF-16 prefixes and code point lengths.
@@ -171,118 +172,131 @@ final class LmdbNativeLexicalPageBounds {
 					if (pages == null || program == null) {
 						return null;
 					}
-					if (!bySubject && compound == null) {
-						var filter = LmdbNativeStructuralFilter.tryCreate(
-								LmdbNativeStructuralPlan.inspect(input.filter), slot);
-						var operation = filter == null ? null : filter.pageOperation();
-						if (operation != null) {
-							program.scan(operation, input.filter);
-						}
-					}
-					long ordinal = 0, total = 0;
-					long languagePages = 0;
-					long[] tags = predicate.test() instanceof LmdbNativePagePredicate.Language ? new long[12] : null;
-					long[] group = new long[2];
-					while (pages.advance()) {
-						row.cancellation.check();
-						if (compound == null && predicate.iriPrefix() != null
-								&& ordinal % NativeAdjacency.LEXICAL_GROUP_PAGES == 0
-								&& view.iriPrefixGroup(ordinal, predicate.iriPrefix(), group)) {
-							input.filter.recordPageOutcome(true, group[0]);
-							input.filter.recordPageOutcome(false, group[1] - group[0]);
-							total = Math.addExact(total, group[0]);
-							for (int i = 1; i < NativeAdjacency.LEXICAL_GROUP_PAGES; i++) {
-								if (!pages.advance()) {
-									return null;
-								}
+					NativeBooleanFilter opened = input.filter.open(row);
+					Throwable primary = null;
+					try {
+						if (!bySubject && compound == null) {
+							var filter = LmdbNativeStructuralFilter.tryCreate(
+									LmdbNativeStructuralPlan.inspect(input.filter), slot);
+							var operation = filter == null ? null : filter.pageOperation();
+							if (operation != null) {
+								program.scan(operation, opened);
 							}
-							ordinal += NativeAdjacency.LEXICAL_GROUP_PAGES;
-							LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "iriPrefixGroupsResolvedActual", 1);
-							LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "iriPrefixPagesResolvedActual",
-									NativeAdjacency.LEXICAL_GROUP_PAGES);
-							continue;
 						}
-						if (predicate.test() instanceof LmdbNativePagePredicate.Language language) {
-							tags[6] = 0;
-							long countForTag = view.readLexicalBounds(ordinal, tags) ? language.weight(tags) : -1;
-							if (countForTag >= 0) {
-								input.filter.recordPageOutcome(true, countForTag);
-								input.filter.recordPageOutcome(false, pages.quadCount() - countForTag);
-								total = Math.addExact(total, countForTag);
-								ordinal++;
-								languagePages++;
+						long ordinal = 0, total = 0;
+						long languagePages = 0;
+						long[] tags = predicate.test() instanceof LmdbNativePagePredicate.Language ? new long[12]
+								: null;
+						long[] group = new long[2];
+						while (pages.advance()) {
+							row.cancellation.check();
+							if (compound == null && predicate.iriPrefix() != null
+									&& ordinal % NativeAdjacency.LEXICAL_GROUP_PAGES == 0
+									&& view.iriPrefixGroup(ordinal, predicate.iriPrefix(), group)) {
+								opened.recordPageOutcome(true, group[0]);
+								opened.recordPageOutcome(false, group[1] - group[0]);
+								total = Math.addExact(total, group[0]);
+								for (int i = 1; i < NativeAdjacency.LEXICAL_GROUP_PAGES; i++) {
+									if (!pages.advance()) {
+										return null;
+									}
+								}
+								ordinal += NativeAdjacency.LEXICAL_GROUP_PAGES;
+								LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "iriPrefixGroupsResolvedActual",
+										1);
+								LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "iriPrefixPagesResolvedActual",
+										NativeAdjacency.LEXICAL_GROUP_PAGES);
 								continue;
 							}
-						}
-						long matched = program.mixedIriWeight(ordinal);
-						if (compound != null) {
-							long iris = pages.headerTermKindCount(TermKindColumn.ROW, ValueIds.TERM_KIND_IRI);
-							if (iris < 0 || !LmdbNativePageProof.iriPrefixRoots(pages)) {
-								return null;
+							if (predicate.test() instanceof LmdbNativePagePredicate.Language language) {
+								tags[6] = 0;
+								long countForTag = view.readLexicalBounds(ordinal, tags) ? language.weight(tags) : -1;
+								if (countForTag >= 0) {
+									opened.recordPageOutcome(true, countForTag);
+									opened.recordPageOutcome(false, pages.quadCount() - countForTag);
+									total = Math.addExact(total, countForTag);
+									ordinal++;
+									languagePages++;
+									continue;
+								}
 							}
-							if (matched < 0) {
-								int result = program.decision(ordinal, pages);
-								if (result == 0 && !program.onlyIris()) {
+							long matched = program.mixedIriWeight(ordinal);
+							if (compound != null) {
+								long iris = pages.headerTermKindCount(TermKindColumn.ROW, ValueIds.TERM_KIND_IRI);
+								if (iris < 0 || !LmdbNativePageProof.iriPrefixRoots(pages)) {
 									return null;
 								}
-								matched = result > 0 || program.onlyIris() ? iris : 0;
-							}
-							matched = compound.weight(matched, iris, pages.quadCount());
-						}
-						if (matched >= 0) {
-							input.filter.recordPageOutcome(true, matched);
-							input.filter.recordPageOutcome(false, pages.quadCount() - matched);
-							total = Math.addExact(total, matched);
-							ordinal++;
-							continue;
-						}
-						int decision = program.decision(ordinal++, pages);
-						if (program.onlyIris()) {
-							long iris = pages.headerTermKindCount(TermKindColumn.ROW, ValueIds.TERM_KIND_IRI);
-							input.filter.recordPageOutcome(true, iris);
-							input.filter.recordPageOutcome(false, pages.quadCount() - iris);
-							total = Math.addExact(total, iris);
-							continue;
-						}
-						if (decision != 0) {
-							input.filter.recordPageOutcome(decision > 0, pages.quadCount());
-							if (decision > 0) {
-								total = Math.addExact(total, pages.quadCount());
-							}
-							continue;
-						}
-						long weightFromLabels = program.reducedWeight(ordinal - 1, pages);
-						if (weightFromLabels >= 0) {
-							total = Math.addExact(total, weightFromLabels);
-							program.finishPage();
-							continue;
-						}
-						for (int i = 0; i < pages.rowCount(); i++) {
-							row.cancellation.check();
-							long weight = pages.rowQuadCount(i);
-							int mark = row.mark();
-							try {
-								long key = pages.rowAt(i);
-								boolean accepted = row.bind(slot, key) && input.filter.acceptRun(row, weight);
-								program.observeFilter(key, accepted);
-								if (accepted) {
-									total = Math.addExact(total, weight);
+								if (matched < 0) {
+									int result = program.decision(ordinal, pages);
+									if (result == 0 && !program.onlyIris()) {
+										return null;
+									}
+									matched = result > 0 || program.onlyIris() ? iris : 0;
 								}
-							} finally {
-								row.rollback(mark);
+								matched = compound.weight(matched, iris, pages.quadCount());
 							}
+							if (matched >= 0) {
+								opened.recordPageOutcome(true, matched);
+								opened.recordPageOutcome(false, pages.quadCount() - matched);
+								total = Math.addExact(total, matched);
+								ordinal++;
+								continue;
+							}
+							int decision = program.decision(ordinal++, pages);
+							if (program.onlyIris()) {
+								long iris = pages.headerTermKindCount(TermKindColumn.ROW, ValueIds.TERM_KIND_IRI);
+								opened.recordPageOutcome(true, iris);
+								opened.recordPageOutcome(false, pages.quadCount() - iris);
+								total = Math.addExact(total, iris);
+								continue;
+							}
+							if (decision != 0) {
+								opened.recordPageOutcome(decision > 0, pages.quadCount());
+								if (decision > 0) {
+									total = Math.addExact(total, pages.quadCount());
+								}
+								continue;
+							}
+							long weightFromLabels = program.reducedWeight(ordinal - 1, pages);
+							if (weightFromLabels >= 0) {
+								total = Math.addExact(total, weightFromLabels);
+								program.finishPage();
+								continue;
+							}
+							for (int i = 0; i < pages.rowCount(); i++) {
+								row.cancellation.check();
+								long weight = pages.rowQuadCount(i);
+								int mark = row.mark();
+								try {
+									long key = pages.rowAt(i);
+									boolean accepted = row.bind(slot, key) && opened.acceptRun(row, weight);
+									program.observeFilter(key, accepted);
+									if (accepted) {
+										total = Math.addExact(total, weight);
+									}
+								} finally {
+									row.rollback(mark);
+								}
+							}
+							program.finishPage();
 						}
-						program.finishPage();
+						if (ordinal != view.pageCount()) {
+							return null;
+						}
+						opened.inputExhausted();
+						if (languagePages > 0) {
+							LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalLanguagePagesActual",
+									languagePages);
+						}
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCountPagesActual", ordinal);
+						return BigInteger.valueOf(total);
+					} catch (Throwable failure) {
+						primary = failure;
+						throw failure;
+					} finally {
+						KernelRuntime.rethrowCloseFailureIfNotPrimary(
+								KernelRuntime.closeResource(opened::close, primary), primary);
 					}
-					if (ordinal != view.pageCount()) {
-						return null;
-					}
-					if (languagePages > 0) {
-						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalLanguagePagesActual",
-								languagePages);
-					}
-					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCountPagesActual", ordinal);
-					return BigInteger.valueOf(total);
 				}
 			}
 		}

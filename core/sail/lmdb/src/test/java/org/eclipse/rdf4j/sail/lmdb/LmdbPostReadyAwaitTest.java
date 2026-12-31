@@ -161,8 +161,8 @@ class LmdbPostReadyAwaitTest {
 					.setDirectAdjacencyMaxBytes(256L * 1024 * 1024);
 			store = new LmdbStore(directory.toFile(), config) {
 				@Override
-				LmdbSailStore createBackingStore(File data, StoreProperties properties, LmdbStoreConfig settings,
-						boolean sketches) throws IOException {
+				LmdbSailStore createBackingStore(File data, StoreProperties properties, LmdbStoreConfig settings)
+						throws IOException {
 					LmdbSailStore.ValueStoreFactory factory = (path, stored, options) -> new ValueStore(path, stored,
 							options, false, null, LmdbStoreFormat.fromProperties(stored, options), true) {
 						@Override
@@ -189,7 +189,7 @@ class LmdbPostReadyAwaitTest {
 							}
 						}
 					};
-					return new LmdbSailStore(data, properties, settings, false, factory, TripleStore::new);
+					return new LmdbSailStore(data, properties, settings, factory, TripleStore::new);
 				}
 			};
 			repository = new SailRepository(store);

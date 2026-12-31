@@ -18,17 +18,24 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mockStatic;
 
 import java.io.File;
+import java.math.BigInteger;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -42,12 +49,15 @@ import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.DirtyWriterTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.LmdbPlannerAwait;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
@@ -61,6 +71,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -76,6 +87,8 @@ class LmdbNativePackedMorselsTest {
 	private static final String PREFIX = "PREFIX ex: <" + EX + ">\n";
 	private static final String NATIVE = "rdf4j.lmdb.nativeQueryEngine.enabled";
 	private static final String MASTER = "rdf4j.lmdb.packedFtree.parallel.enabled";
+	private static final String BOUNDED_GROUPS = "rdf4j.lmdb.janinoCodegen.boundedGroups";
+	private static final String PLANNER_MODE = "rdf4j.optimizer.lmdb.cascades.mode";
 	private static final String[] PROPERTIES = { NATIVE, MASTER, "rdf4j.lmdb.parallel.enabled",
 			"rdf4j.lmdb.parallel.threads", "rdf4j.lmdb.parallel.maxTasks", "rdf4j.lmdb.parallel.minWorkEstimate",
 			"rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition", LmdbNativePackedMorsels.ROWS_PROPERTY,
@@ -140,10 +153,15 @@ class LmdbNativePackedMorselsTest {
 				connection.add(s, RDF.TYPE, vf.createIRI(EX, "Root"));
 				connection.add(s, vf.createIRI(EX, "u"), vf.createIRI(EX, "u" + i));
 				connection.add(s, vf.createIRI(EX, "v"), vf.createIRI(EX, "v" + i));
-				for (int p = 1; p <= 3 + i % 3; p++)
+				for (int p = 1; p <= 3 + i % 3; p++) {
 					connection.add(s, vf.createIRI(EX, "p"), vf.createLiteral(p));
-				for (int q = 11; q <= 13; q++)
+					connection.add(s, vf.createIRI(EX, "wide"), vf.createLiteral(p == 5 ? 1_000_000 : p));
+				}
+				for (int q = 11; q <= 13; q++) {
 					connection.add(s, vf.createIRI(EX, "q"), vf.createLiteral(q));
+					connection.add(s, vf.createIRI(EX, "broad"),
+							vf.createLiteral(q == 11 ? 0 : q == 13 ? 1_000_000 : q));
+				}
 				if (i % 4 == 0)
 					connection.add(s, vf.createIRI(EX, "r"), vf.createLiteral(i % 7));
 				String label = "REPEATED LONG GENERATED GROUP VALUE " + i % 7;
@@ -229,6 +247,36 @@ class LmdbNativePackedMorselsTest {
 		assertSameBag(query, route, null);
 	}
 
+	/** The query thread asks for the pool after it opened the sources of the workers and before it starts them. */
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void workersKeepTheAdjacencyOfTheirSnapshotWhenAWriterStarts(boolean aggregate) {
+		String input = " WHERE { ?s ex:p ?p . OPTIONAL { ?s ex:q ?q . ?s ex:r ?r } }";
+		String query = (aggregate ? "SELECT (COUNT(*) AS ?n)" : "SELECT *") + input;
+		String route = aggregate ? LmdbNativePackedFtree.AGGREGATE_PARALLEL : LmdbNativePackedFtree.ROWS_PARALLEL;
+		AtomicLong runs = aggregate ? LmdbNativePackedMorsels.AGGREGATE_RUNS : LmdbNativePackedMorsels.ROW_RUNS;
+		LmdbStore store = (LmdbStore) repository.getSail();
+		List<String> expected = canonical(generic(query, null));
+		assertEquals(expected, canonical(evaluate(query, route, null)));
+
+		long before = runs.get();
+		AtomicLong started = new AtomicLong();
+		List<BindingSet> rows;
+		try (var pipelines = mockStatic(LmdbNativeParallelPipelines.class, CALLS_REAL_METHODS)) {
+			pipelines.when(LmdbNativeParallelPipelines::pool).thenAnswer(invocation -> {
+				DirtyWriterTestAccess.setWriterDirty(store, true);
+				started.incrementAndGet();
+				return invocation.callRealMethod();
+			});
+			rows = evaluate(query, route, null);
+		} finally {
+			DirtyWriterTestAccess.setWriterDirty(store, false);
+		}
+		assertTrue(started.get() > 0L, "the writer starts before the workers");
+		assertTrue(runs.get() > before, "the workers answer the query");
+		assertEquals(expected, canonical(rows));
+	}
+
 	@Test
 	void skewedPackedMorselsPreserveLexicalOptionalBindings() throws Exception {
 		try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
@@ -248,7 +296,7 @@ class LmdbNativePackedMorselsTest {
 			}
 			try (var capacity = LmdbNativePackedMorsels.quoteCapacity(optional, row);
 					var parallel = LmdbNativePackedMorsels.tryRows(optional, row, new int[] { 0, 1, 2 }, false, null,
-							capacity.reservation())) {
+							capacity.reservation(), null)) {
 				assertFalse(parallel.next(), "a worker must implement the same lexical difference as the serial plan");
 			}
 		}
@@ -448,6 +496,14 @@ class LmdbNativePackedMorselsTest {
 					+ "GROUP BY ?c" })
 	void optionalClassHistogramPartitionsTheClassKeys(String query) throws Exception {
 		addClassKinds();
+		if (query.contains("UNION")) {
+			addLabelsOfUnusedClasses();
+			// The planner may also join each arm with the subjects, which partitions the six keys once per arm. Its
+			// default mode stops by the clock, so only a complete search over published statistics is repeatable.
+			LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured((LmdbStore) repository.getSail());
+			previous.put(PLANNER_MODE, System.getProperty(PLANNER_MODE));
+			System.setProperty(PLANNER_MODE, "exact");
+		}
 		long before = LmdbNativePackedMorsels.AGGREGATE_RUNS.get();
 		long morsels = LmdbNativePackedMorsels.MORSELS.get();
 		assertSameBag(query, LmdbNativePackedFtree.AGGREGATE_PARALLEL, null);
@@ -455,6 +511,87 @@ class LmdbNativePackedMorselsTest {
 		long partitions = LmdbNativePackedMorsels.MORSELS.get() - morsels;
 		assertTrue(partitions >= 2 && partitions <= 6,
 				"partition the six class keys, not the 128 subjects, got " + partitions + " morsels");
+	}
+
+	/** With more labels than subjects a join of the two starts from the subjects, whose classes are the keys. */
+	private void addLabelsOfUnusedClasses() throws Exception {
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			connection.begin();
+			for (int k = 0; k < 2_000; k++) {
+				connection.add(vf.createIRI(EX, "unused" + k), vf.createIRI(EX, "classLabel"),
+						vf.createLiteral("unused" + k));
+			}
+			connection.commit();
+		}
+		assertTrue(((LmdbStore) repository.getSail()).awaitDirectAdjacencyReady(60, TimeUnit.SECONDS));
+	}
+
+	/** The body of a query, what it samples, and its counts. */
+	static Stream<Arguments> samplesWithoutGroups() {
+		String kind = "?s ex:kind ?c ";
+		String union = kind + "{ ?c ex:classLabel ?l } UNION { ?c ex:classLabel ?l }";
+		String optional = kind + "OPTIONAL { ?c ex:classLabel ?l }";
+		return Stream.of(
+				Arguments.of(union, "?l", "(COUNT(?s) AS ?n)"),
+				Arguments.of(union, "DISTINCT ?l", "(COUNT(?s) AS ?n) (COUNT(DISTINCT ?l) AS ?labels)"),
+				Arguments.of(optional, "?l", "(COUNT(?s) AS ?n) (COUNT(?l) AS ?labels) (COUNT(*) AS ?rows)"),
+				Arguments.of(optional + " BIND(STR(?l) AS ?text)", "?text",
+						"(COUNT(?s) AS ?n) (COUNT(?text) AS ?texts)"),
+				Arguments.of(kind + "OPTIONAL { ?c ex:r ?l }", "?l", "(COUNT(?s) AS ?n) (COUNT(?l) AS ?labels)"));
+	}
+
+	/** A label of a class without subjects is no value of the body, so no strategy may return it. */
+	@ParameterizedTest
+	@MethodSource("samplesWithoutGroups")
+	void sampleWithoutGroupsReturnsAValueOfTheBody(String body, String sampled, String counts) throws Exception {
+		addClassKinds();
+		addLabelsOfUnusedClasses();
+		var values = generic("SELECT DISTINCT (" + sampled.replace("DISTINCT ", "") + " AS ?x) WHERE { " + body + " }",
+				null).stream().map(row -> row.getValue("x")).filter(Objects::nonNull).collect(Collectors.toSet());
+		var expected = canonical(generic("SELECT " + counts + " WHERE { " + body + " }", null));
+		String query = "SELECT (SAMPLE(" + sampled + ") AS ?x) " + counts + " WHERE { " + body + " }";
+		for (String strategy : new String[] { LmdbNativePackedFtree.AGGREGATE_SERIAL,
+				LmdbNativePackedFtree.AGGREGATE_PARALLEL, null }) {
+			var rows = evaluate(query, strategy, null);
+			assertEquals(1, rows.size(), strategy);
+			Value sample = rows.getFirst().getValue("x");
+			assertTrue(sample == null ? values.isEmpty() : values.contains(sample), strategy + ": " + sample);
+			var others = new QueryBindingSet(rows.getFirst());
+			others.removeBinding("x");
+			assertEquals(expected, canonical(List.of(others)), strategy);
+		}
+	}
+
+	/** Without the bounded group store every group keeps its sample in a state of its own. */
+	@Test
+	void sampleOfAGroupWithoutTheBoundedStoreBelongsToTheGroup() throws Exception {
+		previous.put(BOUNDED_GROUPS, System.getProperty(BOUNDED_GROUPS));
+		System.setProperty(BOUNDED_GROUPS, "false");
+		addClassKinds();
+		String body = "{ ?s ex:kind ?c OPTIONAL { ?c ex:classLabel ?l } }";
+		Map<Value, Set<Value>> values = new HashMap<>();
+		for (BindingSet row : generic("SELECT DISTINCT ?c ?l WHERE " + body, null)) {
+			var labels = values.computeIfAbsent(row.getValue("c"), key -> new HashSet<>());
+			if (row.hasBinding("l")) {
+				labels.add(row.getValue("l"));
+			}
+		}
+		var expected = canonical(generic("SELECT ?c (COUNT(?s) AS ?n) WHERE " + body + " GROUP BY ?c", null));
+		for (String strategy : new String[] { LmdbNativePackedFtree.AGGREGATE_SERIAL,
+				LmdbNativePackedFtree.AGGREGATE_PARALLEL, null }) {
+			List<BindingSet> others = new ArrayList<>();
+			for (BindingSet row : evaluate("SELECT ?c (SAMPLE(?l) AS ?x) (COUNT(?s) AS ?n) WHERE " + body
+					+ " GROUP BY ?c", strategy, null)) {
+				var labels = values.get(row.getValue("c"));
+				Value sample = row.getValue("x");
+				assertTrue(sample == null ? labels.isEmpty() : labels.contains(sample), strategy + ": " + row);
+				var other = new QueryBindingSet(row);
+				other.removeBinding("x");
+				others.add(other);
+			}
+			assertEquals(expected, canonical(others), strategy);
+		}
 	}
 
 	@Test
@@ -730,8 +867,12 @@ class LmdbNativePackedMorselsTest {
 
 	@Test
 	void weightedUnionArmsKeepTheirOwnCompactRoots() {
-		String query = "SELECT (SUM(?adjusted) AS ?n) WHERE { { ?s ex:p ?value } UNION { ?s ex:q ?value } "
+		// Each arm has one value so large that the planner cannot list the integers above 1, and one that is not above
+		// 1. With a list an arm is driven by its values, and without a condition it has no range: either is another
+		// plan than the two ranged patterns that this test is about.
+		String query = "SELECT (SUM(?adjusted) AS ?n) WHERE { { ?s ex:wide ?value } UNION { ?s ex:broad ?value } "
 				+ "FILTER(?value > 1) BIND(?value + 1 AS ?adjusted) }";
+		assertRangePlanIsPresent(query);
 		long before = LmdbNativePackedMorsels.AGGREGATE_RUNS.get();
 		long morsels = LmdbNativePackedMorsels.MORSELS.get();
 		assertSameBag(query, LmdbNativePackedFtree.AGGREGATE_PARALLEL, null);
@@ -764,8 +905,22 @@ class LmdbNativePackedMorselsTest {
 
 	@Test
 	void rangeAggregatePackedForcingIsRejectedButNormalDispatchMatchesGeneric() {
-		assertRangePlanIsPresent(RANGE_AGGREGATE_QUERY);
-		assertNamedGraphCase(RANGE_AGGREGATE_QUERY, "packedFtreeAggregate");
+		List<String> hand = canonical(rangeAggregateHand(repository.getValueFactory(), 0, 0));
+		assertEquals(hand, canonical(generic(RANGE_AGGREGATE_QUERY, null)), RANGE_AGGREGATE_QUERY);
+		assertEquals(hand, canonical(evaluate(RANGE_AGGREGATE_QUERY, null, null)), RANGE_AGGREGATE_QUERY);
+		QueryEvaluationException failure = assertThrows(QueryEvaluationException.class,
+				() -> evaluate(RANGE_AGGREGATE_QUERY, "packedFtreeAggregate", null));
+		// The packed aggregate names why it cannot take a ranged root; the forcing error carries that reason.
+		assertEquals("LMDB execution strategy 'packedFtreeAggregate' could not be forced at GROUP BY dispatch: "
+				+ "it was offered and declined ('unsupported input shape').", failure.getMessage());
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			String explanation = connection.prepareTupleQuery(PREFIX + RANGE_AGGREGATE_QUERY)
+					.explain(Explanation.Level.Optimized)
+					.toString();
+			assertTrue(explanation.contains("NativeGroup(arg=Empty"), explanation);
+			assertTrue(explanation.contains("packed-predicate-range-empty"), explanation);
+			assertTrue(explanation.contains("facts=emptyObjectDomain"), explanation);
+		}
 	}
 
 	@ParameterizedTest
@@ -1235,6 +1390,80 @@ class LmdbNativePackedMorselsTest {
 				"packedFtreeAggregate", null);
 		assertEquals(rows, LmdbNativePackedMorsels.ROW_RUNS.get());
 		assertEquals(aggregates, LmdbNativePackedMorsels.AGGREGATE_RUNS.get());
+	}
+
+	@Test
+	void nonemptyStraddlingRangeRetainsPhysicalRangeAndRejectsPackedAggregate(@TempDir File rangeDirectory)
+			throws Exception {
+		// Reuse the fixture's 128 roots and three q values in an independent store. The p ordinal straddles zero.
+		LmdbStore store = new LmdbStore(rangeDirectory, new LmdbStoreConfig("spoc,posc,ospc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		SailRepository ranged = new SailRepository(store);
+		try {
+			ranged.init();
+			try (SailRepositoryConnection connection = ranged.getConnection()) {
+				ValueFactory vf = connection.getValueFactory();
+				connection.begin();
+				for (int i = 0; i < 128; i++) {
+					IRI subject = vf.createIRI(EX, "rangeS" + i);
+					connection.add(subject, RDF.TYPE, vf.createIRI(EX, "Root"));
+					connection.add(subject, vf.createIRI(EX, "p"), vf.createLiteral(i - 1));
+					for (int q = 11; q <= 13; q++) {
+						connection.add(subject, vf.createIRI(EX, "q"), vf.createLiteral(q));
+					}
+				}
+				connection.commit();
+			}
+			assertTrue(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS));
+			String query = "SELECT (COUNT(*) AS ?n) (SUM(?p) AS ?sp) WHERE { " + STAR + "FILTER(?p > 0) }";
+			// p=1..126 survives; each value has three q partners: 126*3 rows and (126*127/2)*3 sum.
+			List<String> hand = canonical(rangeAggregateHand(ranged.getValueFactory(), 378, 24003));
+			String previousNative = System.setProperty(NATIVE, "false");
+			try {
+				assertEquals(hand, canonical(evaluateRangeRepository(ranged, query, null)), query);
+			} finally {
+				if (previousNative == null) {
+					System.clearProperty(NATIVE);
+				} else {
+					System.setProperty(NATIVE, previousNative);
+				}
+			}
+			assertEquals(hand, canonical(evaluateRangeRepository(ranged, query, null)), query);
+			try (SailRepositoryConnection connection = ranged.getConnection()) {
+				String explanation = connection.prepareTupleQuery(PREFIX + query)
+						.explain(Explanation.Level.Optimized)
+						.toString();
+				assertTrue(explanation.contains("range="), explanation);
+			}
+			QueryEvaluationException failure = assertThrows(QueryEvaluationException.class,
+					() -> evaluateRangeRepository(ranged, query, "packedFtreeAggregate"));
+			// A physical range is one root: too little work to partition, and the decline says so.
+			assertEquals("LMDB execution strategy 'packedFtreeAggregate' could not be forced at GROUP BY dispatch: "
+					+ "it was offered and declined ('insufficient packed root work (estimated roots=1.0, "
+					+ "estimated partitions=1.0)').", failure.getMessage());
+		} finally {
+			ranged.shutDown();
+		}
+	}
+
+	private static List<BindingSet> rangeAggregateHand(ValueFactory vf, long count, long sum) {
+		QueryBindingSet row = new QueryBindingSet();
+		row.addBinding("n", vf.createLiteral(BigInteger.valueOf(count)));
+		row.addBinding("sp", vf.createLiteral(BigInteger.valueOf(sum)));
+		return List.of(row);
+	}
+
+	private static List<BindingSet> evaluateRangeRepository(SailRepository target, String query, String forced) {
+		try (SailRepositoryConnection connection = target.getConnection()) {
+			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(PREFIX + query);
+			if (forced != null) {
+				prepared.setForcedLmdbExecutionStrategy(forced);
+			}
+			return QueryResults.asList(prepared.evaluate());
+		}
 	}
 
 	private void assertSameBag(String query, String forced, Value subject) {

@@ -254,9 +254,9 @@ class LmdbNoneAdmissionDeadlineTest {
 				.setMapGrowthThreshold(0.10d)
 				.setMapGrowthReadDrainTimeoutMillis(30_000L)) {
 			@Override
-			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-					boolean sketchEnabled) throws IOException {
-				return new LmdbSailStore(directory, properties, config, sketchEnabled, getFormat(),
+			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException {
+				return new LmdbSailStore(directory, properties, config, getFormat(),
 						getQueryExecutionPolicy()) {
 					@Override
 					void afterAttemptAdmissionWaitStarted() {

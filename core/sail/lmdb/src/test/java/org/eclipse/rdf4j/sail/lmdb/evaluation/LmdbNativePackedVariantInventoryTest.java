@@ -20,6 +20,7 @@ import java.util.Map;
 
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.QueryExplanationContext;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFanOutFactsTest.StatsSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -88,6 +89,25 @@ class LmdbNativePackedVariantInventoryTest {
 		try (var restored = LmdbNativeParallelPipelines.tryReserveTasks(false, 4)) {
 			assertThat(restored).isNotNull();
 			assertThat(restored.grantedWorkers()).isEqualTo(4);
+		}
+	}
+
+	@Test
+	void theComposedVariantIsPricedPerRowOfAFactorBlock() throws Exception {
+		// The factor operators run no compiled row program, and their aggregate quotes say so already.
+		NativeLmdbQuerySource source = new StatsSource(10_000L).predicate(1L, 1D, 500L).predicate(2L, 1D, 500L);
+		RowState row = row(source);
+		SlotPlan optional = new LeftJoinPlan(edge(0, 1L, 1, 500D), edge(0, 2L, 2, 500D));
+		try (LmdbNativeStrategyProposal<NativeUnorderedInput> proposal = LmdbNativePackedFtree.proposeRows(optional,
+				row, new int[] { 0, 1, 2 }, false, null)) {
+			assertThat(proposal).isNotNull();
+			LmdbNativeCostVector price = LmdbNativeStrategyProposal.quote(proposal).total();
+			assertThat(price.expected(Feature.GENERATED_ROW)).isZero();
+			assertThat(price.expected(Feature.BATCH_ROW)).isEqualTo(LmdbNativeCostVectors
+					.plan(optional, row, row.boundMask(), Feature.BATCH_ROW)
+					.expected(Feature.BATCH_ROW)).isPositive();
+		} finally {
+			row.memoryScope.close();
 		}
 	}
 

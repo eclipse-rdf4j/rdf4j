@@ -25,7 +25,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
-import org.apache.commons.io.FileUtils;
 import org.apache.commons.io.IOUtils;
 import org.assertj.core.util.Files;
 import org.eclipse.rdf4j.benchmark.common.BenchmarkResources;
@@ -159,7 +158,7 @@ public class ParallelMixedQueryPressureBenchmark {
 			}
 		}, () -> {
 			if (dataDir != null) {
-				FileUtils.deleteDirectory(dataDir);
+				LmdbTestUtil.deleteDir(dataDir);
 				dataDir = null;
 			}
 		});

@@ -133,6 +133,49 @@ class LmdbInitialNoneImportAccelerationTest {
 		}
 	}
 
+	/**
+	 * The applier is stepped by hand from the commit on. Its first unit ends the deferral and asks for the rebuild, its
+	 * second starts it. A further unit in between is a second request: when the applier has already started the build
+	 * before that request arrives, the whole index is built twice.
+	 */
+	@Test
+	@Timeout(60)
+	void initialNoneImportRequestsItsRebuildOnce() throws Exception {
+		LmdbStore sail = new LmdbStore(directory, config(true, false).setInitialRunImportEnabled(false));
+		sail.init();
+		try {
+			LmdbDirectAdjacencyStore adjacency = sail.getBackingStore().directAdjacencyStore();
+			assertThat(adjacency.awaitCurrentRevisionReady(10, TimeUnit.SECONDS)).isTrue();
+			long buildsBefore;
+			try (LmdbStoreConnection writer = (LmdbStoreConnection) sail.getConnection()) {
+				writer.begin(IsolationLevels.NONE);
+				writer.addStatement(VF.createIRI("urn:initial-none:first"), PREDICATE, VF.createLiteral("first"));
+				writer.flush();
+				// the deferral and the gap of the flushed revision are published: no unit of the import is left
+				assertThat(ApplierStepping.awaitCondition(
+						() -> adjacency.applierStateForTest().phase() == AdjacencyState.Phase.DEFERRED
+								&& adjacency.applierStateForTest().gapFromRevision() != Long.MAX_VALUE,
+						10, TimeUnit.SECONDS)).as(adjacency.publicationDiagnostics()).isTrue();
+				assertThat(adjacency.awaitApplierIdleForTest(10, TimeUnit.SECONDS)).isTrue();
+				buildsBefore = adjacency.snapshotMetrics().buildsStarted;
+				adjacency.pauseApplierForTest(true);
+				writer.commit();
+			}
+			int units = 0;
+			while (!adjacency.buildInFlightForTest() && adjacency.stepApplierForTest()) {
+				units++;
+			}
+			assertThat(adjacency.buildInFlightForTest()).as("the import is followed by a rebuild").isTrue();
+			assertThat(units).as("applier units up to the start of the rebuild").isEqualTo(2);
+			adjacency.pauseApplierForTest(false);
+			assertThat(adjacency.awaitCurrentRevisionReady(10, TimeUnit.SECONDS)).isTrue();
+			assertThat(adjacency.awaitApplierIdleForTest(10, TimeUnit.SECONDS)).isTrue();
+			assertThat(adjacency.snapshotMetrics().buildsStarted - buildsBefore).isEqualTo(1);
+		} finally {
+			sail.shutDown();
+		}
+	}
+
 	private static LmdbStoreConfig config(boolean adjacency, boolean overlay) {
 		return new LmdbStoreConfig("spoc,posc,ospc").setDirectAdjacencyEnabled(adjacency)
 				.setDirectAdjacencyBuildOnStart(true)
@@ -150,9 +193,9 @@ class LmdbInitialNoneImportAccelerationTest {
 		AtomicBoolean failAfterCommit = new AtomicBoolean();
 		LmdbStore sail = new LmdbStore(directory, config(true, true)) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig,
-					boolean sketchBasedJoinEstimatorEnabled) throws IOException {
-				return new LmdbSailStore(dataDir, properties, storeConfig, sketchBasedJoinEstimatorEnabled) {
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig)
+					throws IOException {
+				return new LmdbSailStore(dataDir, properties, storeConfig) {
 					@Override
 					public SailSource getExplicitSailSource() {
 						return failAfterFlush(super.getExplicitSailSource(), failAfterCommit);
@@ -474,9 +517,9 @@ class LmdbInitialNoneImportAccelerationTest {
 		CountDownLatch releaseAfterCommit = new CountDownLatch(1);
 		LmdbStore sail = new LmdbStore(directory, config(false, true)) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig,
-					boolean sketches) throws IOException {
-				return new LmdbSailStore(dataDir, properties, storeConfig, sketches,
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig)
+					throws IOException {
+				return new LmdbSailStore(dataDir, properties, storeConfig,
 						(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties,
 								valueConfig, false, null, LmdbStoreFormat.fromProperties(valueProperties, valueConfig),
 								true) {
@@ -775,9 +818,9 @@ class LmdbInitialNoneImportAccelerationTest {
 		};
 		LmdbStore sail = new LmdbStore(directory, config(false, true)) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig,
-					boolean sketchBasedJoinEstimatorEnabled) throws IOException {
-				return new LmdbSailStore(dataDir, properties, storeConfig, sketchBasedJoinEstimatorEnabled,
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig)
+					throws IOException {
+				return new LmdbSailStore(dataDir, properties, storeConfig,
 						(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties,
 								valueConfig, false,
 								scanHook, LmdbStoreFormat.fromProperties(valueProperties, valueConfig), true) {
@@ -938,9 +981,9 @@ class LmdbInitialNoneImportAccelerationTest {
 		};
 		LmdbStore sail = new LmdbStore(directory, config(false, true)) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig,
-					boolean sketchBasedJoinEstimatorEnabled) throws IOException {
-				return new LmdbSailStore(dataDir, properties, storeConfig, sketchBasedJoinEstimatorEnabled,
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig)
+					throws IOException {
+				return new LmdbSailStore(dataDir, properties, storeConfig,
 						(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties,
 								valueConfig, false,
 								scanHook, LmdbStoreFormat.fromProperties(valueProperties, valueConfig), true) {
@@ -1021,9 +1064,9 @@ class LmdbInitialNoneImportAccelerationTest {
 		AtomicBoolean interruptNextDeferral = new AtomicBoolean();
 		LmdbStore sail = new LmdbStore(directory, config(true, true)) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig,
-					boolean sketchBasedJoinEstimatorEnabled) throws IOException {
-				return new LmdbSailStore(dataDir, properties, storeConfig, sketchBasedJoinEstimatorEnabled,
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig)
+					throws IOException {
+				return new LmdbSailStore(dataDir, properties, storeConfig,
 						(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties,
 								valueConfig, false,
 								null, LmdbStoreFormat.fromProperties(valueProperties, valueConfig), true) {
@@ -1083,9 +1126,9 @@ class LmdbInitialNoneImportAccelerationTest {
 		CountDownLatch releaseCompletion = new CountDownLatch(1);
 		LmdbStore sail = new LmdbStore(directory, config(false, true)) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig,
-					boolean sketchBasedJoinEstimatorEnabled) throws IOException {
-				return new LmdbSailStore(dataDir, properties, storeConfig, sketchBasedJoinEstimatorEnabled,
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig)
+					throws IOException {
+				return new LmdbSailStore(dataDir, properties, storeConfig,
 						(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties,
 								valueConfig, false,
 								null, LmdbStoreFormat.fromProperties(valueProperties, valueConfig), true) {
@@ -1128,36 +1171,43 @@ class LmdbInitialNoneImportAccelerationTest {
 		sail.init();
 		try {
 			awaitAccelerators(sail, false, true);
-			int baselineScans = scans.get();
-			holdNextCompletion.set(true);
-			try (var writer = sail.getConnection()) {
-				writer.begin(IsolationLevels.NONE);
-				writer.addStatement(VF.createIRI("urn:initial-none:first-request"), PREDICATE,
-						VF.createLiteral("clear"));
-				writer.flush();
-				writer.clear();
-				writer.commit();
-			}
-			assertThat(oldScanComplete.await(10, TimeUnit.SECONDS)).isTrue();
-			try (var writer = sail.getConnection()) {
-				writer.begin(IsolationLevels.NONE);
-				interruptNextDeferral.set(true);
-				writer.addStatement(VF.createIRI("urn:initial-none:new-request"), PREDICATE,
-						VF.createLiteral("discard"));
-				try {
-					assertThatThrownBy(writer::commit).hasRootCauseInstanceOf(InterruptedException.class);
-				} finally {
-					Thread.interrupted();
+			// The first import retires values. Their asynchronous cleanup may legally retire the overlay at any later
+			// time (see queuedCleanupCanRetireRebuiltTerminalOverlayWithoutLosingCommittedData), so hold it back while
+			// the rebuild is observed.
+			try (PausedCleanup cleanup = new PausedCleanup(sail)) {
+				int baselineScans = scans.get();
+				holdNextCompletion.set(true);
+				try (var writer = sail.getConnection()) {
+					writer.begin(IsolationLevels.NONE);
+					writer.addStatement(VF.createIRI("urn:initial-none:first-request"), PREDICATE,
+							VF.createLiteral("clear"));
+					writer.flush();
+					writer.clear();
+					writer.commit();
 				}
-				assertThat(interruptNextDeferral).as("the newer initial request reached actual deferral").isFalse();
-				writer.rollback();
-			}
-			releaseCompletion.countDown();
-			awaitAccelerators(sail, false, true);
-			assertThat(scans.get()).as("the old successful completion must unblock a fresh requested native scan")
-					.isGreaterThanOrEqualTo(baselineScans + 2);
-			try (var reader = sail.getConnection()) {
-				assertThat(reader.size()).isZero();
+				assertThat(cleanup.entered.await(10, TimeUnit.SECONDS)).as("cleanup of the cleared values is held")
+						.isTrue();
+				assertThat(oldScanComplete.await(10, TimeUnit.SECONDS)).isTrue();
+				try (var writer = sail.getConnection()) {
+					writer.begin(IsolationLevels.NONE);
+					interruptNextDeferral.set(true);
+					writer.addStatement(VF.createIRI("urn:initial-none:new-request"), PREDICATE,
+							VF.createLiteral("discard"));
+					try {
+						assertThatThrownBy(writer::commit).hasRootCauseInstanceOf(InterruptedException.class);
+					} finally {
+						Thread.interrupted();
+					}
+					assertThat(interruptNextDeferral).as("the newer initial request reached actual deferral").isFalse();
+					writer.rollback();
+				}
+				releaseCompletion.countDown();
+				awaitAccelerators(sail, false, true);
+				assertThat(scans.get()).as("the old successful completion must unblock a fresh requested native scan")
+						.isGreaterThanOrEqualTo(baselineScans + 2);
+				try (var reader = sail.getConnection()) {
+					assertThat(reader.size()).isZero();
+				}
 			}
 		} finally {
 			Thread.interrupted();

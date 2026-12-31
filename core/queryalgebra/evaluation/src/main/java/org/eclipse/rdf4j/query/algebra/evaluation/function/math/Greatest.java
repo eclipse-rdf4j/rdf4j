@@ -14,12 +14,26 @@ package org.eclipse.rdf4j.query.algebra.evaluation.function.math;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.vocabulary.MATHF;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 
 /**
  * mathf:greatest(a, b, ...): the greatest argument under SPARQL ordering.
  */
 @InternalUseOnly
 public class Greatest extends AbstractExtremumFunction {
+
+	public Greatest() {
+		this(new ValueComparator());
+	}
+
+	private Greatest(ValueComparator order) {
+		super(order);
+	}
+
+	@Override
+	public Greatest withValueOrder(ValueComparator order) {
+		return new Greatest(order);
+	}
 
 	@Override
 	public String getURI() {

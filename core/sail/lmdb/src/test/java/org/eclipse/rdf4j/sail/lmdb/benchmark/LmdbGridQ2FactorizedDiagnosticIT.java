@@ -144,13 +144,13 @@ class LmdbGridQ2FactorizedDiagnosticIT {
 				connection.commit();
 			}
 		} finally {
-			shutdownAndRelease(repository, store);
+			repository.shutDown();
 		}
 	}
 
 	private static void prepareEstimatorSnapshot(Path storeDirectory) throws Exception {
 		LmdbStore store = new LmdbStore(storeDirectory.toFile(),
-				ConfigUtil.createConfig().setSketchEstimatorEnabled(true));
+				ConfigUtil.createConfig());
 		store.setExperimentalQueryOptimizations(true);
 		SailRepository repository = new SailRepository(store);
 		try {
@@ -158,7 +158,7 @@ class LmdbGridQ2FactorizedDiagnosticIT {
 			persistEstimatorAfterBulkLoad(repository, store);
 			BenchmarkJoinEstimatorSupport.persistStoreStatistics(store);
 		} finally {
-			shutdownAndRelease(repository, store);
+			repository.shutDown();
 		}
 	}
 
@@ -177,11 +177,4 @@ class LmdbGridQ2FactorizedDiagnosticIT {
 		}
 	}
 
-	private static void shutdownAndRelease(SailRepository repository, LmdbStore store) throws IOException {
-		try {
-			BenchmarkJoinEstimatorSupport.releaseEstimatorMemory(store);
-		} finally {
-			repository.shutDown();
-		}
-	}
 }

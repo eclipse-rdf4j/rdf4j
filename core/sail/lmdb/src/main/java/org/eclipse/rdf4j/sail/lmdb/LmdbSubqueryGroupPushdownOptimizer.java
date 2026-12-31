@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -128,6 +129,10 @@ public final class LmdbSubqueryGroupPushdownOptimizer implements QueryOptimizer 
 		Set<String> restAssured = new HashSet<>();
 		Set<String> restMentioned = new HashSet<>();
 		for (TupleExpr operand : rest) {
+			if (LmdbJoinPlanSupport.filterMayRead(operand, subOther)) {
+				// A filter on Rest can get a Sub variable from the other side of the join; a group below it cannot.
+				return;
+			}
 			restNames.addAll(operand.getBindingNames());
 			restAssured.addAll(operand.getAssuredBindingNames());
 			restMentioned.addAll(VarNameCollector.process(operand));
@@ -166,10 +171,9 @@ public final class LmdbSubqueryGroupPushdownOptimizer implements QueryOptimizer 
 					|| restNames.contains(groupElement.getName())) {
 				return;
 			}
-			for (String name : VarNameCollector.process(groupElement.getOperator())) {
-				if (subOther.contains(name)) {
-					return;
-				}
+			Set<String> reads = LmdbJoinPlanSupport.expressionReads(groupElement.getOperator());
+			if (reads == null || !Collections.disjoint(reads, subOther)) {
+				return;
 			}
 		}
 

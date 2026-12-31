@@ -55,7 +55,10 @@ class LmdbNativeFactorizedRangeParityTest {
 
 	private static final String NATIVE = "rdf4j.lmdb.nativeQueryEngine.enabled";
 	private static final String NS = "urn:factorized-range:";
-	private static final int ROWS = 64;
+	// The planner anchors a proved integer range of at most 64 values as a finite multi-value pattern and drops the
+	// range (the filter becomes a MultiValuePatternPlan once the range statistics are known, which depends on what ran
+	// before in the JVM), so the ranged case needs a range wider than that to keep a range-bearing pattern.
+	private static final int ROWS = 200;
 	private static final int FIRST = ROWS / 2;
 	private static final String ROUTE = LmdbNativeAttemptMetrics.PATH_FACTORIZED_ROWS;
 	private static final String BODY = "SELECT DISTINCT ?s WHERE { ?s <" + NS + "score> ?n . ?s <" + NS

@@ -107,7 +107,15 @@ public class LmdbNativeNonCountAggregateTest {
 	private List<String> rows(String query) {
 		try (SailRepositoryConnection conn = repository.getConnection()) {
 			List<BindingSet> result = QueryResults.asList(conn.prepareTupleQuery(query).evaluate());
-			return result.stream().map(Object::toString).sorted().collect(Collectors.toList());
+			// binding-name order inside a row is a property of the BindingSet's backing map, not of the result
+			return result.stream()
+					.map(row -> row.getBindingNames()
+							.stream()
+							.sorted()
+							.map(name -> name + "=" + row.getValue(name))
+							.collect(Collectors.joining(";", "[", "]")))
+					.sorted()
+					.collect(Collectors.toList());
 		}
 	}
 

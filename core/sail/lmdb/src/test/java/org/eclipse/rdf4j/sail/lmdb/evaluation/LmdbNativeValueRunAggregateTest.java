@@ -635,10 +635,21 @@ class LmdbNativeValueRunAggregateTest {
 						  GRAPH :g { :b :p 9 }
 						  :c :mixed 1, 1.5, 2 .
 						  :a :short "z", "a", "aa" .
+						  :a :single "z", "a", "aa" .
 						  :a :dates "2025-01-02"^^<http://www.w3.org/2001/XMLSchema#date>,
 						      "2024-11-23"^^<http://www.w3.org/2001/XMLSchema#date> .
 						}
 						""").execute();
+				// With a single subject the planner binds it, and one seek to its three values is the cheaper plan.
+				var vf = connection.getValueFactory();
+				connection.begin();
+				for (int i = 0; i < 64; i++) {
+					for (String value : new String[] { "z", "a", "aa" }) {
+						connection.add(vf.createIRI("urn:ex:short" + i), vf.createIRI("urn:ex:short"),
+								vf.createLiteral(value));
+					}
+				}
+				connection.commit();
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			try (var connection = repository.getConnection()) {
@@ -662,6 +673,24 @@ class LmdbNativeValueRunAggregateTest {
 				check(connection, "MIN(?o)", ":p ?o", "-3", "adjacencyExtremaPagesActual");
 				check(connection, "MIN(?o)", ":dates ?o", "2024-11-23", "adjacencyExtremaPagesActual");
 				check(connection, "MAX(?o)", ":short ?o", "z", "adjacencyExtremaPagesActual");
+				// One subject: whichever plan is cheaper, the extrema are the same.
+				try (var result = connection.prepareTupleQuery("""
+						SELECT (MIN(?o) AS ?lo) (MAX(?o) AS ?hi) WHERE { ?s <urn:ex:single> ?o }
+						""").evaluate()) {
+					var row = result.next();
+					assertThat(row.getValue("lo")).isEqualTo(connection.getValueFactory().createLiteral("a"));
+					assertThat(row.getValue("hi")).isEqualTo(connection.getValueFactory().createLiteral("z"));
+					assertThat(result.hasNext()).isFalse();
+				}
+				for (String[] single : new String[][] { { "MIN", "a" }, { "MAX", "z" } }) {
+					try (var result = connection
+							.prepareTupleQuery("SELECT (" + single[0] + "(?o) AS ?c) WHERE { ?s <urn:ex:single> ?o }")
+							.evaluate()) {
+						assertThat(result.next().getValue("c")).as(single[0])
+								.isEqualTo(connection.getValueFactory().createLiteral(single[1]));
+						assertThat(result.hasNext()).isFalse();
+					}
+				}
 				check(connection, "MIN(?o)", ":name ?o", "Alice", "adjacencyExtremaActual");
 				check(connection, "MAX(?o)", ":name ?o", "Åre", "adjacencyExtremaActual");
 				try (var result = connection.prepareTupleQuery("""

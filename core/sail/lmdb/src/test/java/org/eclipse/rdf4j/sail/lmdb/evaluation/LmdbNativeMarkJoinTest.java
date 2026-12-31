@@ -21,9 +21,18 @@ import java.util.List;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.sail.base.SailDataset;
+import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -144,6 +153,8 @@ class LmdbNativeMarkJoinTest {
 	void minusRightSideIsSweptOnceAndKeepsParity() {
 		// This is a contract for the row evaluator's mark tier. IR kernels can instead lower MINUS to an
 		// adjacency anti-witness, so their admission must not decide whether this mark-table test reaches its target.
+		// The planner's choice must not decide it either: it can select the hash of a MINUS, which reads the right side
+		// once without a mark table. The algebra of the parser selects no algorithm.
 		System.setProperty(NATIVE_FLAG, "false");
 		List<String> expected = rows(MINUS_QUERY);
 		assertThat(expected).hasSize(266); // 401 left rows minus the 135 whose subject has a pBad chain
@@ -152,7 +163,7 @@ class LmdbNativeMarkJoinTest {
 		System.setProperty(MARK_FLAG, "true");
 		long buildsBefore = SubplanMarkProbe.SWEEP_BUILDS.get();
 		long probesBefore = SubplanMarkProbe.SWEEP_PROBES.get();
-		assertThat(rows(MINUS_QUERY)).containsExactlyInAnyOrderElementsOf(expected);
+		assertThat(unplannedRows(MINUS_QUERY)).containsExactlyInAnyOrderElementsOf(expected);
 		assertThat(SubplanMarkProbe.SWEEP_BUILDS.get() - buildsBefore)
 				.as("the two-pattern MINUS right side must be swept exactly once")
 				.isOne();
@@ -201,16 +212,37 @@ class LmdbNativeMarkJoinTest {
 		try (SailRepositoryConnection conn = repository.getConnection()) {
 			try (var result = conn.prepareTupleQuery(query).evaluate()) {
 				while (result.hasNext()) {
-					BindingSet bindings = result.next();
-					List<String> parts = new ArrayList<>();
-					for (String name : bindings.getBindingNames()) {
-						parts.add(name + "=" + bindings.getValue(name));
-					}
-					parts.sort(String::compareTo);
-					rows.add(String.join("|", parts));
+					rows.add(row(result.next()));
 				}
 			}
 		}
 		return rows;
+	}
+
+	/** The rows of the native engine for the algebra of the parser, without any choice of the planner. */
+	private List<String> unplannedRows(String query) {
+		List<String> rows = new ArrayList<>();
+		TupleExpr parsed = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null).getTupleExpr();
+		LmdbStore store = (LmdbStore) repository.getSail();
+		try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			var source = new SailDatasetTripleTermSource(store.getValueFactory(), dataset);
+			var strategy = new LmdbNativeEvaluationStrategy(source, null, null, 0L, new EvaluationStatistics(), false);
+			var step = strategy.precompile(parsed instanceof QueryRoot ? parsed : new QueryRoot(parsed));
+			try (var result = step.evaluate(EmptyBindingSet.getInstance())) {
+				while (result.hasNext()) {
+					rows.add(row(result.next()));
+				}
+			}
+		}
+		return rows;
+	}
+
+	private static String row(BindingSet bindings) {
+		List<String> parts = new ArrayList<>();
+		for (String name : bindings.getBindingNames()) {
+			parts.add(name + "=" + bindings.getValue(name));
+		}
+		parts.sort(String::compareTo);
+		return String.join("|", parts);
 	}
 }
