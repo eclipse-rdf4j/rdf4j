@@ -1678,19 +1678,14 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 
 		private CorrectionHits select(String needle, boolean lower, Runnable checkpoint) {
-			var work = profile(needle, lower);
-			if (work == null) {
+			var inputs = first.pairedCorrections(second, needle, lower, checkpoint);
+			if (inputs == null) {
 				return null;
 			}
-			// Force every nonempty owner onto a cursor for a wide pair. A certified
-			// empty owner has neither an array payload nor a stream.
-			int available = work.maximumIds() > BATCH_SIZE ? 0 : BATCH_SIZE;
-			var left = first.corrections(needle, lower, available, checkpoint);
-			var right = second.corrections(needle, lower, available, checkpoint);
-			if (left == null || right == null) {
-				return null;
-			}
-			if (available == 0) {
+			var left = inputs.left();
+			var right = inputs.right();
+			// A wide pair streams every nonempty owner. A certified empty arm has neither hits nor a stream.
+			if (left.stream() != null || right.stream() != null) {
 				if (left.stream() == null) {
 					return left.ids().length == 0 ? right : null;
 				}
@@ -1698,9 +1693,6 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					return right.ids().length == 0 ? left : null;
 				}
 				return new CorrectionHits(NO_EDITS, new PairStream(left.stream(), right.stream(), checkpoint));
-			}
-			if (left.stream() != null || right.stream() != null) {
-				return null;
 			}
 			long[] a = left.ids();
 			long[] b = right.ids();

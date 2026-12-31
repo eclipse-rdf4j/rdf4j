@@ -12,12 +12,16 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.withSettings;
 
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.concurrent.CancellationException;
+import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingProbe;
 import org.junit.jupiter.api.Test;
@@ -83,7 +87,7 @@ class LmdbWideCorrectionStreamTest {
 				assertThat(profile.maximumIds()).isEqualTo(left + right);
 				assertThat(profile.minimumReads()).isEqualTo(left + right);
 				assertThat(profile.smallListEntries()).isEqualTo(left + right);
-				var cursor = LmdbLexicalChanges.batches(plane, null, 0L, "helmet", false, null);
+				var cursor = open(plane, "helmet", null);
 				long[] output = new long[LmdbLexicalChanges.BATCH_SIZE];
 				int seen = 0;
 				long[] expected = { id(0), id(1), id(2), id(4) };
@@ -105,13 +109,27 @@ class LmdbWideCorrectionStreamTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	private static ToIntFunction<long[]> open(LmdbPageSummaries.Plane plane, String needle, Runnable checkpoint) {
+		try (var probes = mockConstruction(LmdbUnicodeWindows.class,
+				withSettings().defaultAnswer(CALLS_REAL_METHODS))) {
+			var cursor = LmdbLexicalChanges.batches(plane, null, 0L, needle, false, checkpoint);
+			assertThat(probes.constructed()).as("one lookup for the base and one per correction owner")
+					.hasSizeLessThanOrEqualTo(3);
+			return cursor;
+		}
+	}
+
 	private static void checkRefusal(LmdbPageSummaries.Plane plane, boolean left) {
 		var pair = plane.pairedCorrections;
 		assertThat((left ? pair.first() : pair.second()).profile("abc", false)).isNull();
 		var profile = LmdbLexicalChanges.profile(plane, 0, "abc", false);
 		assertThat(profile.maximumIds()).isEqualTo(2 * ROOTS);
 		assertThat(profile.minimumReads()).isEqualTo(2 * ROOTS);
-		var cursor = LmdbLexicalChanges.batches(plane, null, 0L, "abc", false, null);
+		ToIntFunction<long[]> cursor;
+		try (var hits = mockConstruction(LmdbCompactLiteralPostings.CorrectionHits.class)) {
+			cursor = open(plane, "abc", null);
+			assertThat(hits.constructed()).as("decline before materializing either owner").isEmpty();
+		}
 		long[] output = new long[LmdbLexicalChanges.BATCH_SIZE];
 		int seen = 0;
 		for (int size; (size = cursor.applyAsInt(output)) != 0;) {
@@ -152,7 +170,7 @@ class LmdbWideCorrectionStreamTest {
 				}
 			}
 		};
-		var cursor = LmdbLexicalChanges.batches(plane, null, 0L, "abc", false, probe);
+		var cursor = open(plane, "abc", probe);
 		long[] output = new long[LmdbLexicalChanges.BATCH_SIZE];
 		int seen = 0;
 		boolean cancelled = false;

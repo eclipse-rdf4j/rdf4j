@@ -2069,13 +2069,36 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		static final CorrectionHits EMPTY = new CorrectionHits(new long[0], null);
 	}
 
+	record CorrectionInputs(CorrectionHits left, CorrectionHits right) {
+	}
+
+	// Resolve both bounds before materializing either arm. The probes use owner-local
+	// rank offsets and never escape this open or cross a snapshot boundary.
+	CorrectionInputs pairedCorrections(LmdbCompactLiteralPostings other, String needle, boolean lower,
+			Runnable checkpoint) {
+		var left = probe(needle, lower);
+		if (left == null) {
+			return null;
+		}
+		var right = other.probe(needle, lower);
+		if (right == null) {
+			return null;
+		}
+		int available = (long) left.candidates + right.candidates > LmdbLexicalChanges.BATCH_SIZE
+				? 0
+				: LmdbLexicalChanges.BATCH_SIZE;
+		return new CorrectionInputs(corrections(left, available, checkpoint),
+				other.corrections(right, available, checkpoint));
+	}
+
 	// Reserve room for all unindexed IDs. Large lists use the caller's batch buffer.
 	// Their ordinals are local to this correction index, never the base's root ranks.
 	CorrectionHits corrections(String needle, boolean lower, int available, Runnable checkpoint) {
 		var probe = probe(needle, lower);
-		if (probe == null) {
-			return null;
-		}
+		return probe == null ? null : corrections(probe, available, checkpoint);
+	}
+
+	private CorrectionHits corrections(Probe probe, int available, Runnable checkpoint) {
 		if (probe.candidates <= available) {
 			return new CorrectionHits(candidates(probe), null);
 		}
