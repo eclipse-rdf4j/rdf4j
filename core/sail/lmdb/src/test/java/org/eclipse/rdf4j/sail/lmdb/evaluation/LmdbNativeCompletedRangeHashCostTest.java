@@ -29,6 +29,23 @@ import org.junit.jupiter.api.Test;
 class LmdbNativeCompletedRangeHashCostTest {
 
 	@Test
+	void nonlexicalRootFilterRetainsCompleteGroups() {
+		var root = new LmdbNativeKernelIr.EnumerateAdjKeys(0, 0, 1, 2, null, true).reversed();
+		var filter = new LmdbNativeKernelIr.FilterValue(0,
+				new LmdbNativeKernelIr.Operand[] { LmdbNativeKernelIr.Operand.col(1) }, true);
+		var terminal = new LmdbNativeKernelIr.Aggregate(new int[] { 1 },
+				new LmdbNativeKernelIr.AggregateOutput[] { LmdbNativeKernelIr.AggregateOutput.countStar() }, null,
+				LmdbNativeKernelIr.OutputMods.none());
+		var kernel = new LmdbNativeKernelIr.Kernel(3, List.of(root, filter), terminal);
+		var schedule = kernel.producerSchedules.forNode(root);
+
+		assertThat(kernel.aggregateStateMode).isEqualTo(LmdbNativeKernelIr.Kernel.AggregateStateMode.STREAMING_GROUPS);
+		assertThat(schedule.incomingFilter(kernel)).isSameAs(filter);
+		assertThat(schedule.canBypassRootTest(kernel)).isTrue();
+		assertThat(LmdbNativeParallelKernelAggregate.usesPagePartitions(kernel, root)).isFalse();
+	}
+
+	@Test
 	void completedStreamingRootGroupsHaveNoWorkerOrCoordinatorHashTables() throws Exception {
 		var work = quote(new int[] { 0 }, false, 0L);
 		assertThat(work.extra().high(GROUP_UPDATE)).isZero();

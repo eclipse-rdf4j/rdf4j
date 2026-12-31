@@ -49,6 +49,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingProbe;
+import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -77,6 +78,7 @@ class LmdbLaggingCorrectionIndexTest {
 	private static final int POSITIONS = 8192;
 
 	private enum Churn {
+		WEIGHTED,
 		TAIL,
 		APPEND,
 		DISJOINT,
@@ -1258,6 +1260,9 @@ class LmdbLaggingCorrectionIndexTest {
 							? VF.createIRI("urn:edit")
 							: VF.createIRI("urn:owner:" + i);
 					writer.add(subject, LABEL, kind == 3 ? prior(i) : replacement(i), ITEM);
+					if (mode == Churn.WEIGHTED && parity == 0 && kind != 3) {
+						writer.add(subject, LABEL, replacement(i), OTHER);
+					}
 				}
 			}
 			if (parity == 1 && (mode == Churn.DELETED || mode == Churn.TRANSIENT) && cut == 55) {
@@ -1515,6 +1520,139 @@ class LmdbLaggingCorrectionIndexTest {
 			assertThat(seen).isEqualTo(reference.length);
 			assertThat(emitted).isEqualTo(seen);
 			assertThat(verified).isEqualTo(seen);
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.minWorkEstimate", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.irAggregateParallel.enabled", value = "true")
+	void wideNamedGraphWeights(@TempDir File directory) throws Exception {
+		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setAsyncValueCleanup(false)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(512L << 20);
+		var store = new LmdbStore(directory, config);
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		LmdbAdjacencyMemoryAccount account;
+		try (var writer = repo.getConnection(); var ref = oracle.getConnection()) {
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			direct.eagerFoldingForTest(false);
+			account = direct.memoryAccount();
+			writer.begin();
+			for (int i = 0; i < 165000; i++) {
+				writer.add(i < POSITIONS * 2 ? VF.createIRI("urn:source:" + i) : OTHER, LABEL, prior(i));
+				if (i < POSITIONS * 2 && i % 4 < 2) {
+					writer.add(OTHER, OTHER, replacement(i));
+				}
+			}
+			writer.commit();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			long predicate = backing.valueStore().getId(LABEL);
+			mixedWave(writer, direct, 0, Churn.WEIGHTED);
+			mixedWave(writer, direct, 1, Churn.WEIGHTED);
+			ref.begin();
+			for (int i = 0; i < POSITIONS * 2; i++) {
+				// Construct the final named-graph projection directly, including prior-label decoys.
+				var owner = VF.createIRI("urn:owner:" + i);
+				if (i % 8 >= 6) {
+					ref.add(owner, LABEL, prior(i), ITEM);
+				} else if (i % 4 < 2) {
+					ref.add(owner, LABEL, replacement(i), ITEM);
+					if (i % 2 == 0) {
+						ref.add(owner, LABEL, replacement(i), OTHER);
+					}
+				}
+			}
+			ref.commit();
+			direct.consolidatePrefixNowForTest(3);
+			var base = direct.publishedStateForTest().base();
+			var plane = base.eager(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			assertThat(plane.liveTail).isNotNull();
+			// Each parity removes and introduces equally many roots. The tail touches the first
+			// 2 * POSITIONS keys, and the merged cursor may visit the suffix of their last base page.
+			var keys = base.keyDomain(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			long lastPage = keys.pageAtKeyOrdinal(2L * POSITIONS - 1);
+			long prefixRoots = 0;
+			for (long page = 0; page <= lastPage; page++) {
+				prefixRoots += keys.pageUniqueRows(page);
+			}
+			checkNamedGraphWeights(writer, ref, "partial", prefixRoots);
+			direct.consolidateNowForTest();
+			base = direct.publishedStateForTest().base();
+			plane = base.eager(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			assertThat(plane.pairedCorrections).isNotNull();
+			checkNamedGraphWeights(writer, ref, "full", 3746L);
+		} finally {
+			try {
+				repo.shutDown();
+			} finally {
+				oracle.shutDown();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void checkNamedGraphWeights(RepositoryConnection db, RepositoryConnection ref, String phase,
+			long globalRoots) {
+		for (boolean grouped : new boolean[] { true, false }) {
+			String text = (grouped ? "SELECT ?o " : "SELECT ") + "(COUNT(*) AS ?n)"
+					+ " WHERE { GRAPH ?g { ?s <urn:label> ?o } FILTER(CONTAINS(STR(?o), 'new label 1')) }"
+					+ (grouped ? " GROUP BY ?o" : "");
+			try (var reference = ref.prepareTupleQuery(text).evaluate()) {
+				var expected = reference.stream().toList();
+				assertThat(expected).hasSize(grouped ? 3746 : 1);
+				if (grouped) {
+					assertThat(expected.stream().filter(row -> row.getValue("n").stringValue().equals("2")).count())
+							.isEqualTo(1873);
+				} else {
+					assertThat(expected.getFirst().getValue("n").stringValue()).isEqualTo("5619");
+				}
+				for (String tier : new String[] { "", "irAggregate", "irAggregateInterpreted",
+						"irAggregateParallel", "irAggregateParallelInterpreted" }) {
+					String name = phase + " " + grouped + " " + tier;
+					var query = (SailTupleQuery) db.prepareTupleQuery(text);
+					query.setIncludeInferred(false);
+					query.setLmdbResultCacheRequested(false);
+					if (!tier.isEmpty()) {
+						query.setForcedLmdbExecutionStrategy(tier);
+					}
+					long before = LmdbQueryMemoryManager.process().usedBytes();
+					try (var rows = query.evaluate()) {
+						assertThat(rows.stream().toList()).as(name).containsExactlyInAnyOrderElementsOf(expected);
+					}
+					var plan = query.explain(Explanation.Level.Telemetry);
+					var metrics = plan.toGenericPlanNode();
+					assertThat(LmdbQueryMemoryManager.process().usedBytes()).as(name).isEqualTo(before);
+					String strategy = tier.isEmpty() ? "irAggregate" : tier;
+					assertThat(plan.toString()).as(name).containsPattern("strategy: " + strategy + "\\R");
+					String backend = strategy.endsWith("Interpreted") ? "Interpreted" : "Generated";
+					assertThat(work(metrics, "nativeIr" + backend + "FillEntriesActual")).as(name).isPositive();
+					if (strategy.contains("Parallel")) {
+						assertThat(work(metrics, "nativeIrParallelWorkersStartedActual")).as(name).isEqualTo(2);
+						assertThat(work(metrics, "nativeIrParallelPartitionCountActual")).as(name).isGreaterThan(1);
+						assertThat(work(metrics, "nativeIrParallelPagesVisitedActual")).as(name).isPositive();
+						assertThat(work(metrics, "nativeIrParallelRootsVisitedActual")).as(name)
+								.isBetween(3746L, globalRoots);
+						assertThat(work(metrics, "nativeIrParallelValueFilterEvaluationsActual")).as(name)
+								.isLessThanOrEqualTo(phase.equals("partial") ? 12288L : 0L);
+						if (grouped) {
+							assertThat(plan.toString()).as(name).contains("canonical-group-partials");
+						}
+					} else {
+						assertThat(work(metrics, "lexicalCandidateScansActual")).as(name).isOne();
+						assertThat(work(metrics, "lexicalCandidateIdsActual")).as(name).isEqualTo(3746);
+						assertThat(work(metrics, "nativeIrValueFilterEvaluationsActual")).as(name).isEqualTo(3746);
+						assertThat(work(metrics, "nativeIrAggregateInputRowsActual")).as(name).isEqualTo(5619);
+					}
+				}
+			}
 		}
 	}
 

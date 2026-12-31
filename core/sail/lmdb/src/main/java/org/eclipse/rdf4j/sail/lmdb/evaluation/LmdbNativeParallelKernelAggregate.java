@@ -661,18 +661,24 @@ final class LmdbNativeParallelKernelAggregate {
 		LmdbNativeProducerSchedule schedule = root == null ? null : kernel.producerSchedules.forNode(root);
 		LmdbNativeWeightedPipeline weighted = kernel.countPlan.weights();
 		return schedule != null && schedule.layout.additivePageWeights()
-				&& (schedule.aggregate || groupedWildcardCount(kernel, schedule))
+				&& (schedule.aggregate || groupedPageCount(kernel, schedule))
 				&& (weighted == null || !weighted.overlaps(kernel.pipeline, schedule.firstIndex, schedule.nextIndex));
 	}
 
-	// Predicate grouping can stream without a folded schedule. Every physical quad contributes once
-	// to its predicate, even when a logical object continues across two workers' pages.
-	private static boolean groupedWildcardCount(LmdbNativeKernelIr.Kernel kernel, LmdbNativeProducerSchedule schedule) {
-		return schedule.firstIndex == 0 && schedule.nextIndex == kernel.pipeline.size()
-				&& schedule.layout.deliveryGrain() == LmdbNativeProducerSchedule.QUAD
-				&& schedule.wildcardFilter() >= 0
-				&& kernel.terminal instanceof Aggregate aggregate && aggregate.groupCols.length == 1
-				&& aggregate.groupCols[0] == schedule.layout.predicateCol()
+	// Each quad contributes once. Page windows use canonical partials because a root
+	// can continue across workers even when the original producer streams groups.
+	private static boolean groupedPageCount(LmdbNativeKernelIr.Kernel kernel, LmdbNativeProducerSchedule schedule) {
+		if (schedule.firstIndex != 0 || schedule.nextIndex != kernel.pipeline.size()
+				|| schedule.layout.deliveryGrain() != LmdbNativeProducerSchedule.QUAD
+				|| !(kernel.terminal instanceof Aggregate aggregate) || aggregate.groupCols.length != 1) {
+			return false;
+		}
+		int group = aggregate.groupCols[0];
+		boolean byPredicate = group == schedule.layout.predicateCol() && schedule.wildcardFilter() >= 0;
+		var filter = schedule.incomingFilter(kernel);
+		boolean byObject = group == schedule.layout.rootCol() && schedule.nextIndex == 2 && filter != null
+				&& (filter.literalProbe != null || filter.foldedProbe != null || filter.maskShape != null);
+		return (byPredicate || byObject)
 				&& aggregate.outputs.length == 1 && aggregate.outputs[0].kind == LmdbNativeKernelIr.AGG_COUNT_STAR
 				&& !aggregate.outputs[0].hookDistinct;
 	}
