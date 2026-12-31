@@ -136,6 +136,74 @@ class LmdbPackedBirthAggregateTest {
 		}
 	}
 
+	@Test
+	void comparesLocalYearsWithoutTreatingStampsAsDateTimes(@TempDir File directory) throws Exception {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection(); var ref = oracle.getConnection()) {
+			var vf = SimpleValueFactory.getInstance();
+			var type = vf.createIRI("http://www.wikidata.org/prop/direct/P31");
+			var human = vf.createIRI("http://www.wikidata.org/entity/Q5");
+			var born = vf.createIRI("http://www.wikidata.org/prop/direct/P569");
+			// The first five cross a year boundary in UTC. Unequal group sizes expose inverted decisions.
+			var dates = List.of(
+					vf.createLiteral("1801-01-01T00:01:00+14:00", XSD.DATETIME),
+					vf.createLiteral("1801-01-01T01:01:00+02:00", XSD.DATETIME),
+					vf.createLiteral("1900-12-31T23:59:00-02:00", XSD.DATETIME),
+					vf.createLiteral("1800-12-31T23:59:00-05:00", XSD.DATETIME),
+					vf.createLiteral("1901-01-01T00:01:00+05:30", XSD.DATETIME),
+					vf.createLiteral("1801-01-01T00:01:00+14:00", XSD.DATETIMESTAMP),
+					vf.createLiteral("1899-05-12T00:00:00Z", XSD.DATETIMESTAMP));
+			for (var connection : List.of(actual, ref)) {
+				connection.begin();
+				for (int i = 0; i < dates.size(); i++) {
+					var person = vf.createIRI("urn:boundary:" + i);
+					connection.add(person, type, human);
+					connection.add(person, born, dates.get(i));
+				}
+				connection.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (boolean stamps : List.of(false, true)) {
+				String text = stamps ? QUERY.replace("xsd:dateTime", "xsd:dateTimeStamp") : QUERY;
+				var expected = QueryResults.asList(ref.prepareTupleQuery(text).evaluate());
+				assertThat(expected).extracting(row -> row.getValue("quarter").stringValue())
+						.containsExactly("1", stamps ? "2" : "4");
+				assertThat(expected).extracting(row -> row.getValue("records").stringValue())
+						.containsExactly(stamps ? "1" : "2", "1");
+				assertThat(expected).extracting(row -> row.getValue("jan1").stringValue())
+						.containsExactly(stamps ? "1" : "2", "0");
+				var query = (SailTupleQuery) actual.prepareTupleQuery(text);
+				query.setIncludeInferred(false);
+				query.setLmdbResultCacheRequested(false);
+				query.setForcedLmdbExecutionStrategy(PACKED);
+				var opened = new ArrayList<Selected>();
+				try (var selected = LmdbNativeDecisionTestAccess.captureSelections(opened);
+						var rows = query.evaluate()) {
+					assertThat(QueryResults.asList(rows)).isEqualTo(expected);
+				}
+				assertThat(opened).extracting(Selected::id).contains(PACKED);
+				String plan = query.explain(Explanation.Level.Telemetry).toJson();
+				if (stamps) {
+					assertThat(plan).doesNotContainPattern("\"calendarFusedValuesActual\"\\s*:\\s*[1-9]");
+				} else {
+					assertThat(plan).containsPattern("\"calendarFusedValuesActual\"\\s*:\\s*5\\b");
+				}
+			}
+		} finally {
+			try {
+				repo.shutDown();
+			} finally {
+				oracle.shutDown();
+			}
+		}
+	}
+
 	private static void addExceptions(RepositoryConnection c) {
 		var vf = SimpleValueFactory.getInstance();
 		var born = vf.createIRI("http://www.wikidata.org/prop/direct/P569");
