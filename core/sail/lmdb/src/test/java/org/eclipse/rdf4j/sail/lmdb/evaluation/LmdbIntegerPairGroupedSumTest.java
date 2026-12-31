@@ -81,6 +81,10 @@ class LmdbIntegerPairGroupedSumTest {
 			check(actual, generic, lower, true);
 			check(actual, generic, template.formatted("?y", "?y >= ?x"), true);
 			check(actual, generic, lower + " ORDER BY DESC(?n) LIMIT 2", true);
+			String ranked = template.replace("WHERE", "(COUNT(*) AS ?c) WHERE")
+					+ " ORDER BY DESC(?c) %s(?n) LIMIT 2";
+			check(actual, generic, ranked.formatted("?x", "?x < ?y", "ASC"), true);
+			check(actual, generic, ranked.formatted("?y", "?y >= ?x", "DESC"), true);
 			check(actual, generic, template.formatted("DISTINCT ?x", "?x < ?y"), false);
 			check(actual, generic, lower.replace("WHERE", "(COUNT(*) AS ?c) WHERE"), true);
 			for (var con : List.of(actual, generic)) {
@@ -102,6 +106,22 @@ class LmdbIntegerPairGroupedSumTest {
 			var expected = QueryResults.asList(b);
 			if (text.contains("ORDER BY")) {
 				assertThat(expected).hasSize(2);
+				if (text.contains("DESC(?c)")) {
+					// Each side contributes 32 values and every lower quad occurs in two contexts.
+					// Strict comparison omits the two tied maxima. The third group has only 1984 pairs.
+					boolean strict = text.contains("?x < ?y");
+					long count = strict ? 2046 : 2048;
+					var magnitude = BigInteger.valueOf(count).shiftLeft(54);
+					var offset = BigInteger.valueOf(strict ? 2 * (32 * 496 - 31) : 64 * (32 * 31 + 496));
+					for (int i = 0; i < 2; i++) {
+						boolean negative = (i == 0) == strict;
+						var row = expected.get(i);
+						assertThat(row.getValue("s").stringValue()).isEqualTo(negative ? "urn:s2" : "urn:s1");
+						assertThat(((Literal) row.getValue("c")).integerValue()).isEqualTo(BigInteger.valueOf(count));
+						assertThat(((Literal) row.getValue("n")).integerValue())
+								.isEqualTo(offset.add(negative ? magnitude.negate() : magnitude));
+					}
+				}
 				assertThat(QueryResults.asList(a)).as(text).isEqualTo(expected);
 			} else {
 				assertThat(expected).hasSize(3);

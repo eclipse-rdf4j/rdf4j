@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -245,10 +246,89 @@ class LmdbAppendedCatalogSnapshotTest {
 					assertThat(base.contextCatalog().ordinalForRaw(ids[j])).isEqualTo(j + 1);
 					assertThat(base.contextCatalog().rawForOrdinal(j + 1)).isEqualTo(ids[j]);
 				}
+				if (pass == 2 && runs > 64) {
+					pinRestoredAndAppended(direct, connection, values, ids, runs == 65);
+				}
 			} finally {
 				repo.shutDown();
 			}
 			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	private static void pinRestoredAndAppended(LmdbDirectAdjacencyStore direct, RepositoryConnection connection,
+			ValueStore values, long[] ids, boolean releaseOriginalFirst) throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var seed = vf.createIRI("urn:seed");
+		var append = vf.createIRI("urn:append");
+		var value = vf.createLiteral(999);
+		long subject = values.getId(seed);
+		var original = direct.publishedStateForTest().base();
+		original.retain();
+		boolean handedOff = false;
+		try {
+			connection.add(seed, append, value, append);
+			foldAndAwaitCheckpoint(direct);
+			long added = values.getId(append);
+			var current = direct.publishedStateForTest().base();
+			assertThat(current).isNotSameAs(original);
+			var query = connection.prepareTupleQuery("SELECT ?o WHERE { GRAPH <urn:append> { "
+					+ "<urn:seed> <urn:append> ?o } }");
+			try (var rows = query.evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("o"))).containsExactly(value);
+			}
+			current.retain();
+			handedOff = true;
+			try (var survivor = releaseOriginalFirst ? current : original) {
+				var first = releaseOriginalFirst ? original : current;
+				try (first) {
+					// Retire both published generations so only the explicit pins control their lifetimes.
+					connection.remove(seed, append, value, append);
+					foldAndAwaitCheckpoint(direct);
+					assertThat(direct.publishedStateForTest().base()).isNotSameAs(current);
+					try (var rows = query.evaluate()) {
+						assertThat(rows.hasNext()).isFalse();
+					}
+					checkPinnedCatalog(original, ids, subject, added, false);
+					checkPinnedCatalog(current, ids, subject, added, true);
+				}
+				assertThat(first.tryRetain()).isFalse();
+				checkPinnedCatalog(survivor, ids, subject, added, releaseOriginalFirst);
+			}
+		} finally {
+			if (!handedOff) {
+				original.close();
+			}
+		}
+	}
+
+	private static void foldAndAwaitCheckpoint(LmdbDirectAdjacencyStore direct) throws Exception {
+		assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+		direct.consolidateNowForTest();
+		direct.publishedStateForTest().base().awaitLexicalForTest();
+		assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS)).isTrue();
+	}
+
+	private static void checkPinnedCatalog(LmdbInMemoryAdjacencyIndex base, long[] ids, long subject, long added,
+			boolean appended) {
+		int plane = LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT;
+		for (int i = 0; i < ids.length; i++) {
+			long ordinal = i + 1L;
+			assertThat(base.bindPredicate(ids[i])).isEqualTo(ordinal);
+			assertThat(base.predicateCatalog().rawForOrdinal(ordinal)).isEqualTo(ids[i]);
+			assertThat(base.contextCatalog().ordinalForRaw(ids[i])).isEqualTo(ordinal);
+			assertThat(base.contextCatalog().rawForOrdinal(ordinal)).isEqualTo(ids[i]);
+			assertThat(base.findRun(subject, plane, ids[i], null, ids[i])).isNotIn(
+					LmdbInMemoryAdjacencyIndex.NOT_FOUND, LmdbInMemoryAdjacencyIndex.NOT_COVERED);
+		}
+		long expected = appended ? ids.length + 1L : -1L;
+		assertThat(base.bindPredicate(added)).isEqualTo(expected);
+		assertThat(base.contextCatalog().ordinalForRaw(added)).isEqualTo(expected);
+		long handle = base.findRun(subject, plane, added, null, added);
+		if (appended) {
+			assertThat(handle).isNotIn(LmdbInMemoryAdjacencyIndex.NOT_FOUND, LmdbInMemoryAdjacencyIndex.NOT_COVERED);
+		} else {
+			assertThat(handle).isEqualTo(LmdbInMemoryAdjacencyIndex.NOT_FOUND);
 		}
 	}
 
