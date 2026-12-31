@@ -463,7 +463,7 @@ class LmdbLaggingCorrectionIndexTest {
 					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 					results(writer, STABLE, FIRST, added);
 					assertThat(plane.liveTail.matches(direct.publishedStateForTest().overlays())).isFalse();
-					assertThat(candidates(direct, predicate)).isGreaterThan(live);
+					assertThat(candidates(direct, predicate)).isEqualTo(3);
 					results(pin, visible);
 					direct.consolidateNowForTest();
 					results(writer, STABLE, FIRST, added);
@@ -1788,7 +1788,8 @@ class LmdbLaggingCorrectionIndexTest {
 		var off = disrupted(new File(directory, "off"), false, false);
 		System.setProperty("rdf4j.lmdb.adjacency.previewCorrections", "true");
 		var on = disrupted(new File(directory, "on"), true, false);
-		assertThat(on.fallback()).isEqualTo(off.fallback());
+		assertThat(off.fallback()).isEqualTo(POSITIONS * 3 / 4 + 2);
+		assertThat(on.fallback()).isEqualTo(3);
 		assertThat(on.fullReads()).isLessThanOrEqualTo(off.fullReads());
 		assertThat(on.partialReads() + on.fullReads() - off.partialReads() - off.fullReads())
 				.as("extra reads stranded by the seventh commit")
@@ -1801,7 +1802,18 @@ class LmdbLaggingCorrectionIndexTest {
 		disrupted(directory, true, true);
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "true")
+	void seventhCommitRechecksTouchedMissAndDeclinesTwoEdits(@TempDir File directory) throws Exception {
+		disrupted(directory, true, false, replacement(5));
+	}
+
 	private static Disrupted disrupted(File directory, boolean preview, boolean appendOnly) throws Exception {
+		return disrupted(directory, preview, appendOnly, null);
+	}
+
+	private static Disrupted disrupted(File directory, boolean preview, boolean appendOnly, Literal touchedMiss)
+			throws Exception {
 		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setAsyncValueCleanup(false)
 				.setDirectAdjacencyEnabled(true)
@@ -1856,6 +1868,9 @@ class LmdbLaggingCorrectionIndexTest {
 				if (!appendOnly) {
 					writer.remove(VF.createIRI("urn:owner:1"), LABEL, LAST, ITEM);
 				}
+				if (touchedMiss != null) {
+					writer.add(ITEM, LABEL, touchedMiss, OTHER);
+				}
 				writer.add(ITEM, LABEL, added, OTHER);
 				writer.commit();
 				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
@@ -1868,9 +1883,38 @@ class LmdbLaggingCorrectionIndexTest {
 				var expected = appendOnly ? new Literal[] { STABLE, FIRST, LAST, added }
 						: new Literal[] { STABLE, FIRST, added };
 				int fallback = candidates(direct, predicate);
-				assertThat(fallback).isGreaterThan(live);
-				results(writer, expected);
+				var early = results(writer, expected).explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				if (preview) {
+					int expectedVisits = expected.length + (touchedMiss == null ? 0 : 1);
+					assertThat(fallback).as("before full fold, automatic=%s verified=%s",
+							work(early, "lexicalCandidateIdsActual"), work(early, "lexicalProbeValuesVerifiedActual"))
+							.isEqualTo(expectedVisits);
+					assertThat(work(early, "lexicalCandidateIdsActual")).isEqualTo(expectedVisits);
+					assertThat(work(early, "lexicalProbeValuesVerifiedActual")).isEqualTo(expectedVisits);
+					try (var head = direct.acquire(start + 7);
+							var view = direct.adjacency(head, predicate, false, true)) {
+						var price = direct.lexicalPostings(head, predicate, true, "helmet", false);
+						assertThat(price.maximumIds()).isEqualTo(3 + state.overlays().generation(3).rowCount());
+						assertThatThrownBy(() -> view.lexicalCandidateBatches("helmet", false, () -> {
+							throw new CancellationException();
+						})).isInstanceOf(CancellationException.class);
+						assertThat(candidates(view)).isEqualTo(expectedVisits);
+					}
+				} else {
+					assertThat(fallback).isGreaterThan(live);
+				}
 				results(reader, STABLE, FIRST, LAST);
+				if (touchedMiss != null) {
+					writer.begin();
+					writer.remove(ITEM, LABEL, touchedMiss, OTHER);
+					writer.commit();
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					assertThat(candidates(direct, predicate)).isGreaterThan(live);
+					results(writer, expected);
+					results(reader, STABLE, FIRST, LAST);
+					reader.rollback();
+					return new Disrupted(reads, 0, fallback);
+				}
 				direct.consolidateNowForTest();
 				var full = direct.publishedStateForTest();
 				assertThat(full.baseRevision()).isEqualTo(start + 7);

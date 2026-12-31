@@ -593,16 +593,17 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			if (pair == null && range == null && !largeDirectory(rows, generations)) {
 				return null;
 			}
-			if (pair == null && range == null && source.liveTail != null && source.liveTail.predicate == predicate
-					&& source.liveTail.matches(rows)) {
-				var head = postings(source).profile(needle, lower, true);
-				var tail = source.liveTail.postings.profile(needle, lower);
-				if (head != null && tail != null) {
-					long steps = head.searchSteps() + tail.searchSteps() + head.maximumIds() * (2L * Integer.SIZE);
-					return new LexicalPostingProfile(head.maximumIds() + tail.maximumIds(),
-							Math.max(1L, head.minimumReads() + tail.minimumReads()),
-							head.smallListEntries() + tail.smallListEntries(), head.sortUnits() + tail.sortUnits(),
-							steps, false);
+			if (pair == null && range == null && source.liveTail != null && source.liveTail.predicate == predicate) {
+				var tail = source.liveTail.profile(rows, needle, lower);
+				if (tail != null) {
+					var head = postings(source).profile(needle, lower, true);
+					if (head != null) {
+						long steps = head.searchSteps() + tail.searchSteps() + head.maximumIds() * (2L * Integer.SIZE);
+						return new LexicalPostingProfile(head.maximumIds() + tail.maximumIds(),
+								Math.max(1L, head.minimumReads() + tail.minimumReads()),
+								head.smallListEntries() + tail.smallListEntries(), head.sortUnits() + tail.sortUnits(),
+								steps, false);
+					}
 				}
 			}
 			var base = profile(source, 0, needle, lower, null, false);
@@ -1781,6 +1782,72 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					&& edit.solePredicate(key) && edit.rowCount() <= BATCH_SIZE ? edit : null;
 		}
 
+		private LexicalPostingProfile profile(LmdbAdjacencyOverlaySet rows, String needle, boolean lower) {
+			if (matches(rows)) {
+				return postings.profile(needle, lower);
+			}
+			var edit = followingEdit(rows, predicate);
+			if (edit == null) {
+				return null;
+			}
+			var tail = postings.profile(needle, lower);
+			if (tail == null || tail.maximumIds() > BATCH_SIZE - edit.rowCount()) {
+				return null;
+			}
+			// Bound all edit rows before inspecting any keys, including outgoing rows and tombstones.
+			long visits = tail.maximumIds() + edit.rowCount();
+			return new LexicalPostingProfile(visits, tail.minimumReads(), tail.smallListEntries() + edit.rowCount(),
+					tail.sortUnits(), tail.searchSteps() + visits, false);
+		}
+
+		private CorrectionHits select(LmdbAdjacencyOverlaySet rows, String needle, boolean lower, Runnable checkpoint) {
+			if (matches(rows)) {
+				return postings.select(needle, lower, checkpoint);
+			}
+			var edit = followingEdit(rows, predicate);
+			if (edit == null) {
+				return null;
+			}
+			var hits = postings.select(needle, lower, checkpoint, BATCH_SIZE - edit.rowCount());
+			if (hits == null) {
+				return null;
+			}
+			// The old pair has positive IDs. A single generation supplies unique incoming rows in unsigned
+			// key order. Each such row replaces any old decision, including a miss on a recycled identity.
+			long[] known = hits.ids();
+			int size = (int) edit.rowCount();
+			long[] result = new long[known.length + size];
+			int used = 0;
+			int at = 0;
+			int row = 0;
+			int work = 0;
+			while (at < known.length || row < size) {
+				if ((work++ & 255) == 0) {
+					if (checkpoint != null) {
+						checkpoint.run();
+					} else {
+						LmdbLexicalIdSort.checkpoint();
+					}
+				}
+				if (row < size && edit.rowPlaneAt(row) != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+					row++;
+				} else if (row == size
+						|| at < known.length && Long.compareUnsigned(known[at], edit.rowKeyAt(row)) < 0) {
+					result[used++] = known[at++];
+				} else {
+					long id = edit.rowKeyAt(row);
+					if (at < known.length && known[at] == id) {
+						at++;
+					}
+					if (!edit.tombstoneAt(row)) {
+						result[used++] = id;
+					}
+					row++;
+				}
+			}
+			return new CorrectionHits(used == result.length ? result : Arrays.copyOf(result, used), null);
+		}
+
 		LmdbLexicalChanges extendedDirectory(Plane source, LmdbAdjacencyOverlaySet rows,
 				LmdbAdjacencyMemoryAccount account, KeyDomain domain) {
 			if (source.liveTail != this || followingEdit(rows, predicate) == null) {
@@ -2154,9 +2221,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		boolean separateDirectory = incoming != null && incoming.versions == 0 && suffix >= 0
 				&& suffix > BATCH_SIZE - rows.latestRowCount();
 		var live = latest && source.liveTail != null && source.liveTail.predicate == predicate
-				&& source.liveTail.matches(rows)
-						? source.liveTail.postings.select(needle, lower, checkpoint)
-						: null;
+				? source.liveTail.select(rows, needle, lower, checkpoint)
+				: null;
 		CorrectionHits selection;
 		if (live != null) {
 			selection = live;
