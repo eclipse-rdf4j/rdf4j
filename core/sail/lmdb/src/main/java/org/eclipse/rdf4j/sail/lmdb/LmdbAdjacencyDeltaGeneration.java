@@ -178,7 +178,10 @@ final class LmdbAdjacencyDeltaGeneration {
 			touchedPredicates = distinctPredicates(rowPredicates);
 			touchedPredicatePlanes = new byte[touchedPredicates.length];
 			int predicates = touchedPredicates.length;
-			boolean trackIncoming = trackIncoming(rowKeys.length, predicates);
+			boolean trackIncoming = trackIncoming(rowKeys.length, predicates)
+					|| predicates == 1 && rowKeys.length > LOCAL_SCAN_ROWS
+							&& rowKeys.length <= LmdbLexicalChanges.BATCH_SIZE
+							&& Boolean.getBoolean("rdf4j.lmdb.adjacency.previewCorrections");
 			predicateBounds = new int[Math.multiplyExact(trackIncoming ? 4 : 2, predicates)];
 			int planes = 0;
 			for (int i = 0; i < runRefs.length; i++) {
@@ -222,7 +225,7 @@ final class LmdbAdjacencyDeltaGeneration {
 				}
 			}
 			// The peak reservation covered sorting and trimming. Only the distinct predicate columns survive.
-			metadataCharge.adjustTo(retainedJavaBytes(rowKeys.length, touchedPredicates.length));
+			metadataCharge.adjustTo(retainedJavaBytes(rowKeys.length, predicates, trackIncoming));
 		} catch (RuntimeException | Error failure) {
 			closeAfterConstructionFailure(failure);
 			throw failure;
@@ -394,10 +397,10 @@ final class LmdbAdjacencyDeltaGeneration {
 	static long modeledJavaBytes(long rowCount) {
 		// The row-sized long sort buffer dies before predicateBounds is allocated. Its peak while
 		// copying the distinct prefix fits in the same reservation as two ints per possible predicate.
-		return retainedJavaBytes(rowCount, rowCount);
+		return retainedJavaBytes(rowCount, rowCount, false);
 	}
 
-	private static long retainedJavaBytes(long rowCount, long predicateCount) {
+	private static long retainedJavaBytes(long rowCount, long predicateCount, boolean incoming) {
 		long bytes = GENERATION_OBJECT_BYTES;
 		bytes = Math.addExact(bytes, arrayBytes(rowCount, Long.BYTES));
 		bytes = Math.addExact(bytes, arrayBytes(rowCount, Byte.BYTES));
@@ -406,7 +409,7 @@ final class LmdbAdjacencyDeltaGeneration {
 		bytes = Math.addExact(bytes, arrayBytes(rowCount, Long.BYTES));
 		bytes = Math.addExact(bytes, arrayBytes(predicateCount, Long.BYTES));
 		bytes = Math.addExact(bytes, arrayBytes(predicateCount, Byte.BYTES));
-		int width = trackIncoming(rowCount, predicateCount) ? 4 : 2;
+		int width = incoming ? 4 : 2;
 		return Math.addExact(bytes, arrayBytes(predicateCount, width * Integer.BYTES));
 	}
 
@@ -473,6 +476,11 @@ final class LmdbAdjacencyDeltaGeneration {
 	}
 
 	IncomingRows incomingRows(long predicate) {
+		// Keep ordinary single-predicate cursor selection independent of speculative coverage.
+		return touchedPredicates.length == 1 ? null : previewIncomingRows(predicate);
+	}
+
+	IncomingRows previewIncomingRows(long predicate) {
 		int count = touchedPredicates.length;
 		if (predicateBounds.length == 2 * count) {
 			return null;

@@ -20,8 +20,41 @@ import java.util.List;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.junit.jupiter.api.Test;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 
 class LmdbAdjacencyDeltaGenerationSearchTest {
+
+	@Test
+	@RestoreSystemProperties
+	void previewReservesBoundsOnlyForEligibleDirectories() {
+		String flag = "rdf4j.lmdb.adjacency.previewCorrections";
+		for (int count : new int[] { 1, 2, 8, 9, 520, 4096, 4097 }) {
+			List<Row> rows = new ArrayList<>();
+			for (int i = 0; i < count; i++) {
+				rows.add(new Row(i, (i == count - 1 || i == 2) ? LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+						: LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT, 1, 0));
+			}
+			System.clearProperty(flag);
+			try (var before = new GenerationFixture(rows)) {
+				System.setProperty(flag, "true");
+				try (var after = new GenerationFixture(rows)) {
+					System.clearProperty(flag);
+					assertThat(after.generation.metadataBytes() - before.generation.metadataBytes())
+							.as("rows %s", count)
+							.isEqualTo(count > 8 && count <= 4096 ? 8L : 0L);
+					assertThat(before.generation.previewIncomingRows(1)).isNull();
+					assertThat(after.generation.incomingRows(1)).isNull();
+					var bounds = after.generation.previewIncomingRows(1);
+					if (count > 8 && count <= 4096) {
+						assertThat(bounds.first()).isEqualTo(2);
+						assertThat(bounds.last()).isEqualTo(count - 1);
+					} else {
+						assertThat(bounds).isNull();
+					}
+				}
+			}
+		}
+	}
 
 	private static final long REGION_BYTES = 1L << 12;
 

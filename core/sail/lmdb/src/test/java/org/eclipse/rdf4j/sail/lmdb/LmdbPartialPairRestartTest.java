@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -56,6 +57,7 @@ class LmdbPartialPairRestartTest {
 	private static final Literal FIRST = VF.createLiteral("first helmet", "nb");
 	private static final Literal LAST = VF.createLiteral("last helmet", "fr");
 	private static final Literal EXTRA = VF.createLiteral("future helmet", "nb");
+	private static final Literal NEXT = VF.createLiteral("another helmet", "nb");
 	private static final Literal RECYCLED = VF.createLiteral("recycled helmet", "nb");
 	private static final int POSITIONS = 8192;
 	private static final int LIVE = POSITIONS * 3 / 4;
@@ -64,15 +66,23 @@ class LmdbPartialPairRestartTest {
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void seventhCommitOutlivesRollbackAndTwoRestores(boolean delete, @TempDir File directory) throws Exception {
-		checkRestarts(directory, delete, false);
+		checkRestarts(directory, delete, false, false);
 	}
 
 	@Test
 	void restoredMissCannotExcludeARecycledHit(@TempDir File directory) throws Exception {
-		checkRestarts(directory, false, true);
+		checkRestarts(directory, false, true, false);
 	}
 
-	private static void checkRestarts(File directory, boolean delete, boolean reuse) throws Exception {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void eighthCommitOutlivesTwoRestoresAndDeclinesRecycledIdentity(boolean delete, @TempDir File directory)
+			throws Exception {
+		checkRestarts(directory, delete, !delete, true);
+	}
+
+	private static void checkRestarts(File directory, boolean delete, boolean reuse, boolean twoEdits)
+			throws Exception {
 		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setAsyncValueCleanup(false)
 				.setValueOverlayEnabled(false)
@@ -81,8 +91,8 @@ class LmdbPartialPairRestartTest {
 				.setDirectAdjacencyBuildOnStart(false)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
 				.setDirectAdjacencyMaxBytes(512L << 20);
-		build(directory, config, delete);
-		// Zero cooldown is only for publishing the seven-commit fixture. On restore, do not let
+		build(directory, config, delete, twoEdits);
+		// Zero cooldown is only for publishing the folded fixture. On restore, do not let
 		// the deletion start a new image before its ID has actually been reclaimed and reused.
 		System.clearProperty(LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds");
 		config.setDirectAdjacencyBuildOnStart(true);
@@ -122,17 +132,27 @@ class LmdbPartialPairRestartTest {
 					assertThat(plane.pairedCorrections).isNull();
 					assertThat(plane.correctionIndex).isNull();
 					assertThat(plane.changes.contains(ids.getId(EXTRA))).isTrue();
-					assertThat(plane.changes.exceptionCount()).isEqualTo(2 * LIVE + (delete ? 0 : 1));
-					verify(writer, expected(delete), expected(delete).length);
+					assertThat(plane.changes.exceptionCount()).isEqualTo(2 * LIVE + (delete ? 0 : twoEdits ? 2 : 1));
+					try (var pin = direct.acquire(base.baseRevision());
+							var view = direct.adjacency(pin, ids.getId(LABEL), false, true)) {
+						assertThat(pin.base()).isSameAs(base);
+						assertThat(view.size(view.find(ids.getId(EXTRA)))).isOne();
+						var expected = expected(delete, twoEdits);
+						verify(writer, expected, expected.length);
+						if (twoEdits && !delete) {
+							assertThat(view.size(view.find(ids.getId(NEXT)))).isOne();
+							assertThat(plane.partialPair.unknown(ids.getId(NEXT))).isTrue();
+						}
+					}
 					assertThat(plane.partialPair).isNotNull();
-					assertThat(plane.partialPair.count()).isEqualTo(delete ? 2 : 1);
+					assertThat(plane.partialPair.count()).isEqualTo(delete || twoEdits ? 2 : 1);
 					assertThat(plane.partialPair.unknown(ids.getId(EXTRA))).isTrue();
 					assertThat(plane.partialPair.unknown(ids.getId(LAST))).isEqualTo(delete);
 					if (pass == 1 && reuse) {
-						recycle(store, writer, direct);
+						recycle(store, writer, direct, twoEdits);
 					}
 				} else {
-					results(writer, STABLE, FIRST, LAST, EXTRA, RECYCLED);
+					results(writer, recycledExpected(twoEdits));
 				}
 			} finally {
 				repo.shutDown();
@@ -157,7 +177,8 @@ class LmdbPartialPairRestartTest {
 		assertThat(LmdbSnapshotFileKey.read(root.resolve("values/data.mdb"))).isEqualTo(values);
 	}
 
-	private static void build(File directory, LmdbStoreConfig config, boolean delete) throws Exception {
+	private static void build(File directory, LmdbStoreConfig config, boolean delete, boolean twoEdits)
+			throws Exception {
 		var store = new LmdbStore(directory, config);
 		var repo = new SailRepository(store);
 		LmdbDirectAdjacencyStore direct;
@@ -199,7 +220,7 @@ class LmdbPartialPairRestartTest {
 			old.begin(IsolationLevels.SNAPSHOT);
 			results(old, STABLE, FIRST, LAST);
 			writer.begin();
-			if (delete) {
+			if (delete && !twoEdits) {
 				writer.remove(owner(1), LABEL, LAST, ITEM);
 			}
 			writer.add(ITEM, LABEL, EXTRA, OTHER);
@@ -211,17 +232,39 @@ class LmdbPartialPairRestartTest {
 			assertThat(writer.hasStatement(ITEM, LABEL, EXTRA, false, OTHER)).isFalse();
 			writer.rollback();
 			assertThat(writer.hasStatement(ITEM, LABEL, EXTRA, false, OTHER)).isTrue();
-			direct.consolidateNowForTest();
+			try (var seventh = direct.acquire(start + 7);
+					var pinned = direct.adjacency(seventh, predicate, false, true)) {
+				if (twoEdits) {
+					verify(writer, expected(false, false), 4);
+					writer.begin();
+					if (delete) {
+						writer.remove(owner(1), LABEL, LAST, ITEM);
+					} else {
+						writer.add(ITEM, LABEL, NEXT, OTHER);
+					}
+					writer.commit();
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					var live = expected(delete, true);
+					verify(writer, live, live.length);
+				}
+				direct.consolidateNowForTest();
+				if (twoEdits) {
+					assertThat(pinned.size(pinned.find(ids.getId(LAST)))).isOne();
+					if (!delete) {
+						assertThat(pinned.find(ids.getId(NEXT))).isEqualTo(NativeAdjacency.NOT_FOUND);
+					}
+				}
+			}
 			var full = direct.publishedStateForTest();
-			assertThat(full.baseRevision()).isEqualTo(start + 7);
+			assertThat(full.baseRevision()).isEqualTo(start + (twoEdits ? 8 : 7));
 			var merged = incoming(full.base(), predicate);
 			assertThat(merged.pairedCorrections).isNull();
 			assertThat(merged.partialPair).isNotNull();
 			assertThat(merged.partialPair.indexes()).isSameAs(preview.postings());
-			assertThat(merged.partialPair.count()).isEqualTo(delete ? 2 : 1);
+			assertThat(merged.partialPair.count()).isEqualTo(delete || twoEdits ? 2 : 1);
 			assertThat(merged.partialPair.unknown(ids.getId(EXTRA))).isTrue();
 			assertThat(merged.partialPair.unknown(ids.getId(LAST))).isEqualTo(delete);
-			var expected = expected(delete);
+			var expected = expected(delete, twoEdits);
 			verify(writer, expected, expected.length);
 			results(old, STABLE, FIRST, LAST);
 			old.rollback();
@@ -248,7 +291,15 @@ class LmdbPartialPairRestartTest {
 		return VF.createIRI("urn:owner:" + i);
 	}
 
-	private static Literal[] expected(boolean delete) {
+	private static Literal[] recycledExpected(boolean twoEdits) {
+		return twoEdits ? new Literal[] { STABLE, FIRST, LAST, EXTRA, NEXT, RECYCLED }
+				: new Literal[] { STABLE, FIRST, LAST, EXTRA, RECYCLED };
+	}
+
+	private static Literal[] expected(boolean delete, boolean twoEdits) {
+		if (twoEdits && !delete) {
+			return new Literal[] { STABLE, FIRST, LAST, EXTRA, NEXT };
+		}
 		return delete ? new Literal[] { STABLE, FIRST, EXTRA } : new Literal[] { STABLE, FIRST, LAST, EXTRA };
 	}
 
@@ -258,8 +309,8 @@ class LmdbPartialPairRestartTest {
 		assertThat(work(plan, "lexicalProbeValuesVerifiedActual")).isEqualTo(checks);
 	}
 
-	private static void recycle(LmdbStore store, RepositoryConnection writer, LmdbDirectAdjacencyStore direct)
-			throws Exception {
+	private static void recycle(LmdbStore store, RepositoryConnection writer, LmdbDirectAdjacencyStore direct,
+			boolean twoEdits) throws Exception {
 		var backing = store.getBackingStore();
 		assertThat(store.awaitQueryWarmup(Duration.ofSeconds(30))).isTrue();
 		var ids = LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
@@ -291,10 +342,10 @@ class LmdbPartialPairRestartTest {
 		direct.awaitCommitCleanupForTest();
 		assertThat(ids.getId(RECYCLED)).isEqualTo(id);
 		assertThat(ids.allowsAdjacencyCheckpoint()).isFalse();
-		results(writer, STABLE, FIRST, LAST, EXTRA, RECYCLED);
+		results(writer, recycledExpected(twoEdits));
 		direct.consolidateNowForTest();
 		assertThat(direct.snapshotMetrics().overlayGenerationCount).isZero();
-		results(writer, STABLE, FIRST, LAST, EXTRA, RECYCLED);
+		results(writer, recycledExpected(twoEdits));
 	}
 
 	private static Literal prior(int i) {

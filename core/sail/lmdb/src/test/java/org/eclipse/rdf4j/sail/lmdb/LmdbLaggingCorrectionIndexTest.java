@@ -1958,14 +1958,308 @@ class LmdbLaggingCorrectionIndexTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "true")
 	void seventhCommitRechecksTouchedMissAndDeclinesTwoEdits(@TempDir File directory) throws Exception {
-		disrupted(directory, true, false, replacement(5));
+		disrupted(directory, true, false, replacement(5), false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "true")
+	void eighthCommitKeepsSmallAppendsSelective(@TempDir File directory) throws Exception {
+		disrupted(directory, true, true, null, true);
 	}
 
 	private static Disrupted disrupted(File directory, boolean preview, boolean appendOnly) throws Exception {
-		return disrupted(directory, preview, appendOnly, null);
+		return disrupted(directory, preview, appendOnly, null, false);
 	}
 
-	private static Disrupted disrupted(File directory, boolean preview, boolean appendOnly, Literal touchedMiss)
+	private static Disrupted disrupted(File directory, boolean preview, boolean appendOnly, Literal touchedMiss,
+			boolean secondAppend)
+			throws Exception {
+		return disrupted(directory, preview, appendOnly, touchedMiss, secondAppend, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "true")
+	void earlierTombstoneWinsAfterUpperAppendAcrossRefill(@TempDir File directory) throws Exception {
+		disrupted(directory, true, true, null, false, true);
+	}
+
+	private static void reverseEdits(RepositoryConnection writer, RepositoryConnection reader,
+			LmdbDirectAdjacencyStore direct, ValueStore values, long predicate, long start) throws Exception {
+		var expected = new ArrayList<Literal>();
+		expected.add(STABLE);
+		expected.add(FIRST);
+		expected.add(LAST);
+		writer.begin();
+		for (int i = 0; i < 260; i++) {
+			var added = VF.createLiteral("later helmet " + i, "nb");
+			expected.add(added);
+			writer.add(ITEM, LABEL, added, OTHER);
+		}
+		writer.commit();
+		assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+		long removed = values.getId(LAST);
+		for (int i = 3; i < expected.size(); i++) {
+			assertThat(Long.compareUnsigned(removed, values.getId(expected.get(i)))).isNegative();
+		}
+		try (var seventh = direct.acquire(start + 7);
+				var old = direct.adjacency(seventh, predicate, false, true)) {
+			reader.begin(IsolationLevels.SNAPSHOT);
+			results(reader, expected.toArray(Literal[]::new));
+			writer.begin();
+			writer.remove(VF.createIRI("urn:owner:1"), LABEL, LAST, ITEM);
+			writer.commit();
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(direct.publishedStateForTest().overlays().generationCount()).isEqualTo(5);
+			results(reader, expected.toArray(Literal[]::new));
+			assertThat(candidates(old)).isEqualTo(263);
+			assertThat(old.size(old.find(removed))).isOne();
+			expected.remove(LAST);
+			var plan = results(writer, expected.toArray(Literal[]::new)).explain(Explanation.Level.Telemetry)
+					.toGenericPlanNode();
+			assertThat(work(plan, "lexicalCandidateIdsActual")).isEqualTo(expected.size());
+			assertThat(work(plan, "lexicalProbeValuesVerifiedActual")).isEqualTo(expected.size());
+			try (var eighth = direct.acquire(start + 8);
+					var current = direct.adjacency(eighth, predicate, false, true)) {
+				var remaining = new HashSet<Long>();
+				for (Literal label : expected) {
+					remaining.add(values.getId(label));
+				}
+				var polls = new AtomicInteger();
+				var stream = current.lexicalCandidateBatches("helmet", false, () -> {
+					if (polls.get() > 0 && polls.decrementAndGet() == 0) {
+						throw new CancellationException();
+					}
+				});
+				assertThat(stream).isNotNull();
+				long[] batch = new long[LmdbLexicalChanges.BATCH_SIZE];
+				boolean interrupted = false;
+				for (int n; (n = stream.applyAsInt(batch)) > 0;) {
+					for (int i = 0; i < n; i++) {
+						assertThat(remaining.remove(batch[i])).as("duplicate or stale key %d", batch[i]).isTrue();
+					}
+					if (!interrupted && n == 128) {
+						// The inner edit stage refills its 128-key buffer. Cancel in the outer merge.
+						polls.set(2);
+						assertThatThrownBy(() -> stream.applyAsInt(batch)).isInstanceOf(CancellationException.class);
+						interrupted = true;
+					}
+				}
+				assertThat(interrupted).isTrue();
+				assertThat(remaining).isEmpty();
+			}
+			var third = VF.createLiteral("third helmet", "nb");
+			writer.begin();
+			writer.add(ITEM, LABEL, third, OTHER);
+			writer.commit();
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(direct.publishedStateForTest().overlays().generationCount()).isEqualTo(6);
+			expected.add(third);
+			results(writer, expected.toArray(Literal[]::new));
+			assertThat(candidates(direct, predicate)).isGreaterThan(POSITIONS * 3 / 4);
+			assertThat(candidates(old)).isEqualTo(263);
+			direct.consolidateNowForTest();
+			var full = direct.publishedStateForTest().base();
+			full.awaitLexicalForTest();
+			assertThat(
+					full.eager(full.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT).partialPair)
+							.as("third edit cannot reuse two witnesses")
+							.isNull();
+			results(writer, expected.toArray(Literal[]::new));
+			reader.rollback();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "true")
+	void combinedPhysicalEditRowsAreBounded(@TempDir File directory) throws Exception {
+		for (int total : new int[] { LmdbLexicalChanges.BATCH_SIZE, LmdbLexicalChanges.BATCH_SIZE + 1 }) {
+			disrupted(new File(directory, Integer.toString(total)), true, true, null, false, false, total);
+		}
+	}
+
+	private static void boundedEdits(RepositoryConnection writer, LmdbDirectAdjacencyStore direct, ValueStore values,
+			long predicate, long start, int total) throws Exception {
+		// A single outgoing subject and total - 3 incoming IDs, followed by a two-row deletion.
+		long removed = values.getId(LAST);
+		var added = VF.createLiteral("budget helmet", "nb");
+		writer.begin();
+		writer.add(ITEM, LABEL, added, OTHER);
+		for (int i = 1; i < total - 3; i++) {
+			writer.add(ITEM, LABEL, VF.createLiteral("budget decoy " + i, "nb"), OTHER);
+		}
+		writer.commit();
+		assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+		writer.begin();
+		writer.remove(VF.createIRI("urn:owner:1"), LABEL, LAST, ITEM);
+		writer.commit();
+		assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+		var rows = direct.publishedStateForTest().overlays();
+		assertThat(rows.generationCount()).isEqualTo(5);
+		var first = rows.generation(3);
+		assertThat(first.rowCount()).isEqualTo(total - 2L);
+		assertThat(rows.generation(4).rowCount()).isEqualTo(2);
+		for (int i = 0; i < first.rowCount(); i++) {
+			if (first.rowPlaneAt(i) == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+				assertThat(Long.compareUnsigned(removed, first.rowKeyAt(i))).isNegative();
+			}
+		}
+		results(writer, STABLE, FIRST, added);
+		try (var latest = direct.acquire(start + 8)) {
+			var price = direct.lexicalPostings(latest, predicate, true, "helmet", false);
+			int count = candidates(direct, predicate);
+			if (total == LmdbLexicalChanges.BATCH_SIZE) {
+				assertThat(price.maximumIds()).isEqualTo(3L + total);
+				assertThat(count).isEqualTo(total - 1);
+			} else {
+				assertThat(price.maximumIds()).isGreaterThan(3L + total);
+				assertThat(count).isGreaterThan(POSITIONS * 3 / 4);
+			}
+			direct.consolidateNowForTest();
+			var full = direct.publishedStateForTest().base();
+			full.awaitLexicalForTest();
+			var merged = full.eager(full.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			if (total == LmdbLexicalChanges.BATCH_SIZE) {
+				assertThat(merged.partialPair.count()).isEqualTo(total - 2);
+				assertThat(merged.partialPair.unknown(removed)).isTrue();
+				assertThat(candidates(direct, predicate)).isEqualTo(total - 1);
+			} else {
+				assertThat(merged.partialPair).isNull();
+			}
+			results(writer, STABLE, FIRST, added);
+		}
+	}
+
+	private static Disrupted disrupted(File directory, boolean preview, boolean appendOnly, Literal touchedMiss,
+			boolean secondAppend, boolean reverse) throws Exception {
+		return disrupted(directory, preview, appendOnly, touchedMiss, secondAppend, reverse, 0);
+	}
+
+	private static Disrupted disrupted(File directory, boolean preview, boolean appendOnly, Literal touchedMiss,
+			boolean secondAppend, boolean reverse, int budgetRows)
+			throws Exception {
+		return disrupted(directory, preview, appendOnly, touchedMiss,
+				secondAppend ? VF.createIRI("urn:source:100") : null, reverse, budgetRows, null);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "true")
+	void eighthCommitHubRetainsPairAfterShapeFold(@TempDir File directory) throws Exception {
+		disrupted(directory, true, true, null, OTHER, false, 0, null);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "true")
+	void eighthCommitThenFoldKeepsOlderReadersExact(@TempDir File directory) throws Exception {
+		for (boolean remove : new boolean[] { false, true }) {
+			disrupted(new File(directory, Boolean.toString(remove)), true, true, null, null, false, 0, remove);
+		}
+	}
+
+	private static void afterTwoEdits(RepositoryConnection writer, RepositoryConnection reader,
+			LmdbDirectAdjacencyStore direct, ValueStore values, long predicate, long start, boolean remove)
+			throws Exception {
+		var account = direct.memoryAccount();
+		var upper = VF.createLiteral("seventh helmet", "nb");
+		var next = VF.createLiteral("eighth helmet", "nb");
+		long removedId = values.getId(LAST);
+		long before = account.totalChargedBytes();
+		long pinned;
+		writer.begin();
+		writer.add(ITEM, LABEL, upper, OTHER);
+		writer.commit();
+		assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+		try (var seventh = direct.acquire(start + 7);
+				var old = direct.adjacency(seventh, predicate, false, true)) {
+			reader.begin(IsolationLevels.SNAPSHOT);
+			results(reader, STABLE, FIRST, LAST, upper);
+			writer.begin();
+			if (remove) {
+				writer.remove(VF.createIRI("urn:owner:1"), LABEL, LAST, ITEM);
+			} else {
+				writer.add(ITEM, LABEL, next, OTHER);
+			}
+			writer.commit();
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			var expected = remove ? new Literal[] { STABLE, FIRST, upper }
+					: new Literal[] { STABLE, FIRST, LAST, upper, next };
+			try (var eighth = direct.acquire(start + 8);
+					var overlay = direct.adjacency(eighth, predicate, false, true)) {
+				assertThat(candidates(overlay)).isEqualTo(expected.length);
+				assertThat(candidates(old)).isEqualTo(4);
+				results(writer, expected);
+				var edits = direct.publishedStateForTest().overlays();
+				var original = eighth.base()
+						.eager(eighth.base().bindPredicate(predicate),
+								LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				var tail = original.liveTail;
+				direct.consolidateNowForTest();
+				var full = direct.publishedStateForTest();
+				assertThat(full.baseRevision()).isEqualTo(start + 8);
+				assertThat(full.overlays()).isNull();
+				var base = full.base();
+				base.awaitLexicalForTest();
+				var plane = base.eager(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				assertThat(plane.liveTail).isNull();
+				assertThat(plane.pairedCorrections).isNull();
+				assertThat(plane.partialPair).isNotNull();
+				assertThat(plane.partialPair.indexes()).isSameAs(tail.postings());
+				assertThat(plane.partialPair.count()).isEqualTo(2);
+				assertThat(plane.partialPair.unknown(values.getId(upper))).isTrue();
+				assertThat(plane.partialPair.unknown(remove ? removedId : values.getId(next))).isTrue();
+				assertThat(plane.partialPair.unknown(values.getId(FIRST))).isFalse();
+				var domain = base.keyDomain(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				var refused = account.childBudget(1);
+				assertThat(tail.extendedDirectory(original, edits, refused, domain)).isNull();
+				assertThat(refused.totalChargedBytes()).isZero();
+				var scratch = account.childBudget(1L << 20);
+				try {
+					Thread.currentThread().interrupt();
+					assertThatThrownBy(() -> tail.extendedDirectory(original, edits, scratch, domain))
+							.isInstanceOf(CancellationException.class);
+				} finally {
+					Thread.interrupted();
+				}
+				assertThat(scratch.totalChargedBytes()).isZero();
+				try (var retry = tail.extendedDirectory(original, edits, scratch, domain)) {
+					assertThat(retry.exceptionCount()).isEqualTo(plane.changes.exceptionCount());
+				}
+				assertThat(scratch.totalChargedBytes()).isZero();
+				var report = results(writer, expected).explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				results(reader, STABLE, FIRST, LAST, upper);
+				assertThat(candidates(old)).isEqualTo(4);
+				assertThat(candidates(overlay)).isEqualTo(expected.length);
+				assertThat(old.size(old.find(removedId))).isOne();
+				try (var folded = direct.acquire(start + 8);
+						var current = direct.adjacency(folded, predicate, false, true)) {
+					assertThat(folded.base()).isSameAs(base);
+					assertThat(current.find(removedId) == NativeAdjacency.NOT_FOUND).isEqualTo(remove);
+					int emitted = current.lexicalCandidateBatches("helmet", false, null) == null ? -1
+							: candidates(current);
+					assertThat(emitted).as("folded selective stream after two disjoint edits")
+							.isEqualTo(expected.length);
+					assertThat(work(report, "lexicalCandidateIdsActual")).isEqualTo(expected.length);
+					assertThat(work(report, "lexicalProbeValuesVerifiedActual")).isEqualTo(expected.length);
+					pinned = account.totalChargedBytes();
+					System.out.printf("FOLD8 remove=%s before=%d pinned=%d reads=%d changes=%d indexed=%s "
+							+ "live=%d folded=%d actual=%d verified=%d%n", remove, before, pinned,
+							base.summaries().incomingFoldReads,
+							plane.changes == null ? -1 : plane.changes.exceptionCount(),
+							plane.correctionIndex != null, expected.length, emitted,
+							work(report, "lexicalCandidateIdsActual"),
+							work(report, "lexicalProbeValuesVerifiedActual"));
+				}
+			}
+			reader.rollback();
+		}
+		direct.awaitCommitCleanupForTest();
+		assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+		long remaining = account.totalChargedBytes();
+		System.out.printf("FOLD8_RELEASE remove=%s remaining=%d released=%d%n", remove, remaining, pinned - remaining);
+		assertThat(remaining).isLessThan(pinned);
+	}
+
+	private static Disrupted disrupted(File directory, boolean preview, boolean appendOnly, Literal touchedMiss,
+			IRI secondSubject, boolean reverse, int budgetRows, Boolean remove)
 			throws Exception {
 		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setAsyncValueCleanup(false)
@@ -2012,6 +2306,18 @@ class LmdbLaggingCorrectionIndexTest {
 				assertThat(extra).isPositive();
 				assertThat(plane.liveTail.matches(partial.overlays())).isTrue();
 			}
+			if (remove != null) {
+				afterTwoEdits(writer, reader, direct, backing.valueStore(), predicate, start, remove);
+				return new Disrupted(reads, 0, 0);
+			}
+			if (budgetRows > 0) {
+				boundedEdits(writer, direct, backing.valueStore(), predicate, start, budgetRows);
+				return new Disrupted(reads, 0, 0);
+			}
+			if (reverse) {
+				reverseEdits(writer, reader, direct, backing.valueStore(), predicate, start);
+				return new Disrupted(reads, 0, 0);
+			}
 			// No head query benefits from preview before the next commit. Pin the old revision independently.
 			try (var pin = direct.acquire(start + 6)) {
 				reader.begin(IsolationLevels.SNAPSHOT);
@@ -2057,12 +2363,66 @@ class LmdbLaggingCorrectionIndexTest {
 					assertThat(fallback).isGreaterThan(live);
 				}
 				results(reader, STABLE, FIRST, LAST);
+				if (secondSubject != null) {
+					var next = VF.createLiteral("another helmet", "nb");
+					try (var seventh = direct.acquire(start + 7);
+							var old = direct.adjacency(seventh, predicate, false, true)) {
+						assertThat(candidates(old)).isEqualTo(4);
+						writer.begin();
+						writer.add(ITEM, LABEL, next, OTHER);
+						writer.add(secondSubject, LABEL, next, OTHER);
+						writer.commit();
+						assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+						direct.awaitCompactionForTest();
+						var current = direct.publishedStateForTest();
+						// Replacing the hub's outgoing run triggers a shape fold without an explicit request.
+						if (OTHER.equals(secondSubject)) {
+							assertThat(current.baseRevision()).isEqualTo(start + 8);
+							assertThat(current.overlays()).isNull();
+							var folded = current.base();
+							folded.awaitLexicalForTest();
+							var merged = folded.eager(folded.bindPredicate(predicate),
+									LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+							assertThat(merged.partialPair).isNotNull();
+							assertThat(merged.partialPair.indexes()).isSameAs(plane.liveTail.postings());
+							assertThat(merged.partialPair.count()).isEqualTo(2);
+							assertThat(merged.partialPair.unknown(backing.valueStore().getId(added))).isTrue();
+							assertThat(merged.partialPair.unknown(backing.valueStore().getId(next))).isTrue();
+						} else {
+							assertThat(current.baseRevision()).isEqualTo(start + 3);
+							assertThat(current.overlays().generationCount()).isEqualTo(5);
+							assertThat(current.base()).isSameAs(base);
+						}
+						var plan = results(writer, STABLE, FIRST, LAST, added, next, next)
+								.explain(Explanation.Level.Telemetry)
+								.toGenericPlanNode();
+						results(reader, STABLE, FIRST, LAST);
+						assertThat(candidates(old)).isEqualTo(4);
+						try (var sixth = direct.adjacency(pin, predicate, false, true)) {
+							assertThat(candidates(sixth)).isEqualTo(3);
+						}
+						assertThat(candidates(direct, predicate)).isEqualTo(5);
+						assertThat(work(plan, "lexicalCandidateIdsActual")).isEqualTo(5);
+						assertThat(work(plan, "lexicalProbeValuesVerifiedActual")).isEqualTo(5);
+					}
+					reader.rollback();
+					return new Disrupted(reads, 0, fallback);
+				}
 				if (touchedMiss != null) {
 					writer.begin();
 					writer.remove(ITEM, LABEL, touchedMiss, OTHER);
 					writer.commit();
 					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 					assertThat(candidates(direct, predicate)).isGreaterThan(live);
+					results(writer, expected);
+					results(reader, STABLE, FIRST, LAST);
+					direct.consolidateNowForTest();
+					var rejected = direct.publishedStateForTest().base();
+					rejected.awaitLexicalForTest();
+					assertThat(rejected.eager(rejected.bindPredicate(predicate),
+							LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT).partialPair)
+									.as("overlapping edit IDs must not share the old pair")
+									.isNull();
 					results(writer, expected);
 					results(reader, STABLE, FIRST, LAST);
 					reader.rollback();
