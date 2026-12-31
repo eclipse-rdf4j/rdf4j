@@ -608,8 +608,108 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		return subtract ? quads - weight : weight;
 	}
 
+	// A negative filter must never expose its positive posting as a candidate mask to ordinary scans.
+	// Only the kernel's single-channel count proof invokes reducedWeight, including on clipped pages.
+	private Negative negative;
+
+	void negative(String needle, NativeBooleanFilter filter, int slot, KernelRuntime.MemoryAccount memory) {
+		negative = new Negative(needle, filter, slot);
+		candidateMemory = memory;
+	}
+
+	private final class Negative {
+		private static final long BYTES = LmdbNativeLexicalCandidates.WORKSPACE_BYTES + 65536L;
+		private final NativeBooleanFilter filter;
+		private final int slot;
+		private String needle;
+		private LmdbNativeLexicalCandidates.PageCandidates possible;
+		private long verified;
+		private long pages;
+
+		Negative(String needle, NativeBooleanFilter filter, int slot) {
+			this.needle = needle;
+			this.filter = filter;
+			this.slot = slot;
+		}
+
+		private void open() {
+			String key = needle;
+			needle = null;
+			// Borrow the pinned parent for its all-literal proof and complete superset only.
+			// Fragment weights always come from the current worker's own page cursor.
+			var plane = view instanceof LmdbNativeKernelPartitions.PageWindowView window
+					? window.postingSource()
+					: view;
+			long total = plane.quadCount();
+			if (total <= 0 || plane.objectKindCount(1 << ValueIds.TERM_KIND_LITERAL, false) != total
+					|| !candidateMemory.tryReserve(BYTES)) {
+				return;
+			}
+			try {
+				long[] ids = plane.lexicalCandidates(key, false);
+				if (ids != null) {
+					possible = LmdbNativeLexicalCandidates.PageCandidates.objects(ids);
+				}
+			} finally {
+				candidateMemory.release(possible == null ? BYTES : BYTES - possible.retainedBytes());
+			}
+		}
+
+		long weight(AdjacencyPageCursor page) {
+			if (needle != null) {
+				open();
+			}
+			if (possible == null) {
+				return -1;
+			}
+			int rows = page.rowCount();
+			long[] bits = possible.select(page, rows);
+			if (bits == null) {
+				return -1;
+			}
+			long remaining = page.quadCount();
+			long untested = remaining;
+			int words = (rows + 63) >>> 6;
+			for (int word = 0; word < words; word++) {
+				for (long selected = bits[word]; selected != 0; selected &= selected - 1) {
+					row.cancellation.check();
+					int index = word * 64 + Long.numberOfTrailingZeros(selected);
+					long amount = page.rowQuadCount(index);
+					int mark = row.mark();
+					try {
+						if (amount <= 0 || amount > untested || !row.bind(slot, page.rowAt(index))) {
+							return -1;
+						}
+						verified++;
+						untested -= amount;
+						if (!filter.acceptRun(row, amount)) {
+							remaining -= amount;
+						}
+					} finally {
+						row.rollback(mark);
+					}
+				}
+			}
+			filter.recordPageOutcome(true, untested);
+			pages++;
+			return remaining;
+		}
+
+		void close() {
+			if (possible != null) {
+				candidateMemory.release(possible.retainedBytes());
+				possible = null;
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "negativeIrVerificationsActual", verified);
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "negativeIrPagesActual", pages);
+			}
+		}
+	}
+
 	@Override
 	public long reducedWeight(long pageOrdinal, AdjacencyPageCursor page) {
+		if (negative != null) {
+			return negative.weight(page);
+		}
 		boolean folded = foldedRecipe != null && mask != null && page.rowCount() > 0
 				&& page.rowCount() <= mask.length * Long.SIZE;
 		boolean exactKey = !rowOnly || trigram != 0 && (folded || reduceCandidates);
@@ -827,6 +927,11 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	@Override
 	public int decision(long pageOrdinal, AdjacencyPageCursor page) {
+		if (negative != null) {
+			// The reduction uses the posting and the page-local weights, never learned bounds.
+			ambiguous++;
+			return 0;
+		}
 		// Opening a posting can retire the folded scanner before later learned pages.
 		scanPage = foldedRecipe == null && scan == null && candidateView == null ? null : page;
 		learning = null;
@@ -1151,6 +1256,9 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	@Override
 	public void close() {
+		if (negative != null) {
+			negative.close();
+		}
 		scanPage = null;
 		learning = null;
 		iriPage = null;

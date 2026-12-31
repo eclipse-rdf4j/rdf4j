@@ -1550,6 +1550,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			return null;
 		}
 		LmdbNativePagePredicate predicate;
+		String negative = null;
 		int sumOfTrue = -1;
 		boolean reduceLengths = false;
 		NativeLexicalOps scan = null;
@@ -1582,7 +1583,13 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 						adjacencyRequests[adjacency].predicate);
 			}
 			// A suffix or CONTAINS scan can still learn bounds from the dictionary records it already reads.
-			if (group == null && predicate == null && scan == null && tree == null
+			if (group == null && predicate == null && scan == null && tree == null && groupLayout != null
+					&& groupLayout.groupEngineSlots.length == 0 && groupLayout.outs.length == 1
+					&& groupLayout.outs[0].spec.kind == AggKind.COUNT && !groupLayout.outs[0].spec.distinct
+					&& LmdbNativeStructuralPlan.cleanInput(scratch)) {
+				negative = LmdbNativeLexicalPageBounds.negativeNeedle(hook.source.filter, hook.argSlots[0]);
+			}
+			if (negative == null && group == null && predicate == null && scan == null && tree == null
 					&& (hook.scalar == null || hook.scalar.tree() == null
 							|| hook.scalar.tree().strings().isEmpty())) {
 				return null;
@@ -1622,6 +1629,11 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		var program = LmdbNativePageProgram.create(view, scratch, predicate, reduceLengths);
 		if (program != null && !adjacencyRequests[adjacency].bySubject) {
 			program.dictionaryPredicate = adjacencyRequests[adjacency].predicate;
+			if (negative != null) {
+				var hook = filters[filter];
+				program.negative(negative, hook.source.filter, hook.argSlots[0], memory);
+				return program;
+			}
 		}
 		if (program != null && predicate != null && predicate.test() instanceof LmdbNativePagePredicate.Language lang) {
 			long key = LmdbNativePagePredicate.Language.membershipKey(lang.tag(), scratch);

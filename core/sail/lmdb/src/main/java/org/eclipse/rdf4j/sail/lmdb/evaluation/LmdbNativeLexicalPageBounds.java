@@ -404,9 +404,8 @@ final class LmdbNativeLexicalPageBounds {
 	// disjoint occurrences and wrong order. Even a singleton intersection requires exact verification.
 	// Only counts of all surviving rows on an all-literal population can use this complement. STR on
 	// a blank node is an error, so a failed positive FILTER would not imply that its negation passes.
-	private static BigInteger negativeCount(FilterPlan input, int slot, PatternPlan pattern, RowState row)
-			throws IOException {
-		var filter = LmdbNativeStructuralPlan.inspect(input.filter);
+	static String negativeNeedle(NativeBooleanFilter source, int slot) {
+		var filter = LmdbNativeStructuralPlan.inspect(source);
 		if (filter instanceof FragmentTruthFilter fragment) {
 			filter = fragment.exactFilter();
 		}
@@ -424,7 +423,13 @@ final class LmdbNativeLexicalPageBounds {
 		}
 		String needle = LmdbNativeScalarExpressionCompiler.simpleStringConstant(call.getArgs().get(1));
 		var operation = needle == null ? null : NativeLexicalOps.contains(needle);
-		if (operation == null || !operation.hasMandatoryTriples()) {
+		return operation != null && operation.hasMandatoryTriples() ? needle : null;
+	}
+
+	private static BigInteger negativeCount(FilterPlan input, int slot, PatternPlan pattern, RowState row)
+			throws IOException {
+		String needle = negativeNeedle(input.filter, slot);
+		if (needle == null) {
 			return null;
 		}
 		long bytes = 65536L + 4096L + LmdbNativeLexicalCandidates.WORKSPACE_BYTES;
