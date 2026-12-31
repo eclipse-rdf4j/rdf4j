@@ -24,6 +24,8 @@ import java.util.Set;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.order.AvailableStatementOrder;
+import org.eclipse.rdf4j.model.BNode;
+import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.query.impl.ListBindingSet.ColumnLookup;
@@ -48,10 +50,40 @@ public class BindingSetAssignment extends AbstractQueryModelNode implements Tupl
 		return new PreparedRows(source);
 	}
 
+	/** Only our immutable VALUES snapshots can certify the absence of direct or nested blank nodes. */
+	@InternalUseOnly
+	public static boolean hasScalarSnapshot(BindingSetAssignment assignment) {
+		return assignment.getClass() == BindingSetAssignment.class
+				&& assignment.bindingSets instanceof PreparedRows prepared && prepared.scalarOnly();
+	}
+
 	private static final class PreparedRows extends AbstractList<BindingSet>
 			implements Serializable, BindingSetAssignment.RepeatableBindingSetSource {
 		private static final long serialVersionUID = 1L;
 		private final List<BindingSet> rows;
+		private transient volatile boolean scalarOnly;
+
+		private boolean scalarOnly() {
+			if (!scalarOnly) {
+				// The snapshot owns both headers and cell references. Their runtime types cannot change.
+				// Never cache an ID or inspect the internals of a potentially mutable triple or blank node.
+				var lookup = new ColumnLookup();
+				for (BindingSet row : rows) {
+					lookup.select(row);
+					for (String name : row.getBindingNames()) {
+						if (name == null) {
+							return false;
+						}
+						var value = lookup.getValue(name);
+						if (value instanceof BNode || value instanceof TripleTerm) {
+							return false;
+						}
+					}
+				}
+				scalarOnly = true;
+			}
+			return true;
+		}
 
 		private PreparedRows(Iterable<BindingSet> source) {
 			List<BindingSet> captured = new ArrayList<>();
@@ -193,9 +225,9 @@ public class BindingSetAssignment extends AbstractQueryModelNode implements Tupl
 			for (BindingSet set : source) {
 				Set<String> rowNames = set.getBindingNames();
 				lookup.select(set);
-				// Re-analyzing a filtered prepared table should not allocate a set per row when every row
+				// Analyzing a prepared table should not allocate a set per row when every row
 				// binds the same columns. Prove this using only freshly derived facts and the current row.
-				if (restricted && source instanceof PreparedRows && !firstRow
+				if (source instanceof PreparedRows && !firstRow
 						&& guaranteedNames.size() == possibleNames.size()) {
 					if (bindsExactly(rowNames, possibleNames, lookup)) {
 						continue;
