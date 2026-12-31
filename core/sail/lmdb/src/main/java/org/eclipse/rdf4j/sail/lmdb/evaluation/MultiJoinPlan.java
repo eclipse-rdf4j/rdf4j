@@ -1649,6 +1649,7 @@ final class JoinCursor implements FactorizedRowCursor {
 			// A long run of left rows with empty right sides spins here without emitting; the consumer's per-row
 			// polls never fire then, so this loop needs its own poll point (M0 poll-coverage pattern).
 			LmdbNativeProbeDeadline.poll(++probePollTick);
+			row.cancellation.poll(probePollTick);
 			if (patternRightActive) {
 				if (nextPatternRight()) {
 					if (capturingReplay) {
@@ -1731,7 +1732,10 @@ final class JoinCursor implements FactorizedRowCursor {
 				return null;
 			}
 			if (!pathMemoInitialized) {
-				pathMemo = replaySlots == null ? PathResultMemo.tryCreate((PathPlan) right, row) : null;
+				PathPlan path = (PathPlan) right;
+				pathMemo = replaySlots == null && PathResultMemo.enclosing(path, row) == null
+						? PathResultMemo.tryCreate(path, row)
+						: null;
 				pathMemoInitialized = true;
 			}
 			return ((PathPlan) right).open(row, rightProbe, pathMemo);
@@ -1741,6 +1745,10 @@ final class JoinCursor implements FactorizedRowCursor {
 			if (memoized != null) {
 				return memoized;
 			}
+		}
+		if (!pathMemoInitialized && right instanceof JoinPlan nested && replaySlots == null) {
+			pathMemo = PathResultMemo.forNestedPath(nested, row);
+			pathMemoInitialized = true;
 		}
 		return right.open(row);
 	}

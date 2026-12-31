@@ -290,7 +290,30 @@ final class PathPlan implements SlotPlan {
 			return EmptyCursor.INSTANCE;
 		}
 		NativeExecutionPhaseEvent.activateInput("scan", row.cancellation);
+		if (memo == null && targets == null) {
+			memo = PathResultMemo.enclosing(this, row);
+		}
+		if (memo != null && memo.plan == this && memo.row == row && targets == null
+				&& start != UNKNOWN && target != UNKNOWN && start != target && hasFixedEnd()) {
+			int cached = memo.existence(objConst != UNKNOWN ? start : target);
+			if (cached == 0) {
+				return EmptyCursor.INSTANCE;
+			}
+			if (cached == 1) {
+				// Only the constant endpoint could still need binding.
+				if ((objConst != UNKNOWN ? objSlot : subjSlot) < 0) {
+					return new SingletonCursor();
+				}
+				PathCursor cursor = new PathCursor(this, row, start, target, probe, memo, null);
+				cursor.existenceFound = true;
+				return cursor;
+			}
+		}
 		return new PathCursor(this, row, start, target, probe, memo, targets);
+	}
+
+	boolean hasFixedEnd() {
+		return (objConst != UNKNOWN) != (subjConst != UNKNOWN);
 	}
 
 	static long endpointId(int slot, long constant, RowState row) {
@@ -728,6 +751,8 @@ final class PathTargetSet {
 @Experimental
 final class PathResultMemo {
 	private static final int INITIAL_CAPACITY = 16;
+	private static final long[] FOUND = { 1 };
+	private static final long[] ABSENT = { 0 };
 
 	final PathPlan plan;
 	final RowState row;
@@ -765,6 +790,34 @@ final class PathResultMemo {
 		return new PathResultMemo(plan, row, maxStoredValues);
 	}
 
+	static PathResultMemo enclosing(PathPlan plan, RowState row) {
+		for (var entry = row.pathEstimateMemos; entry != null; entry = entry.nextEstimateMemo) {
+			if (entry.plan == plan && entry.row == row && !entry.closed) {
+				return entry;
+			}
+		}
+		return null;
+	}
+
+	// A right-deep join reopens the same path for each outer binding. The enclosing
+	// cursor owns its memo until all those bindings have been released.
+	static PathResultMemo forNestedPath(JoinPlan join, RowState row) {
+		if (!row.properties().nativePathMemoEnabled()) {
+			return null;
+		}
+		while (true) {
+			PathPlan path = join.left instanceof PathPlan left ? left
+					: join.right instanceof PathPlan right ? right : null;
+			if (path != null && path.hasFixedEnd()) {
+				return enclosing(path, row) == null ? tryCreate(path, row) : null;
+			}
+			if (!(join.right instanceof JoinPlan next)) {
+				return null;
+			}
+			join = next;
+		}
+	}
+
 	long[] lookup(PathPlan candidate, int direction, long start) {
 		checkIdentity(candidate, direction);
 		int index = find(direction, start);
@@ -790,6 +843,26 @@ final class PathResultMemo {
 
 	boolean store(PathPlan candidate, int direction, long start, long[] values, int length) {
 		checkIdentity(candidate, direction);
+		return retain(direction, start, values, length);
+	}
+
+	// The other endpoint and graph scope are fixed by this memo's plan. Keep
+	// existence answers separate from complete single-source traversals.
+	int existence(long key) {
+		int index = find(PathCursor.MODE_EXISTENCE, key);
+		if (index < 0) {
+			misses++;
+			return -1;
+		}
+		hits++;
+		return reachable[index] == FOUND ? 1 : 0;
+	}
+
+	void storeExistence(long key, boolean found) {
+		retain(PathCursor.MODE_EXISTENCE, key, found ? FOUND : ABSENT, 1);
+	}
+
+	private boolean retain(int direction, long start, long[] values, int length) {
 		if (find(direction, start) >= 0) {
 			return true;
 		}
@@ -804,7 +877,7 @@ final class PathResultMemo {
 		}
 		try {
 			ensureInsertCapacity();
-			long[] copy = Arrays.copyOf(values, length);
+			long[] copy = direction == PathCursor.MODE_EXISTENCE ? values : Arrays.copyOf(values, length);
 			insert(direction, start, copy);
 			size++;
 			storedValues += length;
@@ -1981,6 +2054,9 @@ final class PathCursor implements RowCursor {
 						}
 					}
 				}
+			}
+			if (memo != null && memo.plan == plan && memo.row == row && startId != targetId && plan.hasFixedEnd()) {
+				memo.storeExistence(plan.objConst != UNKNOWN ? startId : targetId, existenceFound);
 			}
 		}
 		if (!existenceFound) {
