@@ -149,6 +149,7 @@ class LmdbIntegerPairCountTest {
 			String subjects = text.replace("COUNT(*)", "COUNT(DISTINCT ?s)");
 			String mixed = subjects.replace("WHERE", "(COUNT(?x) AS ?pairs) WHERE");
 			for (String counted : List.of(subjects, mixed, mixed + " HAVING (COUNT(DISTINCT ?s) = 1)",
+					text.replace("WHERE", "(SUM(?x) AS ?sum) WHERE"),
 					mixed + " ORDER BY DESC(?pairs) LIMIT 1", text.replace("COUNT(*)", "COUNT(?x)"),
 					text.replace("COUNT(*)", "COUNT(?s)").replace("WHERE", "(COUNT(?y) AS ?objects) WHERE")
 							+ " HAVING (COUNT(*) > 1150)",
@@ -176,7 +177,6 @@ class LmdbIntegerPairCountTest {
 			for (String unsupported : List.of(text.replace("?s (COUNT", "?x (COUNT").replace("BY ?s", "BY ?x"),
 					text.replace("COUNT(*)", "COUNT(DISTINCT ?x)"), text.replace("WHERE", "FROM <urn:g> WHERE"),
 					text.replace("?x < ?y", "?x < ?y || ?x = ?y"),
-					text.replace("WHERE", "(SUM(?x) AS ?sum) WHERE"),
 					text.replace("COUNT(*)", "COUNT(?missing)"), global.replace("COUNT(*)", "COUNT(?missing)"),
 					global.replace("COUNT(*)", "COUNT(DISTINCT ?y)"),
 					global.replace("COUNT(*)", "COUNT(DISTINCT ?s)"),

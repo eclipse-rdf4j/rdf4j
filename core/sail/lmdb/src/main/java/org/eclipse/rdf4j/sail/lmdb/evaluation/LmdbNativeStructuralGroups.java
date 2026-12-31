@@ -254,7 +254,7 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 		if (bridge == null) {
 			try (var output = owner.collectResults()) {
 				var counts = new CountOutput(owner, output);
-				boolean complete = pairs != null ? pairs.execute(row, counts) != null
+				boolean complete = pairs != null ? pairs.execute(row, counts::acceptPair) != null
 						: producer.executeGroups(row, workers, counts);
 				result = complete ? output.finish() : null;
 			}
@@ -313,6 +313,14 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 			return distinct;
 		}
 
+		private void acceptPair(long key, long weight, BigInteger sum) {
+			if (sum == null) {
+				accept(key, weight, null);
+			} else if (guard == null || guard.accepts(owner.aggregates[guard.outputIndex].distinct ? 1L : weight)) {
+				output.add(render(owner, key, BigInteger.valueOf(weight), sum));
+			}
+		}
+
 		@Override
 		public void accept(long key, long weight, BigInteger wide) {
 			if (guard != null && wide == null
@@ -341,13 +349,26 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 	}
 
 	private static NativeResultRow render(NativeGroupIteration owner, long group, BigInteger count) {
+		return render(owner, group, count, null);
+	}
+
+	private static NativeResultRow render(NativeGroupIteration owner, long group, BigInteger count, BigInteger sum) {
 		var cells = new NativeResultCell[1 + owner.aggregates.length];
 		cells[0] = NativeResultCell.term(owner.source.lazyValue(group, owner.layout.positionMask(owner.groupSlots[0])));
 		var factory = SimpleValueFactory.getInstance();
-		var value = NativeResultCell.term(factory.createLiteral(count));
+		NativeResultCell value = null;
 		for (int i = 0; i < owner.aggregates.length; i++) {
-			cells[i + 1] = owner.aggregates[i].distinct ? NativeResultCell.term(factory.createLiteral(BigInteger.ONE))
-					: value;
+			var spec = owner.aggregates[i];
+			if (spec.kind == AggKind.SUM) {
+				cells[i + 1] = NativeResultCell.term(factory.createLiteral(sum));
+			} else if (spec.distinct) {
+				cells[i + 1] = NativeResultCell.term(factory.createLiteral(BigInteger.ONE));
+			} else {
+				if (value == null) {
+					value = NativeResultCell.term(factory.createLiteral(count));
+				}
+				cells[i + 1] = value;
+			}
 		}
 		return new NativeResultRow(owner.physicalSchema(), cells);
 	}

@@ -82,7 +82,7 @@ class LmdbIntegerPairGroupedSumTest {
 			check(actual, generic, template.formatted("?y", "?y >= ?x"), true);
 			check(actual, generic, lower + " ORDER BY DESC(?n) LIMIT 2", true);
 			check(actual, generic, template.formatted("DISTINCT ?x", "?x < ?y"), false);
-			check(actual, generic, lower.replace("WHERE", "(COUNT(*) AS ?c) WHERE"), false);
+			check(actual, generic, lower.replace("WHERE", "(COUNT(*) AS ?c) WHERE"), true);
 			for (var con : List.of(actual, generic)) {
 				con.add(vf.createIRI("urn:s0"), right, vf.createLiteral("invalid"));
 			}

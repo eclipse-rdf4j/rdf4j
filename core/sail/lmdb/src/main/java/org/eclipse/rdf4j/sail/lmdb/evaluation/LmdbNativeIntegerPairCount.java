@@ -46,18 +46,20 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 				|| !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return null;
 		}
-		boolean sum = aggregates.length == 1 && aggregates[0].kind == AggKind.SUM && !aggregates[0].distinct
-				&& aggregates[0].resultDemand == NativeAggregateResultDemand.FULL_VALUE;
-		if (!sum) {
+		AggregateSpec sum = null;
+		for (var spec : aggregates) {
+			if (spec.kind == AggKind.SUM && !spec.distinct && sum == null
+					&& spec.resultDemand == NativeAggregateResultDemand.FULL_VALUE) {
+				sum = spec;
+				continue;
+			}
 			// Both patterns are mandatory. Every surviving pair binds their shared subject and both
 			// objects, so non-distinct counts on them have the same weight as COUNT(*).
 			// CountOutput renders one distinct subject for each nonempty subject group.
-			for (var spec : aggregates) {
-				boolean bound = spec.slot == a.s.slot || spec.slot == a.o.slot || spec.slot == b.o.slot;
-				if (spec.kind != AggKind.COUNT || !bound && !spec.isWildcardCount()
-						|| spec.distinct && (group < 0 || spec.slot != group)) {
-					return null;
-				}
+			boolean bound = spec.slot == a.s.slot || spec.slot == a.o.slot || spec.slot == b.o.slot;
+			if (spec.kind != AggKind.COUNT || !bound && !spec.isWildcardCount()
+					|| spec.distinct && (group < 0 || spec.slot != group)) {
+				return null;
 			}
 		}
 		var filter = LmdbNativeStructuralPlan.inspect(join.filters[0].filter);
@@ -89,8 +91,8 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 		long left = x.p.constant;
 		long right = y.p.constant;
 		Reduction reduction = Reduction.COUNT;
-		if (sum) {
-			int slot = aggregates[0].slot;
+		if (sum != null) {
+			int slot = sum.slot;
 			if (slot != lower && slot != upper) {
 				return null;
 			}
@@ -164,8 +166,8 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 			output.accept(key, weight, null);
 			return null;
 		}
-		// The exact signed value replaces the weight, even for a zero sum.
-		output.accept(key, 0, sum.integer());
+		// A zero sum still has positive multiplicity for any accompanying counts.
+		output.accept(key, weight, sum.integer());
 		return new NativeExactIntegerSum();
 	}
 
