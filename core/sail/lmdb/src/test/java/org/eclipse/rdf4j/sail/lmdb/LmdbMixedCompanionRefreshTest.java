@@ -17,6 +17,7 @@ import java.io.File;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -26,6 +27,12 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junitpioneer.jupiter.SetSystemProperty;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.UnsynchronizedAppenderBase;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
@@ -36,6 +43,93 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "mapOnSave", value = "true")
 @SetSystemProperty(key = LmdbAdjacencyCheckpoint.REQUIRE_EXISTING_POSTINGS, value = "false")
 class LmdbMixedCompanionRefreshTest {
+	@Test
+	void commitDuringRegularReplacementCannotReferenceDisplacedMixedOwner(@TempDir File directory) throws Exception {
+		LmdbSnapshotTestHeap.requireHeadroom();
+		// A pure literal owner would contribute ranks and keep both generations typed.
+		LmdbFreshPostingAdmissionTest.buildFresh(directory, false, false);
+		var seed = new SailRepository(new LmdbStore(directory,
+				LmdbFreshPostingAdmissionTest.directConfig(false).setDirectAdjacencyEnabled(false)));
+		try (var c = seed.getConnection()) {
+			var vf = c.getValueFactory();
+			c.begin();
+			for (String name : new String[] { "plain", "priority" }) {
+				c.add(vf.createIRI("urn:also"), vf.createIRI("urn:" + name), vf.createBNode("exception"));
+			}
+			c.commit();
+		} finally {
+			seed.shutDown();
+		}
+		sealOlderPostingVersion(directory);
+		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "enabled", "true");
+		var root = directory.toPath();
+		var meta = root.resolve("adjacency.snapshot.postings.meta");
+		var old = LmdbSnapshotFileKey.read(meta);
+		var saved = new CountDownLatch(1);
+		var release = new CountDownLatch(1);
+		var gate = new UnsynchronizedAppenderBase<ILoggingEvent>() {
+			@Override
+			protected void append(ILoggingEvent event) {
+				if (event.getMessage().startsWith("Saved LMDB adjacency posting repair")
+						&& event.getFormattedMessage().contains(directory.getAbsolutePath())) {
+					saved.countDown();
+					try {
+						assertThat(release.await(45, TimeUnit.SECONDS)).isTrue();
+					} catch (InterruptedException interrupted) {
+						Thread.currentThread().interrupt();
+						throw new AssertionError(interrupted);
+					}
+				}
+			}
+		};
+		var logger = (Logger) LoggerFactory.getLogger(LmdbAdjacencyCheckpoint.class);
+		var prior = logger.getLevel();
+		var store = new LmdbStore(directory, LmdbFreshPostingAdmissionTest.directConfig(true));
+		var repository = new SailRepository(store);
+		gate.start();
+		logger.addAppender(gate);
+		logger.setLevel(Level.INFO);
+		try (var c = repository.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(saved.await(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(LmdbSnapshotFileKey.read(meta)).isNotEqualTo(old);
+			var direct = store.getBackingStore().directAdjacencyStore();
+			var summaries = direct.publishedStateForTest().base().summaries();
+			assertThat(summaries.hasCompactPostings()).isFalse();
+			assertThat(summaries.hasRankTable()).isFalse();
+			var vf = c.getValueFactory();
+			c.add(vf.createIRI("urn:new"), vf.createIRI("urn:edit"), vf.createLiteral("visible"));
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			release.countDown();
+			assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS)).isTrue();
+		} finally {
+			release.countDown();
+			logger.detachAppender(gate);
+			logger.setLevel(prior);
+			gate.stop();
+			repository.shutDown();
+		}
+		assertThat(Files.size(root.resolve("adjacency.snapshot.redo")))
+				.as("one edit without a displaced companion reference")
+				.isEqualTo(Long.BYTES + LmdbSnapshotJournal.EVENT);
+		for (int pass = 0; pass < 2; pass++) {
+			var reopened = new LmdbStore(directory, LmdbFreshPostingAdmissionTest.directConfig(true));
+			var repo = new SailRepository(reopened);
+			try (var c = repo.getConnection()) {
+				assertThat(reopened.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+				var direct = reopened.getBackingStore().directAdjacencyStore();
+				direct.publishedStateForTest().base().awaitLexicalForTest();
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				var vf = c.getValueFactory();
+				assertThat(
+						c.hasStatement(vf.createIRI("urn:new"), vf.createIRI("urn:edit"), vf.createLiteral("visible"),
+								false)).isTrue();
+			} finally {
+				repo.shutDown();
+			}
+		}
+	}
+
 	@Test
 	void repairedMixedOnlyCompanionSurvivesASecondCleanOpen(@TempDir File directory) throws Exception {
 		LmdbSnapshotTestHeap.requireHeadroom();

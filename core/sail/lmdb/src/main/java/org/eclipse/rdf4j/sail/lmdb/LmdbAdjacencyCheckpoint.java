@@ -705,10 +705,13 @@ final class LmdbAdjacencyCheckpoint {
 			synchronized (this) {
 				if (pending == journal) {
 					if (parent != null) {
-						if (written != null && parent == descriptorDigest && (repairedTyped && pending.size() != 0
-								|| pending.current(0) && pending.size() == 0 && startupSeal == StartupSeal.ATTEMPTED)) {
-							recovered = new PostingReference(parent, written, false, repairedTyped,
-									repairedCompact, false);
+						if (written != null && parent == descriptorDigest) {
+							// A commit can retain the typed predecessor while its regular replacement
+							// is being written. Only the new files can be referenced after publication.
+							boolean keep = pending.size() != 0 ? repairedTyped
+									: pending.current(0) && startupSeal == StartupSeal.ATTEMPTED;
+							recovered = keep ? new PostingReference(parent, written, false, repairedTyped,
+									repairedCompact, false) : null;
 							recoverable = null;
 						}
 					} else if (written != null) {
