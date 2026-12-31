@@ -155,6 +155,11 @@ class LmdbHybridCorrectionRestartTest {
 	}
 
 	@Test
+	void laggingInsertFoldIndexesBothWavesAtChangedHead(@TempDir File directory) throws Exception {
+		checkReopens(directory, false, ADDITIONS, true, 0, true);
+	}
+
+	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.maxReplayBytes", value = "6402")
 	void smallLaggingInsertFoldRecoversIndexAtWeightedHead(@TempDir File directory) throws Exception {
 		checkReopens(directory, false, 97, true);
@@ -188,6 +193,12 @@ class LmdbHybridCorrectionRestartTest {
 
 	private static void checkReopens(File directory, boolean joined, int additions, boolean partial, int removed)
 			throws Exception {
+		checkReopens(directory, joined, additions, partial, removed, false);
+	}
+
+	private static void checkReopens(File directory, boolean joined, int additions, boolean partial, int removed,
+			boolean splitInserts)
+			throws Exception {
 		seed(directory, joined);
 		var image = directory.toPath().resolve("adjacency.snapshot");
 		// An explicit commit cap must fit within one percent of the adjacency allowance.
@@ -220,14 +231,24 @@ class LmdbHybridCorrectionRestartTest {
 						writer.remove(RDF.BAG, RDF.VALUE, VF.createLiteral("stable-" + i, "en"));
 					}
 					for (int i = 1; i < additions; i++) {
+						if (splitInserts && i == additions / 2) {
+							writer.commit();
+							assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+							writer.begin();
+						}
 						writer.add(RDF.LIST, RDF.VALUE, VF.createLiteral("pending-" + i, "fr"));
+					}
+					if (splitInserts) {
+						writer.add(RDF.SEQ, RDF.VALUE, VF.createLiteral("pending-1", "fr"));
 					}
 					writer.add(RDF.LIST, RDF.VALUE, LAST);
 					writer.commit();
 					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 					if (partial) {
-						writer.add(RDF.SEQ, RDF.VALUE, VF.createLiteral("pending-1", "fr"));
-						assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+						if (!splitInserts) {
+							writer.add(RDF.SEQ, RDF.VALUE, VF.createLiteral("pending-1", "fr"));
+							assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+						}
 						direct.consolidatePrefixNowForTest(1);
 						var lagging = direct.publishedStateForTest().base();
 						assertThat(lagging.baseRevision()).isEqualTo(base.baseRevision() + 1);

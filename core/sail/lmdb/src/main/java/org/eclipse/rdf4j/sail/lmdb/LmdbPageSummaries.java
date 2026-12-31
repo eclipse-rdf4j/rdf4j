@@ -3418,7 +3418,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 				boolean initial = source.changes == null && growth > LmdbLexicalChanges.BATCH_SIZE;
 				// A single revision lets us distinguish unchanged correction IDs from
 				// reintroduced ones, including tombstones in a small directory.
-				boolean refresh = source.correctionIndex != null
+				// A lagging fold can leave only a directory of exceptions. When the head
+				// changes again, capture both waves during reduction. Sealing without
+				// a prior index requires complete coverage, including all older IDs.
+				boolean catchUp = source.changes != null && source.correctionIndex == null
+						&& source.known < source.pages && !source.changes.derived()
+						&& source.changes.exceptionCount() < LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS;
+				boolean refresh = (source.correctionIndex != null || catchUp)
 						&& prefix.generationCount() == 1
 						&& prefix.generation(0).firstRevision() == prefix.generation(0).revision()
 						&& !prefix.preservesRowKeys(next.baseRevision(), direction, predicate);
