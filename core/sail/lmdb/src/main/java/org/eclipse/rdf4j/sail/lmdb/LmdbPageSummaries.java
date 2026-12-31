@@ -3379,6 +3379,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 						&& prefix.generationCount() == 1
 						&& prefix.generation(0).firstRevision() == prefix.generation(0).revision()) {
 					merger.before = before;
+					merger.keysPreserved = prefix.generation(0).preservesRowKeys(direction, predicate);
 					merger.original = source;
 					// A lagging fold can adjust page and language weights without cloning a shared
 					// trigram index. Keep membership through the corrections path below. Its old
@@ -3888,6 +3889,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 		private int oldPosition;
 		private int retainedPages;
 		private KeyDomain before;
+		private boolean keysPreserved;
 		private Plane original;
 		private Plane incomplete;
 
@@ -4074,11 +4076,15 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 		// Rewritten gaps are bounded by identical physical ranges. Compare their logical roots,
 		// combining each contiguous stretch of continuation fragments before applying a delta.
-		private Gap adjustGap(int oldEnd, int end, PageCursor first) throws IOException {
+		private Gap adjustGap(int oldEnd, int end, PageCursor first, boolean growing,
+				LmdbLexicalRuns.Builder runs) throws IOException {
 			var left = new Roots(before.pageCursor(oldPosition, oldEnd));
 			var right = new Roots(domain.pageCursor(position, end));
 			int row = 0;
 			worker.reset();
+			if (growing && runs != null) {
+				runs.reset();
+			}
 			while (left.ready && right.ready) {
 				long key = left.key();
 				if (worker.stopped() || key != right.key()) {
@@ -4088,15 +4094,24 @@ final class LmdbPageSummaries implements AutoCloseable {
 				if (worker.stopped()) {
 					return Gap.UNPROVEN;
 				}
+				// A growing page cannot reuse the old residual. Decode even unchanged
+				// roots once, capturing the run with its local weight before adjusting
+				// the predicate from the same decoded value.
+				if (growing && row >= 0 && row < first.roots()) {
+					worker.collectRuns(runs);
+					try {
+						row = worker.accept(key, first.rootQuadCount(row)) ? row + 1 : -1;
+					} finally {
+						worker.collectRuns(null);
+					}
+				}
 				if (delta != 0) {
 					if (!worker.reweightPredicate(key, delta, target.languages, target.characters)) {
 						return Gap.UNPROVEN;
 					}
 					reweightedRoots++;
 				}
-				// Reuse the just-decoded term for page facts. A continuation contributes only
-				// its local weight. Leave a partial page to the ordinary reducer.
-				if (row >= 0 && row < first.roots()) {
+				if (!growing && row >= 0 && row < first.roots()) {
 					row = delta != 0 && worker.accept(key, first.rootQuadCount(row)) ? row + 1 : -1;
 				}
 			}
@@ -4243,25 +4258,35 @@ final class LmdbPageSummaries implements AutoCloseable {
 						|| !write(target, position, words, 0)) {
 					return false;
 				}
-				if (words[1] != 0 && words[5] != -1) {
-					if (masks != null) {
-						masks.add(target.group(position), target.local(position), worker.groupFeatures());
-					}
-					if (runs != null) {
-						var entry = runs.finish();
-						if (entry != null) {
-							try {
-								attachRuns(target, position, entry);
-							} finally {
-								entry.charge.close();
-							}
-						}
-					}
-				}
+				finishPage(masks, runs, false);
 				return true;
 			} finally {
 				worker.collectRuns(null);
 				worker.collectFundedGroupFeatures(null);
+			}
+		}
+
+		private void finishPage(LmdbGroupMasks masks, LmdbLexicalRuns.Builder runs, boolean supplement) {
+			if (words[1] == 0 || words[5] == -1) {
+				return;
+			}
+			if (masks != null) {
+				if (supplement) {
+					masks.includeKnown(target.group(position), target.local(position), worker.groupFeatures());
+				} else {
+					masks.add(target.group(position), target.local(position), worker.groupFeatures());
+				}
+			}
+			if (runs == null) {
+				return;
+			}
+			var entry = runs.finish();
+			if (entry != null) {
+				try {
+					attachRuns(target, position, entry);
+				} finally {
+					entry.charge.close();
+				}
 			}
 		}
 
@@ -4285,6 +4310,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 					while (cursor.advance() && !worker.unavailable()) {
 						Arrays.fill(words, 0L);
 						boolean reduced = false;
+						boolean capturedPage = false;
+						LmdbGroupMasks masks = null;
 						if (paired != null) {
 							oldPosition++;
 							split = paired.advance() ? paired : null;
@@ -4294,8 +4321,21 @@ final class LmdbPageSummaries implements AutoCloseable {
 							if (!hasOld || oldEnd - oldPosition != end - position
 									|| old.roots() != cursor.roots() || old.firstRoot() != cursor.firstRoot()
 									|| old.lastRoot() != cursor.lastRoot()) {
-								var gap = adjustGap(oldEnd, end, cursor);
+								boolean growing = keysPreserved && hasOld && old.roots() < cursor.roots()
+										&& (original.groupMasks == null
+												|| original.group(oldPosition) == original.group(oldEnd - 1));
+								// Old masks can lack individually refused fields. Collect the
+								// newly funded page features while decoding its literals.
+								masks = growing && rebuildGroupMasks ? writableGroupMasks() : null;
+								worker.collectFundedGroupFeatures(masks);
+								Gap gap;
+								try {
+									gap = adjustGap(oldEnd, end, cursor, growing, runs);
+								} finally {
+									worker.collectFundedGroupFeatures(null);
+								}
 								reduced = gap == Gap.FIRST_PAGE_READY;
+								capturedPage = growing && reduced;
 								if (gap == Gap.UNPROVEN) {
 									discardAdjustment();
 								} else if (hasOld && oldEnd - oldPosition == end - position) {
@@ -4334,6 +4374,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 							Arrays.fill(words, 0L);
 						}
 						if (reduced ? write(target, position, words, 0) : rebuild(cursor, runs)) {
+							if (capturedPage) {
+								finishPage(masks, runs, true);
+							}
 							rebuiltPages++;
 						}
 						position++;

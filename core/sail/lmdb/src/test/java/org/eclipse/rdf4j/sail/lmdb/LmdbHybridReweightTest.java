@@ -13,7 +13,9 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -24,7 +26,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated
@@ -36,8 +38,8 @@ class LmdbHybridReweightTest {
 	private static final int FILLERS = 262_144;
 
 	@ParameterizedTest
-	@ValueSource(ints = { 2000, 10000 })
-	void predicateAndPageAdjustmentsDecodeEachTransferredRootOnce(int transfer, @TempDir File directory)
+	@CsvSource({ "2000, false", "10000, false", "10000, true" })
+	void predicateAndPageAdjustmentsDecodeEachTransferredRootOnce(int transfer, boolean prefix, @TempDir File directory)
 			throws Exception {
 		var vf = SimpleValueFactory.getInstance();
 		var label = vf.createIRI("urn:label");
@@ -59,7 +61,11 @@ class LmdbHybridReweightTest {
 			var direct = backing.directAdjacencyStore();
 			account = direct.memoryAccount();
 			direct.eagerFoldingForTest(false);
+			var stable = vf.createLiteral("stable", "de");
 			writer.begin();
+			if (prefix) {
+				writer.add(anchor, label, stable, graph);
+			}
 			writer.add(anchor, label, first, graph);
 			writer.add(anchor, label, second, graph);
 			for (int i = 0; i < transfer; i++) {
@@ -77,7 +83,7 @@ class LmdbHybridReweightTest {
 			long start = direct.publishedStateForTest().baseRevision();
 			try (var original = direct.acquire(start);
 					var old = direct.adjacency(original, predicate, false, true)) {
-				check(old, hit, miss, 1, transfer + 1);
+				check(old, hit, miss, 1, transfer + 1, prefix);
 				writer.begin();
 				for (int i = 0; i < transfer; i++) {
 					var subject = vf.createIRI("urn:s" + i);
@@ -86,16 +92,47 @@ class LmdbHybridReweightTest {
 				}
 				writer.commit();
 				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				try (var overlay = direct.acquire(start + 1);
+						var view = direct.adjacency(overlay, predicate, false, true)) {
+					assertThat(view.size(view.find(hit))).isEqualTo(transfer + 1);
+					assertThat(view.size(view.find(miss))).isOne();
+				}
 				direct.consolidateNowForTest();
 				try (var current = direct.acquire(start + 1);
 						var rows = direct.adjacency(current, predicate, false, true)) {
 					assertThat(current.base().baseRevision()).isEqualTo(start + 1);
-					check(rows, hit, miss, transfer + 1, 1);
-					check(old, hit, miss, 1, transfer + 1);
+					check(rows, hit, miss, transfer + 1, 1, prefix);
+					check(old, hit, miss, 1, transfer + 1, prefix);
 					try (var before = old.openPageCursor(); var after = rows.openPageCursor()) {
 						assertThat(before.advance()).isTrue();
 						assertThat(after.advance()).isTrue();
-						if (transfer == 10000) {
+						if (prefix) {
+							var base = current.base();
+							long ordinal = base.bindPredicate(predicate);
+							int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+							long pages = base.keyDomain(ordinal, plane).pageCount();
+							// Three uncompressed UTF-8 labels. Only 東京 has a weight,
+							// encoded as unsigned LEB128 for its 10,001 current edges.
+							var expected = new ByteArrayOutputStream();
+							long unchanged = backing.valueStore().getId(stable);
+							for (int row = 0; row < after.rowCount(); row++) {
+								long id = after.rowAt(row);
+								assertThat(id).isIn(unchanged, hit, miss);
+								String text = (id == hit ? first : id == miss ? second : stable).getLabel();
+								byte[] utf8 = text.getBytes(StandardCharsets.UTF_8);
+								expected.write(utf8.length << 2 | (id == hit ? 1 : 0));
+								if (id == hit) {
+									expected.write(0x91);
+									expected.write(0x4e);
+								}
+								expected.writeBytes(utf8);
+							}
+							assertThat(base.lexicalRuns(ordinal, plane, pages, 0)).isNotNull()
+									.containsExactly(expected.toByteArray());
+							assertThat(before.rowCount()).isEqualTo(2);
+							assertThat(after.rowCount()).isEqualTo(3);
+							assertThat(rows.lexicalLengthSum(0)).isEqualTo(6L + 2L * (transfer + 1) + 7);
+						} else if (transfer == 10000) {
 							assertThat(before.rowCount()).isOne();
 							assertThat(after.rowCount()).isEqualTo(2);
 							assertThat(new long[] { after.rowAt(0), after.rowAt(1) }).containsExactlyInAnyOrder(hit,
@@ -110,7 +147,8 @@ class LmdbHybridReweightTest {
 					}
 					var facts = current.base().summaries();
 					assertThat(facts.reweightedRoots).isEqualTo(2);
-					assertThat(facts.incomingFoldReads).as("one decode per transferred literal").isEqualTo(2);
+					assertThat(facts.incomingFoldReads).as("one decode per first-page literal")
+							.isEqualTo(prefix ? 3 : 2);
 				}
 			}
 		} finally {
@@ -119,12 +157,12 @@ class LmdbHybridReweightTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
-	private static void check(NativeAdjacency rows, long hit, long miss, long hits, long misses) {
+	private static void check(NativeAdjacency rows, long hit, long miss, long hits, long misses, boolean prefix) {
 		assertThat(rows.size(rows.find(hit))).isEqualTo(hits);
 		assertThat(rows.size(rows.find(miss))).isEqualTo(misses);
 		assertThat(rows.languageCount("ja")).isEqualTo(hits);
 		assertThat(rows.languageCount("fr")).isEqualTo(misses);
 		assertThat(rows.languageCount("en")).isEqualTo(FILLERS);
-		assertThat(rows.lexicalLengthSum(-1)).isEqualTo(FILLERS * 5L + hits * 2 + misses * 7);
+		assertThat(rows.lexicalLengthSum(-1)).isEqualTo((prefix ? 6 : 0) + FILLERS * 5L + hits * 2 + misses * 7);
 	}
 }

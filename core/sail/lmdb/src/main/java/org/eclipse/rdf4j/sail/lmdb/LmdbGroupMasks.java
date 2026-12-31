@@ -233,6 +233,16 @@ final class LmdbGroupMasks implements AutoCloseable {
 
 	// A completed page can be submitted from any worker. Publish only after all workers have joined.
 	void add(int group, int localPage, LmdbGroupFeatures page) {
+		add(group, localPage, page, false);
+	}
+
+	// A complete, reweighted page can supply extra fields beside an independent
+	// proof from the old key range. An unknown field supplies no evidence either way.
+	void includeKnown(int group, int localPage, LmdbGroupFeatures page) {
+		add(group, localPage, page, true);
+	}
+
+	private void add(int group, int localPage, LmdbGroupFeatures page, boolean knownOnly) {
 		if (group < 0 || group >= groups || localPage < 0 || localPage >= Long.SIZE) {
 			throw new IndexOutOfBoundsException();
 		}
@@ -244,8 +254,11 @@ final class LmdbGroupMasks implements AutoCloseable {
 			int words = LmdbGroupFeatures.words(field);
 			int base = group * (words + 1);
 			int offset = LmdbGroupFeatures.offset(field);
-			// Unknown evidence must dominate even if the same page also contributed known bits.
+			// Ordinary builders must still poison a field if any contributor is unknown.
 			boolean unknown = (page.unknown & (1 << field)) != 0;
+			if (unknown && knownOnly) {
+				continue;
+			}
 			for (int i = 0; i < words; i++) {
 				long word = unknown ? -1L : page.bits[offset + i];
 				if (word != 0) {
