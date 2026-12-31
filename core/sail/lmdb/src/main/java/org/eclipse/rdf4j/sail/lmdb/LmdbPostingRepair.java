@@ -416,8 +416,8 @@ final class LmdbPostingRepair {
 				// Rebuild only the damaged private range, once, before merging any of its evidence.
 				if (part.heapLoss && part.owner.replay == null && current() && snapshot.availableWorkers() > 0
 						&& account.buildLexicalHeadroom(LANE_BYTES, this::current)) {
-					// Preserve the scanned range and its gaps until a split replacement has a
-					// directory. Otherwise a late refusal throws away every successful sibling.
+					// Preserve the scanned range and its gaps until the replacement has a
+					// directory, including when this reader collected the entire owner.
 					boolean split = part.owner.count > 1;
 					// Two damaged adjacent ranges can share a serial writer. Bound the lease to
 					// one stripe. Never widen a replay across an intact or still pending range.
@@ -438,16 +438,21 @@ final class LmdbPostingRepair {
 						if (!current()) {
 							return false;
 						}
-					} else {
-						part.postings.close();
-						part.postings = null;
 					}
 					var replacement = new Part(part.owner, part.from, end);
 					long before = account.searchHeapRefusals();
-					if (replacement.allocatePostings() || account.recoverPublication(before, this::current,
-							"posting-repair-directory") && replacement.allocatePostings()) {
+					boolean ready = replacement.allocatePostings() || account.recoverPublication(before, this::current,
+							"posting-repair-directory") && replacement.allocatePostings();
+					if (!ready && !split && before == account.searchHeapRefusals() && current()) {
+						// Only the shared budget refused the overlapping directory. Reuse the
+						// private storage, with the original charge, for the same complete range.
+						var directory = part.postings;
+						part.postings = null;
+						ready = replacement.allocatePostings(directory);
+					}
+					if (ready) {
 						parts.set(i, replacement);
-						if (split) {
+						if (part.postings != null) {
 							part.postings.close();
 						}
 						if (pair) {
@@ -474,8 +479,6 @@ final class LmdbPostingRepair {
 									? "heap-retry-interrupted"
 									: "heap-retry-reader-unavailable");
 						}
-					} else if (!split) {
-						return part.owner.decline("posting-allocation-refused");
 					} else if (!current()) {
 						return false;
 					}
@@ -873,7 +876,13 @@ final class LmdbPostingRepair {
 		}
 
 		private boolean allocatePostings() {
-			postings = LmdbTrigramIndex.createWorker(account, owner.offer, owner.keys, alphabet, true);
+			return allocatePostings(null);
+		}
+
+		private boolean allocatePostings(LmdbTrigramIndex directory) {
+			postings = directory == null
+					? LmdbTrigramIndex.createWorker(account, owner.offer, owner.keys, alphabet, true)
+					: directory.restartWorker(owner.offer, owner.keys, alphabet);
 			if (postings == null) {
 				return false;
 			}

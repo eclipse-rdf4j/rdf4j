@@ -12,13 +12,18 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.longThat;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
@@ -27,6 +32,7 @@ import java.util.BitSet;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -63,7 +69,62 @@ class LmdbSupplementRetryTest {
 		check(Mode.NO_READER);
 	}
 
+	@Test
+	void keepUsefulFoldedStreamOnDirectoryRefusal() throws Exception {
+		check(Mode.GAPS);
+	}
+
+	@Test
+	void reusePrivateDirectoryWhenTwoCannotFit() throws Exception {
+		check(Mode.TIGHT);
+	}
+
+	@Test
+	void closePreviousWorkerBeforeNewInsertions() {
+		checkTransfer(true, false);
+	}
+
+	@Test
+	void closePreviousWorkerAfterNewInsertions() {
+		checkTransfer(false, false);
+	}
+
+	@Test
+	void previousWorkerCannotRestartTwice() {
+		checkTransfer(false, true);
+	}
+
+	private static void checkTransfer(boolean before, boolean restart) {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var sampling = new LmdbTrigramIndex.Sampling(0, LmdbLexicalAnchors.ALL);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		var previous = LmdbTrigramIndex.createWorker(account, sampling, KEYS, alphabet, true);
+		assertNotNull(previous);
+		previous.add(id(0), "abc".toCharArray(), 3, 1);
+		try (var current = previous.restartWorker(sampling, KEYS, alphabet)) {
+			assertNotNull(current);
+			long charged = account.totalChargedBytes();
+			if (before) {
+				previous.close();
+				assertEquals(charged, account.totalChargedBytes());
+			}
+			current.add(id(1), "abc".toCharArray(), 3, 1);
+			long live = account.totalChargedBytes();
+			assertTrue(live > charged);
+			if (restart) {
+				assertThrows(IllegalStateException.class, () -> previous.restartWorker(sampling, KEYS, alphabet));
+			} else if (!before) {
+				previous.close();
+			}
+			assertEquals(live, account.totalChargedBytes());
+			assertArrayEquals(new long[] { id(1) }, current.candidates("abc", true));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
 	private enum Mode {
+		GAPS,
+		TIGHT,
 		TRANSIENT,
 		PERSISTENT,
 		CANCELLED,
@@ -75,10 +136,23 @@ class LmdbSupplementRetryTest {
 		var readers = new AtomicInteger();
 		var directory = new AtomicLong();
 		var pressureStage = new AtomicInteger();
+		var sibling = new AtomicReference<LmdbAdjacencyMemoryAccount.Charge>();
+		if (mode == Mode.GAPS) {
+			// No recovery permit remains for this directory.
+			doReturn(false).when(account).recoverPublication(anyLong(), any(), eq("posting-repair-directory"));
+		}
 		doAnswer(invocation -> {
 			long bytes = invocation.getArgument(0);
 			if (readers.get() == 1) {
 				directory.compareAndSet(0, bytes);
+			}
+			if (mode == Mode.TIGHT && bytes == directory.get() && pressureStage.compareAndSet(1, 2)) {
+				// One directory fits. A second directory cannot overlap this unrelated reservation.
+				var charge = account.tryCharge(MemoryKind.BASE,
+						account.availableBytes() - account.lexicalPublicationBytes() - bytes + 1);
+				assertNotNull(charge);
+				sibling.set(charge);
+				return invocation.callRealMethod();
 			}
 			// First raw block (384 + 128 * 11 + 128 + 128 * 16), then the replacement directory.
 			if (bytes == 3968 && pressureStage.compareAndSet(0, 1)
@@ -128,17 +202,26 @@ class LmdbSupplementRetryTest {
 					() -> mode != Mode.CANCELLED || pressureStage.get() < 2, null);
 			table.supplementFresh(base, build, supplements);
 			assertEquals(2, pressureStage.get());
-			if (mode != Mode.TRANSIENT) {
+			if (mode == Mode.CANCELLED || mode == Mode.NO_READER) {
 				assertEquals(mode == Mode.NO_READER ? 2 : 1, readers.get());
-				assertEquals(mode == Mode.PERSISTENT ? 3 : 2, account.searchHeapRefusals());
+				assertEquals(2, account.searchHeapRefusals());
 				assertEquals(0, supplements.added);
 				assertEquals(KEYS, supplements.keys);
 				assertFalse(target.hasTrigrams());
 			} else {
-				assertEquals(2, readers.get());
-				assertEquals(2, account.searchHeapRefusals());
+				if (mode == Mode.GAPS || mode == Mode.PERSISTENT) {
+					assertEquals(1, readers.get());
+					assertEquals(mode == Mode.PERSISTENT ? 3 : 2, account.searchHeapRefusals());
+					assertEquals(KEYS, supplements.keys);
+					assertTrue(target.missingBlocks() > 0);
+				} else {
+					assertEquals(2, readers.get());
+					assertEquals(mode == Mode.TIGHT ? 1 : 2, account.searchHeapRefusals());
+					assertEquals(mode == Mode.TIGHT ? 1 : 0, account.searchBudgetRefusals());
+					assertEquals(0, target.missingBlocks());
+					assertEquals(2 * KEYS, supplements.keys);
+				}
 				assertEquals(1, supplements.added);
-				assertEquals(2 * KEYS, supplements.keys);
 				assertEquals(0, supplements.reads);
 				assertFalse(Thread.currentThread().isInterrupted());
 				var stream = target.candidateBatches("abc", true, null);
@@ -154,6 +237,10 @@ class LmdbSupplementRetryTest {
 					}
 				}
 				assertEquals(HITS, seen.cardinality());
+			}
+		} finally {
+			if (sibling.get() != null) {
+				sibling.get().close();
 			}
 		}
 		assertEquals(0, account.totalChargedBytes());

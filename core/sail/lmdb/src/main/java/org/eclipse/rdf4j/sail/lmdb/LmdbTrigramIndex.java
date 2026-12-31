@@ -67,6 +67,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private static final long COMPACT_BYTES = 128L + WIDTH * Integer.BYTES * LIMIT;
 	private final LmdbAdjacencyMemoryAccount account;
 	private final Charge directory;
+	private boolean consumed;
 	private final Block[] blocks;
 	private final boolean[] borrowed;
 	private final boolean[] missing;
@@ -118,7 +119,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private int sampleRemaining;
 	private LmdbDigitPostings.Sample digitSample;
 
-	private LmdbTrigramIndex(LmdbAdjacencyMemoryAccount account, Charge directory, int[] extra, int size) {
+	private LmdbTrigramIndex(LmdbAdjacencyMemoryAccount account, Charge directory, int[] extra, int size,
+			LmdbTrigramIndex reuse) {
 		this.account = account;
 		this.directory = directory;
 		anchors = new LmdbLexicalAnchors(account);
@@ -129,9 +131,19 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		foldedWidth = 26 + extra.length;
 		wildcardBase = foldedBase + foldedWidth * foldedWidth * foldedWidth;
 		mixedBase = wildcardBase + 3 * foldedWidth * foldedWidth;
-		blocks = new Block[size];
-		borrowed = new boolean[size];
-		missing = new boolean[size];
+		if (reuse == null) {
+			blocks = new Block[size];
+			borrowed = new boolean[size];
+			missing = new boolean[size];
+		} else {
+			assert reuse.account == account && reuse.blocks.length == size && Arrays.equals(extra, reuse.extra);
+			blocks = reuse.blocks;
+			borrowed = reuse.borrowed;
+			missing = reuse.missing;
+			Arrays.fill(blocks, null);
+			Arrays.fill(borrowed, false);
+			Arrays.fill(missing, false);
+		}
 		bytes = directory.bytes();
 	}
 
@@ -317,7 +329,28 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	// local to those writers, never inherit it on folds or infer it from persisted frequencies.
 	static LmdbTrigramIndex createWorker(LmdbAdjacencyMemoryAccount account, Sampling sampling, long keys,
 			Alphabet alphabet, boolean allowDigits) {
-		var index = create(account, sampling, keys, alphabet, allowDigits);
+		return worker(create(account, sampling, keys, alphabet, allowDigits));
+	}
+
+	// Consume only a private worker that has finished scanning the same range. Retain the
+	// charged directory arrays, never any block, coverage decision, stamp or feature count.
+	LmdbTrigramIndex restartWorker(Sampling sampling, long keys, Alphabet alphabet) {
+		if (!claimRelease()) {
+			throw new IllegalStateException("Posting worker already closed or transferred");
+		}
+		try {
+			releasePayload();
+			if (!hasText() || !Arrays.equals(extra, alphabet.extra)) {
+				throw new IllegalArgumentException("Expected the same worker alphabet");
+			}
+			return worker(create(account, sampling, keys, alphabet, true, this));
+		} catch (RuntimeException | Error failure) {
+			directory.close();
+			throw failure;
+		}
+	}
+
+	private static LmdbTrigramIndex worker(LmdbTrigramIndex index) {
 		if (index != null) {
 			index.anchors.streamHotWindows();
 			if (index.mixedRegions != null && index.mixedRegions.unicode()) {
@@ -329,6 +362,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	static LmdbTrigramIndex create(LmdbAdjacencyMemoryAccount account, Sampling sampling, long keys, Alphabet alphabet,
 			boolean allowDigits) {
+		return create(account, sampling, keys, alphabet, allowDigits, null);
+	}
+
+	private static LmdbTrigramIndex create(LmdbAdjacencyMemoryAccount account, Sampling sampling, long keys,
+			Alphabet alphabet, boolean allowDigits, LmdbTrigramIndex reuse) {
 		int[] extra = alphabet.extra;
 		if (extra.length > MAX_EXTRA) {
 			return null;
@@ -352,7 +390,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (sampling.extendFolded(account, keys, alphabet)) {
 			sampling = sampling.fixedFolded(true);
 		}
-		var index = allocate(account, extra, size, sampling, keys <= 128L * MIXED_BUCKETS);
+		var index = allocate(account, extra, size, sampling, keys <= 128L * MIXED_BUCKETS, reuse);
 		if (index != null && keys >= LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS) {
 			index.enablePairCounts();
 		}
@@ -506,12 +544,17 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 	private static LmdbTrigramIndex allocate(LmdbAdjacencyMemoryAccount account, int[] extra, int size,
 			Sampling sampling, boolean outsideLetters) {
-		var charge = reserve(account, 768L + size * 10L);
+		return allocate(account, extra, size, sampling, outsideLetters, null);
+	}
+
+	private static LmdbTrigramIndex allocate(LmdbAdjacencyMemoryAccount account, int[] extra, int size,
+			Sampling sampling, boolean outsideLetters, LmdbTrigramIndex reuse) {
+		var charge = reuse == null ? reserve(account, 768L + size * 10L) : reuse.directory;
 		if (charge == null) {
 			return null;
 		}
 		try {
-			var index = new LmdbTrigramIndex(account, charge, extra, size);
+			var index = new LmdbTrigramIndex(account, charge, extra, size, reuse);
 			index.anchors.restrict(sampling.anchors());
 			index.outsideLetters = outsideLetters;
 			index.batchLimit = sampling.foldedBatches();
@@ -3073,8 +3116,25 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 	}
 
+	// The old and new wrappers share directory arrays. Claim their disposition once,
+	// before touching any payload, so a stale close cannot release the new writer's blocks.
+	private synchronized boolean claimRelease() {
+		if (consumed) {
+			return false;
+		}
+		consumed = true;
+		return true;
+	}
+
 	@Override
 	public void close() {
+		if (claimRelease()) {
+			releasePayload();
+			directory.close();
+		}
+	}
+
+	private void releasePayload() {
 		detachSaturation();
 		if (pairCounts != null) {
 			pairCounts.charge.close();
@@ -3087,7 +3147,6 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		discardDigits();
 		discardMixedRegions();
 		anchors.close();
-		directory.close();
 	}
 
 	void writeSnapshot(LmdbSnapshotOutput out) throws IOException {
