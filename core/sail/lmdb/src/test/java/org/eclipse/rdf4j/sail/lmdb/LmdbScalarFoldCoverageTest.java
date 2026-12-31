@@ -496,7 +496,16 @@ class LmdbScalarFoldCoverageTest {
 		when(next.predicateCatalog()).thenReturn(catalog);
 		when(prefix.generationCount()).thenReturn(1);
 		when(prefix.generation(0)).thenReturn(generation);
-		when(generation.rowCount()).thenReturn(2L);
+		int count = Integer.bitCount(changed);
+		when(generation.rowCount()).thenReturn((long) count);
+		doAnswer(call -> {
+			LmdbAdjacencyOverlaySet.LatestRowConsumer consumer = call.getArgument(0);
+			for (int row = 0; row < count; row++) {
+				consumer.accept(generation, 0, row);
+			}
+			return null;
+		}).when(prefix).forEachLatestRow(any());
+		int row = 0;
 		for (int ordinal = 0; ordinal < 2; ordinal++) {
 			long predicate = 1L + ordinal;
 			when(catalog.rawForOrdinal(ordinal)).thenReturn(predicate);
@@ -505,9 +514,12 @@ class LmdbScalarFoldCoverageTest {
 			}
 			when(prefix.hasApplicableRows(0, 1, predicate)).thenReturn(true);
 			when(generation.hasRows(1, predicate)).thenReturn(true);
-			when(generation.rowPredicateAt(ordinal)).thenReturn(predicate);
-			when(generation.rowPlaneAt(ordinal)).thenReturn(1);
-			when(generation.tombstoneAt(ordinal)).thenReturn(true);
+			when(next.bindPredicate(predicate)).thenReturn((long) ordinal);
+			when(generation.rowKeyAt(row)).thenReturn(15L);
+			when(generation.rowPredicateAt(row)).thenReturn(predicate);
+			when(generation.rowPlaneAt(row)).thenReturn(1);
+			when(generation.tombstoneAt(row)).thenReturn(true);
+			row++;
 			var before = mock(KeyDomain.class);
 			var after = mock(KeyDomain.class);
 			when(previous.keyDomain(ordinal, 1)).thenReturn(before);
@@ -515,6 +527,7 @@ class LmdbScalarFoldCoverageTest {
 			when(before.pageCount()).thenReturn(1L);
 			when(after.pageCount()).thenReturn(1L);
 			var cursor = mock(PageCursor.class);
+			when(after.firstPageStartingAfter(15L)).thenReturn(1L);
 			when(after.pageCursor(0, 1)).thenReturn(cursor);
 			when(cursor.advance()).thenReturn(true);
 			when(cursor.firstRoot()).thenReturn(10L);

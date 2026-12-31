@@ -224,6 +224,7 @@ class LmdbScalarShardSnapshotTest {
 			out.writeInt(64);
 			out.writeLong(0);
 			out.writeLong(0);
+			out.writeBoolean(false); // No optional language, datatype or endpoint masks.
 			for (int point : new int[] { LEFT, RIGHT }) {
 				out.writeInt(12);
 				out.writeLong(0);
