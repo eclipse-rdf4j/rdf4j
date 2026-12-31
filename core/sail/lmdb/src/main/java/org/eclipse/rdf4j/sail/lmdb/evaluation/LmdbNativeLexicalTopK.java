@@ -168,7 +168,9 @@ final class LmdbNativeLexicalTopK {
 			try (var sort = step.querySort(row, packed.length, comparator, capacity, metrics)) {
 				// tryRank selects literal order on a base only with complete coverage.
 				boolean complete = !iri && !overlay;
-				boolean reorder = join != null && complete && expression == null && filter == null;
+				// The only supported order expressions are STR and length. STR preserves disjoint
+				// label prefixes, but a length order can reverse them or introduce ties.
+				boolean reorder = join != null && complete && !lengthOrder && filter == null;
 				var group = filter != null && complete
 						? Union.forRanking(filter, rootSlot, row, predicateId)
 						: null;

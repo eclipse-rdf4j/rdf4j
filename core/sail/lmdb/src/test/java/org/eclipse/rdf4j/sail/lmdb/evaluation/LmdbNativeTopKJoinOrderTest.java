@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.query.QueryResults;
@@ -101,6 +102,16 @@ class LmdbNativeTopKJoinOrderTest {
 			assertThat(QueryResults.asList(connection.prepareTupleQuery(reversedSlice).evaluate()))
 					.containsExactlyElementsOf(reverseRows.subList(3, 6));
 			assertThat(reads(connection, reversedSlice)).isEqualTo(2048);
+			// STR preserves these disjoint plain-label ranges. The leading page still has no join products.
+			for (String ordered : new String[] { query, descending }) {
+				String byString = ordered.replace("ORDER BY ?o", "ORDER BY STR(?o)")
+						.replace("DESC(?o)", "DESC(STR(?o))");
+				var expected = QueryResults.asList(connection.prepareTupleQuery(ordered).evaluate());
+				String page = byString + " OFFSET 3 LIMIT 3";
+				assertThat(QueryResults.asList(connection.prepareTupleQuery(page).evaluate()))
+						.containsExactlyElementsOf(expected.subList(3, 6));
+				assertThat(reads(connection, page)).as(page).isEqualTo(2048);
+			}
 			// A single surviving match on the worst page cannot be pruned by unmatched driver rows.
 			String selective = query.replace("urn:link", "urn:rare") + " LIMIT 3";
 			var only = QueryResults.asList(connection.prepareTupleQuery(selective).evaluate());
@@ -113,11 +124,96 @@ class LmdbNativeTopKJoinOrderTest {
 			assertThat(QueryResults.asList(connection.prepareTupleQuery(slice).evaluate()))
 					.containsExactlyElementsOf(unbounded.subList(2, 5));
 			assertThat(reads(connection, slice)).isEqualTo(4096);
+			String sharedString = slice.replace("ORDER BY ?o", "ORDER BY STR(?o)");
+			assertThat(QueryResults.asList(connection.prepareTupleQuery(sharedString).evaluate()))
+					.containsExactlyElementsOf(unbounded.subList(2, 5));
+			assertThat(reads(connection, sharedString)).isEqualTo(4096);
+			// Zulu is shorter than Bravo despite sorting last by label.
+			String shortest = bounded.replace("ORDER BY ?o", "ORDER BY STRLEN(STR(?o)) ?o");
+			assertThat(QueryResults.asList(connection.prepareTupleQuery(shortest).evaluate()))
+					.extracting(row -> row.getValue("o"))
+					.containsExactly(vf.createLiteral("Zulu10003"), vf.createLiteral("Zulu10004"),
+							vf.createLiteral("Zulu10005"));
 			assertThat(reads(connection, bounded)).isEqualTo(2048);
 			assertThat(connection.prepareTupleQuery(bounded)
 					.explain(Explanation.Level.Telemetry)
 					.toGenericPlanNode()
 					.getLongMetricActual("lexicalTopKPagesSkippedActual")).isEqualTo(2L);
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void stringTiesCrossLanguagePagesAndShiftAfterOverlay(@TempDir File directory) throws Exception {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,psoc,posc,ospc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var link = vf.createIRI("urn:link");
+			var target = vf.createIRI("urn:target");
+			var english = vf.createLiteral("Bergen", "en");
+			var norwegian = vf.createLiteral("Bergen", "nb");
+			// Commit each page separately. The second page contributes the first and third tie winners.
+			for (int page = 0; page < 2; page++) {
+				connection.begin();
+				for (int k = 0; k < 2; k++) {
+					var subject = vf.createIRI("urn:s:" + (2 * k + 1 - page));
+					connection.add(subject, label, page == 0 ? english : norwegian);
+					connection.add(subject, link, target);
+				}
+				for (int i = 1; i < 1024; i++) {
+					var subject = vf.createIRI("urn:other:" + page + ":" + i);
+					connection.add(subject, label, vf.createLiteral("Zulu" + i, page == 0 ? "en" : "nb"));
+					connection.add(subject, link, target);
+				}
+				connection.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+				var source = (NativeLmdbQuerySource) dataset;
+				try (var probe = source.newProbe(); var view = probe.adjacency(source.idOf(label), false)) {
+					assertThat(view.pageCount()).isEqualTo(2);
+					assertThat(view.lexicalPageCount()).isEqualTo(2);
+				}
+			}
+			String order = "SELECT ?s ?o ?v { ?s <urn:label> ?o ; <urn:link> ?v } ORDER BY STR(?o) ?s ?v";
+			String slice = order + " OFFSET 1 LIMIT 3";
+			var reference = QueryResults.asList(connection.prepareTupleQuery(order).evaluate());
+			var actual = QueryResults.asList(connection.prepareTupleQuery(slice).evaluate());
+			assertThat(actual).containsExactlyElementsOf(reference.subList(1, 4));
+			assertThat(actual).extracting(row -> row.getValue("o")).containsExactly(english, norwegian, english);
+			assertThat(reads(connection, slice)).isEqualTo(2050);
+
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			try {
+				var added = vf.createIRI("urn:added");
+				var winner = vf.createLiteral("Alesund", "nb");
+				connection.begin();
+				connection.add(added, label, winner);
+				connection.add(added, link, target);
+				connection.commit();
+				assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+				try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+					var source = (NativeLmdbQuerySource) dataset;
+					try (var probe = source.newProbe(); var view = probe.adjacency(source.idOf(label), false)) {
+						assertThat(view.lexicalPageCount()).isNegative();
+					}
+				}
+				var updated = QueryResults.asList(connection.prepareTupleQuery(order).evaluate());
+				assertThat(updated.getFirst().getValue("o")).isEqualTo(winner);
+				assertThat(QueryResults.asList(connection.prepareTupleQuery(order + " LIMIT 1").evaluate()))
+						.containsExactly(updated.getFirst());
+				assertThat(QueryResults.asList(connection.prepareTupleQuery(slice).evaluate()))
+						.containsExactlyElementsOf(updated.subList(1, 4))
+						.containsExactlyElementsOf(reference.subList(0, 3));
+			} finally {
+				AdjacencyEngagementTestAccess.eagerFolding(store, true);
+			}
 		} finally {
 			repository.shutDown();
 		}
