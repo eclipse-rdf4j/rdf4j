@@ -37,6 +37,15 @@ class LmdbAliasRankRestoreTest {
 
 	@Test
 	void unchangedBorrowerKeepsRanksAfterLenderReweight(@TempDir File directory) throws Exception {
+		checkRestarts(directory, 1);
+	}
+
+	@Test
+	void unchangedBorrowerKeepsRanksAfterPrefixFold(@TempDir File directory) throws Exception {
+		checkRestarts(directory, 2);
+	}
+
+	private void checkRestarts(File directory, int waves) throws Exception {
 		var seed = new SailRepository(new LmdbStore(directory, LmdbPostingSectionTest.config(false)
 				.setInlineLiterals(false)));
 		var vf = SimpleValueFactory.getInstance();
@@ -44,6 +53,7 @@ class LmdbAliasRankRestoreTest {
 		var q = vf.createIRI("urn:q");
 		var a = vf.createIRI("urn:a");
 		var b = vf.createIRI("urn:b");
+		var r = vf.createIRI("urn:r");
 		var gap = vf.createLiteral("gap", "en");
 		var hit = vf.createLiteral("term 2048", "en");
 		try (var c = seed.getConnection()) {
@@ -55,6 +65,9 @@ class LmdbAliasRankRestoreTest {
 				var label = vf.createLiteral("term " + i, "en");
 				c.add(a, p, label);
 				c.add(b, q, label);
+				if (waves == 2) {
+					c.add(b, r, label);
+				}
 			}
 			c.commit();
 		} finally {
@@ -85,8 +98,13 @@ class LmdbAliasRankRestoreTest {
 					assertThat(original).isSameAs(base.eager(second, IN).characters);
 					assertThat(original.literalRanks()).isNotNull();
 					direct.eagerFoldingForTest(false);
-					writer.add(vf.createIRI("urn:extra"), p, hit);
-					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					for (int wave = 0; wave < waves; wave++) {
+						writer.add(vf.createIRI("urn:extra:" + wave), p, hit);
+						assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					}
+					if (waves == 2) {
+						direct.consolidatePrefixNowForTest(1);
+					}
 					direct.consolidateNowForTest();
 					base = direct.publishedStateForTest().base();
 					base.awaitLexicalForTest();
@@ -98,14 +116,22 @@ class LmdbAliasRankRestoreTest {
 				}
 				var sibling = base.eager(second, IN);
 				assertThat(sibling.changes).isNull();
-				assertThat(sibling.characters).isNotSameAs(base.eager(first, IN).characters);
-				assertThat(base.eager(first, IN).characters.literalRanks()).isNotNull();
+				if (waves == 1) {
+					assertThat(sibling.characters).isNotSameAs(base.eager(first, IN).characters);
+					assertThat(base.eager(first, IN).characters.literalRanks()).isNotNull();
+				} else {
+					var corrected = base.eager(first, IN);
+					assertThat(corrected.changes).isNotNull();
+					assertThat(LmdbLexicalChanges.postings(corrected)).isSameAs(sibling.characters);
+					assertThat(base.eager(base.bindPredicate(values.getId(r)), IN).characters)
+							.isSameAs(sibling.characters);
+				}
 				assertThat(sibling.characters.hasTrigrams()).isTrue();
 				try (var pin = direct.acquire(base.baseRevision());
 						var borrower = direct.adjacency(pin, values.getId(q), false, true);
 						var lender = direct.adjacency(pin, values.getId(p), false, true)) {
 					long id = values.getId(hit);
-					assertThat(lender.size(lender.find(id))).isEqualTo(2);
+					assertThat(lender.size(lender.find(id))).isEqualTo(1 + waves);
 					assertThat(borrower.size(borrower.find(id))).isOne();
 					var lookup = LmdbLiteralPostingLookup.borrow(borrower);
 					if (pass == 0) {
