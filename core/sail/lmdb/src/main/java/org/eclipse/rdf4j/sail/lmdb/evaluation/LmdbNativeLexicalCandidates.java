@@ -1171,9 +1171,21 @@ final class LmdbNativeLexicalCandidates {
 		// Only callers resetting the filter at every rebind may supply a bound request term.
 		static PostingFilter openFactorized(PatternPlan pattern, NativeBooleanFilter filter, RowState row,
 				int rows, NeedleValues.Search boundNeedle) throws IOException {
+			return row.remainingDemand().bounded() ? null : openWindow(pattern, filter, row, rows, boundNeedle);
+		}
+
+		// Only a measured run of joint misses can justify setup under a LIMIT.
+		// mandatoryRows still rejects tiny demand and prices the observed work.
+		static PostingFilter openJointMisses(PatternPlan pattern, NativeBooleanFilter filter, RowState row,
+				int rows) throws IOException {
+			return openWindow(pattern, filter, row, rows, null);
+		}
+
+		private static PostingFilter openWindow(PatternPlan pattern, NativeBooleanFilter filter, RowState row,
+				int rows, NeedleValues.Search boundNeedle) throws IOException {
 			boolean eligible = boundNeedle == null ? LmdbNativeValueRunExtrema.unrestricted(pattern)
 					: LmdbNativeValueRunExtrema.unrestrictedObjects(pattern);
-			if (row.remainingDemand().bounded() || !eligible
+			if (!eligible
 					|| !filter.capabilities().replaySafe() || !LmdbAdjacencyAggregatePlan.enabled()) {
 				return null;
 			}

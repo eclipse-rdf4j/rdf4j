@@ -4365,7 +4365,7 @@ final class LmdbNativePackedFtree {
 					weight = FactorizedTail.multiplyCounts(weight, runs[i].multiplicity);
 				}
 				if (remaining >= 0 && remaining-- == 0) {
-					primary.checkPosting(node, row, sample);
+					primary.checkPosting(node, row, sample, accepted == 0);
 				}
 				if (appendCandidate(chunk, node, parentLane, target, weight, unary)) {
 					accepted++;
@@ -5538,18 +5538,21 @@ final class LmdbNativePackedFtree {
 		private long bindPrimary(long parent, NodePlan node, RowState row) throws IOException {
 			long size = bind(parent);
 			if (size >= RUN_COPY_WINDOW && !checkedPosting && node.constraintEdges.length == 0) {
-				checkPosting(node, row, RUN_COPY_WINDOW);
+				checkPosting(node, row, RUN_COPY_WINDOW, false);
 			}
 			return size;
 		}
 
-		private void checkPosting(NodePlan node, RowState row, int probes) throws IOException {
+		private void checkPosting(NodePlan node, RowState row, int probes, boolean jointMisses) throws IOException {
 			checkedPosting = true;
 			if (bySubject && pattern.o.slot == node.slot && node.directFilter == null
 					&& node.filters.length == 1 && node.filters[0].mask == (1L << node.slot)
 					&& node.unary.length == 0 && node.witnesses.length == 0) {
-				postingFilter = LmdbNativeLexicalCandidates.PostingFilter.openFactorized(pattern,
-						node.filters[0].filter, row, probes);
+				postingFilter = jointMisses
+						? LmdbNativeLexicalCandidates.PostingFilter.openJointMisses(pattern,
+								node.filters[0].filter, row, probes)
+						: LmdbNativeLexicalCandidates.PostingFilter.openFactorized(pattern,
+								node.filters[0].filter, row, probes);
 				if (postingFilter != null) {
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
 				}
