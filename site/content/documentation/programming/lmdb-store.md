@@ -547,14 +547,35 @@ for index publication. Existing mode, coverage, startup-build and incoming node-
 Transactions exceeding the capture allowance commit to LMDB, mark a revision gap, and schedule an asynchronous rebuild.
 Maintenance failures and memory refusal keep LMDB available, wake blocked writers, and report degraded readiness;
 recoverable failures use the existing retry policy. Failure of only the optional node-predicate projection preserves
-adjacency access for unaffected capabilities. These indexes are derived in memory, so this change requires no persisted
-index-format migration.
+adjacency access for unaffected capabilities. LMDB remains the authoritative store.
 
 For diagnostics, `LmdbStore.getDirectAdjacencyReadinessDescription()` includes backlog bytes and limit, peak backlog,
 admission block reason, catch-up target, publication revision, cumulative commit wait nanoseconds, and the latest cutover
 duration. `awaitDirectAdjacencyReady(timeout, unit)` provides an explicit bounded readiness wait. A backlog pause is resolved
 by consumption or degraded fallback; a catch-up pause lasts until admitted writes hand off and the final generation is
 published. Inspect `lastBuildFailure` and gap revisions when readiness is degraded.
+
+### Reusing adjacency after a restart
+
+Persistent stores with full direct adjacency coverage can save a checkpoint in the background by default.
+Index readiness and checkpoint completion are separate events. If you intend to restart after the initial build,
+wait for `Saved LMDB adjacency checkpoint` in the log and then shut down the repository cleanly. Closing early
+can interrupt the save. On the next startup, look for `Restored LMDB adjacency checkpoint` to confirm reuse.
+
+The checkpoint belongs to the original LMDB files. A copy or restored backup with different file identities,
+an unclean shutdown, or an incompatible checkpoint format can require rebuilding the index from LMDB.
+To disable checkpoint creation and reuse, start the JVM with
+`-Drdf4j.lmdb.directAdjacency.snapshot.enabled=false`. This leaves the repository's adjacency setting unchanged.
+
+Two server JVM settings control resource usage independently.
+
+* `-Drdf4j.lmdb.directAdjacency.snapshot.minFreeBytes` sets the disk reserve in bytes. It defaults to zero.
+  On volumes larger than 200 GiB the store always applies a floor of at least 10 GiB when checking space.
+  Use a larger value on shared disks. Other processes can consume space between checks.
+* `-Drdf4j.lmdb.directAdjacency.mappedPageChargePercent` accepts integers from 1 to 100 and defaults to 15.
+  For example, 20 GiB of eligible read-only, pageable adjacency data consumes 3 GiB of the adjacency budget.
+  Lexical postings and writable buffers retain their full charge. The operating system can keep all mapped
+  pages resident, so this percentage does not limit physical memory usage.
 
 ## Cardinality estimation
 

@@ -30,7 +30,7 @@ Set these JVM properties before opening the repository.
 | `rdf4j.lmdb.directAdjacency.snapshot.enabled` | `true` | Allows checkpoint creation, restore and replay. Only a case-insensitive `true` enables the feature when a value is supplied. |
 | `rdf4j.lmdb.directAdjacency.snapshot.maxReplayBytes` | `4194304` | Limits the confirmed update log to 4 MiB by default. The range is 0 through 64 MiB. Zero still permits reuse after an unchanged clean close. |
 | `rdf4j.lmdb.directAdjacency.snapshot.minIntervalSeconds` | `900` | Minimum wait after a successful restore or a full save attempt before another full save in the same open repository. A refresh also needs an eligible publication. No timer initiates a save. |
-| `rdf4j.lmdb.directAdjacency.snapshot.minFreeBytes` | `1073741824` | Best-effort free space floor during writes. The writer checks available space periodically. Other writers can consume it. Increase the floor on shared volumes. |
+| `rdf4j.lmdb.directAdjacency.snapshot.minFreeBytes` | `0` | Minimum free bytes to leave on the output volume. On volumes larger than 200 GiB the effective reserve is at least 10 GiB, even when set to zero. A larger setting takes precedence. Other writers can consume the available space between checks. |
 
 ### Snapshot reads during LMDB map growth
 
