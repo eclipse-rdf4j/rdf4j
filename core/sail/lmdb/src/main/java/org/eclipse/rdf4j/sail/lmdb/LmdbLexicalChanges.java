@@ -1008,7 +1008,9 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	// directory cap is unchanged. Admission precedes allocation, and recovery checks membership.
 	static LmdbLexicalChanges laggingDirectory(Plane source, LmdbAdjacencyOverlaySet prefix,
 			LmdbAdjacencyMemoryAccount account, KeyDomain domain) {
-		return source.changes == null ? orderedDirectory(source, prefix, account, domain) : null;
+		return source.changes == null && prefix.generationCount() <= 3
+				? orderedDirectory(source, prefix, account, domain)
+				: null;
 	}
 
 	private static LmdbLexicalChanges orderedDirectory(Plane source, LmdbAdjacencyOverlaySet prefix,
@@ -1018,7 +1020,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		int previous = prior == null ? 0 : prior.exceptionCount();
 		int rows = prefix.latestRowCount();
 		if (index == null || !index.hasCompactPostings() && !index.hasTrigrams()
-				|| !largeDirectory(prefix, prefix.generationCount()) || prefix.generationCount() > 3
+				|| !largeDirectory(prefix, prefix.generationCount())
 				|| (long) rows + previous > domain.keyCount() / 2
 				|| !LmdbCompactLiteralPostings.supportsCorrections((rows + 3L) / 4)
 				|| prior != null && (prior.derived() || prior.prefix != null || previous <= BATCH_SIZE
@@ -1744,9 +1746,10 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	record LiveTail(long predicate, long cut, List<WeakReference<LmdbAdjacencyDeltaGeneration>> generations,
 			CorrectionPair postings) {
 		boolean matches(LmdbAdjacencyOverlaySet rows) {
-			if (rows.generationCount() != generations.size()) {
-				return false;
-			}
+			return rows.generationCount() == generations.size() && matchesPrefix(rows);
+		}
+
+		private boolean matchesPrefix(LmdbAdjacencyOverlaySet rows) {
 			for (int i = 0; i < generations.size(); i++) {
 				var row = rows.generation(i);
 				if (row.revision() != cut + i + 1 || !generations.get(i).refersTo(row)) {
@@ -1754,6 +1757,32 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				}
 			}
 			return true;
+		}
+
+		// The preview certified its own prefix only. Permit one more bounded
+		// transaction, whose incoming IDs must all remain uncertain.
+		LmdbAdjacencyDeltaGeneration followingEdit(LmdbAdjacencyOverlaySet rows, long key) {
+			int size = generations.size();
+			if (predicate != key || rows.generationCount() != size + 1 || !matchesPrefix(rows)) {
+				return null;
+			}
+			var edit = rows.generation(size);
+			return edit.firstRevision() == edit.revision() && edit.revision() == cut + size + 1
+					&& edit.solePredicate(key) && edit.rowCount() <= BATCH_SIZE ? edit : null;
+		}
+
+		LmdbLexicalChanges extendedDirectory(Plane source, LmdbAdjacencyOverlaySet rows,
+				LmdbAdjacencyMemoryAccount account, KeyDomain domain) {
+			if (source.liveTail != this || followingEdit(rows, predicate) == null) {
+				return null;
+			}
+			for (int i = 0; i < generations.size(); i++) {
+				var generation = rows.generation(i);
+				if (!generation.solePredicate(predicate) || generation.firstRevision() != generation.revision()) {
+					return null;
+				}
+			}
+			return orderedDirectory(source, rows, account, domain);
 		}
 
 		long extraBytes() {

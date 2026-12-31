@@ -33,6 +33,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
@@ -43,6 +44,7 @@ import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailBooleanQuery;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
@@ -1679,11 +1681,58 @@ class LmdbLaggingCorrectionIndexTest {
 		return query;
 	}
 
+	// Let the last dictionary read finish before competing for space. A fixed small budget would
+	// refuse an earlier array growth and never exercise the second reservation in sealPaired.
+	private static void previewSealPressure(ValueStore.LexicalBuildSnapshot snapshot,
+			LmdbAdjacencyMemoryAccount account, LmdbPageSummaries.Plane target, long predicate,
+			LmdbAdjacencyOverlaySet rows) throws Exception {
+		int live = target.changes.exceptionCount();
+		long scratch = 32L + 4L * 2 * 256 * Integer.BYTES; // Four levels of next-slot and end tables.
+		long capacity = 2L << 20;
+		var child = account.childBudget(capacity);
+		try (var original = target.liveTail.postings().retain()) {
+			byte[] expected = snapshotBytes(original.second());
+			for (long room : new long[] { scratch - 1, scratch }) {
+				var current = new AtomicReference<LmdbLexicalAccumulator>();
+				try (var hold = child.tryCharge(MemoryKind.BASE, 1);
+						var worker = snapshot.openWorker(() -> {
+							var reader = current.get();
+							if (reader != null && reader.dictionaryReads() == live && hold.bytes() == 1) {
+								assertThat(hold.adjustTo(1 + child.availableBytes() - room)).isTrue();
+								assertThat(child.availableBytes()).isEqualTo(room);
+							}
+							return false;
+						})) {
+					current.set(worker);
+					var preview = LmdbLexicalChanges.preview(target, predicate, rows, 3, worker, child);
+					try (var pair = preview == null ? null : preview.postings()) {
+						assertThat(worker.dictionaryReads()).isEqualTo(live);
+						assertThat(hold.bytes()).isGreaterThan(1);
+						if (room < scratch) {
+							assertThat(pair).isNull();
+							assertThat(child.searchBudgetRefusals()).isEqualTo(2);
+						} else {
+							assertThat(pair).isNotNull();
+							assertThat(child.highWaterBytes()).isEqualTo(capacity);
+							assertThat(pair.first()).isSameAs(original.first());
+							assertThat(snapshotBytes(pair.second())).isEqualTo(expected);
+							assertThat(child.totalChargedBytes()).isEqualTo(hold.bytes() + preview.extraBytes());
+						}
+					}
+					assertThat(child.totalChargedBytes()).isEqualTo(hold.bytes());
+				}
+				assertThat(child.totalChargedBytes()).isZero();
+				assertThat(snapshotBytes(original.second())).isEqualTo(expected);
+			}
+		}
+	}
+
 	private static void previewPressure(ValueStore values, LmdbAdjacencyMemoryAccount account,
 			LmdbPageSummaries.Plane target, long predicate, LmdbAdjacencyOverlaySet rows) throws Exception {
 		int live = target.changes.exceptionCount();
 		assertThat(target.liveTail).isNotNull();
 		try (var snapshot = values.tryLexicalBuildSnapshot()) {
+			previewSealPressure(snapshot, account, target, predicate, rows);
 			long peak = 0;
 			for (int attempt = 0; attempt < 3; attempt++) {
 				long cap = attempt == 0 ? 64L << 20 : attempt == 1 ? peak - 1 : peak;
@@ -1730,9 +1779,9 @@ class LmdbLaggingCorrectionIndexTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "false")
 	void interveningCommitStrandsSpeculativeDictionaryReads(@TempDir File directory) throws Exception {
-		var off = disrupted(new File(directory, "off"), false);
+		var off = disrupted(new File(directory, "off"), false, false);
 		System.setProperty("rdf4j.lmdb.adjacency.previewCorrections", "true");
-		var on = disrupted(new File(directory, "on"), true);
+		var on = disrupted(new File(directory, "on"), true, false);
 		assertThat(on.fallback()).isEqualTo(off.fallback());
 		assertThat(on.fullReads()).isLessThanOrEqualTo(off.fullReads());
 		assertThat(on.partialReads() + on.fullReads() - off.partialReads() - off.fullReads())
@@ -1740,7 +1789,13 @@ class LmdbLaggingCorrectionIndexTest {
 				.isLessThanOrEqualTo(POSITIONS * 3 / 4);
 	}
 
-	private static Disrupted disrupted(File directory, boolean preview) throws Exception {
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "true")
+	void disjointSeventhCommitRetainsPreviewAsPartialOnly(@TempDir File directory) throws Exception {
+		disrupted(directory, true, true);
+	}
+
+	private static Disrupted disrupted(File directory, boolean preview, boolean appendOnly) throws Exception {
 		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setAsyncValueCleanup(false)
 				.setDirectAdjacencyEnabled(true)
@@ -1792,7 +1847,9 @@ class LmdbLaggingCorrectionIndexTest {
 				assertThat(reader.hasStatement(OTHER, LABEL, STABLE, false)).isTrue();
 				var added = VF.createLiteral("future helmet", "nb");
 				writer.begin();
-				writer.remove(VF.createIRI("urn:owner:1"), LABEL, LAST, ITEM);
+				if (!appendOnly) {
+					writer.remove(VF.createIRI("urn:owner:1"), LABEL, LAST, ITEM);
+				}
 				writer.add(ITEM, LABEL, added, OTHER);
 				writer.commit();
 				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
@@ -1802,15 +1859,18 @@ class LmdbLaggingCorrectionIndexTest {
 				if (preview) {
 					assertThat(plane.liveTail.matches(state.overlays())).isFalse();
 				}
+				var expected = appendOnly ? new Literal[] { STABLE, FIRST, LAST, added }
+						: new Literal[] { STABLE, FIRST, added };
 				int fallback = candidates(direct, predicate);
 				assertThat(fallback).isGreaterThan(live);
-				results(writer, STABLE, FIRST, added);
+				results(writer, expected);
 				results(reader, STABLE, FIRST, LAST);
 				direct.consolidateNowForTest();
 				var full = direct.publishedStateForTest();
 				assertThat(full.baseRevision()).isEqualTo(start + 7);
 				assertThat(full.overlays()).isNull();
 				var current = full.base();
+				current.awaitLexicalForTest();
 				var merged = current.eager(current.bindPredicate(predicate),
 						LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
 				assertThat(merged.pairedCorrections).isNull();
@@ -1819,8 +1879,21 @@ class LmdbLaggingCorrectionIndexTest {
 				try (var view = direct.adjacency(pin, predicate, false, true)) {
 					assertThat(candidates(view)).isEqualTo(preview ? 3 : live + 2);
 				}
-				results(writer, STABLE, FIRST, added);
+				results(writer, expected);
 				results(reader, STABLE, FIRST, LAST);
+				if (preview) {
+					var retained = merged.partialPair;
+					assertThat(retained).as("retain the two old runs and fence only the seventh commit").isNotNull();
+					assertThat(retained.indexes()).isSameAs(plane.liveTail.postings());
+					assertThat(retained.count()).isEqualTo(appendOnly ? 1 : 2);
+					assertThat(retained.unknown(backing.valueStore().getId(added))).isTrue();
+					assertThat(retained.unknown(backing.valueStore().getId(LAST))).isEqualTo(!appendOnly);
+					assertThat(merged.changes.exceptionCount()).isEqualTo(2 * live + (appendOnly ? 1 : 0));
+					assertThat(candidates(direct, predicate)).isEqualTo(expected.length);
+					var plan = results(writer, expected).explain(Explanation.Level.Telemetry).toGenericPlanNode();
+					assertThat(work(plan, "lexicalCandidateIdsActual")).isEqualTo(expected.length);
+					assertThat(work(plan, "lexicalProbeValuesVerifiedActual")).isEqualTo(expected.length);
+				}
 				reader.rollback();
 				return new Disrupted(reads, current.summaries().incomingFoldReads, fallback);
 			}
