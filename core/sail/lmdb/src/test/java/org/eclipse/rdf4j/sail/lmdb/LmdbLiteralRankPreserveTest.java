@@ -13,6 +13,9 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import java.io.File;
 import java.nio.ByteBuffer;
@@ -20,6 +23,7 @@ import java.nio.file.Files;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -97,6 +101,55 @@ class LmdbLiteralRankPreserveTest {
 			return;
 		}
 		repair(dir, false, true);
+	}
+
+	@Test
+	void refusedRankDirectoryPreventsPartialHandover(TestInfo test, @TempDir File dir) throws Exception {
+		if (LmdbLexicalTestFork.executedInChild(test, dir)) {
+			return;
+		}
+		seed(dir);
+		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(false).setInlineLiterals(false));
+		var repo = new SailRepository(store);
+		var account = new LmdbAdjacencyMemoryAccount(512L << 20);
+		try (var c = repo.getConnection()) {
+			var backing = store.getBackingStore();
+			var values = backing.valueStore();
+			var projection = LmdbNodePredicateOptions.ALL_PLANES;
+			try (var family = new LmdbAdjacencyBuildTxnFamily(backing.getTripleStore(), 1);
+					var dictionary = values.tryLexicalBuildSnapshot();
+					var base = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), account,
+							1L << 20, 1L << 16, 1, null, projection, values::literalDatatypeIds)) {
+				assertThat(LmdbLexicalBuildCoordinator.rebuild(base, dictionary, account)).startsWith("ready");
+				assertThat(base.summaries().hasRankTable()).isTrue();
+				assertThat(base.summaries().needsFreshCompanion()).isFalse();
+				var writer = spy(account);
+				var budget = spy(account.mappingBudget(0));
+				// Two predicates, one directory slot each. Leave unrelated anchor reservations intact.
+				long rankBytes = 32L + 2 * Long.BYTES;
+				doReturn(null).when(budget).tryChargeSearchDirectory(rankBytes);
+				doReturn(budget).when(writer).mappingBudget(0);
+				var checkpoint = LmdbAdjacencyCheckpoint.open(dir.toPath(), values, writer, projection);
+				var offers = new AtomicInteger();
+				checkpoint.onSaved(1L << 20, 0, null, null,
+						(source, mapped, current, step) -> offers.incrementAndGet());
+				try {
+					checkpoint.published(base, base.baseRevision()).run();
+					assertThat(ApplierStepping.awaitCondition(checkpoint::idleForTest, 30, TimeUnit.SECONDS)).isTrue();
+					assertThat(dir.toPath().resolve("adjacency.snapshot.postings.meta")).isRegularFile();
+					verify(budget).tryChargeSearchDirectory(rankBytes);
+					assertThat(budget.totalChargedBytes()).isZero();
+					assertThat(offers.get()).isZero();
+					assertThat(base.summaries().hasRankTable()).isTrue();
+				} finally {
+					checkpoint.stopWriter();
+					checkpoint.discard();
+				}
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	private static void repair(File dir, boolean pressure, boolean edit) throws Exception {

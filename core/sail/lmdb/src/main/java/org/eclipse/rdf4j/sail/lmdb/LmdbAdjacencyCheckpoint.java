@@ -536,7 +536,7 @@ final class LmdbAdjacencyCheckpoint {
 				LmdbSnapshotCodec.check(compact != null && !restored.stalePostings
 						&& files.loadRecovered(written, compact, mapped, restored, budget)
 						&& restored.typedCompanion && !restored.staleRegularStamp
-						&& !restored.refusedCompact && !restored.repairCompact);
+						&& !restored.refusedCompact && !restored.repairCompact && !restored.refusedRanks);
 				if (restored.requireExistingPostings) {
 					mapped.summaries().requireExistingPostings();
 				}
