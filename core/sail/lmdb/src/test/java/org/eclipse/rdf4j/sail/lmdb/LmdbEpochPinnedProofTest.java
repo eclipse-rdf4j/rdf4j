@@ -43,7 +43,7 @@ class LmdbEpochPinnedProofTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final IRI VALUE = VF.createIRI("urn:value");
 	private static final String REQUIRE = "rdf4j.lmdb.directAdjacency.snapshot.requireRestore";
-	private static final List<String> ROUTES = List.of("irKernelInterpreted", "irKernel",
+	private static final List<String> ROUTES = List.of("autoRows", "autoCount", "irKernelInterpreted", "irKernel",
 			"irAggregateInterpreted", "irAggregate");
 
 	@Test
@@ -115,21 +115,32 @@ class LmdbEpochPinnedProofTest {
 			assertThat(account.totalChargedBytes()).isZero();
 
 			System.setProperty(REQUIRE, "true");
-			var reopened = new LmdbStore(directory, config.setDirectAdjacencyBuildOnStart(true));
-			var restored = new SailRepository(reopened);
-			try (var reader = restored.getConnection()) {
-				assertThat(reopened.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
-				var direct = reopened.getBackingStore().directAdjacencyStore();
-				account = direct.memoryAccount();
-				var base = direct.publishedStateForTest().base();
-				base.awaitLexicalForTest();
-				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
-				assertThat(base.lexicalDiagnostics()).contains("lexical=restored").doesNotContain("+replay");
-				check("strict reopen", prepare(reader), truth, true);
-			} finally {
-				restored.shutDown();
+			// Reopen both an exact domain and a mixed domain on the same native pair.
+			for (boolean exact : new boolean[] { true, false }) {
+				var reopened = new LmdbStore(directory, config.setDirectAdjacencyBuildOnStart(true));
+				var restored = new SailRepository(reopened);
+				try (var reader = restored.getConnection()) {
+					assertThat(reopened.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+					var direct = reopened.getBackingStore().directAdjacencyStore();
+					account = direct.memoryAccount();
+					var base = direct.publishedStateForTest().base();
+					base.awaitLexicalForTest();
+					assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+					assertThat(base.lexicalDiagnostics()).contains("lexical=restored").doesNotContain("+replay");
+					check("strict reopen", prepare(reader), truth, exact);
+					if (exact) {
+						direct.eagerFoldingForTest(false);
+						replace(reader, true);
+						replace(truth, true);
+						AdjacencyEngagementTestAccess.awaitAppliedHead(reopened);
+						direct.consolidateNowForTest();
+						idle(direct);
+					}
+				} finally {
+					restored.shutDown();
+				}
+				assertThat(account.totalChargedBytes()).isZero();
 			}
-			assertThat(account.totalChargedBytes()).isZero();
 		} finally {
 			oracle.shutDown();
 		}
@@ -169,17 +180,22 @@ class LmdbEpochPinnedProofTest {
 	}
 
 	private record Probe(String route, String text, SailTupleQuery query) {
+		private static boolean count(String route) {
+			return route.equals("autoCount") || route.startsWith("irAggregate");
+		}
 	}
 
 	private static List<Probe> prepare(RepositoryConnection db) {
 		return ROUTES.stream().map(route -> {
-			String select = route.startsWith("irAggregate") ? "SELECT (COUNT(*) AS ?n)" : "SELECT ?s ?copy";
+			String select = Probe.count(route) ? "SELECT (COUNT(*) AS ?n)" : "SELECT ?s ?copy";
 			String text = select + " WHERE { ?s <urn:when> ?x . ?s ?p ?y BIND(?y AS ?copy) FILTER (<"
 					+ DTF.epochMillis + ">(?x) = ?copy) }";
 			var query = (SailTupleQuery) db.prepareTupleQuery(text);
 			query.setBinding("p", VALUE);
 			query.setLmdbResultCacheRequested(false);
-			query.setForcedLmdbExecutionStrategy(route);
+			if (!route.startsWith("auto")) {
+				query.setForcedLmdbExecutionStrategy(route);
+			}
 			return new Probe(route, text, query);
 		}).toList();
 	}
@@ -192,13 +208,27 @@ class LmdbEpochPinnedProofTest {
 			try (var actual = probe.query().evaluate(); var expected = oracle.evaluate()) {
 				var rows = QueryResults.asList(actual);
 				assertThat(rows).as(name).containsExactlyInAnyOrderElementsOf(QueryResults.asList(expected));
-				int matches = probe.route().startsWith("irAggregate")
+				int matches = Probe.count(probe.route())
 						? Integer.parseInt(rows.getFirst().getValue("n").stringValue())
 						: rows.size();
 				assertThat(matches).as(name).isEqualTo(exact ? 128 : 129);
 			}
 			String tier = probe.route().endsWith("Interpreted") ? "Interpreted" : "Generated";
 			String plan = probe.query().explain(Explanation.Level.Telemetry).toString();
+			if (probe.route().startsWith("auto")) {
+				boolean count = Probe.count(probe.route());
+				String work = count ? "packedFusedValuesActual" : "packedDirectComparisonsActual";
+				assertThat(plan).as(name)
+						.contains("nativeExecutionPath=" + (count ? "aggState" : "irKernel") + ",")
+						.containsPattern("nativeRowTermDomainEvaluationsActual=" + (exact ? 0 : 256) + "\\b");
+				if (exact) {
+					assertThat(plan).as(name).containsPattern(work + "=256\\b");
+				} else {
+					assertThat(plan).as(name)
+							.doesNotContain("packedDirectComparisonsActual=", "packedFusedValuesActual=");
+				}
+				continue;
+			}
 			assertThat(plan).as(name)
 					.contains("nativeExecutionPath=" + probe.route() + ",")
 					.containsPattern("nativeIr" + tier + "FillEntriesActual=[1-9]");
