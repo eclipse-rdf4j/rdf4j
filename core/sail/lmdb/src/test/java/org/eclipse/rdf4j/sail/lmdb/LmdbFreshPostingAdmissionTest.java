@@ -13,6 +13,8 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -47,6 +49,71 @@ class LmdbFreshPostingAdmissionTest {
 	@Test
 	void freshBuildReconsidersBothKindsOfSkippedOwners(@TempDir File directory) throws Exception {
 		buildFresh(directory, false, false);
+	}
+
+	@Test
+	void deferredRebuildReconsidersSkippedOwner(@TempDir File directory) throws Exception {
+		rebuild(directory, false);
+	}
+
+	@Test
+	void cancelledSupplementCannotPublishRebuiltTable(@TempDir File directory) throws Exception {
+		rebuild(directory, true);
+	}
+
+	private static void rebuild(File directory, boolean cancel) throws Exception {
+		var account = spy(new LmdbAdjacencyMemoryAccount(512L << 20));
+		var store = new LmdbStore(directory, options().setDirectAdjacencyEnabled(false));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var subject = vf.createIRI("urn:s");
+			var predicate = vf.createIRI("urn:plain");
+			connection.begin();
+			for (int i = 0; i < KEYS; i++) {
+				connection.add(subject, predicate, vf.createLiteral(i == 0 ? "helmet" : "label" + i));
+			}
+			connection.commit();
+			var backing = store.getBackingStore();
+			var values = backing.valueStore();
+			try (var family = new LmdbAdjacencyBuildTxnFamily(backing.getTripleStore(), 1);
+					var snapshot = values.tryLexicalBuildSnapshot();
+					var base = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), account,
+							1L << 20, 1L << 16, 1, null, LmdbNodePredicateOptions.ALL_PLANES,
+							values::literalDatatypeIds)) {
+				// Initial pressure keeps this owner below the priority threshold. Recover before the first scan.
+				var opened = new AtomicBoolean();
+				doAnswer(call -> opened.get() ? 256L << 20 : 0L).when(account).searchForecastHeap();
+				var publisher = Thread.currentThread();
+				values.beforeLexicalWorkerForTest = () -> {
+					if (opened.getAndSet(true) && cancel) {
+						publisher.interrupt();
+					}
+				};
+				if (cancel) {
+					try {
+						assertThat(LmdbLexicalBuildCoordinator.rebuild(base, snapshot, account)).isNull();
+						assertThat(publisher.isInterrupted()).isTrue();
+						assertThat(base.summaries()).isNull();
+					} finally {
+						Thread.interrupted();
+					}
+					opened.set(false);
+					values.beforeLexicalWorkerForTest = () -> opened.set(true);
+				}
+				String status = LmdbLexicalBuildCoordinator.rebuild(base, snapshot, account);
+				assertThat(opened).isTrue();
+				assertThat(status).contains("lexicalSupplemented=1,", "supplementKeys=" + KEYS + ",",
+						"supplementReads=" + KEYS + ",");
+				long ordinal = base.bindPredicate(values.getId(predicate));
+				var postings = LmdbLexicalChanges.postings(base.eager(ordinal, INCOMING));
+				assertThat(postings.candidates("helmet", false))
+						.containsExactly(values.getId(vf.createLiteral("helmet")));
+			}
+		} finally {
+			repository.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	static LmdbStoreConfig directConfig(boolean start) {

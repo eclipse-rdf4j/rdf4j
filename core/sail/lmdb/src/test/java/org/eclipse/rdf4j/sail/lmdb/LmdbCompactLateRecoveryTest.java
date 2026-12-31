@@ -67,7 +67,17 @@ class LmdbCompactLateRecoveryTest {
 		run(directory, roots, release, false);
 	}
 
+	@Test
+	void rebuildRetainsCompactInputsThroughPublication(@TempDir File directory) throws Exception {
+		run(directory, 32, true, false, true);
+	}
+
 	private static void run(File directory, int roots, boolean release, boolean shared) throws Exception {
+		run(directory, roots, release, shared, false);
+	}
+
+	private static void run(File directory, int roots, boolean release, boolean shared, boolean rebuild)
+			throws Exception {
 		int predicates = shared ? 4 : 2;
 		var config = new LmdbStoreConfig().setInlineLiterals(true).setValueOverlayEnabled(false);
 		var store = new ValueStore(directory, StoreProperties.forDictionary(directory), config, false, null,
@@ -98,8 +108,9 @@ class LmdbCompactLateRecoveryTest {
 			}); var real = store.tryLexicalBuildSnapshot()) {
 				var snapshot = mock(ValueStore.LexicalBuildSnapshot.class, delegatesTo(real));
 				try (
-						var build = new LmdbLexicalBuildCoordinator(snapshot, account, 1, 1, predicates,
-								System.nanoTime())) {
+						var build = rebuild ? null
+								: new LmdbLexicalBuildCoordinator(snapshot, account, 1, 1, predicates,
+										System.nanoTime())) {
 					var base = mock(LmdbInMemoryAdjacencyIndex.class);
 					when(base.csfBase()).thenReturn(index);
 					for (int p = 0; p < predicates; p++) {
@@ -126,11 +137,15 @@ class LmdbCompactLateRecoveryTest {
 						return null;
 					}).when(base).attachSummaries(any());
 					long quads = (long) roots * predicates + (shared ? 3 : 0);
-					build.completed(0, INCOMING, index, 0, System.nanoTime(), 0, quads, quads, quads, 0,
-							predicates - 1);
-					build.transferTo(base);
-					build.start(base);
-					build.awaitForTest();
+					if (rebuild) {
+						LmdbLexicalBuildCoordinator.rebuild(base, snapshot, account);
+					} else {
+						build.completed(0, INCOMING, index, 0, System.nanoTime(), 0, quads, quads, quads, 0,
+								predicates - 1);
+						build.transferTo(base);
+						build.start(base);
+						build.awaitForTest();
+					}
 					assertThat(hold.get()).isNotNull();
 					verify(snapshot).openWorker(any());
 					assertThat(account.searchHeapRefusals()).isPositive();
