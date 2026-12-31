@@ -2281,6 +2281,19 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if (!budget.inspectDegreeRun(values.rows.length)) {
 			return false;
 		}
+		if (observation == null) {
+			// Every key outside the distinct VALUES domain owns at least one row. If even the
+			// remaining rows cannot pay for inversion, avoid touching the mapped runs altogether.
+			// A requested prefix observation still needs the actual degrees, not a bound.
+			var census = metadata.statistics(request);
+			long rows = census.rows().orElse(-1L);
+			long keys = census.distinctKeys().orElse(-1L);
+			if (census.evidence() == NativeLmdbQuerySource.AccessEvidence.SNAPSHOT_EXACT
+					&& rows == run.population.predicateRows() && keys > values.rows.length && keys <= rows
+					&& rows - (keys - values.rows.length) <= threshold && metadata.scope() == scope) {
+				return false;
+			}
+		}
 		double total = 0D;
 		for (ValuesRow entry : values.rows) {
 			if (budget.expired() || metadata.scope() != scope) {
