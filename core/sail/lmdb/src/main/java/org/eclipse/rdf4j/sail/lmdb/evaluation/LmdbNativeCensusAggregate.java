@@ -440,11 +440,35 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 		return pages.tryAdvanceCommonContextShard((kindMask & (1 << S)) != 0, (kindMask & (1 << O)) != 0);
 	}
 
+	/**
+	 * A fixed subject forces root decoding and a DISTINCT object forces neighbor decoding. Grouped results have no
+	 * domain shortcut or structured cold quote. Bound the work of the full census without walking every page just to
+	 * compare it with an indexed subject lookup. The bound is advisory and never used for allocation.
+	 */
+	private LmdbNativeWork boundSubjectSweep(NativeLmdbQuerySource snapshot, WildcardAdjacency wildcard) {
+		if (constants[S] == UNKNOWN || constants[P] != UNKNOWN || groupFields.length == 0 || !distinctFields[O]) {
+			return null;
+		}
+		var profile = snapshot.pinnedLmdbSweepProfile();
+		if (profile == null) {
+			return null;
+		}
+		// Each predicate is visited. Per quad allow two header reads (at most one page), one root, one
+		// neighbor, one context and one weighted update with the same channel cost as RecipeCount.work.
+		double planes = wildcard.predicateCount();
+		return LmdbNativeWork.between(planes, planes + profile.entries() * (8D + channels.length));
+	}
+
 	private RecipeQuote inspectRecipe() throws IOException {
 		NativeCancellationToken cancellation = NativeCancellationToken.forSource(source);
 		try (NativeProbe probe = source.newProbe(); WildcardAdjacency wildcard = probe.wildcardAdjacency(true)) {
 			if (wildcard == null) {
 				return RecipeQuote.unavailable("wildcard adjacency unavailable");
+			}
+			cancellation.check();
+			LmdbNativeWork sweep = boundSubjectSweep(source, wildcard);
+			if (sweep != null) {
+				return new RecipeQuote(null, sweep, false, null);
 			}
 			RecipeCount count = countRecipe(probe, wildcard, cancellation);
 			if (count.unavailable() != null) {
@@ -555,6 +579,11 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 		try (NativeProbe probe = source.newProbe(); WildcardAdjacency wildcard = probe.wildcardAdjacency(true)) {
 			if (wildcard == null) {
 				return LmdbNativeWork.UNKNOWN;
+			}
+			cancellation.check();
+			LmdbNativeWork sweep = boundSubjectSweep(source, wildcard);
+			if (sweep != null) {
+				return sweep;
 			}
 			RecipeCount count = countRecipe(probe, wildcard, cancellation);
 			return count.unavailable() != null ? LmdbNativeWork.UNKNOWN : count.work(channels.length);
