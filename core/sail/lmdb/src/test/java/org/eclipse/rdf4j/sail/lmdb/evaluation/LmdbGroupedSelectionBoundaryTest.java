@@ -22,6 +22,8 @@ import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.algebra.Group;
+import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
@@ -119,19 +121,42 @@ class LmdbGroupedSelectionBoundaryTest {
 				var b = Values.iri("urn:r2");
 				var helm = Values.literal("helm");
 				var mint = Values.literal("mint");
-				// The 65th occurrence must decline without publishing a partial answer.
+				// The 65th weighted occurrence still uses only five physical edges.
 				for (var writer : List.of(actual, generic)) {
 					writer.add(b, search, mint, graph);
 				}
 				fold(store);
 				var added = answer(generic, query);
 				assertThat(total(added)).isEqualTo(258);
-				live.check(added, FUNDED, false, "overflow");
+				live.check(added, FUNDED, false, "weighted");
 				old.check(before, FUNDED, false, "first-pin");
+				// The physical bound counts every graph edge, regardless of repeated VALUES rows.
+				for (var writer : List.of(actual, generic)) {
+					writer.begin();
+					for (int i = 0; i < 59; i++) {
+						writer.add(b, search, mint, Values.iri("urn:extra:" + i));
+					}
+					writer.commit();
+				}
+				fold(store);
+				var full = answer(generic, query);
+				assertThat(total(full)).isEqualTo(435);
+				live.check(full, FUNDED, false, "full");
+				for (var writer : List.of(actual, generic)) {
+					writer.add(b, search, mint, Values.iri("urn:extra:59"));
+				}
+				fold(store);
+				var overflow = answer(generic, query);
+				assertThat(total(overflow)).isEqualTo(438);
+				live.check(overflow, FUNDED, false, "overflow");
+				old.check(before, FUNDED, false, "overflow-pin");
 				// At 64 occurrences again, r1 now has one of each needle instead of two helm.
 				for (var writer : List.of(actual, generic)) {
 					writer.begin();
 					writer.remove(b, search, mint, graph);
+					for (int i = 0; i < 60; i++) {
+						writer.remove(b, search, mint, Values.iri("urn:extra:" + i));
+					}
 					writer.remove(a, search, helm, graph);
 					writer.add(a, search, mint, graph);
 					writer.commit();
@@ -239,8 +264,17 @@ class LmdbGroupedSelectionBoundaryTest {
 			assertThat(budget.usedBytes()).as(stage).isZero();
 			long calls = NativeExpressionDomain.EVALUATIONS.get() - start;
 			var served = served(copies);
-			assertThat(served).as(stage).hasSize(1);
-			var target = served.getFirst();
+			assertThat(served).as(stage).hasSize(ordered ? 2 : 1);
+			if (ordered) {
+				var order = served.stream().filter(Order.class::isInstance).toList();
+				assertThat(order).as(stage).hasSize(1);
+				assertThat(order.getFirst().getStringMetricActual(LmdbNativeExplain.EXECUTION_PATH)).as(stage)
+						.isEqualTo(stage.equals("sliced") ? LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K
+								: LmdbNativeAttemptMetrics.PATH_ORDERED_FULL_SORT);
+			}
+			var groups = served.stream().filter(Group.class::isInstance).toList();
+			assertThat(groups).as(stage).hasSize(1);
+			var target = groups.getFirst();
 			if (stage.equals("empty")) {
 				assertThat(calls).isZero();
 			} else if (stage.equals("refused") || stage.equals("overflow") || stage.equals("disabled")) {

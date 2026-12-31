@@ -416,6 +416,11 @@ final class LmdbNativeParallelKernelAggregate {
 		long adjacencyKeys = rootAdjacency < 0 ? -1L : queryViews[rootAdjacency].keyCount();
 		if (rootAdjacency >= 0) {
 			totalWork = adjacencyRootWork(totalWork, adjacencyKeys);
+			if (pageProducer && !composedRoot && !orderedReplay
+					&& rootProducer instanceof LmdbNativeKernelIr.EnumerateAdjKeys keys
+					&& preferCompletedRootGroups(lowered, keys, row, adjacencyKeys, desiredWorkers)) {
+				pageProducer = false;
+			}
 		}
 		if (!meetsWorkThreshold(totalWork)) {
 			return debugDecline(explainTarget, "below-threshold");
@@ -681,6 +686,42 @@ final class LmdbNativeParallelKernelAggregate {
 		return (byPredicate || byObject)
 				&& aggregate.outputs.length == 1 && aggregate.outputs[0].kind == LmdbNativeKernelIr.AGG_COUNT_STAR
 				&& !aggregate.outputs[0].hookDistinct;
+	}
+
+	// Page windows have to merge canonical partials even for roots that do not span workers.
+	// Use the posting bound only to price that map. Both partition choices still evaluate the filter.
+	static boolean preferCompletedRootGroups(LmdbNativeKernelLowering.Lowered lowered,
+			LmdbNativeKernelIr.EnumerateAdjKeys keys, RowState row, long roots, int workers) {
+		if (keys.bySubject || keys.wildcard || roots < 2L * workers || row.memoryScope == null) {
+			return false;
+		}
+		var schedule = lowered.kernel.producerSchedules.forNode(keys);
+		if (schedule == null || !groupedPageCount(lowered.kernel, schedule)) {
+			return false;
+		}
+		var aggregate = (Aggregate) lowered.kernel.terminal;
+		long capacity = PartialMemory.singleKeyCountCapacity(row.memoryScope.regularRemainingBytes(), workers,
+				aggregate.stride(), row.slots.length);
+		if (roots <= capacity || aggregate.groupCols[0] != keys.keyCol
+				|| !ownsCompleteAdjacencyGroups(lowered.kernel.pipeline, aggregate, lowered.bindings.groupLayout, keys,
+						row)) {
+			return false;
+		}
+		var filter = schedule.incomingFilter(lowered.kernel);
+		var hook = lowered.bindings.filterHooks[filter.filterId];
+		if (hook.argSlots.length == 1) {
+			var recipe = LmdbNativeLexicalCandidates.recipe(hook.source.filter, hook.argSlots[0]);
+			var metadata = row.source.accessMetadata();
+			if (recipe != null && recipe.supportsDefaultLocale() && metadata != null && metadata.scope() != null) {
+				long predicate = lowered.bindings.adjacencies[keys.adjacency].predicate;
+				var profile = metadata.lexicalPostings(predicate, recipe.needle(),
+						recipe.mode() == LmdbNativeStringMatcher.CaseMode.LOWER);
+				if (profile != null && profile.maximumIds() >= 0 && profile.maximumIds() <= capacity) {
+					return false;
+				}
+			}
+		}
+		return true;
 	}
 
 	// Splitting a lexical page into root ordinals loses its learned mask and prevents
@@ -4782,6 +4823,18 @@ final class LmdbNativeParallelKernelAggregate {
 			bytes = add(bytes, arrayBytes(outputCount, Long.BYTES)); // sums references
 			bytes = add(bytes, arrayBytes(outputCount, Long.BYTES)); // eligible sample references
 			return add(bytes, arrayBytes(outputCount, Long.BYTES)); // distinct set references
+		}
+
+		private static long singleKeyCountCapacity(long available, int workers, int stride, int slots) {
+			// Price the physical id, its canonical key and the count separately. At 75% load with doubling,
+			// a grown map uses fewer than three buckets per group. Include the initial table per owner too.
+			long group = KEY_OBJECT_BYTES + HASH_ENTRY_BYTES + PARTIAL_OBJECT_BYTES
+					+ 3L * arrayBytes(1, Long.BYTES) + 3L * HASH_BUCKET_BYTES;
+			long owner = MAP_OBJECT_BYTES + OWNER_OBJECT_BYTES + arrayBytes(16, HASH_BUCKET_BYTES);
+			// A worker's partial batch can coexist with the coordinator map. The latter has at most
+			// two partitions per worker. This is a planning estimate, not a substitute for ledger admission.
+			long worker = workerScratchBytes(stride, slots) + PARTIAL_BATCH_GROUPS * group + 3L * owner;
+			return Math.max(0L, available - workers * worker) / group;
 		}
 
 		private static long groupKeyBytes(LongsKey key) {

@@ -602,7 +602,8 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 			NativeLmdbQuerySource.NativeAdjacency adjacency, long knownRoots, double rows) {
 		boolean deferred = adjacency.hasDeferredCounts();
 		long roots = knownRoots >= 0L || deferred ? knownRoots : adjacency.keyCount();
-		boolean pages = LmdbNativeParallelKernelAggregate.usesPagePartitions(lowered.kernel, root);
+		boolean pages = LmdbNativeParallelKernelAggregate.usesPagePartitions(lowered.kernel, root)
+				&& !LmdbNativeParallelKernelAggregate.preferCompletedRootGroups(lowered, root, row, roots, workers);
 		// A continued root can occupy several pages. Price by roots until execution prepares the directory,
 		// but keep the maximum window count and possible group merges for either physical partitioning.
 		boolean unknownPages = pages && deferred;
