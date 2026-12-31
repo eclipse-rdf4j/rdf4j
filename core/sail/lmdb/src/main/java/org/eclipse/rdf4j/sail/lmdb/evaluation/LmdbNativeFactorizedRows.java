@@ -415,9 +415,8 @@ final class LmdbNativeFactorizedRows {
 				branches[d - flatCount].valueRows = values.rows.length;
 			}
 			if (role == ROLE_ENUM && flatCount == 2 && n == 3 && seedMask == 0L
-					&& filters.length == 1 && order[0] instanceof ValuesPlan graphs
-					&& order[1] instanceof ValuesPlan needles) {
-				branches[0].prepareGraphReplay(graphs, needles, row);
+					&& filters.length == 1 && order[0] instanceof ValuesPlan graphs) {
+				branches[0].prepareGraphReplay(graphs, order[1], row);
 			}
 			if (lexical != null) {
 				branches[d - flatCount].lexical = lexical;
@@ -1644,15 +1643,24 @@ final class LmdbNativeFactorizedRows {
 					&& Arrays.binarySearch(freshSlots, pattern.o.slot) >= 0;
 		}
 
-		// Both prefix tables contain exact IDs, including execution-local IDs for synthetic terms.
-		// Capture the reusable binary text proof before a distinct prefix can retire its pair sketch.
-		private void prepareGraphReplay(ValuesPlan graphs, ValuesPlan needles, RowState row) {
+		// Both a fully bound VALUES column and a mandatory request pattern supply exact needle IDs.
+		// The request subject remains in the prefix. It cannot be a third dependency of the enumeration.
+		private void prepareGraphReplay(ValuesPlan graphs, SlotPlan producer, RowState row) {
+			long needle;
+			if (producer instanceof ValuesPlan values && values.bindsAllSlotsEveryRow && !values.exactFilterRewrite
+					&& values.rows.length >= 2 && Long.bitCount(values.producedMask) == 1) {
+				needle = values.producedMask;
+			} else if (producer instanceof PatternPlan request && request.p.isConstant() && !request.p.hasSlot()
+					&& request.o.hasSlot() && !request.o.isConstant() && !request.hasRepeatedSlot()) {
+				needle = 1L << request.o.slot;
+			} else {
+				return;
+			}
 			if (pattern == null || !freshObjectFilter() || !pattern.c.hasSlot() || pattern.c.isConstant()
 					|| !pattern.p.isConstant() || pattern.p.hasSlot() || !pattern.s.hasSlot() || pattern.s.isConstant()
-					|| !graphs.bindsAllSlotsEveryRow || !needles.bindsAllSlotsEveryRow
-					|| graphs.exactFilterRewrite || needles.exactFilterRewrite || needles.rows.length < 2
-					|| graphs.producedMask != (1L << pattern.c.slot) || Long.bitCount(needles.producedMask) != 1
-					|| keySlots.length != 2 || pairMask != (needles.producedMask | (1L << pattern.o.slot))
+					|| !graphs.bindsAllSlotsEveryRow || graphs.exactFilterRewrite
+					|| graphs.producedMask != (1L << pattern.c.slot) || needle == graphs.producedMask
+					|| keySlots.length != 2 || pairMask != (needle | (1L << pattern.o.slot))
 					|| row.remainingDemand().bounded() || row.hashedExpressionDomains
 					|| !filters[0].capabilities().replaySafe()) {
 				return;
