@@ -857,7 +857,7 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			int size = 0;
 			for (Binding binding : bindings) {
 				Value value = binding.getValue();
-				long id = idOf(value, layout.positionMask(binding.getName()));
+				long id = valuesId(value, layout.positionMask(binding.getName()));
 				if (!termProbeSafeId(id, value)) {
 					// allocated by collectSyntheticValues before compilation started; only variables it
 					// marked may carry synthetic ids (others must keep raw-id semantics and fall back)

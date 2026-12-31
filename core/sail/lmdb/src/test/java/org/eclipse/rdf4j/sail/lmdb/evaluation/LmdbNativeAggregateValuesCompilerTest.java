@@ -99,6 +99,60 @@ class LmdbNativeAggregateValuesCompilerTest {
 	private static final long LANGUAGE_TRIPLE_TERM_ID = ValueIds.createId(ValueIds.T_TRIPLE, 9L);
 
 	@Test
+	void valuesIrisKeepExplicitNamespaceBoundariesAndSnapshotMisses() {
+		IRI canonical = VF.createIRI("urn:test:", "subject");
+		IRI explicit = VF.createIRI("urn:test:sub", "ject");
+		assertThat(explicit).isEqualTo(canonical);
+		assertThat(explicit.getNamespace()).isNotEqualTo(canonical.getNamespace());
+
+		// Model a noncanonical dictionary that can return different exact records for alternative splits.
+		var source = new SingleStatementSource() {
+			Object scope = new Object();
+			long alternative = NAME_2_ID;
+			int reads;
+
+			@Override
+			public Object valueLookupScope() {
+				return scope;
+			}
+
+			@Override
+			public long idOf(Value value) {
+				reads++;
+				return ((IRI) value).getNamespace().equals(canonical.getNamespace()) ? SUBJECT_ID : alternative;
+			}
+		};
+		var strategy = new LmdbNativeEvaluationStrategy(new EmptyTripleSource(), null, null, 0L,
+				new EvaluationStatistics(), false);
+		var planner = new LmdbNativeAggregatePlanner(new QueryEvaluationContext.Minimal((Dataset) null), strategy,
+				source);
+		var first = new MapBindingSet(1);
+		first.addBinding("term", canonical);
+		var second = new MapBindingSet(1);
+		second.addBinding("term", explicit);
+		var assignment = new BindingSetAssignment();
+		assignment.setBindingNames(Set.of("term"));
+		assignment.setBindingSets(List.of(first, second, first));
+		planner.collectSyntheticValues(assignment);
+		var compiled = (ValuesPlan) planner.compileValues(assignment);
+		assertThat(compiled.rows[0].values).containsExactly(SUBJECT_ID);
+		assertThat(compiled.rows[1].values).containsExactly(NAME_2_ID);
+		assertThat(compiled.rows[2].values).containsExactly(SUBJECT_ID);
+		assertThat(source.reads).isEqualTo(2);
+
+		source.scope = new Object();
+		source.alternative = UNKNOWN_ID;
+		assertThat(planner.valuesId(explicit, 0)).isEqualTo(UNKNOWN_ID);
+		assertThat(planner.valuesId(explicit, 0)).isEqualTo(UNKNOWN_ID);
+		assertThat(planner.valuesId(canonical, 0)).isEqualTo(SUBJECT_ID);
+		assertThat(source.reads).isEqualTo(4);
+		source.scope = new Object();
+		source.alternative = NAME_1_ID;
+		assertThat(planner.valuesId(explicit, 0)).isEqualTo(NAME_1_ID);
+		assertThat(source.reads).isEqualTo(5);
+	}
+
+	@Test
 	void semanticConditionCompilerPropagatesQueryFatalPreparationErrors() {
 		LmdbNativeEvaluationStrategy strategy = mock(LmdbNativeEvaluationStrategy.class);
 		when(strategy.precompile(any(ValueExpr.class), any(QueryEvaluationContext.class)))
@@ -609,7 +663,7 @@ class LmdbNativeAggregateValuesCompilerTest {
 		return new StatementPattern(Var.of("subject"), Var.of("predicate", LINK, true), Var.of("term"));
 	}
 
-	private static final class SingleStatementSource implements NativeLmdbQuerySource {
+	private static class SingleStatementSource implements NativeLmdbQuerySource {
 		private static final Map<Value, Long> IDS = Map.of(
 				SUBJECT, SUBJECT_ID,
 				LINK, LINK_ID,
