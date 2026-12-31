@@ -609,12 +609,17 @@ final class LmdbNativeLexicalCandidates {
 				outcome = result;
 				samples++;
 				if (directoryCountdown == 0 && !productiveExclusions) {
-					if (result < 0 && samples > DIRECTORY_PREFIX && misses == samples - 1) {
-						// The sparse sample found a rejection. Judge the new region afresh.
+					int rejections = samples - misses;
+					if (samples > DIRECTORY_PREFIX && result < 0 && rejections == 2) {
+						// Confirm a change in selectivity once, with a fresh dense sample.
+						directoryCountdown = -1;
 						samples = 1;
 						misses = 0;
-					} else if (samples >= DIRECTORY_PREFIX && misses == samples) {
-						directoryCountdown = DIRECTORY_STRIDE - 1;
+					} else if (samples >= DIRECTORY_PREFIX && rejections <= 1 && result == 0) {
+						// Vary the stride to avoid synchronizing with regularly spaced hits.
+						// After n gaps the distance is n * DIRECTORY_STRIDE - bitCount(n).
+						int gap = samples - DIRECTORY_PREFIX + 1;
+						directoryCountdown = DIRECTORY_STRIDE - 2 + Integer.numberOfTrailingZeros(gap);
 					}
 				}
 			}

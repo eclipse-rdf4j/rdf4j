@@ -62,18 +62,25 @@ class LmdbMixedValuesDirectoryTest {
 
 			String hits = subjects(60_000, 128);
 			String misses = subjects(10_000, 4_096);
-			for (boolean hitsFirst : List.of(false, true)) {
-				String values = hitsFirst ? hits + misses : misses + hits;
-				String text = "SELECT ?s ?o WHERE { VALUES ?s { " + values + "<urn:miss60000> } ?s <"
-						+ LABEL + "> ?o FILTER(CONTAINS(LCASE(STR(?o)), 'e-6')) }";
-				check(writer, reference, softly, text, hitsFirst);
-			}
+			check(writer, reference, softly, misses + hits, "last");
+			check(writer, reference, softly, hits + misses, "first");
+			check(writer, reference, softly, periodicSubjects(), "periodic");
+			check(writer, reference, softly, subjects(20_000, 1) + hits + subjects(10_000, 4_095), "outlier");
 		} finally {
 			repo.shutDown();
 			oracle.shutDown();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 		softly.assertAll();
+	}
+
+	private static String periodicSubjects() {
+		// After a short prefix, each block of 21 subjects has one match at its end.
+		var values = new StringBuilder(subjects(60_000, 16));
+		for (int block = 0; block < 112; block++) {
+			values.append(subjects(10_000 + block * 20, 20)).append(subjects(60_016 + block, 1));
+		}
+		return values.append(subjects(12_240, 1_856)).toString();
 	}
 
 	private static String subjects(int first, int count) {
@@ -85,7 +92,9 @@ class LmdbMixedValuesDirectoryTest {
 	}
 
 	private static void check(RepositoryConnection writer, RepositoryConnection reference, SoftAssertions softly,
-			String text, boolean hitsFirst) {
+			String values, String hitOrder) {
+		String text = "SELECT ?s ?o WHERE { VALUES ?s { " + values + "<urn:miss60000> } ?s <"
+				+ LABEL + "> ?o FILTER(CONTAINS(LCASE(STR(?o)), 'e-6')) }";
 		var expected = reference.prepareTupleQuery(text);
 		expected.setIncludeInferred(false);
 		try (var oracle = expected.evaluate()) {
@@ -109,7 +118,7 @@ class LmdbMixedValuesDirectoryTest {
 				long reads = work(root, "lexicalDualBoundReadsActual") + work(root, "lexicalDualEmptyGroupsActual");
 				long probes = work(root, "lexicalMembershipProbesActual");
 				long calls = work(root, "nativeIrValueFilterEvaluationsActual");
-				String where = strategy + " hitsFirst=" + hitsFirst + " reads=" + reads + " probes=" + probes
+				String where = strategy + " hitOrder=" + hitOrder + " reads=" + reads + " probes=" + probes
 						+ " calls=" + calls;
 				System.out.println(where);
 				// Permit a fresh sample or a bounded pause, but screen most of the 4,096 distinct misses.
