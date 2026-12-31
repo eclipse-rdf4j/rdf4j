@@ -2866,9 +2866,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 				return 0;
 			}
 			int group = group(page);
-			return groupMasks.excludes(group, groupSize(group), field, bit)
-					? Math.min(limit, groupStart(group + 1) - page)
-					: 0;
+			long excluded = groupMasks.excludedPages(group, field, bit) >>> (page - groupStart(group));
+			int span = Math.min(limit, groupStart(group + 1) - page);
+			return Math.min(span, Long.numberOfTrailingZeros(~excluded));
 		}
 
 		int groupSize(int index) {

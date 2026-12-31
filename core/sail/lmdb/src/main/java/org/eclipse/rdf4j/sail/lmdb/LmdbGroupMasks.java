@@ -259,15 +259,22 @@ final class LmdbGroupMasks implements AutoCloseable {
 	}
 
 	boolean excludes(int group, int groupSize, int field, int bit) {
-		if (group < 0 || group >= groups || groupSize <= 0 || groupSize > Long.SIZE || field < 0 || field >= FIELDS
-				|| fields[field] == null) {
-			return false;
+		return groupSize > 0 && groupSize <= Long.SIZE
+				&& excludedPages(group, field, bit) == (-1L >>> (Long.SIZE - groupSize));
+	}
+
+	// The union can prove absence only on pages that contributed this field.
+	// A positive bit (including a collision) cannot exclude any of them.
+	long excludedPages(int group, int field, int bit) {
+		if (group < 0 || group >= groups || field < 0 || field >= FIELDS || fields[field] == null) {
+			return 0;
 		}
 		int words = LmdbGroupFeatures.words(field);
 		int base = group * (words + 1);
 		long[] source = fields[field];
-		return bit >= 0 && bit < words * Long.SIZE && source[base + words] == (-1L >>> (Long.SIZE - groupSize))
-				&& (source[base + (bit >>> 6)] & (1L << bit)) == 0;
+		return bit >= 0 && bit < words * Long.SIZE && (source[base + (bit >>> 6)] & (1L << bit)) == 0
+				? source[base + words]
+				: 0;
 	}
 
 	LmdbGroupMasks retain() {

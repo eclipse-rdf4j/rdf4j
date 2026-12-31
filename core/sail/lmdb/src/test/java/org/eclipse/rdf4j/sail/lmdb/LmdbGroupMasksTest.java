@@ -150,6 +150,42 @@ class LmdbGroupMasksTest {
 	}
 
 	@Test
+	void absentFeatureSkipsOnlyCoveredPagesAroundAHole() throws IOException {
+		byte[] image;
+		try (var masks = LmdbGroupMasks.create(account, 2)) {
+			var page = new LmdbGroupFeatures();
+			page.bits[LmdbGroupFeatures.offset(LANGUAGE)] = 1L;
+			for (int local = 0; local < 64; local++) {
+				if (local != 3 && local != 62) {
+					masks.add(0, local, page);
+				}
+			}
+			masks.add(1, 0, page);
+			image = encode(masks);
+		}
+		try (var input = input(image); var summaries = LmdbPageSummaries.create(1, account)) {
+			var header = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			header[1] = -2;
+			header[5] = 1;
+			header[6] = Long.MIN_VALUE;
+			assertThat(summaries.install(1, 65, 0, header, 0)).isTrue();
+			var masks = LmdbGroupMasks.readSnapshot(input, account, 65, null);
+			assertThat(summaries.takeGroupMasks(1, 65, null, masks)).isTrue();
+			assertThat(masks.excludes(0, 64, LANGUAGE, 1)).isFalse();
+			var plane = summaries.plane(1);
+			assertThat(plane.featureGap(0, 65, LANGUAGE, 1)).isEqualTo(3);
+			assertThat(plane.featureGap(3, 5, LANGUAGE, 1)).isZero();
+			assertThat(plane.featureGap(4, 64, LANGUAGE, 1)).isEqualTo(58);
+			assertThat(plane.featureGap(4, 5, LANGUAGE, 1)).isEqualTo(5);
+			assertThat(plane.featureGap(62, 3, LANGUAGE, 1)).isZero();
+			assertThat(plane.featureGap(63, 2, LANGUAGE, 1)).isOne();
+			assertThat(plane.featureGap(64, 2, LANGUAGE, 1)).isOne();
+			assertThat(plane.featureGap(4, 64, LANGUAGE, 0)).isZero();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void planeCheckpointPreservesFirstShortShardAndFollowingGroup() throws IOException {
 		var base = mock(LmdbInMemoryAdjacencyIndex.class);
 		var catalog = mock(LmdbAdjacencyPredicateCatalog.class);
