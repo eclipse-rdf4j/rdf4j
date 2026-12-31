@@ -676,6 +676,7 @@ final class LmdbAdjacencyCheckpoint {
 					&& (needsCompanion(base) || base.summaries().hasRankTable())) {
 				try {
 					var companion = new LmdbSnapshotFiles.Work();
+					companion.freshParent = true;
 					compact = files.saveRecovered(base, written, companion);
 					complete = !companion.omittedFoldedOwner;
 				} catch (IOException | UncheckedIOException | LmdbAdjacencyMemoryRefusedException

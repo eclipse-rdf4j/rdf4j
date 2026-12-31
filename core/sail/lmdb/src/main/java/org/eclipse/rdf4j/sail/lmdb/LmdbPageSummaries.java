@@ -343,8 +343,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 		return false;
 	}
 
-	boolean writeRecovered(LmdbSnapshotOutput out, byte[] compactStamp, LmdbInMemoryAdjacencyIndex base)
-			throws IOException {
+	boolean writeRecovered(LmdbSnapshotOutput out, byte[] compactStamp, LmdbInMemoryAdjacencyIndex base,
+			boolean freshParent) throws IOException {
+		// Deferred page completion also retains a replaced table. Only a repair of the old primary
+		// must carry forward regular owners that were loaded from its previous companion.
+		boolean replacing = !freshParent && replaced != null;
 		boolean any = false;
 		boolean omitted = false;
 		for (int slot = 0; slot < planes.length; slot++) {
@@ -376,13 +379,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 				continue;
 			}
 			// A fresh typed companion must not repeat trigrams written into the primary.
-			if (!owner.hasTrigrams() || replaced == null && compactStamp != null
+			if (!owner.hasTrigrams() || !replacing && compactStamp != null
 					&& (p.changes == null || !p.changes.derived())) {
 				continue;
 			}
 			// Do not duplicate compatible primary owners. Keep previously loaded companion owners
 			// when this replacement adds more coverage to their immutable file.
-			if (replaced != null && !replaced.needsPostingRepair(slot)
+			if (replacing && !replaced.needsPostingRepair(slot)
 					&& !LmdbLexicalChanges.postings(p).fromCompanion()) {
 				continue;
 			}

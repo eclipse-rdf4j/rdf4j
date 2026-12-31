@@ -339,6 +339,7 @@ final class LmdbSnapshotFiles {
 		boolean repairCompact;
 		boolean refusedCompact;
 		boolean refusedRanks;
+		boolean freshParent;
 		boolean omittedFoldedOwner;
 		LmdbRoutingResidency lexical;
 		long descriptorBytes;
@@ -400,7 +401,7 @@ final class LmdbSnapshotFiles {
 					} else {
 						work.omittedFoldedOwner = base.summaries()
 								.writeRecovered(output,
-										typed ? PostingSemantics.COMPACT_STAMP : null, base);
+										typed ? PostingSemantics.COMPACT_STAMP : null, base, work.freshParent);
 					}
 				}
 				digest = frames.finish();
