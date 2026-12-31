@@ -1597,7 +1597,7 @@ final class LmdbNativePredicateProof {
 				continue;
 			}
 			if (!(child instanceof PatternPlan pattern)
-					|| !LmdbNativeValueRunExtrema.unrestrictedExceptRange(pattern)
+					|| !LmdbNativeValueRunExtrema.pairObjectDomain(pattern)
 					|| bound != (1L << pattern.o.slot)) {
 				return null;
 			}

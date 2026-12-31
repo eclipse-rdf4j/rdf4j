@@ -70,9 +70,20 @@ record LmdbNativeValueRunExtrema(long predicate, long keys) {
 		return pattern.range == null && objectDomain(pattern);
 	}
 
+	// Pair specialization needs a superset of possible objects only. A predicate that also
+	// binds a slot always probes its constant ID. Keep the original producer and its slot check.
+	static boolean pairObjectDomain(PatternPlan pattern) {
+		return !pattern.s.isConstant() && objectDomain(pattern, pattern.p.bindConstant);
+	}
+
 	private static boolean objectDomain(PatternPlan pattern) {
+		return objectDomain(pattern, false);
+	}
+
+	private static boolean objectDomain(PatternPlan pattern, boolean allowBoundPredicate) {
 		if (pattern.namedContextScope || pattern.contexts.isFixed() || pattern.c.isConstant()
-				|| pattern.c.hasSlot() || !pattern.p.isConstant() || pattern.p.constant <= 0 || pattern.p.hasSlot()
+				|| pattern.c.hasSlot() || !pattern.p.isConstant() || pattern.p.constant <= 0
+				|| pattern.p.hasSlot() && !allowBoundPredicate
 				|| pattern.o.isConstant() || !pattern.o.hasSlot()
 				|| pattern.hasRepeatedSlot()) {
 			return false;
