@@ -2621,6 +2621,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 		// Private to this immutable plane. Later folds may retain the correction
 		// IDs without inheriting any assumption about the literals behind them.
 		LmdbCompactLiteralPostings correctionIndex;
+		// An optional complete pair belongs only to this plane. Snapshots preserve the
+		// ordinary directory and never serialize a partial owner as complete.
+		LmdbLexicalChanges.CorrectionPair pairedCorrections;
 		LmdbFoldedPostingRanks foldedRanks;
 
 		// A fold may share candidate IDs after a weight transfer. Only this plane owns the proof.
@@ -3003,6 +3006,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 				if (foldedRanks != null) {
 					foldedRanks.close();
 				}
+				if (pairedCorrections != null) {
+					pairedCorrections.close();
+				}
 				if (correctionIndex != null) {
 					discardCorrectionIndex();
 				}
@@ -3185,7 +3191,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	private static long planeBytes(long count, int groups) {
 		// No auxiliary directory on globally aligned planes.
-		return groups == 0 ? 168 + 8 * Math.ceilDiv(count, GROUP) : 168 + 8L * groups + 24 + 4L * (groups + 1);
+		return groups == 0 ? 176 + 8 * Math.ceilDiv(count, GROUP) : 176 + 8L * groups + 24 + 4L * (groups + 1);
 	}
 
 	private Plane allocate(int slot, KeyDomain domain) {
@@ -3352,12 +3358,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	void fold(LmdbInMemoryAdjacencyIndex next, LmdbInMemoryAdjacencyIndex previous, LmdbPageSummaries old,
 			LmdbAdjacencyOverlaySet prefix, LmdbLexicalAccumulator worker) {
-		fold(next, previous, old, prefix, worker, null, null);
+		fold(next, previous, old, prefix, worker, null, null, false);
 	}
 
 	void fold(LmdbInMemoryAdjacencyIndex next, LmdbInMemoryAdjacencyIndex previous, LmdbPageSummaries old,
 			LmdbAdjacencyOverlaySet prefix, LmdbLexicalAccumulator dictionary, LmdbAdjacencyDeltaGeneration suffix,
-			LmdbAdjacencyOverlaySet lagging) {
+			LmdbAdjacencyOverlaySet lagging, boolean allowPair) {
 		long[] scratch = new long[IRI_WORDS];
 		long[] endpoints = dictionary == null ? null : new long[GROUP];
 		var changes = changedPages(next, prefix);
@@ -3646,6 +3652,21 @@ final class LmdbPageSummaries implements AutoCloseable {
 						&& target.changes == source.changes && target.correctionIndex == null) {
 					recoverCorrections(target, domain, worker);
 				}
+				if (allowPair && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+						&& source != null && source.changes != null && source.correctionIndex != null
+						&& target.correctionIndex == null && target.changes != null
+						&& target.changes != source.changes) {
+					try {
+						target.pairedCorrections = target.changes.pair(source, prefix, worker, account);
+					} catch (IOException failure) {
+						throw new UncheckedIOException(failure);
+					}
+					if (target.pairedCorrections != null) {
+						long retained = target.pairedCorrections.bytes();
+						target.bytes += retained;
+						bytes += retained;
+					}
+				}
 				long endReads = worker.dictionaryReads();
 				incomingFoldReads += endReads - reads;
 				if (endReads != reads && logger.isDebugEnabled()) {
@@ -3829,6 +3850,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 			if (source != null) {
 				retainPredicateFacts(slot, source, target);
+				// Completing the same immutable base preserves both correction runs.
+				if (source.pairedCorrections != null) {
+					target.pairedCorrections = source.pairedCorrections.retain();
+					long retained = target.pairedCorrections.bytes();
+					target.bytes += retained;
+					bytes += retained;
+				}
 			}
 			var merger = new Merger(target, domain, worker, scratch);
 			// Missing incoming pages may be the only source of coverage for a whole group.

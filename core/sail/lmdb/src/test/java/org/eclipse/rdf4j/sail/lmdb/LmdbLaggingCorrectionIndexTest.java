@@ -12,12 +12,14 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.File;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
@@ -41,6 +43,8 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.unicodePostings", value = "true")
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "false")
+@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "1")
 class LmdbLaggingCorrectionIndexTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final IRI LABEL = VF.createIRI("urn:label");
@@ -55,6 +59,8 @@ class LmdbLaggingCorrectionIndexTest {
 
 	private enum Churn {
 		DISJOINT,
+		EDIT,
+		REFUSED,
 		TRANSIENT,
 		DELETED,
 		LATER
@@ -66,6 +72,16 @@ class LmdbLaggingCorrectionIndexTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.minIntervalSeconds", value = "0")
 	void mixedSixCommitPrefixRemainsSelective(@TempDir File directory) throws Exception {
 		churn(directory, Churn.DISJOINT);
+	}
+
+	@Test
+	void laterChangesCannotUseStaleCorrectionHits(@TempDir File directory) throws Exception {
+		churn(directory, Churn.EDIT);
+	}
+
+	@Test
+	void noReaderForTheSecondIndexKeepsTheFullDirectory(@TempDir File directory) throws Exception {
+		churn(directory, Churn.REFUSED);
 	}
 
 	@Test
@@ -158,7 +174,8 @@ class LmdbLaggingCorrectionIndexTest {
 			assertThat(plane.changes).as("directory of live prefix IDs").isNotNull();
 			int live = POSITIONS * 3 / 4;
 			assertThat(plane.changes.exceptionCount()).isEqualTo(live);
-			if (mode == Churn.DISJOINT) {
+			boolean promote = mode == Churn.DISJOINT || mode == Churn.EDIT;
+			if (promote || mode == Churn.REFUSED) {
 				assertThat(plane.correctionIndex).as("index of live prefix IDs").isNotNull();
 				assertThat(plane.correctionIndex.rootCount()).isEqualTo(live);
 				assertThat(base.summaries().incomingFoldReads).isEqualTo(live);
@@ -168,20 +185,101 @@ class LmdbLaggingCorrectionIndexTest {
 				assertThat(base.summaries().incomingFoldReads).isZero();
 				assertThat(candidates(direct, predicate)).isBetween(2 * live, 2 * live + 1);
 			}
-			direct.consolidateNowForTest();
-			assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + revisions);
-			if (!later) {
-				var current = direct.publishedStateForTest().base();
-				var merged = current.eager(current.bindPredicate(predicate),
-						LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
-				assertThat(merged.changes).as("full fold retains the posting owner").isNotNull();
-				int retained = deleted ? 2 * live - 1 : 2 * live;
-				assertThat(merged.changes.exceptionCount()).isEqualTo(retained);
-				assertThat(candidates(direct, predicate)).isEqualTo(retained + 1);
+			try (var original = direct.acquire(start + revisions)) {
+				var reservations = new ArrayList<TxnManager.ReaderReservation>();
+				try {
+					if (mode == Churn.REFUSED) {
+						var readers = backing.valueStore().getTxnManager();
+						while (readers.tryDoWith((stack, txn) -> true, () -> null) != null) {
+							reservations.add(readers.reserveReadTxnPinnedFamily(
+									readers.availableReadTxnSlots(TxnManager.POOL_SIZE, 0)));
+						}
+					}
+					direct.consolidateNowForTest();
+				} finally {
+					reservations.forEach(TxnManager.ReaderReservation::close);
+				}
+				assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + revisions);
+				if (!later) {
+					var current = direct.publishedStateForTest().base();
+					var merged = current.eager(current.bindPredicate(predicate),
+							LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+					assertThat(merged.changes).as("full fold retains the posting owner").isNotNull();
+					int retained = deleted ? 2 * live - 1 : 2 * live;
+					assertThat(merged.changes.exceptionCount()).isEqualTo(retained);
+					if (promote) {
+						assertThat(merged.pairedCorrections).isNotNull();
+						assertThat(merged.pairedCorrections.first()).isSameAs(plane.correctionIndex);
+						assertThat(merged.pairedCorrections.second().rootCount()).isEqualTo(live);
+						assertThat(original.servesSnapshot()).isTrue();
+						if (mode == Churn.EDIT) {
+							var budget = new LmdbAdjacencyMemoryAccount(1);
+							var cancellable = new LmdbAdjacencyMemoryAccount(64L << 20);
+							var calls = new AtomicInteger();
+							try (var guard = backing.valueStore().tryLexicalBuildSnapshot();
+									var worker = guard.openWorker(() -> calls.incrementAndGet() > 400)) {
+								assertThat(merged.changes.pair(plane, partial.overlays(), worker, budget)).isNull();
+								assertThat(worker.dictionaryReads()).isZero();
+								assertThat(merged.changes.pair(plane, partial.overlays(), worker, cancellable))
+										.isNull();
+								assertThat(worker.dictionaryReads()).isPositive().isLessThan(live);
+							}
+							assertThat(budget.totalChargedBytes()).isZero();
+							assertThat(cancellable.totalChargedBytes()).isZero();
+						}
+					}
+					assertThat(candidates(direct, predicate)).isEqualTo(promote ? 3 : retained + 1);
+					if (promote) {
+						for (String route : new String[] { "auto", "nestedLoop", "irKernelInterpreted", "irKernel" }) {
+							var query = results(writer, visible);
+							if (!route.equals("auto")) {
+								query.setForcedLmdbExecutionStrategy(route);
+							}
+							try (var rows = query.evaluate()) {
+								assertThat(rows.stream().map(row -> row.getValue("o")))
+										.containsExactlyInAnyOrder(visible);
+							}
+							var metrics = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+							assertThat(work(metrics, "lexicalCandidateIdsActual")).as(route).isEqualTo(3);
+							if (route.startsWith("irKernel")) {
+								String tier = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
+								assertThat(work(metrics, "nativeIr" + tier + "FillEntriesActual")).as(route)
+										.isPositive();
+								assertThat(work(metrics, "nativeIrValueFilterEvaluationsActual")).as(route)
+										.isEqualTo(3);
+							} else {
+								assertThat(work(metrics, "nativeRowTermDomainEvaluationsActual")).as(route)
+										.isEqualTo(3);
+								assertThat(work(metrics, "lexicalProbeValuesVerifiedActual")).as(route).isEqualTo(3);
+							}
+						}
+						try (var rows = writer.prepareTupleQuery(
+								"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), 'label')) }")
+								.evaluate()) {
+							assertThat(rows.next().getValue("n").stringValue()).isEqualTo("169094");
+						}
+					}
+				}
 			}
 			results(writer, visible);
 			results(middle, STABLE, FIRST);
 			results(old, STABLE);
+			if (mode == Churn.EDIT) {
+				try (var pinned = repo.getConnection()) {
+					pinned.begin(IsolationLevels.SNAPSHOT);
+					results(pinned, STABLE, FIRST, LAST);
+					writer.begin();
+					writer.remove(VF.createIRI("urn:owner:0"), LABEL, FIRST, ITEM);
+					writer.add(ITEM, LABEL, VF.createLiteral("next helmet", "fr"));
+					writer.commit();
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					results(writer, STABLE, LAST, VF.createLiteral("next helmet", "fr"));
+					direct.consolidateNowForTest();
+					results(writer, STABLE, LAST, VF.createLiteral("next helmet", "fr"));
+					results(pinned, STABLE, FIRST, LAST);
+					pinned.rollback();
+				}
+			}
 			middle.rollback();
 			old.rollback();
 			if (mode == Churn.DISJOINT) {

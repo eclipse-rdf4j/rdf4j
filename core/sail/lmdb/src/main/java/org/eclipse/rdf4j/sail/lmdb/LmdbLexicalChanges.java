@@ -589,7 +589,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			if (pair == null && range == null && !largeDirectory(rows, generations)) {
 				return null;
 			}
-			var base = profile(source, 0, needle, lower);
+			var base = profile(source, 0, needle, lower, null, false);
 			if (base == null) {
 				return null;
 			}
@@ -606,7 +606,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (incoming.versions == 0) {
 			return profile(source, rows.latestRowCount(), needle, lower);
 		}
-		return profile(source, incoming.versions, needle, lower, incoming);
+		return profile(source, incoming.versions, needle, lower, incoming, false);
 	}
 
 	// The full directory contains only the newest version of each (key, plane, predicate).
@@ -719,11 +719,11 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	// Price the same superset as batches without visiting overlay rows or reading any posting IDs.
 	// The directory includes unrelated keys and tombstones. Use its size only as an upper bound.
 	static LexicalPostingProfile profile(Plane source, int overlayRows, String needle, boolean lower) {
-		return profile(source, overlayRows, needle, lower, null);
+		return profile(source, overlayRows, needle, lower, null, overlayRows == 0);
 	}
 
 	private static LexicalPostingProfile profile(Plane source, int overlayRows, String needle, boolean lower,
-			Incoming incoming) {
+			Incoming incoming, boolean clean) {
 		var index = postings(source);
 		int previous = source.changes == null ? 0 : source.changes.exceptionCount();
 		boolean separate = previous > BATCH_SIZE - overlayRows;
@@ -737,13 +737,16 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 		boolean ordered = index.hasCompactPostings();
 		boolean deletionsOnly = source.foldedRanks != null && source.foldedRanks.onlyDeletedCorrections();
-		if (deletionsOnly || source.correctionIndex != null) {
-			long residuals = deletionsOnly ? overlayRows : corrections - source.correctionIndex.rootCount();
+		var paired = clean ? source.pairedCorrections : null;
+		if (deletionsOnly || source.correctionIndex != null || paired != null) {
+			long residuals = deletionsOnly || paired != null ? overlayRows
+					: corrections - source.correctionIndex.rootCount();
 			boolean directory = incoming == null && overlayRows > 0 && residuals > BATCH_SIZE;
 			long staged = directory ? residuals - overlayRows : residuals;
 			var tail = deletionsOnly ? new LexicalPostingProfile(0, 0, 0, 0, 0, false)
 					: staged < 0 || staged > BATCH_SIZE ? null
-							: source.correctionIndex.profile(needle, lower, BATCH_SIZE - (int) staged);
+							: paired != null ? paired.profile(needle, lower)
+									: source.correctionIndex.profile(needle, lower, BATCH_SIZE - (int) staged);
 			if (tail != null) {
 				long bound = tail.maximumIds() + residuals;
 				boolean streamed = bound > BATCH_SIZE;
@@ -1574,6 +1577,123 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		return used == changed.length ? changed : Arrays.copyOf(changed, used);
 	}
 
+	// Runtime-only accelerator for the complete correction directory. The two
+	// sealed runs own disjoint IDs but need not occupy disjoint numeric ranges.
+	record CorrectionPair(LmdbCompactLiteralPostings first, LmdbCompactLiteralPostings second,
+			LmdbAdjacencySharedCharge charge) implements AutoCloseable {
+		CorrectionPair retain() {
+			charge.retain();
+			return this;
+		}
+
+		long bytes() {
+			return charge.bytes() + first.bytes() + second.bytes();
+		}
+
+		private LexicalPostingProfile profile(String needle, boolean lower) {
+			var left = first.profile(needle, lower);
+			if (left == null || left.maximumIds() > BATCH_SIZE) {
+				return null;
+			}
+			var right = second.profile(needle, lower);
+			if (right == null || right.maximumIds() > BATCH_SIZE - left.maximumIds()) {
+				return null;
+			}
+			long count = left.maximumIds() + right.maximumIds();
+			return new LexicalPostingProfile(count, 0, left.smallListEntries() + right.smallListEntries(),
+					left.sortUnits() + right.sortUnits(), left.searchSteps() + right.searchSteps() + count, false);
+		}
+
+		private CorrectionHits select(String needle, boolean lower, Runnable checkpoint) {
+			if (profile(needle, lower) == null) {
+				return null;
+			}
+			var left = first.corrections(needle, lower, BATCH_SIZE, checkpoint);
+			var right = second.corrections(needle, lower, BATCH_SIZE, checkpoint);
+			if (left == null || right == null || left.stream() != null || right.stream() != null) {
+				return null;
+			}
+			long[] a = left.ids();
+			long[] b = right.ids();
+			if (a.length == 0 || b.length == 0) {
+				return a.length == 0 ? right : left;
+			}
+			long[] both = new long[a.length + b.length];
+			int i = 0;
+			int j = 0;
+			for (int k = 0; k < both.length; k++) {
+				if ((k & 255) == 0 && checkpoint != null) {
+					checkpoint.run();
+				}
+				both[k] = j == b.length || i < a.length && a[i] < b[j] ? a[i++] : b[j++];
+			}
+			return new CorrectionHits(both, null);
+		}
+
+		@Override
+		public void close() {
+			if (charge.releaseLast()) {
+				first.close();
+				second.close();
+			}
+		}
+	}
+
+	// Admission is restricted to a head rewrite with continuous dictionary identity.
+	// A complete old run must survive untouched. Split only the exact new difference,
+	// never two arbitrary slices of a large unindexed directory.
+	CorrectionPair pair(Plane source, LmdbAdjacencyOverlaySet rows, LmdbLexicalAccumulator worker,
+			LmdbAdjacencyMemoryAccount account) throws IOException {
+		var prior = source.changes;
+		int added = keys.length - prior.exceptionCount();
+		if (prefix != null || derived() || rows.generationCount() < 2 || rows.generationCount() > 3
+				|| !largeDirectory(rows, rows.generationCount())
+				|| source.correctionIndex.rootCount() != prior.exceptionCount()
+				|| added <= BATCH_SIZE || !LmdbCompactLiteralPostings.canOfferCorrections(account, added)
+				|| !prior.untouchedBy(rows, 0) || worker.unavailable() || worker.stopped()) {
+			return null;
+		}
+		var reservation = account.tryChargeSearch(192);
+		if (reservation == null) {
+			return null;
+		}
+		LmdbCompactLiteralPostings fresh = null;
+		boolean accepted = false;
+		try {
+			fresh = LmdbCompactLiteralPostings.createCorrections(account, added, null);
+			if (fresh == null) {
+				return null;
+			}
+			int old = 0;
+			for (long id : keys) {
+				if (worker.stopped()) {
+					return null;
+				}
+				if (old < prior.keys.length && id == prior.keys[old]) {
+					old++;
+				} else if (worker.collectCompact(id, fresh) < 0) {
+					return null;
+				}
+			}
+			if (old != prior.keys.length || fresh.rootCount() != added || worker.unavailable()
+					|| worker.stopped() || !fresh.seal()) {
+				return null;
+			}
+			var result = new CorrectionPair(source.correctionIndex, fresh,
+					new LmdbAdjacencySharedCharge(reservation));
+			result.first().retain();
+			accepted = true;
+			return result;
+		} finally {
+			if (!accepted) {
+				if (fresh != null) {
+					fresh.close();
+				}
+				reservation.close();
+			}
+		}
+	}
+
 	// Never filter live keys through an older index. Even a previously indexed
 	// miss can be recycled into a match. The immutable directory bounds the
 	// union, and historical readers include only versions visible at their pin.
@@ -1704,8 +1824,10 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		// generation prefix can repeat keys and must stay in the bounded sorted union.
 		boolean separateDirectory = incoming != null && incoming.versions == 0 && suffix >= 0
 				&& suffix > BATCH_SIZE - rows.latestRowCount();
-		var selection = indexedCorrections(source, separateDirectory ? null : incoming, needle, lower, checkpoint,
-				suffix, deletionsOnly);
+		var selection = rows == null && source.pairedCorrections != null
+				? source.pairedCorrections.select(needle, lower, checkpoint)
+				: indexedCorrections(source, separateDirectory ? null : incoming, needle, lower, checkpoint,
+						suffix, deletionsOnly);
 		boolean streamedRows = range != null || latest || pair != null;
 		boolean directory = (separateDirectory || streamedRows) && selection != null;
 		long[] selected = selection == null ? null : selection.ids();
