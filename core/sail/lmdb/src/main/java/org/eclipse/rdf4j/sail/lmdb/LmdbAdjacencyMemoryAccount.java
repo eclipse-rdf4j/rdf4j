@@ -837,9 +837,26 @@ final class LmdbAdjacencyMemoryAccount {
 		if (fitsSearchGrowth(bytes)) {
 			return true;
 		}
-		return bytes <= availableBytes() - lexicalPublicationBytes() && recoverable(bytes)
+		return recoverableSearch(bytes, 0, 0)
 				&& buildHeap.retry(reason, bytes, () -> fitsSearchGrowth(bytes) ? Boolean.TRUE : null,
 						current) != null;
+	}
+
+	// Even an empty heap cannot release priority reservations. Carry both floors up the
+	// same child-to-parent path as admission before spending a shared collection attempt.
+	private synchronized boolean recoverableSearch(long bytes, long headroom, long heapHeadroom) {
+		long available = maxBytes - totalChargedBytes - retiringDeltaBytes;
+		long publication = lexicalPublicationBytes();
+		if (bytes < 0 || bytes > available || headroom > available - bytes
+				|| publication > available - bytes - headroom) {
+			return false;
+		}
+		if (parent != null) {
+			return parent.recoverableSearch(bytes, parentHeadroom(totalChargedBytes + bytes, headroom),
+					parentHeapHeadroom(bytes, heapHeadroom));
+		}
+		return publication <= VM.maxMemory() / 2 - bytes && heapHeadroom <= Long.MAX_VALUE - bytes
+				&& recoverable(bytes + heapHeadroom);
 	}
 
 	synchronized long searchBudgetRefusals() {

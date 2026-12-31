@@ -294,6 +294,26 @@ class LmdbAdjacencyMemoryAccountTest {
 	}
 
 	@Test
+	@RestoreSystemProperties
+	void impossiblePriorityHeapDoesNotEnterSharedCollectionLoop() {
+		System.setProperty(WARN_FREE_MB, "0");
+		var root = new LmdbAdjacencyMemoryAccount(Long.MAX_VALUE);
+		var mixed = root.guardedBudget(1024, Runtime.getRuntime().maxMemory());
+		try (var small = mixed.tryChargeSearch(1024)) {
+			assertThat(small).isNotNull();
+			assertThat(mixed.fitsSearchGrowth(1)).isFalse();
+			var nested = mixed.childBudget(4096);
+			assertThat(nested.buildSearchHeadroom(1, () -> {
+				throw new AssertionError("A collection cannot release protected priority heap");
+			}, "mixed-pressure")).isFalse();
+			assertThat(mixed.searchHeapRefusals()).isZero();
+			mixed.finishHeadroom();
+			assertThat(nested.buildSearchHeadroom(1, () -> true, "mixed-pressure")).isTrue();
+		}
+		assertThat(root.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void speculativeHeapKeepsPriorityRoomEvenWithoutActiveFragments() {
 		var root = new LmdbAdjacencyMemoryAccount(Long.MAX_VALUE);
 		var mixed = root.guardedBudget(1024, Runtime.getRuntime().maxMemory());
