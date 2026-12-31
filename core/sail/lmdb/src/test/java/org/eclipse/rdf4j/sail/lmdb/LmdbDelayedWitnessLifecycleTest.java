@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.File;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -74,6 +75,9 @@ class LmdbDelayedWitnessLifecycleTest {
 				original = initial.getBackingStore().directAdjacencyStore();
 				assertThat(original.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
 				original.publishedStateForTest().base().awaitLexicalForTest();
+				// Warm-up uses explicit and inferred views independently of lexical readiness.
+				assertThat(initial.awaitQueryWarmup(Duration.ofSeconds(30))).isTrue();
+				assertThat(original.snapshotMetrics().activeViews).isZero();
 				check(connection, reference, original, "base", "later", missed);
 			} finally {
 				control.shutDown();
@@ -89,6 +93,7 @@ class LmdbDelayedWitnessLifecycleTest {
 				direct.eagerFoldingForTest(false);
 				var base = direct.publishedStateForTest().base();
 				base.awaitLexicalForTest();
+				assertThat(store.awaitQueryWarmup(Duration.ofSeconds(30))).isTrue();
 				var values = LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
 				long id = values.getId(OLD);
 				assertThat(ValueIds.isLiteralReference(id)).isTrue();
