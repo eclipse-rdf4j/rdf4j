@@ -414,6 +414,11 @@ final class LmdbNativeFactorizedRows {
 					&& values.producedMask() == (1L << pattern.s.slot)) {
 				branches[d - flatCount].valueRows = values.rows.length;
 			}
+			if (role == ROLE_ENUM && flatCount == 2 && n == 3 && seedMask == 0L
+					&& filters.length == 1 && order[0] instanceof ValuesPlan graphs
+					&& order[1] instanceof ValuesPlan needles) {
+				branches[0].prepareGraphReplay(graphs, needles, row);
+			}
 			if (lexical != null) {
 				branches[d - flatCount].lexical = lexical;
 				branches[d - flatCount].lexicalMemory = KernelRuntime.AggregateMemory.forLedger(
@@ -1594,6 +1599,8 @@ final class LmdbNativeFactorizedRows {
 		private PatternCursor probeCursor;
 		long[] enumScratch;
 		private TailResult previousFilteredResult;
+		private NativeLmdbQuerySource.SnapshotScope replayScope;
+		private Locale replayLocale;
 		long enumScratchReservedValues;
 		LongHashSet enumRefusedKeyHashes;
 		long[] enumRefusedClock;
@@ -1635,6 +1642,23 @@ final class LmdbNativeFactorizedRows {
 		private boolean freshObjectFilter() {
 			return filters.length == 1 && pattern.o.hasSlot() && !pattern.o.isConstant()
 					&& Arrays.binarySearch(freshSlots, pattern.o.slot) >= 0;
+		}
+
+		// Both prefix tables contain exact IDs, including execution-local IDs for synthetic terms.
+		// Capture the reusable binary text proof before a distinct prefix can retire its pair sketch.
+		private void prepareGraphReplay(ValuesPlan graphs, ValuesPlan needles, RowState row) {
+			if (pattern == null || !freshObjectFilter() || !pattern.c.hasSlot() || pattern.c.isConstant()
+					|| !pattern.p.isConstant() || pattern.p.hasSlot() || !pattern.s.hasSlot() || pattern.s.isConstant()
+					|| !graphs.bindsAllSlotsEveryRow || !needles.bindsAllSlotsEveryRow
+					|| graphs.exactFilterRewrite || needles.exactFilterRewrite || needles.rows.length < 2
+					|| graphs.producedMask != (1L << pattern.c.slot) || Long.bitCount(needles.producedMask) != 1
+					|| keySlots.length != 2 || pairMask != (needles.producedMask | (1L << pattern.o.slot))
+					|| row.remainingDemand().bounded() || row.hashedExpressionDomains
+					|| !filters[0].capabilities().replaySafe()) {
+				return;
+			}
+			replayScope = scope(row);
+			replayLocale = Locale.getDefault();
 		}
 
 		private int postingDelay() {
@@ -1885,11 +1909,17 @@ final class LmdbNativeFactorizedRows {
 			// The preceding enumeration has drained before this branch is probed again. Its verified
 			// values are still in our scratch until we collect a different key. Compare the complete
 			// dependency key before refilling it, without retaining another copy of the adjacency.
-			if (previous != null && row.slots[keySlots[0]] == probeKey.ids[0]) {
+			if (previous != null && row.slots[keySlots[0]] == probeKey.ids[0]
+					&& (keySlots.length == 1 || row.slots[keySlots[1]] == probeKey.ids[1]
+							&& replayScope != null && replayScope == scope(row)
+							&& replayLocale == Locale.getDefault())) {
 				row.cancellation.check();
 				previousFilteredResult = previous;
 				return previous;
 			}
+			boolean preserve = previous != null && replayScope != null;
+			long first = preserve ? probeKey.ids[0] : 0;
+			long second = preserve ? probeKey.ids[1] : 0;
 			probeKey.refill(row.slots, keySlots);
 			long enumKeyHash = role == ROLE_ENUM ? enumKeyHash() : 0L;
 			if (role == ROLE_ENUM && enumRefusedKeyHashes != null && enumRefusedKeyHashes.contains(enumKeyHash)) {
@@ -1903,6 +1933,15 @@ final class LmdbNativeFactorizedRows {
 				TailResult result = collectEnum(row, owner.quadBuffer, memoized == TailResult.SEEN_ONCE);
 				if (result == TailResult.REFUSED) {
 					rememberEnumRefusal(enumKeyHash);
+				} else if (preserve && result == TailResult.EMPTY && previous.values == enumScratch) {
+					// No accepted row wrote to scratch. Keep the previous complete key with its rows.
+					probeKey.ids[0] = first;
+					probeKey.ids[1] = second;
+					probeKey.rehash();
+					previousFilteredResult = previous;
+				} else if (replayScope != null && enumScratch != null && result.values == enumScratch
+						&& replayScope == scope(row) && replayLocale == Locale.getDefault()) {
+					previousFilteredResult = result;
 				} else if (keySlots.length == 1 && result.values == enumScratch
 						&& (postingFilter != null || coldMembership != null && coldMembership.hasBoundDirectory()
 								|| incoming != null && filters[0].capabilities().replaySafe())) {
