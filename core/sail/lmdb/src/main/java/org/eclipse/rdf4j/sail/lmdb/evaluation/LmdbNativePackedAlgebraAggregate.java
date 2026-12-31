@@ -98,6 +98,32 @@ final class LmdbNativePackedAlgebraAggregate {
 		return results;
 	}
 
+	private static SlotPlan orderedInput(SlotPlan input, RowState row) {
+		if (!(input instanceof FilterPlan outer) || !(outer.arg instanceof ExtensionPlan extension)
+				|| !(extension.arg instanceof MultiJoinPlan join) || join.filters.length != 1) {
+			return input;
+		}
+		var prior = join.filters[0];
+		if (Long.bitCount(prior.mask) != 1) {
+			return input;
+		}
+		int slot = Long.numberOfTrailingZeros(prior.mask);
+		for (SlotPlan child : join.children) {
+			if (!(child instanceof PatternPlan pattern)
+					|| ((child.producedMask() & prior.mask) != 0 && pattern.o.slot != slot)) {
+				return input;
+			}
+		}
+		var test = LmdbNativePredicateProof.dateTimeFilter(prior.filter, slot, row);
+		if (test == null) {
+			return input;
+		}
+		var filter = new MaskedFilter(test, prior.mask, prior.adaptive, prior.plannedDepth);
+		var child = new MultiJoinPlan(join.children, new MaskedFilter[] { filter });
+		return new FilterPlan(new ExtensionPlan(child, extension.copies), outer.filter, outer.filterMask,
+				outer.termKindFilter, outer.snapshotPassFraction);
+	}
+
 	private static List<BindingSet> collect(SlotPlan plan, RowState row, int[] groupSlots,
 			AggregateSpec[] aggregates, NativeGroupIteration owner, boolean ordered) throws IOException {
 		AggregateSpec[] effective = ordered ? aggregates
@@ -122,7 +148,7 @@ final class LmdbNativePackedAlgebraAggregate {
 				AggregateDistinctChannels.allHash(effective), true, false)) {
 			long matched = 0L;
 			try (RowCursor input = ordered
-					? LmdbNativePackedMorsels.openOrderedScalar(plan, row)
+					? LmdbNativePackedMorsels.openOrderedScalar(orderedInput(plan, row), row)
 					: LmdbNativeFactorProjections.openRows(plan, row,
 							LmdbNativeAggregateCompiler.slotsOf(demanded), true)) {
 				while (row.advance(input)) {

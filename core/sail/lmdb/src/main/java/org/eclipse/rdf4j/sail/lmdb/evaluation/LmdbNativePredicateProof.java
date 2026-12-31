@@ -16,6 +16,7 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.function.LongPredicate;
 import java.util.function.LongToIntFunction;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
@@ -554,6 +555,89 @@ final class LmdbNativePredicateProof {
 			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "calendarRangeProofsActual", 1);
 			return new Selection(lower ? 1 << ValueIds.TERM_KIND_LITERAL : 0, null, 0);
 		}
+	}
+
+	// Ordered aggregate inputs can carry a calendar filter below BIND. A heterogeneous
+	// predicate cannot certify every object, so prove just the current stored dateTime.
+	static NativeBooleanFilter dateTimeFilter(NativeBooleanFilter original, int slot, RowState row) {
+		if (!(LmdbNativeStructuralPlan.inspect(original) instanceof BooleanCombinationFilter)
+				|| !LmdbNativeStructuralPlan.cleanInput(row)) {
+			return null;
+		}
+		var test = dateTimeTest(original, slot, MAX_LOGIC_DEPTH);
+		if (test == null) {
+			return null;
+		}
+		var codec = row.source.nativeValueCodec();
+		var store = codec == null ? null : codec.storeForSource(row.source);
+		if (store == null || !(row.termAuthority() instanceof LmdbNativeTermAuthority authority)
+				|| !authority.ownsStoreIds(store)) {
+			return null;
+		}
+		var format = store.getFormat();
+		return new NativeBooleanFilter() {
+			@Override
+			public boolean accept(RowState current) {
+				return acceptRun(current, 1);
+			}
+
+			@Override
+			public boolean acceptRun(RowState current, long rows) {
+				long id = current.slots[slot];
+				if (ValueIds.getIdType(id) != ValueIds.T_DATETIME
+						|| current.termAuthority() != authority || authority.kind(id) != NativeIdKind.STORE
+						|| !KernelTermKindProof.validatedInline(id, format)
+						|| !LmdbNativePackedCalendar.valid(ValueIds.T_DATETIME, ValueIds.getValue(id))) {
+					return original.acceptRun(current, rows);
+				}
+				boolean result = test.test(id);
+				original.recordPageOutcome(result, rows);
+				LmdbNativeExplain.addRuntimeMetric(current.telemetryTarget, "calendarFusedValuesActual", 1);
+				return result;
+			}
+
+			@Override
+			public NativePredicateCapabilities capabilities() {
+				return original.capabilities();
+			}
+
+			@Override
+			public long batchReadMask() {
+				return original.batchReadMask();
+			}
+
+			@Override
+			public void close() {
+				original.close();
+			}
+		};
+	}
+
+	private static LongPredicate dateTimeTest(NativeBooleanFilter filter, int slot, int depth) {
+		var exact = LmdbNativeStructuralPlan.inspect(filter);
+		if (exact.capabilities().effects() != EffectClass.PURE || exact.batchReadMask() != (1L << slot)) {
+			return null;
+		}
+		if (depth > 0 && exact instanceof BooleanCombinationFilter branch && branch.conjunction) {
+			var left = dateTimeTest(branch.left, slot, depth - 1);
+			var right = dateTimeTest(branch.right, slot, depth - 1);
+			return left == null || right == null ? null : left.and(right);
+		}
+		if (!(exact instanceof LmdbNativeCompiledBoolean)) {
+			return null;
+		}
+		var proof = singleInput(exact, slot);
+		if (proof == null) {
+			return null;
+		}
+		if (proof.logic instanceof FieldTest field && field.field == CalendarField.YEAR) {
+			return field::matches;
+		}
+		if (proof.kinds != null && proof.kinds.equals(KernelTermKindProof.forDatatype(0,
+				ValueIds.coreDatatypeTag(CoreDatatype.XSD.DATETIME)))) {
+			return id -> true;
+		}
+		return null;
 	}
 
 	static InputProof singleInput(NativeBooleanFilter filter, int slot) {
