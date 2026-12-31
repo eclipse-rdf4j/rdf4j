@@ -1561,6 +1561,8 @@ final class LmdbNativeFactorizedRows {
 		private boolean checkedWideProbe;
 		private int needleSlot = -1;
 		private long needleId;
+		private long priorNeedleId;
+		private LmdbNativeLexicalCandidates.PostingFilter priorNeedleFilter;
 		private NativeLmdbQuerySource.SnapshotScope needleScope;
 		private Locale needleLocale;
 		private long driverRows = -1;
@@ -1665,16 +1667,51 @@ final class LmdbNativeFactorizedRows {
 			return metadata == null ? null : metadata.scope();
 		}
 
+		private static boolean spareNeedleBudget(RowState row) {
+			// Leave room for an ordinary open and scratch. Actual admission still goes
+			// through openFactorized, with both filters charged until their own close.
+			var manager = LmdbNativeHashJoin.queryMemory();
+			long spare = 2 * LmdbNativeLexicalCandidates.Union.BYTES;
+			return manager.maxBytes() - manager.usedBytes() >= spare
+					&& row.memoryScope.ledger(manager).regularRemainingBytes() >= spare;
+		}
+
+		private void dropPriorNeedle() {
+			if (priorNeedleFilter != null) {
+				priorNeedleFilter.close();
+				priorNeedleFilter = null;
+			}
+		}
+
 		private void openProbe(RowState row) throws IOException {
 			if (needleSlot >= 0) {
 				row.cancellation.check();
 				// This branch fixes the predicate and expression. A complete incoming posting
 				// screens any subject in the same snapshot, but never replaces its residual.
+				long previous = 0;
 				if (postingFilter != null && (row.boundMask() & (1L << needleSlot)) != 0
-						&& row.slots[needleSlot] == needleId && row.summaryCell(needleSlot) == null
+						&& row.summaryCell(needleSlot) == null && !row.hashedExpressionDomains
 						&& needleLocale == Locale.getDefault() && needleScope != null && needleScope == scope(row)) {
-					return;
+					long requested = row.slots[needleSlot];
+					if (requested == needleId) {
+						return;
+					}
+					// Remember only the ID until A, B, A proves reuse. On that first return
+					// park B while A is rebuilt, still only on a full observed batch.
+					if (requested > 0 && requested == priorNeedleId
+							&& (priorNeedleFilter != null || spareNeedleBudget(row))) {
+						var active = postingFilter;
+						postingFilter = priorNeedleFilter;
+						priorNeedleFilter = active;
+						priorNeedleId = needleId;
+						needleId = requested;
+						checkedWideProbe = postingFilter != null;
+						return;
+					}
+					previous = needleId;
 				}
+				dropPriorNeedle();
+				priorNeedleId = previous;
 				if (postingFilter != null) {
 					postingFilter.close();
 					postingFilter = null;
@@ -1751,8 +1788,12 @@ final class LmdbNativeFactorizedRows {
 			needleSlot = search == null ? -1 : search.slot();
 			postingFilter = LmdbNativeLexicalCandidates.PostingFilter.openFactorized(pattern, filters[0], row, rows,
 					search);
+			if (priorNeedleFilter != null && (postingFilter == null || needleScope != scope(row)
+					|| needleLocale != Locale.getDefault())) {
+				dropPriorNeedle();
+			}
 			if (postingFilter != null) {
-				if (needleSlot >= 0) {
+				if (needleSlot >= 0 && priorNeedleFilter == null) {
 					needleId = row.slots[needleSlot];
 					needleScope = scope(row);
 					needleLocale = Locale.getDefault();
@@ -2318,6 +2359,8 @@ final class LmdbNativeFactorizedRows {
 				}
 			}
 			incoming = null;
+			failure = KernelRuntime.closeResource(priorNeedleFilter, failure);
+			priorNeedleFilter = null;
 			failure = KernelRuntime.closeResource(postingFilter, failure);
 			postingFilter = null;
 			needleScope = null;
