@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Stream;
@@ -51,6 +52,7 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 /** Ordinary producer events depend on the owning join topology and modifier boundaries, not flattened outputs. */
@@ -91,6 +93,57 @@ class NativeBGPOriginTopologyTest {
 	void distinctAndReducedOwnLocalProducerEventsBeforeProjection(String modifier, String frame, boolean typed) {
 		TupleExpr body = modifier.equals("DISTINCT") ? new Distinct(pattern()) : new Reduced(pattern());
 		assertParity(project(body, false), input(frame), typed, true, null);
+	}
+
+	/** A projected name that the body never binds takes a mapped input value, but not a hidden request parameter. */
+	@ParameterizedTest(name = "entry={0}, typed={1}")
+	@CsvSource({ "EMPTY,false", "EMPTY,true", "PARAMETER,false", "PARAMETER,true", "MAPPED,false", "MAPPED,true" })
+	void nameWithoutAProducerKeepsTheOrdinaryRowAndOrigin(String entry, boolean typed) {
+		var source = new LmdbNativeRepeatedStatementTermRoleTest.MemorySource(List.of(VF.createStatement(S, Q, O)), S);
+		var context = new QueryEvaluationContext.Minimal((Dataset) null);
+		QueryRoot root = new QueryRoot(new Projection(pattern(),
+				new ProjectionElemList(new ProjectionElem("x"), new ProjectionElem("external"))));
+		MapBindingSet supplied = new MapBindingSet();
+		supplied.addBinding("external", PARENT);
+		BindingSet input = switch (entry) {
+		case "EMPTY" -> EmptyBindingSet.getInstance();
+		case "PARAMETER" -> BindingSetOrigin.optimizationInput(supplied);
+		default -> BindingSetOrigin.requestInput(supplied);
+		};
+		assertEquals(!entry.equals("MAPPED"), NativeBGPOrigin.projection(root, context).supportsInput(input),
+				"only a value in the entry mapping needs the ordinary projection");
+		var ordinary = new DefaultEvaluationStrategy(source,
+				(org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver) null);
+		BindingSet expected;
+		try (var rows = ordinary.precompileRuntimeSubtree(root.clone(), context).evaluate(input)) {
+			expected = QueryResults.asList(rows).getFirst();
+		}
+		assertEquals(entry.equals("MAPPED") ? Set.of("x", "external") : Set.of("x"), expected.getBindingNames());
+		var strategy = new LmdbNativeEvaluationStrategy(source, null, null, 0L, new EvaluationStatistics(), false)
+				.forWorker(source);
+		QueryEvaluationStep compiled = strategy.precompileRuntimeSubtree(root, context);
+		int opened = source.opened;
+		List<BindingSet> actual = new ArrayList<>();
+		if (typed) {
+			try (NativeResultCursor rows = NativeResultSteps.open(compiled, input)) {
+				for (NativeResultRow row; (row = rows.next()) != null;) {
+					actual.add(row.toBindingSet());
+				}
+			}
+		} else {
+			try (var rows = compiled.evaluate(input)) {
+				actual.addAll(QueryResults.asList(rows));
+			}
+		}
+		assertEquals(List.of(expected), actual);
+		assertTrue(source.opened > opened, "the compiled query reads the native source");
+		assertEquals(source.opened, source.closed);
+		BindingSetOrigin expectedOrigin = BindingSetOrigin.of(expected);
+		BindingSetOrigin actualOrigin = BindingSetOrigin.of(actual.getFirst());
+		assertEquals(expectedOrigin.localNames(), actualOrigin.localNames());
+		assertEquals(expectedOrigin.requestNames(), actualOrigin.requestNames());
+		assertEquals(expectedOrigin.retainedParametersForTransport(), actualOrigin.retainedParametersForTransport());
+		assertEquals(BindingSetOrigin.isTrackedInput(expected), BindingSetOrigin.isTrackedInput(actual.getFirst()));
 	}
 
 	@ParameterizedTest(name = "detached nested projection, typed={0}")

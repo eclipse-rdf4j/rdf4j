@@ -57,6 +57,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.DirtyWriterTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.LmdbPlannerAwait;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
@@ -87,6 +88,7 @@ class LmdbNativePackedMorselsTest {
 	private static final String NATIVE = "rdf4j.lmdb.nativeQueryEngine.enabled";
 	private static final String MASTER = "rdf4j.lmdb.packedFtree.parallel.enabled";
 	private static final String BOUNDED_GROUPS = "rdf4j.lmdb.janinoCodegen.boundedGroups";
+	private static final String PLANNER_MODE = "rdf4j.optimizer.lmdb.cascades.mode";
 	private static final String[] PROPERTIES = { NATIVE, MASTER, "rdf4j.lmdb.parallel.enabled",
 			"rdf4j.lmdb.parallel.threads", "rdf4j.lmdb.parallel.maxTasks", "rdf4j.lmdb.parallel.minWorkEstimate",
 			"rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition", LmdbNativePackedMorsels.ROWS_PROPERTY,
@@ -496,6 +498,11 @@ class LmdbNativePackedMorselsTest {
 		addClassKinds();
 		if (query.contains("UNION")) {
 			addLabelsOfUnusedClasses();
+			// The planner may also join each arm with the subjects, which partitions the six keys once per arm. Its
+			// default mode stops by the clock, so only a complete search over published statistics is repeatable.
+			LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured((LmdbStore) repository.getSail());
+			previous.put(PLANNER_MODE, System.getProperty(PLANNER_MODE));
+			System.setProperty(PLANNER_MODE, "exact");
 		}
 		long before = LmdbNativePackedMorsels.AGGREGATE_RUNS.get();
 		long morsels = LmdbNativePackedMorsels.MORSELS.get();

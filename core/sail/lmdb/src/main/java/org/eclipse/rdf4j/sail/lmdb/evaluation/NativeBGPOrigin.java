@@ -407,14 +407,18 @@ final class NativeBGPOrigin {
 			return true;
 		}
 
-		/** The ordinary projection can recover a name that its argument leaves unbound from the entry. */
+		/**
+		 * The ordinary projection can recover a name that its argument leaves unbound from the entry mapping. It does
+		 * not export a request parameter that the mapping does not hold, so such a name stays unbound here as well.
+		 */
 		private boolean suppliesAbsentName(BindingSet input) {
 			BindingSetOrigin origin = BindingSetOrigin.of(input);
 			Set<String> graphs = GraphFrameBindings.from(input).retainedParametersForTransport().keySet();
 			for (String name : absent) {
-				if (input.hasBinding(name) || origin.requestNames().contains(name)
-						|| origin.localNames().contains(name)
-						|| origin.retainedParametersForTransport().containsKey(name) || graphs.contains(name)) {
+				boolean known = origin.isRequest(name) || origin.isLocal(name)
+						|| origin.retainedParametersForTransport().containsKey(name);
+				if (input.hasBinding(name) || graphs.contains(name)
+						|| known && origin.parameterValue(name) == null) {
 					return true;
 				}
 			}
@@ -427,6 +431,12 @@ final class NativeBGPOrigin {
 							GraphFrameBindings.from(input));
 			BindingSetOrigin origin = BindingSetOrigin.projected(produced.origin, names, targets,
 					BindingSetOrigin.of(inherit ? input : EmptyBindingSet.getInstance()));
+			// An unbound target has no request authority, see BindingSetOrigin.projected for a finished row.
+			for (int i = 0; i < targets.length && !absent.isEmpty(); i++) {
+				if (absent.contains(names[i]) && origin.parameterValue(targets[i]) != null) {
+					origin = origin.producing(Set.of(targets[i]));
+				}
+			}
 			GraphFrameBindings graphs = inherit ? GraphFrameBindings.from(input) : GraphFrameBindings.EMPTY;
 			for (String target : targets) {
 				graphs = graphs.without(target);

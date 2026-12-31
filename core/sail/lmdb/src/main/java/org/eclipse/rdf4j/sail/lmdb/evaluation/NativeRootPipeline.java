@@ -348,7 +348,7 @@ final class NativeRootPipeline {
 
 	/**
 	 * @param absentNames whether a name that a plain pattern body can never bind may stay in the flat projection: it is
-	 *                    missing from every row, and the row step leaves an entry that supplies it to the ordinary
+	 *                    missing from every row, and the row step leaves an entry mapping that holds it to the ordinary
 	 *                    operators (see {@link NativeBGPOrigin.ProjectionFrame#supportsInput})
 	 */
 	private static boolean needsSemanticProjection(org.eclipse.rdf4j.query.algebra.Projection projection,
