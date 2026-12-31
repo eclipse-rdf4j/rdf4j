@@ -93,6 +93,33 @@ class LmdbWildcardPredicateBoundScheduleTest {
 	}
 
 	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void weightedVisibleLateralRootRejectsConflicts(boolean routed) throws IOException {
+		Fixture fixture = new Fixture();
+		RowState row = fixture.row(routed);
+		SlotPlan prefix = SlotPlan.values(new ValuesRow[] {
+				new ValuesRow(new int[] { 0 }, new long[] { 3L }),
+				new ValuesRow(new int[] { 0 }, new long[] { 1L }),
+				new ValuesRow(new int[0], new long[0])
+		});
+		PatternPlan right = new PatternPlan(Term.constantSlot(0, 1L), Term.slot(1), Term.unbound(), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 4D);
+		try (BatchCursor cursor = LmdbWildcardPredicateBatch.tryOpenLateral(prefix, right, 1L, row, 8)) {
+			assertThat(cursor).isInstanceOf(WeightedBatchCursor.class);
+			WeightedBatchCursor weighted = (WeightedBatchCursor) cursor;
+			NativeBatch output = new NativeBatch(3, 1);
+			List<List<Long>> weights = new ArrayList<>();
+			while (weighted.fill(output) > 0) {
+				int lane = output.selection[0];
+				weights.add(List.of(output.get(0, lane), output.get(1, lane), weighted.weight(lane)));
+			}
+			assertThat(weights).containsExactlyInAnyOrder(output(1L, FIRST_PREDICATE, 2L),
+					output(1L, FIRST_PREDICATE, 2L), output(1L, SECOND_PREDICATE, 2L),
+					output(1L, SECOND_PREDICATE, 2L));
+		}
+	}
+
+	@ParameterizedTest
 	@ValueSource(strings = { "join", "optional", "fresh" })
 	void weightedWildcardChecksAndEmitsConstantRoot(String arm) throws IOException {
 		Fixture fixture = new Fixture();

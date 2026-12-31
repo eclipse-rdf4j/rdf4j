@@ -6154,11 +6154,10 @@ final class LmdbWildcardPredicateBatch {
 			long payloadLive = liveMask & right.producedMask & ~preservedMask & ~(rootBit | predicateBit);
 			// A nullable left output can constrain a run even if that slot is dead for the aggregate.
 			long possibleBindings = (row.boundMask() | leftPlan.producedMask()) & constraintMask;
+			// Both routes check a visible fixed root in tryEmitMultiplicity before marking the lane matched.
 			boolean multiplicityOnly = payloadLive == 0L && !right.namedContextScope && !right.contexts.isFixed()
 					&& !right.hasRepeatedSlot() && !Shape.available(opposite, possibleBindings)
-					&& !Shape.available(right.c, possibleBindings)
-					// only the payload comparison sees a left value that contradicts a fixed root
-					&& !(root.bindConstant && (possibleBindings & rootBit) != 0L);
+					&& !Shape.available(right.c, possibleBindings);
 			NativeLmdbQuerySource.NativeProbe probe = row.source.newProbe(row.cursorCancellation());
 			NativeLmdbQuerySource.WildcardAdjacency adjacency = null;
 			LmdbFusedSipFactorizedRuntime.Session memory = LmdbFusedSipFactorizedRuntime.current();
