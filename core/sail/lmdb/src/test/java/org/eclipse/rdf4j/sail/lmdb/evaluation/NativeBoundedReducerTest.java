@@ -41,12 +41,111 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime.AllocationDeniedException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class NativeBoundedReducerTest {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void repeatedOrderedMarkersSpillAndRefundOnDrainOrCancellation(boolean cancel) {
+		var source = source();
+		when(source.hasCanonicalIds()).thenReturn(true);
+		var context = new AggContext(source, true);
+		AggregateSpec[] specs = { AggregateSpec.slot("first", 1, false, AggKind.SAMPLE) };
+		int[] groups = { 0 };
+		var iteration = new NativeGroupIteration(source, SlotPlan.empty(), layout(), groups, specs, true,
+				EmptyBindingSet.getInstance(), null, null, false, null);
+		var prior = LmdbNativeHashJoin.queryMemoryOverride;
+		var manager = LmdbQueryMemoryManager.createForTesting(2L << 20, 2L << 20);
+		String previous = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
+		long created = NativeSpillSort.SPILL_RUNS.get(), deleted = NativeSpillSort.DELETED_RUNS.get();
+		long merged = NativeSpillSort.MERGED_RUNS.get(), reclaimed = NativeSpillSort.DELETED_MERGED_RUNS.get();
+		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "16384");
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		try {
+			RowState row = row(source);
+			try (var table = new NativeTypedGroupStore(groups, specs, context, row, null, true, true)) {
+				// Mimic reverse worker delivery. Most rows are empty updates for an existing group.
+				for (int i = 8191; i >= 0; --i) {
+					int mark = row.mark();
+					assertTrue(row.bind(0, i % 2 == 0 ? 20L : 10L));
+					if (i == 2 || i == 8190) {
+						assertTrue(row.bind(1, i));
+					}
+					table.addOrdered(row, 7L, i / 32, i % 32);
+					row.rollback(mark);
+				}
+				assertTrue(NativeSpillSort.SPILL_RUNS.get() > created);
+				if (cancel) {
+					row.cancellation.requestCancellation();
+					assertThrows(KernelQueryCancelledException.class, () -> table.cursor(iteration));
+				} else {
+					try (var cursor = table.cursor(iteration)) {
+						var first = cursor.next().toBindingSet();
+						assertEquals(20L, ((Literal) first.getValue("group")).longValue());
+						assertEquals(2L, ((Literal) first.getValue("first")).longValue());
+						var second = cursor.next().toBindingSet();
+						assertEquals(10L, ((Literal) second.getValue("group")).longValue());
+						assertFalse(second.hasBinding("first"));
+						assertNull(cursor.next());
+					}
+				}
+			}
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = prior;
+			restore(NativeCountGroupStore.MAX_BYTES_PROPERTY, previous);
+			context.close();
+			iteration.close();
+		}
+		assertTrue(manager.peakUsedBytes() > 0L && manager.peakUsedBytes() <= manager.perQueryMaxBytes());
+		assertEquals(0L, manager.usedBytes());
+		assertEquals(NativeSpillSort.SPILL_RUNS.get() - created, NativeSpillSort.DELETED_RUNS.get() - deleted);
+		assertEquals(NativeSpillSort.MERGED_RUNS.get() - merged, NativeSpillSort.DELETED_MERGED_RUNS.get() - reclaimed);
+	}
+
+	@Test
+	void weightedExtremaNeedOnlyEncounterAndOutputSorts() {
+		var source = source();
+		when(source.hasCanonicalIds()).thenReturn(true);
+		AggContext context = new AggContext(source, true);
+		AggregateSpec[] specs = {
+				AggregateSpec.slot("min", 1, false, AggKind.MIN),
+				AggregateSpec.slot("max", 1, false, AggKind.MAX),
+				AggregateSpec.slot("first", 1, false, AggKind.SAMPLE) };
+		int[] groups = { 0 };
+		var iteration = new NativeGroupIteration(source, SlotPlan.empty(), layout(), groups, specs, true,
+				EmptyBindingSet.getInstance(), null, null, false, null);
+		RowState row = row(source);
+		long before = NativeSortBuffer.SORTS.get();
+		try (var table = new NativeTypedGroupStore(groups, specs, context, row, null, true, false)) {
+			// Later workers deliver first. The logical root/local pair determines SAMPLE and group order.
+			for (long[] event : new long[][] { { 10, 7, 2, 0 }, { 20, 5, 1, 1 }, { 20, 9, 1, 0 }, { 10, 4, 2, 1 } }) {
+				int mark = row.mark();
+				assertTrue(row.bind(0, event[0]));
+				assertTrue(row.bind(1, event[1]));
+				table.addOrdered(row, 3L, event[2], event[3]);
+				row.rollback(mark);
+			}
+			try (var cursor = table.cursor(iteration)) {
+				for (long[] expected : new long[][] { { 20, 5, 9, 9 }, { 10, 4, 7, 7 } }) {
+					var result = cursor.next().toBindingSet();
+					assertEquals(expected[0], ((Literal) result.getValue("group")).longValue());
+					assertEquals(expected[1], ((Literal) result.getValue("min")).longValue());
+					assertEquals(expected[2], ((Literal) result.getValue("max")).longValue());
+					assertEquals(expected[3], ((Literal) result.getValue("first")).longValue());
+				}
+				assertNull(cursor.next());
+			}
+			assertEquals(2L, NativeSortBuffer.SORTS.get() - before);
+		} finally {
+			context.close();
+			iteration.close();
+		}
+	}
+
 	@Test
 	void residentReducersDoNotAllocateSpillCodecs() {
 		var manager = LmdbQueryMemoryManager.createForTesting(65536L, 65536L);
