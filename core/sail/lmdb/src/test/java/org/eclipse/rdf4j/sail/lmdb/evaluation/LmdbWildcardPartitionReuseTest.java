@@ -63,6 +63,15 @@ class LmdbWildcardPartitionReuseTest {
 
 	@Test
 	void workersRecoverRepeatedValuesAfterDiversePrefixes(@TempDir File directory) {
+		check(directory, false);
+	}
+
+	@Test
+	void eightRecurringLabelsSurviveBucketCollisions(@TempDir File directory) {
+		check(directory, true);
+	}
+
+	private static void check(File directory, boolean distinctLabels) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -87,7 +96,7 @@ class LmdbWildcardPartitionReuseTest {
 					for (int j = 0; j < 8; j++) {
 						var property = vf.createIRI("urn:label" + j);
 						var value = vf.createLiteral(mixed ? "company " + i + "-" + j
-								: j == 0 ? "Bank" : "office", j == 2 ? "fr" : "en");
+								: j == 0 ? "Bank" : distinctLabels ? "office " + j : "office", j == 2 ? "fr" : "en");
 						connection.add(item, property, value);
 						if (i == 0 && j == 0) {
 							connection.add(item, property, value, graph);
@@ -105,7 +114,8 @@ class LmdbWildcardPartitionReuseTest {
 					long serial = evaluate(actual, text, "irKernel" + suffix, expected);
 					long parallel = evaluate(actual, text, "irKernelParallel" + suffix, expected);
 					assertThat(serial).as("serial work with uniform prefix").isLessThan(8192L);
-					assertThat(parallel).as("parallel work after diverse prefixes").isLessThan(serial + 8192);
+					assertThat(parallel).as("parallel work after diverse prefixes")
+							.isLessThan(distinctLabels ? 8192L : serial + 8192);
 				}
 			}
 		} finally {

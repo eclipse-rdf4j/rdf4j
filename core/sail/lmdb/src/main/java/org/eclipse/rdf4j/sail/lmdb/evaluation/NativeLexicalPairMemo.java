@@ -16,6 +16,9 @@ final class NativeLexicalPairMemo {
 	static final int WORDS = 3 * Long.SIZE;
 	static final long BYTES = 32L + WORDS * Long.BYTES;
 
+	// Four turns through a four-key working set distinguish sustained pressure from a short burst.
+	private static final int COLD_PRESSURE = 16;
+
 	private NativeLexicalPairMemo() {
 	}
 
@@ -23,13 +26,28 @@ final class NativeLexicalPairMemo {
 	static int locate(long[] table, int bucket, long left, long right) {
 		for (int probe = 1;; probe++) {
 			int offset = 3 * bucket;
-			if (table[offset + 2] == 0) {
+			long state = table[offset + 2];
+			if (state == 0) {
 				return ~offset;
 			}
 			if (table[offset] == left && table[offset + 1] == right) {
+				// The sign holds the verdict. A hit resets the number of full misses since last use.
+				if (Math.abs(state) > 1) {
+					table[offset + 2] = Long.signum(state);
+				}
 				return offset;
 			}
 			if (probe == 4) {
+				// Always evicting the last key can pin three stale entries for the entire query.
+				// Age only fully occupied windows, without inspecting keys outside the four probes.
+				for (int back = 3; back > 0; back--) {
+					int victim = 3 * ((bucket - back) & (Long.SIZE - 1));
+					long previous = table[victim + 2];
+					if (Math.abs(previous) >= COLD_PRESSURE) {
+						return ~victim;
+					}
+					table[victim + 2] = previous + Long.signum(previous);
+				}
 				return ~offset;
 			}
 			bucket = (bucket + 1) & (Long.SIZE - 1);
