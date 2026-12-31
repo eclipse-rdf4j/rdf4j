@@ -187,7 +187,7 @@ public final class PageCodec {
 		long base = NativeSlabAllocator.offset(pageHandle);
 		int magic = segment.get(FfmAccess.INT_LE, base);
 		if (magic == VectorPageCodec.MAGIC)
-			return VectorPageCodec.read(allocator, pageHandle, slot);
+			return VectorPageCodec.read(segment, base, slot);
 		if (magic != MAGIC)
 			throw new IllegalStateException("corrupt cache page magic");
 		int count = Short.toUnsignedInt(segment.get(FfmAccess.SHORT_LE, base + 4));
@@ -230,7 +230,7 @@ public final class PageCodec {
 		long base = NativeSlabAllocator.offset(handle);
 		int magic = segment.get(FfmAccess.INT_LE, base);
 		if (magic == VectorPageCodec.MAGIC)
-			return VectorPageCodec.openRecord(allocator, handle, slot);
+			return VectorPageCodec.openRecord(segment, base, slot);
 		if (magic != MAGIC)
 			throw new IllegalStateException("corrupt cache page magic");
 		int count = Short.toUnsignedInt(segment.get(FfmAccess.SHORT_LE, base + 4));

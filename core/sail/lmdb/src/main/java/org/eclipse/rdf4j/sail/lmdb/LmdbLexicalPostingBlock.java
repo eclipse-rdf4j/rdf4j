@@ -476,7 +476,11 @@ final class LmdbLexicalPostingBlock {
 	// Descending probe in an aligned prefix. Every packed group starts with
 	// its exact unsigned minimum. Decode offsets only in the surviving group.
 	int packedUpperBound(long target, int end) {
-		return packed ? searchPacked(target, end, false) : -1;
+		if (!packed) {
+			return -1;
+		}
+		Objects.checkFromToIndex(0, end, BATCH_SIZE);
+		return searchPacked(target, end, false);
 	}
 
 	// A complete ordered block has no duplicate IDs. A hit needs no further bound check.

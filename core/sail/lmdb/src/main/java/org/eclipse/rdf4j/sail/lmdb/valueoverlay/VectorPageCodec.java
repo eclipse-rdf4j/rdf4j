@@ -150,32 +150,32 @@ final class VectorPageCodec {
 		return out;
 	}
 
-	static PageCodec.DecodedRecord read(NativeSlabAllocator allocator, long handle, int slot) {
-		MemorySegment raw = allocator.segment(handle);
-		long p = NativeSlabAllocator.offset(handle);
+	static PageCodec.DecodedRecord read(MemorySegment raw, long p, int slot) {
 		int total = raw.get(FfmAccess.INT_LE, p + 16);
-		if (total < HEADER)
+		if (total < HEADER || total > raw.byteSize() - p) {
 			throw new IllegalStateException("corrupt vector page size");
-		MemorySegment s = raw.asSlice(p, total);
-		int n = s.get(FfmAccess.INT_LE, 4), len = s.get(FfmAccess.INT_LE, 8), fields = s.get(FfmAccess.INT_LE, 12);
+		}
+		int n = raw.get(FfmAccess.INT_LE, p + 4), len = raw.get(FfmAccess.INT_LE, p + 8);
+		int fields = raw.get(FfmAccess.INT_LE, p + 12);
 		if (n < 1 || slot < 0 || slot >= n || len < 0 || len > 512 || fields < 0 || fields > len
-				|| HEADER + (long) len + (long) fields * FIELD_BYTES > total)
+				|| HEADER + (long) len + (long) fields * FIELD_BYTES > total) {
 			throw new IllegalStateException("corrupt vector page");
-		// Bulk copy instead of MemorySegment.toArray, whose per-call bounds message formats the carrier class name.
+		}
 		byte[] out = new byte[len];
-		MemorySegment.copy(s, ValueLayout.JAVA_BYTE, HEADER, out, 0, len);
-		long at = HEADER + len;
+		MemorySegment.copy(raw, ValueLayout.JAVA_BYTE, p + HEADER, out, 0, len);
+		long at = p + HEADER + len;
 		int previousEnd = 0;
 		for (int f = 0; f < fields; f++, at += FIELD_BYTES) {
-			int start = s.get(FfmAccess.INT_LE, at);
-			int width = s.get(ValueLayout.JAVA_BYTE, at + 4) & 255;
-			int bits = s.get(ValueLayout.JAVA_BYTE, at + 5) & 255;
-			long base = s.get(FfmAccess.LONG_LE, at + 8);
-			int payload = s.get(FfmAccess.INT_LE, at + 16);
-			int run = width == 255 ? Short.toUnsignedInt(s.get(FfmAccess.SHORT_LE, at + 6)) : Math.max(1, width);
+			int start = raw.get(FfmAccess.INT_LE, at);
+			int width = raw.get(ValueLayout.JAVA_BYTE, at + 4) & 255;
+			int bits = raw.get(ValueLayout.JAVA_BYTE, at + 5) & 255;
+			long base = raw.get(FfmAccess.LONG_LE, at + 8);
+			int payload = raw.get(FfmAccess.INT_LE, at + 16);
+			int run = width == 255 ? Short.toUnsignedInt(raw.get(FfmAccess.SHORT_LE, at + 6)) : Math.max(1, width);
 			int end = start + run;
 			long payloadBytes = ((long) n * (width == 255 ? run : 1) * bits + 7) / 8 + 8;
-			if (start < previousEnd || run < 1 || end > len || width > 18 && width != 255 || bits < 1 || bits > 60
+			if (start < previousEnd || run < 1 || start + (long) run > len || width > 18 && width != 255 || bits < 1
+					|| bits > 60
 					|| payload < HEADER + len + fields * FIELD_BYTES || payload + payloadBytes > total) {
 				throw new IllegalStateException("corrupt vector field");
 			}
@@ -184,11 +184,11 @@ final class VectorPageCodec {
 					throw new IllegalStateException("corrupt alphabet field");
 				long bit = (long) slot * run * bits;
 				for (int j = 0; j < run; j++, bit += bits) {
-					int code = (int) PackedVector.getBits(s, payload, bit, bits);
+					int code = (int) PackedVector.getBits(raw, p + payload, bit, bits);
 					out[start + j] = alphabetByte(code, (int) base);
 				}
 			} else {
-				long v = base + PackedVector.getBits(s, payload, (long) slot * bits, bits);
+				long v = base + PackedVector.getBits(raw, p + payload, (long) slot * bits, bits);
 				if (width == 0) {
 					if ((v & ~255L) != 0)
 						throw new IllegalStateException("corrupt byte field");
@@ -210,9 +210,7 @@ final class VectorPageCodec {
 	}
 
 	/** Independently decodes only the field containing the requested byte; no output-record allocation. */
-	static RecordByteAccess openRecord(NativeSlabAllocator allocator, long handle, int slot) {
-		MemorySegment raw = allocator.segment(handle);
-		long p = NativeSlabAllocator.offset(handle);
+	static RecordByteAccess openRecord(MemorySegment raw, long p, int slot) {
 		int total = raw.get(FfmAccess.INT_LE, p + 16);
 		if (total < HEADER || total > raw.byteSize() - p)
 			throw new IllegalStateException("corrupt vector size");
