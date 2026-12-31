@@ -420,6 +420,15 @@ final class LmdbPostingRepair {
 					proof.packedWeight += part.packedWeight;
 					proof.literalWeight += part.weight;
 				}
+				// Once the dictionary readers have drained, check before the first seal and each
+				// destructive merge. A failed growth permanently invalidates the affected block.
+				// A failed forecast alone must not discard independently usable partial coverage.
+				if (part.owner.count > 1) {
+					account.buildSearchHeadroom(LANE_BYTES, this::current, "posting-repair-merge");
+					if (!current()) {
+						return false;
+					}
+				}
 				if (!part.owner.accept(part)) {
 					return part.owner.decline("part-merge-refused");
 				}

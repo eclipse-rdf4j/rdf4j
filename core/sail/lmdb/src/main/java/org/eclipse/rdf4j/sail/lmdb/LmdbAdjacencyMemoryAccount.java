@@ -830,6 +830,10 @@ final class LmdbAdjacencyMemoryAccount {
 		if (!current.getAsBoolean() || Thread.currentThread().isInterrupted()) {
 			return false;
 		}
+		return buildSearchHeadroom(bytes, current, reason);
+	}
+
+	boolean buildSearchHeadroom(long bytes, BooleanSupplier current, String reason) {
 		if (fitsSearchGrowth(bytes)) {
 			return true;
 		}
