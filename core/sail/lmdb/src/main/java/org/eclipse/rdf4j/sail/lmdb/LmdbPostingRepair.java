@@ -958,11 +958,17 @@ final class LmdbPostingRepair {
 					int points = owner.replay != null ? reader.collectAnchors(id, postings, owner.replay)
 							: compact == null ? reader.collectPostings(id, count, postings)
 									: reader.collectCompact(id, compact);
-					if (points < 0 && resume < 0 && reader.unavailable() && !reader.stopped()
-							&& snapshot.availableWorkers() == 0) {
-						progress(pending);
-						resume = position;
-						return false;
+					if (points < 0 && reader.unavailable()) {
+						// A sibling refusal also stops this reader. Keep the original cause instead of
+						// reporting the interrupted read as a malformed literal.
+						if (reader.stopped()) {
+							return false;
+						}
+						if (resume < 0 && snapshot.availableWorkers() == 0) {
+							progress(pending);
+							resume = position;
+							return false;
+						}
 					}
 					if (points < 0 || (Long.MAX_VALUE - length) / count < points) {
 						return owner.decline("invalid-lexical-record-or-length-overflow");
