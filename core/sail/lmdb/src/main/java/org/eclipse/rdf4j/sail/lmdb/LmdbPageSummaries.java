@@ -3614,6 +3614,17 @@ final class LmdbPageSummaries implements AutoCloseable {
 					bytes += target.changes.bytes() - sharedCharacterBytes(slot, target);
 				}
 			}
+			if (worker == null && dictionary != null && suffix != null
+					&& direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+					&& source != null && source.changes == null && target.changes != null
+					&& target.correctionIndex == null && prefix.generationCount() == 1
+					&& LmdbLexicalChanges.mayIndexLagging(prefix.generation(0), suffix)
+					&& target.changes.untouchedBy(suffix)) {
+				// Only the surviving correction IDs are certified, never historical page contents.
+				long before = dictionary.dictionaryReads();
+				recoverCorrections(target, domain, dictionary);
+				incomingFoldReads += dictionary.dictionaryReads() - before;
+			}
 			if (worker != null && !LmdbAdjacencyPlane.isOutgoing(direction)) {
 				// Limit recovery to one metadata block, independent of the size of the old domain.
 				if (target.languages == null && target.pages <= GROUP && target.literals == target.pages

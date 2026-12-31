@@ -943,6 +943,51 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 	}
 
+	// Only open a head reader for two substantial adjacent waves of the same predicate.
+	// A lagging fold may not use that reader for the rest of its historical pages.
+	static boolean mayIndexLagging(LmdbAdjacencyDeltaGeneration earlier, LmdbAdjacencyDeltaGeneration later) {
+		if (earlier.rowCount() <= BATCH_SIZE || later.rowCount() <= BATCH_SIZE
+				|| earlier.firstRevision() != earlier.revision() || later.firstRevision() != later.revision()
+				|| later.revision() != earlier.revision() + 1) {
+			return false;
+		}
+		long predicate = earlier.rowPredicateAt(0);
+		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		return earlier.solePredicate(predicate) && later.solePredicate(predicate)
+				&& !earlier.preservesRowKeys(plane, predicate) && !later.preservesRowKeys(plane, predicate);
+	}
+
+	// The first fold supplies live roots, checked again in recoverCorrections. Reject the
+	// entire offer before decoding if any of them occurs in the next revision, including
+	// tombstones and graph-only changes. Positive literal IDs have the same order in both
+	// directories. Bound the additional merge by the correction population.
+	boolean untouchedBy(LmdbAdjacencyDeltaGeneration later) {
+		if (prefix != null || derived() || keys.length <= BATCH_SIZE || later.rowCount() > 4L * keys.length
+				|| !LmdbCompactLiteralPostings.supportsCorrections(keys.length)) {
+			return false;
+		}
+		int row = 0;
+		for (int i = 0; i < keys.length; i++) {
+			if ((i & 1023) == 0) {
+				LmdbLexicalIdSort.checkpoint();
+			}
+			long id = keys[i];
+			if (id <= 0 || !ValueIds.isLiteralReference(id)) {
+				return false;
+			}
+			while (row < later.rowCount() && Long.compareUnsigned(later.rowKeyAt(row), id) < 0) {
+				if ((row & 1023) == 0) {
+					LmdbLexicalIdSort.checkpoint();
+				}
+				row++;
+			}
+			if (row < later.rowCount() && later.rowKeyAt(row) == id) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	static LmdbLexicalChanges fold(Plane source, LmdbAdjacencyOverlaySet rows, long predicate,
 			LmdbAdjacencyMemoryAccount account) {
 		return fold(source, rows, predicate, account, null);

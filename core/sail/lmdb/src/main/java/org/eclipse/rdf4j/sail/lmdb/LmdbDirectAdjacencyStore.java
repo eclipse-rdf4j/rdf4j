@@ -2026,18 +2026,24 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			long cut = updated.baseRevision();
 			if (suffix != null && (suffix.firstRevision() != suffix.revision() || suffix.revision() != cut + 1
 					|| prefix.generation(0).firstRevision() != cut || previous.baseRevision() != cut - 1
-					|| !suffix.repeatsIncomingWeights(prefix.generation(0)))) {
+					|| !suffix.repeatsIncomingWeights(prefix.generation(0))
+							&& !LmdbLexicalChanges.mayIndexLagging(prefix.generation(0), suffix))) {
 				suffix = null;
 			}
+			boolean laggingIndex = suffix != null && LmdbLexicalChanges.mayIndexLagging(prefix.generation(0), suffix);
 			long dictionaryRevision = suffix == null ? cut : suffix.revision();
 			try (var scratch = account.tryCharge(MemoryKind.BUILD_COUNTERS, LmdbLexicalAccumulator.WORKER_BYTES + 1024);
 					var snapshot = scratch == null || valueStore == null
 							|| log.headRevision() != dictionaryRevision
 									? null
 									: valueStore.tryLexicalBuildSnapshot();
+					// The pinned cleanup guard and no-recycling certificate preserve correction ID identity.
+					// Do not compete with foreground readers for an optional lagging index.
 					var worker = snapshot == null || log.headRevision() != dictionaryRevision
-							? null
-							: snapshot.openWorker(Thread.currentThread()::isInterrupted)) {
+							|| laggingIndex
+									&& (!valueStore.allowsAdjacencyCheckpoint() || snapshot.availableWorkers() == 0)
+											? null
+											: snapshot.openWorker(Thread.currentThread()::isInterrupted)) {
 				summaries.fold(updated, previous, previous.summaries(), prefix, worker, suffix);
 			} catch (IOException failure) {
 				throw new UncheckedIOException(failure);
