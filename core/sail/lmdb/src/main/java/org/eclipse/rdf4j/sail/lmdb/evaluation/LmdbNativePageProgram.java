@@ -32,13 +32,14 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private long[] bounds;
 	private int scalarBand;
 	private IntUnaryOperator groupGap;
+	private final IntUnaryOperator boundsGap;
 	private NativeAdjacency.GroupProbe positionedGroup;
 	private AdjacencyPageCursor pendingGroupPage;
 	private String groupMetric;
 	private long groupSkipped;
 
 	boolean hasGroupExclusion() {
-		return groupGap != null;
+		return groupGap != null || boundsGap != null;
 	}
 
 	private void requireGroup(NativeAdjacency.GroupField field, String value, String metric) {
@@ -741,6 +742,10 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			}
 		}
 		this.predicate = predicate;
+		boundsGap = predicate != null && predicate.requiresLexicalBounds() && predicate.iriPrefix() == null
+				&& !reduceLengths && !(predicate.test() instanceof LmdbNativePagePredicate.Language)
+						? this::excludedByBounds
+						: null;
 	}
 
 	@Override
@@ -771,6 +776,19 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			int skipped = pages.trySkipShardPages(groupGap);
 			if (skipped > 0) {
 				groupSkipped += skipped;
+				rejected += skipped;
+				reduced += pages.quadCount();
+				allMatch = false;
+				return -skipped;
+			}
+		}
+		// The cursor offers only intact base pages. A slice or replacement still needs the
+		// positioned checks below. Avoid another range probe inside an undecided or positive group.
+		if (boundsGap != null && (pageOrdinal >= groupEnd || groupDecision < 0 && pageOrdinal >= groupStart)) {
+			nextScalarPage = pageOrdinal;
+			int skipped = pages.trySkipShardPages(boundsGap);
+			if (skipped > 0) {
+				pendingGroupPage = null;
 				rejected += skipped;
 				reduced += pages.quadCount();
 				allMatch = false;
@@ -853,11 +871,47 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		return result;
 	}
 
-	private int classify(long pageOrdinal, AdjacencyPageCursor page) {
+	private int excludedByBounds(int limit) {
+		ensureBounds();
+		return groupProof(nextScalarPage) < 0 ? (int) Math.min(limit, groupEnd - nextScalarPage) : 0;
+	}
+
+	private void ensureBounds() {
 		if (bounds == null) {
 			// Only the scalar scan requests the extra absence word from a complete group.
 			bounds = new long[scalarBand == 0 ? 12 : 13];
 		}
+	}
+
+	private int groupProof(long pageOrdinal) {
+		// Group and learned summaries may supply only the original five words.
+		bounds[6] = 0;
+		if (predicate != null && pageOrdinal >= groupEnd) {
+			// A partition may begin inside a group. The span schedules probes, never proves a result.
+			int span = view.lexicalGroupSpan(pageOrdinal);
+			if (span <= 0 || span > NativeAdjacency.LEXICAL_GROUP_PAGES) {
+				span = NativeAdjacency.LEXICAL_GROUP_PAGES - (int) (pageOrdinal % NativeAdjacency.LEXICAL_GROUP_PAGES);
+			}
+			groupStart = pageOrdinal;
+			groupEnd = pageOrdinal + span;
+			groupDecision = 0;
+			if (span == NativeAdjacency.LEXICAL_GROUP_PAGES ? view.readLexicalGroup(pageOrdinal, bounds)
+					: view.readLexicalTail(pageOrdinal, span, bounds)) {
+				groupDecision = predicate.test().evaluate(bounds, null);
+				if (groupDecision != 0) {
+					groups++;
+				}
+			}
+		}
+		if (groupDecision != 0 && pageOrdinal >= groupStart
+				&& pageOrdinal < groupEnd) {
+			return groupDecision;
+		}
+		return 0;
+	}
+
+	private int classify(long pageOrdinal, AdjacencyPageCursor page) {
+		ensureBounds();
 		if (predicate != null && predicate.iriPrefix() != null
 				&& LmdbNativePageProof.iriPrefixRoots(page)) {
 			int proof = view.iriPrefixDecision(pageOrdinal, predicate.iriPrefix());
@@ -895,28 +949,9 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		if (predicate != null && !predicate.requiresLexicalBounds()) {
 			return predicate.test().evaluate(null, page);
 		}
-		// Group and learned summaries may supply only the original five words.
-		bounds[6] = 0;
-		if (predicate != null && pageOrdinal >= groupEnd) {
-			// A partition may begin inside a group. The span schedules probes, never proves a result.
-			int span = view.lexicalGroupSpan(pageOrdinal);
-			if (span <= 0 || span > NativeAdjacency.LEXICAL_GROUP_PAGES) {
-				span = NativeAdjacency.LEXICAL_GROUP_PAGES - (int) (pageOrdinal % NativeAdjacency.LEXICAL_GROUP_PAGES);
-			}
-			groupStart = pageOrdinal;
-			groupEnd = pageOrdinal + span;
-			groupDecision = 0;
-			if (span == NativeAdjacency.LEXICAL_GROUP_PAGES ? view.readLexicalGroup(pageOrdinal, bounds)
-					: view.readLexicalTail(pageOrdinal, span, bounds)) {
-				groupDecision = predicate.test().evaluate(bounds, null);
-				if (groupDecision != 0) {
-					groups++;
-				}
-			}
-		}
-		if (groupDecision != 0 && pageOrdinal >= groupStart
-				&& pageOrdinal < groupEnd) {
-			return groupDecision;
+		int proof = groupProof(pageOrdinal);
+		if (proof != 0) {
+			return proof;
 		}
 		// Only complete literal pages can certify an absent scalar. A positive band or a
 		// shorter bounds implementation still requires the original expression.
