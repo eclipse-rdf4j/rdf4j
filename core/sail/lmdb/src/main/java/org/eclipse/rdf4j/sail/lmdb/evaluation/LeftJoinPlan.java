@@ -746,6 +746,7 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 	boolean rightProbeCacheBacked;
 	/** M-F1: path-under-OPTIONAL memo — same lifecycle and eligibility as JoinCursor's. */
 	PathResultMemo pathMemo;
+	private boolean closed;
 	boolean pathMemoInitialized;
 	long leftMultiplicity = 1L;
 	long currentMultiplicity = 1L;
@@ -773,6 +774,9 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 
 	@Override
 	public boolean next() throws IOException {
+		if (closed) {
+			return false;
+		}
 		if (rightMaterialized) {
 			return replayNext();
 		}
@@ -1092,41 +1096,53 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 
 	@Override
 	public void close() {
-		releaseReplay();
-		closeRight();
+		if (closed) {
+			return;
+		}
+		closed = true;
+		Throwable failure = JoinCleanup.close(this::releaseReplay, null);
+		failure = JoinCleanup.close(this::closeRight, failure);
 		if (pathMemo != null) {
-			pathMemo.close();
+			PathResultMemo owned = pathMemo;
 			pathMemo = null;
+			failure = JoinCleanup.close(owned::close, failure);
 		}
 		if (rightProbe != null) {
-			rightProbe.close();
+			NativeLmdbQuerySource.NativeProbe owned = rightProbe;
 			rightProbe = null;
+			failure = JoinCleanup.close(owned, failure);
 		}
 		if (payloadProbe != null) {
-			payloadProbe.close();
+			failure = JoinCleanup.close(payloadProbe::close, failure);
 		}
 		if (rightMemo != null) {
-			rightMemo.close();
+			failure = JoinCleanup.close(rightMemo::close, failure);
 		}
 		if (patternBatchMemory != null) {
-			patternBatchMemory.close();
+			LmdbAdaptiveLongArray owned = patternBatchMemory;
 			patternBatchMemory = null;
+			failure = JoinCleanup.close(owned, failure);
 		}
 		if (replayMemory != null) {
-			replayMemory.close();
+			LmdbAdaptiveLongArray owned = replayMemory;
 			replayMemory = null;
+			failure = JoinCleanup.close(owned, failure);
 		}
-		leftCursor.close();
+		failure = JoinCleanup.close(leftCursor, failure);
+		if (failure != null) {
+			NativeContextClosingIteration.throwFailure(failure);
+		}
 	}
 
 	void closeRight() {
 		if (patternRightActive) {
 			closePatternRight();
 		}
-		if (rightCursor != null) {
-			rightCursor.close();
-			rightCursor = null;
-		}
+		RowCursor owned = rightCursor;
+		rightCursor = null;
 		rightCursorFromPayload = false;
+		if (owned != null) {
+			owned.close();
+		}
 	}
 }
