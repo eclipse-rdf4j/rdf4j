@@ -630,7 +630,8 @@ class LmdbNativeGroupedLengthFoldTest {
 			}
 			String counts = "SELECT (SUM(?size) AS ?total) { { SELECT (COUNT(*) AS ?size) { VALUES ?value { %s } ?key <"
 					+ PREDICATE + "> ?value } GROUP BY ?key } }";
-			assertThat(phases(connection, counts.formatted("'a' 'b' 'c' 'é😀'"))).contains("adjacency-group-count-fold");
+			assertThat(phases(connection, counts.formatted("'a' 'b' 'c' 'é😀'")))
+					.contains("adjacency-group-count-fold");
 			assertThat(phases(connection, counts.formatted("'a' 'b' 'c' 'é😀'@fr")))
 					.doesNotContain("adjacency-group-count-fold");
 		}
