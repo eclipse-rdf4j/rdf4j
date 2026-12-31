@@ -1576,6 +1576,10 @@ final class LmdbNativeFactorizedRows {
 		private long pairMask;
 		private int sampledPairs;
 		private long pairSketch;
+		private NativeLmdbQuerySource.SnapshotScope adjacentScope;
+		private Locale adjacentLocale;
+		private long adjacentId;
+		private boolean adjacentResult;
 		private long[] pairAnswers;
 		private LmdbQueryMemoryManager.Reservation pairMemory;
 		final HashMap<GroupKey, TailResult> memo = new HashMap<>();
@@ -2232,11 +2236,34 @@ final class LmdbNativeFactorizedRows {
 			}
 			long x = row.slots[left];
 			long y = row.slots[right];
+			if (adjacentScope != null) {
+				if (adjacentScope != scope(row) || adjacentLocale != Locale.getDefault()) {
+					pairMask = 0;
+					return filter.accept(row);
+				}
+				if (x == adjacentId) {
+					NativeExpressionDomain.checkReader(row);
+					filter.recordPageOutcome(adjacentResult, 1);
+					return adjacentResult;
+				}
+				return rememberAdjacent(row, x);
+			}
 			int bucket = LmdbNativeCompiledBoolean.pairBucket(x, y);
 			if (pairAnswers == null) {
 				if (sampledPairs++ < LmdbNativeCompiledBoolean.PAIR_SAMPLE) {
 					pairSketch |= 1L << bucket;
 					if (!LmdbNativeCompiledBoolean.worthGroupingPairs(pairSketch)) {
+						// A distinct prefix rules out the larger table, but later subjects may
+						// share labels in runs. Only the proven unary filter can key on x alone.
+						// Require a known multi-row driver. One wide subject can exhaust
+						// the entire sample without any cross-subject reuse opportunity.
+						if (left == right && role == ROLE_ENUM && driverRows >= LmdbNativeCompiledBoolean.PAIR_SAMPLE) {
+							adjacentScope = scope(row);
+							if (adjacentScope != null) {
+								adjacentLocale = Locale.getDefault();
+								return rememberAdjacent(row, x);
+							}
+						}
 						pairMask = 0;
 					}
 					return filter.accept(row);
@@ -2252,6 +2279,12 @@ final class LmdbNativeFactorizedRows {
 			int at = NativeLexicalPairMemo.locate(pairAnswers, bucket, x, y);
 			return at >= 0 ? NativeLexicalPairMemo.replay(pairAnswers, at, row, filter)
 					: NativeLexicalPairMemo.store(pairAnswers, at, x, y, filter.accept(row));
+		}
+
+		private boolean rememberAdjacent(RowState row, long object) {
+			adjacentResult = filters[0].accept(row);
+			adjacentId = object;
+			return adjacentResult;
 		}
 
 		private void dropEnumScratch() {
