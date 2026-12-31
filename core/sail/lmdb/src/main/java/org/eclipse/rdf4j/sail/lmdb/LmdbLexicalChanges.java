@@ -1016,14 +1016,11 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 	}
 
-	// Keep each input within the existing one-wave limit. Count before reserving
-	// the complete replacement alongside the still-pinned old set. No sort or trim.
+	// Only the incoming wave needs the one-wave guard. The immutable prior is already charged.
+	// Count before reserving the complete replacement beside every pin. No sort or trim.
 	private LmdbLexicalChanges mergeCorrections(LmdbAdjacencyDeltaGeneration generation, KeyDomain domain,
 			LmdbAdjacencyMemoryAccount account, boolean pairedRewrite) {
 		long allowance = stagingBytes(Math.toIntExact(LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS - 1));
-		if (retainedBytes(exceptionCount()) > allowance) {
-			return null;
-		}
 		int count = mergeKeys(generation, domain, pairedRewrite, allowance, null);
 		if (count < 0) {
 			return null;
@@ -1053,7 +1050,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		int previous = exceptionCount();
 		int old = 0;
 		int live = 0;
-		int used = 0;
+		long used = 0;
 		long last = 0;
 		boolean seen = false;
 		for (int row = 0;; row++) {
@@ -1080,7 +1077,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					if (!domain.contains(prior)) {
 						return -1;
 					}
-					output[used] = prior;
+					output[(int) used] = prior;
 				}
 				used++;
 			}
@@ -1098,13 +1095,13 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					return -1;
 				}
 				if (output != null) {
-					output[used] = key;
+					output[(int) used] = key;
 				}
 				used++;
 			}
 		}
 		LmdbLexicalIdSort.checkpoint();
-		return used;
+		return used <= Integer.MAX_VALUE - 8 ? (int) used : -1;
 	}
 
 	// Two directory walks cost at most one pass over the new domain in row visits.
