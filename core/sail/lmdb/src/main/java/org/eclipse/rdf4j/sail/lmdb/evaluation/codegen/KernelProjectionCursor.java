@@ -501,7 +501,8 @@ public final class KernelProjectionCursor implements AutoCloseable {
 				}
 				rootsVisited++;
 				rootWeight = 0;
-				if (!cursor.hasAcceptedRootQuad(contextMatch, wantedContext, excludeDefault)) {
+				long witness = cursor.firstAcceptedRootQuad(contextMatch, wantedContext, excludeDefault);
+				if (witness < 0L) {
 					continue;
 				}
 				if (!initialized) {
@@ -542,7 +543,7 @@ public final class KernelProjectionCursor implements AutoCloseable {
 				}
 				if (!contextObserved && !emitted(FIBER) && !emitted(QUAD)
 						&& !programAt(FIBER) && !programAt(QUAD)) {
-					rootWeight = cursor.acceptedRootQuadCount(contextMatch, wantedContext, excludeDefault);
+					rootWeight = cursor.acceptedRootQuadCount(contextMatch, wantedContext, excludeDefault, witness);
 					rootExit = true;
 					continue;
 				}

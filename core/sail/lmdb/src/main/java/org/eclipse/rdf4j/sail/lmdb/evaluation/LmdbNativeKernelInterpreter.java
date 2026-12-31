@@ -3148,6 +3148,8 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 							long weight = cursor.weight();
 							updateMarginal(schedule.channels[cursor.grain()],
 									countWeights == null ? weight : countWeights.accepted(weight));
+						} else if (schedule.streamingRootCount()) {
+							updateTerminalBy(cursor.weight());
 						} else if (continuation.run()) {
 							return true;
 						}

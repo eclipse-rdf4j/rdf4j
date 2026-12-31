@@ -15,7 +15,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.File;
+import java.util.HashSet;
 import java.util.List;
+import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -41,6 +43,94 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.parallel.minWorkEstimate", value = "0")
 @SetSystemProperty(key = "rdf4j.lmdb.irAggregateParallel.enabled", value = "true")
 class LmdbNamedGraphPageContinuationTest {
+	@Test
+	void countsVisibleRootsWithoutVisitingEachNeighbor(@TempDir File directory) throws Exception {
+		var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true)
+				.setAsyncValueCleanup(false)
+				.setDirectAdjacencyBuildOnStart(false));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var vf = SimpleValueFactory.getInstance();
+		var label = vf.createIRI("urn:label");
+		var first = vf.createIRI("urn:first");
+		var second = vf.createIRI("urn:second");
+		int roots = 2_049;
+		int fanout = 16;
+		try (var db = repo.getConnection(); var ref = oracle.getConnection()) {
+			for (var writer : List.of(db, ref)) {
+				writer.begin();
+				for (int i = 0; i < roots; i++) {
+					var hit = vf.createLiteral("new label " + i, "nb");
+					for (int k = 0; k < fanout; k++) {
+						var owner = vf.createIRI("urn:subject:" + i + ":" + k);
+						writer.add(owner, label, hit, first, second);
+						if (k == 0 && i % 4 == 0) {
+							writer.add(owner, label, hit);
+						}
+					}
+				}
+				writer.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String pattern = "?s <urn:label> ?o";
+			long quads = 2L * roots * fanout + (roots + 3) / 4;
+			checkGroups(db, ref, "GRAPH ?g { " + pattern + " }", roots, quads + roots);
+			checkGroups(db, ref, "GRAPH <urn:first> { " + pattern + " }", roots, quads + roots);
+			checkGroups(db, ref, "GRAPH <urn:second> { " + pattern + " }", roots, quads + roots);
+			checkGroups(db, ref, pattern, roots, 0L);
+			checkGroups(db, ref, "GRAPH ?g { " + pattern + " } FILTER(STRENDS(STR(?g), 'second'))", -1, -1L);
+			checkGroups(db, ref, "GRAPH ?g { " + pattern + " } FILTER(STRSTARTS(STR(?s), 'urn:subject:1'))",
+					-1, -1L);
+		} finally {
+			try {
+				repo.shutDown();
+			} finally {
+				oracle.shutDown();
+			}
+		}
+	}
+
+	private static void checkGroups(RepositoryConnection db, RepositoryConnection ref, String pattern, int roots,
+			long copyLimit) {
+		String text = "SELECT ?o (COUNT(*) AS ?n) WHERE { " + pattern
+				+ " FILTER(CONTAINS(STR(?o), 'new label')) } GROUP BY ?o";
+		try (var reference = ref.prepareTupleQuery(text).evaluate()) {
+			var expected = reference.stream().collect(Collectors.toSet());
+			assertThat(expected).isNotEmpty();
+			if (roots > 0) {
+				assertThat(expected).hasSize(roots);
+			}
+			for (String tier : List.of("irAggregate", "irAggregateInterpreted",
+					"irAggregateParallel", "irAggregateParallelInterpreted")) {
+				var query = (SailTupleQuery) db.prepareTupleQuery(text);
+				query.setIncludeInferred(false);
+				query.setLmdbResultCacheRequested(false);
+				query.setForcedLmdbExecutionStrategy(tier);
+				var pending = new HashSet<>(expected);
+				try (var rows = query.evaluate()) {
+					while (rows.hasNext()) {
+						assertThat(pending.remove(rows.next())).as(tier).isTrue();
+					}
+					assertThat(pending).as(tier).isEmpty();
+				}
+				var report = query.explain(Explanation.Level.Telemetry);
+				var metrics = report.toGenericPlanNode();
+				String backend = tier.endsWith("Interpreted") ? "Interpreted" : "Generated";
+				assertThat(report.toString()).containsPattern("strategy: " + tier + "\\R");
+				assertThat(work(metrics, "nativeIr" + backend + "FillEntriesActual")).isPositive();
+				String prefix = tier.contains("Parallel") ? "nativeIrParallel" : "nativeIr";
+				long copies = work(metrics, prefix + "NeighborValuesCopiedActual");
+				if (roots > 0) {
+					assertThat(work(metrics, prefix + "RootsVisitedActual")).isEqualTo(roots);
+					// At most one context witness and one physical context pass per root.
+					assertThat(copies).as("%s %s", tier, pattern).isLessThanOrEqualTo(copyLimit);
+				} else {
+					assertThat(copies).as(tier).isPositive();
+				}
+			}
+		}
+	}
+
 	@Test
 	void mergesSplitObjectAcrossWorkers(@TempDir File directory) throws Exception {
 		var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true)
@@ -119,6 +209,9 @@ class LmdbNamedGraphPageContinuationTest {
 				assertThat(work(metrics, "nativeIrParallelCompletedArchiveRowsActual")).isZero();
 				assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
 				assertThat(work(metrics, "nativeIrParallelPagesVisitedActual")).isEqualTo(pages);
+				// The mixed graph fragments need contexts, but not another pass over the subject fibers.
+				assertThat(work(metrics, "nativeIrParallelNeighborValuesCopiedActual"))
+						.isLessThanOrEqualTo(2L * 32_769 + 8_193);
 			}
 		}
 	}

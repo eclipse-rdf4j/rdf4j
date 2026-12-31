@@ -962,22 +962,26 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 
 	/** Finds the first visible source mapping without requiring later contexts or invoking a scalar callback. */
 	public boolean hasAcceptedRootQuad(boolean match, long wantedContext, boolean excludeDefault) {
+		return firstAcceptedRootQuad(match, wantedContext, excludeDefault) >= 0L;
+	}
+
+	long firstAcceptedRootQuad(boolean match, long wantedContext, boolean excludeDefault) {
 		checkRoot();
 		if (rootQuads == 0L) {
-			return false;
+			return -1L;
 		}
 		if (!match && !excludeDefault || hasCommonContext()) {
-			return acceptedRootQuadCount(match, wantedContext, excludeDefault) > 0L;
+			return acceptedRootQuadCount(match, wantedContext, excludeDefault) > 0L ? 0L : -1L;
 		}
 		if (match && wantedContext < 0L) {
-			return false;
+			return -1L;
 		}
 		long wanted = match ? wantedContext : -1L;
 		for (long offset = 0L; offset < rootQuads;) {
 			long end = witnessSpanEnd(offset);
 			if (witnessSpan.hasCommonContext()) {
 				if (ContextSpan.acceptsContext(witnessSpan.commonContext(), wanted, null, excludeDefault)) {
-					return true;
+					return offset;
 				}
 				offset = end;
 				continue;
@@ -986,11 +990,11 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 				checkCancelled();
 				copyRootContexts(offset, 1);
 				if (ContextSpan.acceptsContext(contexts[0], wanted, null, excludeDefault)) {
-					return true;
+					return offset;
 				}
 			}
 		}
-		return false;
+		return -1L;
 	}
 
 	/**
@@ -1012,6 +1016,12 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 
 	/** Counts this fragment only when an accepted consumer actually needs its complete logical weight. */
 	public long acceptedRootQuadCount(boolean match, long wantedContext, boolean excludeDefault) {
+		return acceptedRootQuadCount(match, wantedContext, excludeDefault, -1L);
+	}
+
+	// The same root and graph restriction were checked before its filter. A known witness lets us
+	// skip all rejected contexts before it and count the witness once without copying that prefix again.
+	long acceptedRootQuadCount(boolean match, long wantedContext, boolean excludeDefault, long firstAccepted) {
 		ensureOpen();
 		if (!rootReady) {
 			throw new IllegalStateException("advanceRoot must succeed before testing a visible witness");
@@ -1027,8 +1037,8 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 			return 0L;
 		}
 		long wanted = match ? wantedContext : -1L;
-		long accepted = 0L;
-		for (long offset = 0L; offset < rootQuads;) {
+		long accepted = firstAccepted < 0L ? 0L : 1L;
+		for (long offset = firstAccepted + 1L; offset < rootQuads;) {
 			long end = witnessSpanEnd(offset);
 			if (witnessSpan.hasCommonContext()) {
 				if (ContextSpan.acceptsContext(witnessSpan.commonContext(), wanted, null, excludeDefault)) {

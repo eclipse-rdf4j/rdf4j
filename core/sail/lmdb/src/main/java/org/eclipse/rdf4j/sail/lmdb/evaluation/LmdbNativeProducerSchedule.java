@@ -493,7 +493,21 @@ final class LmdbNativeProducerSchedule {
 				saved[INPUT].set(col);
 			}
 		}
-		boolean contextObserved = layout.contextCol >= 0 && (fold ? observed.get(layout.contextCol) : true);
+		// This terminal consumes only the key and the number of visible quads. Keep the streaming
+		// group accumulator, including when one logical key spans several page fragments.
+		boolean streamingCount = ordinal == 0 && position == 0 && end == 2 && nodes.size() == end
+				&& terminal == null && consumer instanceof Aggregate count
+				&& count.groupCols.length == 1 && count.groupCols[0] == layout.rootCol
+				&& count.outputs.length == 1 && count.outputs[0].kind == LmdbNativeKernelIr.AGG_COUNT_STAR
+				&& !count.outputs[0].hookDistinct
+				&& nodes.getFirst() instanceof EnumerateAdjKeys keys && !keys.wildcard && !keys.bySubject
+				&& nodes.get(1) instanceof FilterValue filter && filter.args.length == 1
+				&& isColumn(filter.args[0], keys.keyCol) && instructionGrains.getFirst() == ROOT;
+		if (streamingCount) {
+			outputMask = 1 << ROOT;
+		}
+		boolean contextObserved = !streamingCount && layout.contextCol >= 0
+				&& (!fold || observed.get(layout.contextCol));
 		int[][] savedColumns = new int[GRAINS][];
 		for (int g = 0; g < GRAINS; g++) {
 			programs.set(g, List.copyOf(programs.get(g)));
@@ -617,6 +631,10 @@ final class LmdbNativeProducerSchedule {
 			return new PageSite(-1, terminal.lexicalInput.bindId(), true);
 		}
 		return null;
+	}
+
+	boolean streamingRootCount() {
+		return !aggregate && outputMask == 1 << ROOT && layout.deliveryGrain == QUAD;
 	}
 
 	int programMask() {
@@ -949,7 +967,7 @@ final class LmdbNativeProducerSchedule {
 				.append(firstIndex)
 				.append("->")
 				.append(nextIndex)
-				.append(aggregate ? ",aggregate," : ",rows,")
+				.append(aggregate ? ",aggregate," : streamingRootCount() ? ",streamingCount," : ",rows,")
 				.append(Arrays.toString(instructionGrains));
 		for (int level = 0; level < GRAINS; level++) {
 			key.append(';').append(level).append(':');

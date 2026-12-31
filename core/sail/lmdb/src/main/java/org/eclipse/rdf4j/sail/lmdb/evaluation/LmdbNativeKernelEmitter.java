@@ -3851,7 +3851,8 @@ final class LmdbNativeKernelEmitter {
 			emitStreamingAggregateUpdates(source, aggregate, false);
 			source.append("    }\n\n");
 
-			if (needsBulkCountUpdate()) {
+			var root = kernel.producerSchedules.get(kernel.pipeline, kernel.pipeline.getFirst());
+			if (needsBulkCountUpdate() || root != null && root.streamingRootCount()) {
 				emitAggregateUpdateStart(source, true);
 				source.append("        beginGroup();\n");
 				emitStreamingAggregateUpdates(source, aggregate, true);
@@ -4280,18 +4281,22 @@ final class LmdbNativeKernelEmitter {
 				}
 				emitFusedWildcard(body, site, continuation, continuationMethod, booleanMode, retainOnPause);
 			}
-			if (schedule.aggregate) {
+			if (schedule.aggregate || schedule.streamingRootCount()) {
 				body.append(indent)
 						.append("while (ppCursor")
 						.append(siteId)
 						.append(".advance()) {\n")
-						.append(indent)
-						.append("    ppUpdate")
-						.append(siteId)
-						.append("(ppCursor")
-						.append(siteId)
-						.append(".grain(), ppCursor")
-						.append(siteId)
+						.append(indent);
+				if (schedule.streamingRootCount()) {
+					body.append("    updateBy(ppCursor");
+				} else {
+					body.append("    ppUpdate")
+							.append(siteId)
+							.append("(ppCursor")
+							.append(siteId)
+							.append(".grain(), ppCursor");
+				}
+				body.append(siteId)
 						.append(".weight());\n")
 						.append(indent)
 						.append("}\n")
