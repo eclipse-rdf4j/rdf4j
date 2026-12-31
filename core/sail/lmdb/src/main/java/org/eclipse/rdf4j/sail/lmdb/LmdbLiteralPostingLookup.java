@@ -53,13 +53,18 @@ public final class LmdbLiteralPostingLookup {
 		var changes = facts.changes;
 		if (changes != null) {
 			// A sealed correction may recycle an old ID. Only the unmodified IDs can be screened.
-			if (changes.derived() || changes.exceptionCount() > LmdbLexicalChanges.BATCH_SIZE) {
+			boolean dual = dualAccessEnabled();
+			boolean large = changes.exceptionCount() > LmdbLexicalChanges.BATCH_SIZE;
+			if (changes.derived() || large && !dual) {
 				return null;
 			}
 			var owner = LmdbLexicalChanges.postings(facts);
-			boolean dual = dualAccessEnabled();
 			if (owner.hasCompactPostings()) {
 				screen = owner.compactPostings().exclusions(needle, lower, dual);
+			} else if (large && facts.foldedRanks == null) {
+				// Use the same original ID postings as corrected enumeration, declining mixed owners.
+				// Only screen unchanged IDs. No rank translation or page coordinates survive the fold.
+				screen = owner.foldedExclusions(needle, lower, reserve, false);
 			} else if (dual && (facts.mixedWeightsProven || facts.lookupRanks() != null) && facts.foldedRanks == null
 					&& facts.known == facts.pages && local.lexicalKeys() == keys && facts.pages == keys.pageCount()) {
 				// A preserved rank domain proves unchanged membership only. Mixed owners still
@@ -83,12 +88,25 @@ public final class LmdbLiteralPostingLookup {
 		if (screen == null) {
 			return null;
 		}
+		LongPredicate fenced;
+		if (changes != null && changes.exceptionCount() > LmdbLexicalChanges.BATCH_SIZE) {
+			// Most appended changes are disjoint from the original probe range. Pay for
+			// a per-query range guard rather than binary-searching the whole directory on every miss.
+			if (!reserve.test(48L)) {
+				return null;
+			}
+			long first = changes.keyAt(0);
+			long last = changes.keyAt(changes.exceptionCount() - 1);
+			fenced = id -> id >= first && id <= last && changes.contains(id);
+		} else {
+			fenced = null;
+		}
 		long predicate = local.summaryPredicate();
 		LongPredicate checked = id -> {
 			if (local.postingGapKeys() != keys || local.summaryPredicate() != predicate) {
 				throw new IllegalStateException("Posting screen used after predicate rebind");
 			}
-			return (changes == null || !changes.contains(id)) && screen.test(id);
+			return (changes == null || !(fenced == null ? changes.contains(id) : fenced.test(id))) && screen.test(id);
 		};
 		var owner = LmdbLexicalChanges.postings(facts);
 		if (owner.hasCompactPostings() && dualAccessEnabled() && local.lexicalKeys() == keys
