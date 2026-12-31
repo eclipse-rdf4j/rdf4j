@@ -18,6 +18,7 @@ import java.io.DataOutput;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.function.BooleanSupplier;
 import java.util.function.IntPredicate;
 import java.util.function.IntToLongFunction;
 import java.util.function.ObjLongConsumer;
@@ -445,6 +446,7 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 		private final long[] foldedOffers;
 		private final long minimumTextKeys;
 		private final MixedOffer mixedOffer;
+		private final BooleanSupplier current;
 		private final long minimumDigitKeys;
 		private final Alphabet alphabet;
 
@@ -479,6 +481,14 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 		Worker(LmdbAdjacencyMemoryAccount account, int length, Worker next, IntToLongFunction trigramKeys,
 				Sampling sampling, IntPredicate collectWinners, long minimumTextKeys, long minimumDigitKeys,
 				MixedOffer mixedOffer) {
+			this(account, length, next, trigramKeys, sampling, collectWinners, minimumTextKeys, minimumDigitKeys,
+					mixedOffer, () -> true);
+		}
+
+		Worker(LmdbAdjacencyMemoryAccount account, int length, Worker next, IntToLongFunction trigramKeys,
+				Sampling sampling, IntPredicate collectWinners, long minimumTextKeys, long minimumDigitKeys,
+				MixedOffer mixedOffer, BooleanSupplier current) {
+			this.current = current;
 			this.mixedOffer = mixedOffer;
 			this.minimumDigitKeys = minimumDigitKeys;
 			this.minimumTextKeys = minimumTextKeys;
@@ -776,31 +786,14 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 						}
 					}
 				}
-				if (compact && parts == 1) {
-					result.takeCompact(single, resources);
-				} else if (compact) {
-					try (var scratch = account.tryChargeSearch(LmdbCompactLiteralPostings.inputBytes(parts))) {
-						if (scratch == null) {
-							postingFailure(slot, "compact-input-array-refused");
-						} else {
-							var inputs = new LmdbCompactLiteralPostings[parts];
-							int at = 0;
-							for (Worker w = this; w != null; w = w.next) {
-								if (w.characters != null && w.characters[slot] != null) {
-									inputs[at++] = w.characters[slot].compactPostings();
-								}
-							}
-							result.mergeCompact(account, inputs, resources);
-							if (result.hasCompactPostings()) {
-								// The merge has its own arrays. Retire the private fragments before
-								// reducing the next predicate, leaving refused attempts retryable.
-								for (Worker w = this; w != null; w = w.next) {
-									if (w.characters != null && w.characters[slot] != null) {
-										w.characters[slot].discardCompact();
-									}
-								}
-							}
-						}
+				if (compact) {
+					// Failed seals leave the worker inputs owned and complete. Retry at most once,
+					// before publishing the failure or handing any input to another owner.
+					long before = account.searchHeapRefusals();
+					publishCompact(slot, parts, single, resources, result);
+					if (!result.hasCompactPostings() && recoverPublication(before)) {
+						result.postingFailure = null;
+						publishCompact(slot, parts, single, resources, result);
 					}
 				}
 				if (result.postingFailure != null) {
@@ -843,6 +836,41 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 			} finally {
 				if (!retained && result != null) {
 					result.close();
+				}
+			}
+		}
+
+		boolean recoverPublication(long before) {
+			return account.recoverPublication(before, current);
+		}
+
+		private void publishCompact(int slot, int parts, LmdbCharacterSummary single, int resources,
+				LmdbCharacterSummary result) {
+			if (parts == 1) {
+				result.takeCompact(single, resources);
+				return;
+			}
+			try (var scratch = account.tryChargeSearch(LmdbCompactLiteralPostings.inputBytes(parts))) {
+				if (scratch == null) {
+					result.postingFailure = "compact-input-array-refused";
+					return;
+				}
+				var inputs = new LmdbCompactLiteralPostings[parts];
+				int at = 0;
+				for (Worker w = this; w != null; w = w.next) {
+					if (w.characters != null && w.characters[slot] != null) {
+						inputs[at++] = w.characters[slot].compactPostings();
+					}
+				}
+				result.mergeCompact(account, inputs, resources);
+				if (result.hasCompactPostings()) {
+					// The merge has its own arrays. Retire the private fragments before
+					// reducing the next predicate, leaving refused attempts retryable.
+					for (Worker w = this; w != null; w = w.next) {
+						if (w.characters != null && w.characters[slot] != null) {
+							w.characters[slot].discardCompact();
+						}
+					}
 				}
 			}
 		}

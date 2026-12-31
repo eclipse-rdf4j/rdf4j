@@ -105,6 +105,7 @@ final class LmdbAdjacencyMemoryAccount {
 
 	private long refusedCount;
 	private long searchHeapRefusals;
+	private long lastRefusedSearchBytes;
 	private long searchBudgetRefusals;
 	private boolean reportedHeapRefusal;
 
@@ -801,6 +802,7 @@ final class LmdbAdjacencyMemoryAccount {
 		var result = reserve(MemoryKind.LEXICAL_SEARCH, bytes, 0, heapBytes);
 		if (result == Admission.HEAP) {
 			searchHeapRefusals++;
+			lastRefusedSearchBytes = bytes;
 		} else if (result != Admission.GRANTED) {
 			searchBudgetRefusals++;
 		}
@@ -809,6 +811,27 @@ final class LmdbAdjacencyMemoryAccount {
 
 	synchronized long searchHeapRefusals() {
 		return searchHeapRefusals;
+	}
+
+	// Called outside reservation locks after a failed private publication. The observed size
+	// is a probe, never a grant. A retry must charge each allocation again at its actual size.
+	boolean recoverPublication(long priorHeapRefusals, BooleanSupplier current) {
+		long bytes;
+		synchronized (this) {
+			if (priorHeapRefusals == searchHeapRefusals) {
+				return false;
+			}
+			bytes = lastRefusedSearchBytes;
+		}
+		if (!current.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+			return false;
+		}
+		if (fitsSearchGrowth(bytes)) {
+			return true;
+		}
+		return bytes <= availableBytes() - lexicalPublicationBytes() && recoverable(bytes)
+				&& buildHeap.retry("compact-publication", bytes, () -> fitsSearchGrowth(bytes) ? Boolean.TRUE : null,
+						current) != null;
 	}
 
 	synchronized long searchBudgetRefusals() {

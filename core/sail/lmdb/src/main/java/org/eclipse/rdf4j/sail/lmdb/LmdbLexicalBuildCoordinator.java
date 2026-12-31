@@ -1841,7 +1841,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		languageWorkers = new LmdbLanguageHistogram.Worker(account, winners.length, languageWorkers,
 				this::trigramKeys, sampling, slot -> sealed != null
 						&& sealed.keyDomain(slot / 4, slot % 4).pageCount() >= LEXICAL_GROUP_PAGES,
-				minimumPostingKeys, primaryDigitKeys(), mixedOffer);
+				minimumPostingKeys, primaryDigitKeys(), mixedOffer, () -> !stop);
 		return languageWorkers;
 	}
 

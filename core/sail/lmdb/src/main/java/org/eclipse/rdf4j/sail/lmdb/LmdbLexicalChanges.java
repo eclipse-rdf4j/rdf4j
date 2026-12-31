@@ -756,7 +756,11 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		// Reserve both the staging and final arrays as corrections arrive. A small mixed
 		// tail should not require two full 4,096-key arrays to retain its posting owner.
 		int capacity = 16;
+		long before = compact ? account.searchHeapRefusals() : 0;
 		var charge = account.tryChargeSearch(stagingBytes(capacity));
+		if (charge == null && compact && workers.recoverPublication(before)) {
+			charge = account.tryChargeSearch(stagingBytes(capacity));
+		}
 		if (charge == null) {
 			return decline(workers, slot, "mixed-correction-allocation-refused");
 		}
@@ -798,7 +802,11 @@ final class LmdbLexicalChanges implements AutoCloseable {
 							return decline(workers, slot, "mixed-correction-limit");
 						}
 						int next = Math.min(BATCH_SIZE, capacity * 2);
-						if (!charge.tryGrowSearchHeap(stagingBytes(next) - stagingBytes(capacity))) {
+						long growth = stagingBytes(next) - stagingBytes(capacity);
+						before = compact ? account.searchHeapRefusals() : 0;
+						if (!charge.tryGrowSearchHeap(growth)
+								&& !(compact && workers.recoverPublication(before)
+										&& charge.tryGrowSearchHeap(growth))) {
 							return decline(workers, slot, "mixed-correction-growth-refused");
 						}
 						keys = Arrays.copyOf(keys, next);
