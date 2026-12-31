@@ -18,6 +18,7 @@ import java.util.Locale;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.function.LongConsumer;
+import java.util.function.LongPredicate;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
@@ -1784,6 +1785,67 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		return first == 0 ? null : new SmallLists(first, scratch, bound, entries, sorting);
 	}
 
+	// Borrow a single complete folded list on the pinned base. A failed offer leaves the
+	// caller's ordinary filter intact. Keep even the largest lookup directory bounded.
+	LongPredicate foldedExclusions(String needle, boolean lower, LongPredicate reserve) {
+		needle = postingNeedle(needle, lower);
+		if (!compatible || !hasText() || needle == null || needle.length() != 3) {
+			return null;
+		}
+		var lists = new Posting[4];
+		if (sealedAnchors(needle, lists).count() != 1) {
+			return null;
+		}
+		var driver = lists[0];
+		// orderedFrames certifies only the sealed prefix. A backstep or overlap
+		// in the remaining live batch would invalidate a negative binary probe.
+		if (driver.older != null || !driver.extended() || driver.sealed.count > POSTING_LIMIT
+				|| !driver.ordered() || !reserve.test(256L + Long.BYTES * (long) driver.sealed.count)) {
+			return null;
+		}
+		var blocks = new LmdbLexicalPostingBlock[driver.sealed.count];
+		for (var block = driver.sealed; block != null; block = block.previous) {
+			blocks[block.count - 1] = block;
+		}
+		var telemetry = LmdbRuntimeProperties.active().postingTelemetry;
+		return id -> {
+			int low = 0;
+			int high = blocks.length;
+			while (low < high) {
+				int mid = (low + high) >>> 1;
+				if (Long.compareUnsigned(blocks[mid].last, id) < 0) {
+					low = mid + 1;
+				} else {
+					high = mid;
+				}
+			}
+			var block = low == blocks.length ? null : blocks[low];
+			long first = block == null ? driver.id(0) : block.base;
+			boolean excluded = Long.compareUnsigned(id, first) < 0;
+			if (telemetry != null) {
+				telemetry.foldedProbe(excluded, block == null);
+			}
+			if (excluded) {
+				return true;
+			}
+			low = 0;
+			high = block == null ? driver.size : POSTING_LIMIT;
+			while (low < high) {
+				int mid = (low + high) >>> 1;
+				int cmp = Long.compareUnsigned(block == null ? driver.id(mid) : block.id(mid), id);
+				if (cmp == 0) {
+					return false;
+				}
+				if (cmp < 0) {
+					low = mid + 1;
+				} else {
+					high = mid;
+				}
+			}
+			return true;
+		};
+	}
+
 	// The caller already has a streaming profile. Match the stream's precedence and decline
 	// worker splices, where a logical frame may have different fences from a sealed block.
 	LmdbLexicalPostingBlock orderedFrames(String needle, boolean lower, long ids) {
@@ -3263,7 +3325,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 
 		boolean ordered() {
 			if (sealed != null
-					&& (!sealed.ordered || Long.compareUnsigned(sealed.id(POSTING_LIMIT - 1), id(0)) >= 0)) {
+					&& (!sealed.ordered || Long.compareUnsigned(sealed.last, id(0)) >= 0)) {
 				return false;
 			}
 			for (int i = 1; i < size; i++) {

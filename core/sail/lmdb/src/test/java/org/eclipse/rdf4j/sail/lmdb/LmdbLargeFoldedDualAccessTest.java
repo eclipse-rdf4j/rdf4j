@@ -70,6 +70,15 @@ class LmdbLargeFoldedDualAccessTest {
 			assertNotNull(head);
 			assertEquals(66, head.count);
 			checkEnumeration(index, head);
+			assertNull(index.foldedExclusions(FEATURE, true, bytes -> false));
+			assertNull(index.foldedExclusions("xyz", true, bytes -> true));
+			assertNull(index.foldedExclusions("co", true, bytes -> true));
+			var actual = index.foldedExclusions(FEATURE, true, bytes -> bytes == 256L + 8L * head.count);
+			assertNotNull(actual);
+			for (int rank = ROOTS - 1; rank >= 0; rank--) {
+				assertEquals(!matches(rank), actual.test(id(rank)));
+				assertTrue(actual.test(id(rank) + 128));
+			}
 
 			long retained = account.totalChargedBytes();
 			try (var hold = account.tryCharge(MemoryKind.PENDING, account.availableBytes())) {
@@ -101,6 +110,25 @@ class LmdbLargeFoldedDualAccessTest {
 				assertEquals(Decision.MISS, fences.probe(id(1) - 128));
 			}
 			assertEquals(retained, account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void overlappingTailCannotCertifyAbsence() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var index = LmdbTrigramIndex.createWorker(account,
+				new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL).fixedFolded(true), ROOTS,
+				LmdbTrigramIndex.Alphabet.of(""), false)) {
+			var text = FEATURE.toCharArray();
+			for (int rank = 0; rank < ROOTS; rank++) {
+				index.add(id(rank), text, text.length, 1);
+			}
+			// A backstep can no longer support even one negative. Retain ordinary verification.
+			index.add(id(10), text, text.length, 1);
+			index.sealWorker();
+			index.finishPublication();
+			assertNull(index.foldedExclusions(FEATURE, true, bytes -> true));
 		}
 		assertEquals(0, account.totalChargedBytes());
 	}

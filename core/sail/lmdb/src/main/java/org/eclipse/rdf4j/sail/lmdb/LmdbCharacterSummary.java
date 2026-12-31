@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.function.LongPredicate;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
@@ -457,6 +458,11 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 			compact.close();
 			compact = null;
 		}
+	}
+
+	LongPredicate foldedExclusions(String needle, boolean lower, LongPredicate reserve) {
+		return trigrams == null || mixedRoots != 0 || compact != null || weight <= 0 ? null
+				: trigrams.foldedExclusions(needle, lower, reserve);
 	}
 
 	boolean hasTrigrams() {

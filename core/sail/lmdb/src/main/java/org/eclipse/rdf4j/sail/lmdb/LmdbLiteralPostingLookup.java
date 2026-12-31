@@ -25,17 +25,31 @@ public final class LmdbLiteralPostingLookup {
 
 	/** Borrow a negative-only screen for the lifetime of the pinned incoming view. */
 	public static LongPredicate exclusions(NativeAdjacency view, String needle, boolean lower) {
+		return exclusions(view, needle, lower, bytes -> false);
+	}
+
+	/** The pinned query owns any accepted directory growth until its membership screen closes. */
+	public static LongPredicate exclusions(NativeAdjacency view, String needle, boolean lower, LongPredicate reserve) {
 		if (!(view instanceof LmdbObjectSummaryAdjacency local)
 				|| local.plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
 				|| !local.basePostingKeysVisible() || local.lexicalKeys() == null) {
 			return null;
 		}
 		var facts = local.lexicalPlane();
-		if (facts == null || facts.changes != null || facts.characters == null
-				|| !facts.characters.hasCompactPostings()) {
+		if (facts == null || facts.changes != null || facts.characters == null) {
 			return null;
 		}
-		var screen = facts.characters.compactPostings().exclusions(needle, lower);
+		LongPredicate screen;
+		if (facts.characters.hasCompactPostings()) {
+			screen = facts.characters.compactPostings().exclusions(needle, lower);
+		} else if (Boolean.getBoolean("rdf4j.lmdb.adjacency.dualAccess") && facts.foldedRanks == null
+				&& facts.known == facts.pages && facts.literals == facts.pages
+				&& facts.pages == local.lexicalKeys().pageCount()
+				&& facts.characters.covers(local.base.csfBase().quadCount(local.summaryOrdinal(), local.plane))) {
+			screen = facts.characters.foldedExclusions(needle, lower, reserve);
+		} else {
+			return null;
+		}
 		if (screen == null) {
 			return null;
 		}

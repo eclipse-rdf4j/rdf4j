@@ -29,6 +29,19 @@ final class LmdbPostingTelemetry {
 	private long dualEnumerated;
 	private long dualBoundReads;
 	private long dualEmptyGroups;
+	private long foldedFenceMisses;
+	private long foldedBlockProbes;
+	private long foldedTailProbes;
+
+	synchronized void foldedProbe(boolean excludedByFence, boolean tail) {
+		if (excludedByFence) {
+			foldedFenceMisses++;
+		} else if (tail) {
+			foldedTailProbes++;
+		} else {
+			foldedBlockProbes++;
+		}
+	}
 
 	// Diagnostic identity only. Never retain a payload or use this token to establish correctness.
 	synchronized void slice(long[] owner, int start, int end, int enumerated) {
@@ -102,6 +115,11 @@ final class LmdbPostingTelemetry {
 	}
 
 	synchronized void report(TupleExpr target) {
+		if (foldedFenceMisses != 0 || foldedBlockProbes != 0 || foldedTailProbes != 0) {
+			target.setLongMetricActual("lexicalFoldedFenceMissesActual", foldedFenceMisses);
+			target.setLongMetricActual("lexicalFoldedBlockProbesActual", foldedBlockProbes);
+			target.setLongMetricActual("lexicalFoldedTailProbesActual", foldedTailProbes);
+		}
 		if (dualOwner != 0 || dualEmptyGroups > 0) {
 			target.setLongMetricActual("lexicalDualOwnerActual", dualOwner);
 			target.setLongMetricActual("lexicalDualOffsetActual", dualOffset);

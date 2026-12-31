@@ -343,7 +343,8 @@ final class LmdbNativeLexicalCandidates {
 								var recipe = choices.options[0];
 								if (recipe.kind() == Kind.CONTAINS && recipe.supportsDefaultLocale()) {
 									membership.exclusions = LmdbLiteralPostingLookup.exclusions(view,
-											recipe.needle(), recipe.mode() == CaseMode.LOWER);
+											recipe.needle(), recipe.mode() == CaseMode.LOWER,
+											memory::tryGrowIfAvailable);
 									membership.postingAttempted = membership.exclusions != null;
 								}
 							}
