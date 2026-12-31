@@ -53,6 +53,98 @@ class LmdbHybridCorrectionRestartTest {
 	private static final Literal REPLACEMENT = VF.createLiteral("Helmet-replacement", "no");
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.maxReplayBytes", value = "0")
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "4")
+	void scatteredWeightChangesRecoverGroupMasksAfterPartialFold(@TempDir File directory) throws Exception {
+		checkScatteredWeights(directory, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.maxReplayBytes", value = "0")
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "4")
+	void deferredCompletionRestoresScatteredGroupMasks(@TempDir File directory) throws Exception {
+		checkScatteredWeights(directory, true);
+	}
+
+	private static void checkScatteredWeights(File directory, boolean defer) throws Exception {
+		seed(directory, false);
+		for (int pass = 0; pass < 3; pass++) {
+			var store = new LmdbStore(directory, MappedPostingFixture.config(true));
+			var repo = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			try (var c = repo.getConnection()) {
+				assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+				var backing = store.getBackingStore();
+				direct = backing.directAdjacencyStore();
+				direct.eagerFoldingForTest(false);
+				var base = direct.publishedStateForTest().base();
+				base.awaitLexicalForTest();
+				assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS))
+						.isTrue();
+				long ordinal = base.bindPredicate(backing.valueStore().getId(RDF.VALUE));
+				if (pass == 0) {
+					try (var old = direct.acquire(base.baseRevision())) {
+						checkEnglishGroups(base.eager(ordinal, PLANE_INCOMING_EXPLICIT));
+						for (var subject : List.of(RDF.SEQ, RDF.ALT)) {
+							c.begin();
+							// Include the final singleton page as well as every full page.
+							for (int i = 1024; i < STABLE; i += 1024) {
+								c.add(subject, RDF.VALUE, VF.createLiteral("stable-" + i, "en"));
+							}
+							c.add(subject, RDF.VALUE, SURVIVOR);
+							c.commit();
+							assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+						}
+						direct.consolidatePrefixNowForTest(1);
+						assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(base.baseRevision() + 1);
+						var readers = backing.valueStore().getTxnManager();
+						try (var hold = defer ? readers.reserveReadTxnPinnedFamily(TxnManager.POOL_SIZE - 1) : null) {
+							direct.consolidateNowForTest();
+							var head = direct.publishedStateForTest().base();
+							if (defer) {
+								assertThat(head.lacksSummaries()).isTrue();
+								assertThat(head.summaries().incomingFoldReads).isZero();
+							} else {
+								// The last singleton can still be awaiting asynchronous completion.
+								assertThat(head.summaries().incomingFoldReads).isPositive();
+							}
+						}
+						checkEnglishGroups(old.base().eager(ordinal, PLANE_INCOMING_EXPLICIT));
+					}
+				} else {
+					assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+					assertThat(base.lexicalDiagnostics()).contains("lexical=restored").doesNotContain("+replay");
+				}
+				var current = direct.publishedStateForTest().base();
+				current.awaitLexicalForTest();
+				assertThat(current.lacksSummaries()).isFalse();
+				assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS))
+						.isTrue();
+				checkEnglishGroups(current.eager(ordinal, PLANE_INCOMING_EXPLICIT));
+				try (var rows = c.getStatements(null, RDF.VALUE, SURVIVOR, false)) {
+					assertThat(rows.stream().map(row -> row.getSubject())).containsExactlyInAnyOrder(RDF.BAG, RDF.SEQ,
+							RDF.ALT);
+				}
+			} finally {
+				repo.shutDown();
+			}
+			assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+		}
+	}
+
+	private static void checkEnglishGroups(LmdbPageSummaries.Plane plane) {
+		assertThat(plane.groupCount()).isGreaterThan(1);
+		for (int group = 0; group < plane.groupCount(); group++) {
+			int start = plane.groupStart(group);
+			assertThat(plane.featureGap(start, 64, LmdbGroupFeatures.LANGUAGE, LmdbGroupFeatures.languageBit("en")))
+					.isZero();
+			assertThat(plane.featureGap(start, 64, LmdbGroupFeatures.LANGUAGE, LmdbGroupFeatures.languageBit("fr")))
+					.as("absent French in group %s", group)
+					.isEqualTo(plane.groupSize(group));
+		}
+	}
+
+	@Test
 	void largeCorrectionIndexSurvivesTwoCleanReopens(@TempDir File directory) throws Exception {
 		checkReopens(directory, false, ADDITIONS);
 	}

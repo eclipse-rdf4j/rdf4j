@@ -3192,7 +3192,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 			long reads = worker == null ? 0 : worker.dictionaryReads();
 			var merger = new Merger(target, domain, worker, scratch);
 			if (source != null && !LmdbAdjacencyPlane.isOutgoing(direction)) {
-				merger.rebuildGroupMasks = source.groupMasks != null;
+				// A partial fold can leave every page unknown, so no mask survives to copy.
+				// Rebuild coverage while reading the missing literal pages at the head.
+				merger.rebuildGroupMasks = source.groupMasks != null || source.known < source.pages;
 				merger.rebuildRuns = source.runs == null ? null : replacementRuns;
 			}
 			boolean prepared = false;
@@ -3543,7 +3545,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 				retainPredicateFacts(slot, source, target);
 			}
 			var merger = new Merger(target, domain, worker, scratch);
-			boolean prepared = false;
+			// Missing incoming pages may be the only source of coverage for a whole group.
+			merger.rebuildGroupMasks = !LmdbAdjacencyPlane.isOutgoing(slot % 4);
 			for (int page = 0; page < target.pages;) {
 				int from = page;
 				boolean known = source != null && source.knows(page);
