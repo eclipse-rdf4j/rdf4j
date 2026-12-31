@@ -21,8 +21,10 @@ import java.util.function.LongToIntFunction;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.MathExpr.MathOp;
+import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
@@ -774,6 +776,10 @@ final class LmdbNativePredicateProof {
 			if (input != join && join.filters.length != 0) {
 				return input;
 			}
+			if (!forced && alias == null && projection == null && disjointStrings(join, row, filter, mask)) {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateInputsRejectedActual", 1);
+				return EmptyPlan.INSTANCE;
+			}
 			var fused = provePair(join, row, filter, mask, alias, projection);
 			return fused == null ? input : replaceFilter(input, filter, fused, mask, row, false);
 		}
@@ -871,6 +877,86 @@ final class LmdbNativePredicateProof {
 				}
 				return fuse(input, filter, slot, test, row);
 			}
+		}
+	}
+
+	private static boolean disjointStrings(MultiJoinPlan join, RowState row, NativeBooleanFilter filter, long mask)
+			throws IOException {
+		if (mask < 0 || Long.bitCount(mask) != 2 || join.children.length != 2
+				|| !(join.children[0] instanceof PatternPlan left) || !(join.children[1] instanceof PatternPlan right)
+				|| !LmdbNativeValueRunExtrema.unrestricted(left) || !LmdbNativeValueRunExtrema.unrestricted(right)
+				|| left.p.constant == right.p.constant || left.o.slot >= Long.SIZE || right.o.slot >= Long.SIZE
+				|| ((1L << left.o.slot) | (1L << right.o.slot)) != mask) {
+			return false;
+		}
+		var root = LmdbNativeStructuralPlan.inspect(filter);
+		var exact = root instanceof FragmentTruthFilter fragment ? fragment.exactFilter() : root;
+		if (root.capabilities().effects() != EffectClass.PURE || root.batchReadMask() != mask
+				|| !(exact instanceof LmdbNativeCompiledBoolean compiled) || compiled.scalarPlan() == null
+				|| !(compiled.scalarPlan().stringPair(mask, 0, 1) instanceof KernelScalar.OrderedPair pair)
+				|| pair.op() != CompareOp.EQ || !(compiled.scalarPlan().expression() instanceof Compare comparison)
+				|| !(comparison.getLeftArg() instanceof Str) || !(comparison.getRightArg() instanceof Str)) {
+			return false;
+		}
+		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
+			if (memory == null) {
+				return false;
+			}
+			row.cancellation.check();
+			try (var probe = row.source.newProbe(row.cursorCancellation())) {
+				StringDomain a;
+				try (var view = probe.adjacency(left.p.constant, false)) {
+					a = StringDomain.read(view, row);
+				}
+				if (a == null) {
+					return false;
+				}
+				try (var view = probe.adjacency(right.p.constant, false)) {
+					var b = StringDomain.read(view, row);
+					return b != null && a.disjoint(b);
+				}
+			}
+		}
+	}
+
+	// A bounded union of resident incoming page summaries. Unknown or edited inputs must keep the residual.
+	private record StringDomain(Object space, int shortest, int longest, long lower, long upper, long endings) {
+		static StringDomain read(NativeAdjacency view, RowState row) {
+			Object space = view == null ? null : view.explicitRelationSpace();
+			if (space == null) {
+				return null;
+			}
+			long pages = view.pageCount();
+			if (pages <= 0 || pages > NativeAdjacency.LEXICAL_GROUP_PAGES) {
+				return null;
+			}
+			long[] bounds = new long[12];
+			int shortest = Integer.MAX_VALUE, longest = 0;
+			long lower = -1, upper = 0, endings = 0;
+			for (long page = 0; page < pages; page++) {
+				row.cancellation.check();
+				if (!view.readLexicalBounds(page, bounds)) {
+					return null;
+				}
+				shortest = Math.min(shortest, (int) (bounds[4] >>> 32));
+				longest = Math.max(longest, (int) bounds[4]);
+				if (Long.compareUnsigned(bounds[2], lower) < 0) {
+					lower = bounds[2];
+				}
+				if (Long.compareUnsigned(bounds[3], upper) > 0) {
+					upper = bounds[3];
+				}
+				// Learned bounds need not carry a certified mask of the last UTF-16 unit.
+				endings |= bounds[6] < 0 ? bounds[7] : -1L;
+			}
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateStringDomainPagesActual", pages);
+			return new StringDomain(space, shortest, longest, lower, upper, endings);
+		}
+
+		boolean disjoint(StringDomain other) {
+			return space == other.space && (longest < other.shortest || other.longest < shortest
+					|| Long.compareUnsigned(upper, other.lower) < 0 || Long.compareUnsigned(other.upper, lower) < 0
+					|| (shortest > 0 || other.shortest > 0) && (endings & other.endings) == 0);
 		}
 	}
 
