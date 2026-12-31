@@ -44,6 +44,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -60,6 +61,8 @@ import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 import org.slf4j.LoggerFactory;
 
@@ -2002,6 +2005,125 @@ class LmdbPostingSectionTest {
 		}
 	}
 
+	private enum Rename {
+		BEFORE,
+		AFTER,
+		FOREIGN,
+		DAMAGED,
+		MISSING
+	}
+
+	@ParameterizedTest
+	@EnumSource(Rename.class)
+	@SetSystemProperty(key = REQUIRE_EXISTING, value = "false")
+	void postRenameFailureMustNotRollbackOnlyTheDescriptor(Rename outcome) throws Exception {
+		var first = verifyExtension(2, singleFundedOwner());
+		var root = dir.toPath();
+		var body = root.resolve("adjacency.snapshot.postings");
+		var meta = root.resolve("adjacency.snapshot.postings.meta");
+		var primary = LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot"));
+		var previous = LmdbSnapshotFileKey.read(meta);
+		var moved = new AtomicReference<Object>();
+		var announced = new AtomicReference<Object>();
+		try (var reader = FileChannel.open(body); var arena = Arena.ofConfined()) {
+			var pinned = reader.map(FileChannel.MapMode.READ_ONLY, 0, reader.size(), arena);
+			long last = pinned.byteSize() - 1;
+			byte value = pinned.get(ValueLayout.JAVA_BYTE, last);
+			replaceVerifiedCompanion(first, Refresh.REFUSE, outcome, moved, announced);
+			Object live = Files.notExists(body) ? null : LmdbSnapshotFileKey.read(body);
+			var descriptor = LmdbSnapshotFileKey.read(meta);
+			boolean old = first.equals(live);
+			boolean originalMeta = previous.equals(descriptor);
+			assertNotNull(announced.get());
+			assertTrue(originalMeta || descriptor.equals(announced.get()));
+			assertEquals(old, originalMeta, "a reported failure must not restore only the old descriptor");
+			assertTrue(Files.notExists(root.resolve("triples/.adjacency.snapshot.postings.previous")));
+			assertTrue(Files.notExists(root.resolve("triples/.adjacency.snapshot.postings.meta.previous")));
+			if (outcome == Rename.BEFORE) {
+				assertTrue(old && originalMeta);
+			} else if (outcome == Rename.MISSING) {
+				assertNull(live);
+				assertEquals(moved.get(), LmdbSnapshotFileKey.read(root.resolve("displaced")));
+			} else if (outcome != Rename.AFTER || !old) {
+				assertEquals(moved.get(), live);
+				assertFalse(old);
+			}
+			// Disabled direct adjacency carries forward the original seal in LmdbSailStore.close.
+			// A different inode with exactly the same bytes can still authenticate against it.
+			boolean identical = false;
+			if (live != null) {
+				try (var channel = FileChannel.open(body)) {
+					var actual = channel.map(FileChannel.MapMode.READ_ONLY, 0, channel.size(), arena);
+					identical = pinned.mismatch(actual) == -1;
+				}
+			}
+			if (outcome == Rename.DAMAGED) {
+				assertFalse(identical);
+			}
+			System.setProperty(REQUIRE_EXISTING, "true");
+			if (!(identical && originalMeta)) {
+				assertExistingUnavailable(2L * N + 5, false);
+				assertEquals(live, Files.notExists(body) ? null : LmdbSnapshotFileKey.read(body));
+				assertEquals(descriptor, LmdbSnapshotFileKey.read(meta));
+				System.setProperty(REQUIRE_EXISTING, "false");
+				live = verifyExtension(2, live == null ? moved.get() : live, true, null, false, 2L * (N + 2));
+				System.setProperty(REQUIRE_EXISTING, "true");
+			}
+			assertEquals(live, verifyExtension(2, null));
+			assertEquals(live, verifyExtension(2, null));
+			assertEquals(value, pinned.get(ValueLayout.JAVA_BYTE, last));
+			assertEquals(primary, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot")));
+			if (outcome == Rename.AFTER) {
+				assertTrue(old, "restore the authorized predecessor when both links exist");
+			}
+		}
+	}
+
+	private static void reportMoveFailure(Path root, LmdbSnapshotFiles files, LmdbInMemoryAdjacencyIndex base,
+			byte[] parent, Rename outcome, AtomicReference<Object> moved, AtomicReference<Object> announced) {
+		var body = root.resolve("adjacency.snapshot.postings");
+		var staging = root.resolve("triples/.adjacency.snapshot.postings.part");
+		var stagedMeta = root.resolve("triples/.adjacency.snapshot.postings.meta.part");
+		try (var ignored = mockStatic(LmdbSnapshotFileKey.class, invocation -> {
+			Object key = invocation.callRealMethod();
+			Path path = invocation.getArgument(0);
+			if (path.equals(stagedMeta)) {
+				announced.set(key);
+			} else if (path.equals(staging) && announced.get() != null && Files.notExists(stagedMeta)
+					&& moved.get() == null) {
+				assertEquals(announced.get(),
+						LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.postings.meta")));
+				if (outcome != Rename.BEFORE) {
+					Path source = staging;
+					if (outcome != Rename.AFTER && outcome != Rename.MISSING) {
+						source = Files.copy(staging, root.resolve("foreign"));
+						if (outcome == Rename.DAMAGED) {
+							try (var edit = FileChannel.open(source, StandardOpenOption.WRITE)) {
+								edit.truncate(edit.size() - 1);
+							}
+						}
+					}
+					moved.set(source.equals(staging) ? key : LmdbSnapshotFileKey.read(source));
+					try {
+						Files.move(source, body, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+					} catch (AccessDeniedException windows) {
+						LmdbSnapshotFileKey.replaceMapped(source, moved.get(), body);
+					}
+					if (outcome == Rename.MISSING) {
+						Files.move(body, root.resolve("displaced"));
+					}
+				} else {
+					moved.set(key);
+				}
+				throw new IOException("reported move failure " + outcome);
+			}
+			return key;
+		})) {
+			assertEquals("reported move failure " + outcome,
+					assertThrows(IOException.class, () -> files.saveRecovered(base, parent)).getMessage());
+		}
+	}
+
 	private enum Refresh {
 		PUBLISH,
 		RETAIN_BODY,
@@ -2010,8 +2132,15 @@ class LmdbPostingSectionTest {
 	}
 
 	private void replaceVerifiedCompanion(Object first, Refresh outcome) throws Exception {
+		replaceVerifiedCompanion(first, outcome, null, null, null);
+	}
+
+	private void replaceVerifiedCompanion(Object first, Refresh outcome, Rename injection,
+			AtomicReference<Object> moved,
+			AtomicReference<Object> announced) throws Exception {
 		var root = dir.toPath();
-		var account = new LmdbAdjacencyMemoryAccount(512L << 20);
+		// A changed allowance distinguishes the new descriptor even for byte-identical payloads.
+		var account = new LmdbAdjacencyMemoryAccount((injection == null ? 512L : 513L) << 20);
 		var files = new LmdbSnapshotFiles(root, account);
 		var store = new LmdbStore(dir, config(false));
 		var repo = new SailRepository(store);
@@ -2029,7 +2158,13 @@ class LmdbPostingSectionTest {
 			work.allowPostingRefusal = true;
 			try (var base = files.load(parent, config, 0, LmdbAdjacencyCoverage.full(), 1L << 20, projection, work)) {
 				assertTrue(files.restoreRecovered(parent, reference, base, work, suffix));
-				if (outcome == Refresh.REFUSE) {
+				if (injection != null) {
+					reportMoveFailure(root, files, base, parent, injection, moved, announced);
+					var next = files.finishReference(parent, reference);
+					var current = root.resolve("adjacency.snapshot.postings");
+					boolean prior = Files.exists(current) && first.equals(LmdbSnapshotFileKey.read(current));
+					assertArrayEquals(prior ? suffix : new byte[32], next);
+				} else if (outcome == Refresh.REFUSE) {
 					assertThrows(IOException.class, () -> files.saveRecovered(base, parent));
 					values.prepareAdjacencyCheckpoint(seal);
 				} else {

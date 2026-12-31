@@ -416,13 +416,13 @@ final class LmdbSnapshotFiles {
 			if (metadata == Role.POSTING_META && predecessor != null && predecessor.parent == configuration) {
 				replacePostings(meta, body, digest);
 			} else if (meta.previous != null && body.previous != null) {
-				// Only the first name can need undoing. Keep the old descriptor without copying its contents.
+				// Keep the old descriptor for a failed payload move that leaves the previous payload in place.
 				var undo = new Staged(meta, ".rollback");
 				try (Closeable cleanup = undo::retireRollback) {
-					publishPair(meta, body, undo.tryLink(meta.previous) ? undo : null);
+					publishPair(meta, body, undo.tryLink(meta.previous) ? undo : null, null);
 				}
 			} else {
-				publishPair(meta, body, null);
+				publishPair(meta, body, null, null);
 			}
 			return digest;
 		}
@@ -688,7 +688,7 @@ final class LmdbSnapshotFiles {
 		return true;
 	}
 
-	private static void publishPair(Staged meta, Staged body, Staged undo) throws IOException {
+	private static void publishPair(Staged meta, Staged body, Staged undo, Staged undoBody) throws IOException {
 		meta.beginPublication();
 		try {
 			body.publish();
@@ -697,7 +697,18 @@ final class LmdbSnapshotFiles {
 				// A shutdown interruption must not cancel the reverse move between the two publications.
 				boolean interrupted = Thread.interrupted();
 				try {
-					undo.publish();
+					// A native rename can succeed before the handle close reports failure. Only
+					// restore the descriptor alone if its original payload is still in place.
+					Object current = body.existingKey(body.target, false);
+					if (current != null && current.equals(body.previous)) {
+						undo.publish();
+					} else if (undoBody != null) {
+						// Both original links are available for a verified posting replacement.
+						// Each reverse move must still find the exact successor at its target.
+						undo.checkOwnership();
+						undoBody.publish();
+						undo.publish();
+					}
 				} catch (IOException | UnsupportedOperationException rollback) {
 					failure.addSuppressed(rollback);
 				} finally {
@@ -725,7 +736,7 @@ final class LmdbSnapshotFiles {
 		try {
 			keep.meta.link(predecessor.meta);
 			keep.body.link(predecessor.body);
-			publishPair(meta, body, keep.meta);
+			publishPair(meta, body, keep.meta, keep.body);
 			retained = keep;
 		} catch (IOException | RuntimeException | Error failure) {
 			try {

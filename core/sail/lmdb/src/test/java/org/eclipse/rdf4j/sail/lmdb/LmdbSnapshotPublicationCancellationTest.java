@@ -25,6 +25,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
@@ -177,6 +178,56 @@ class LmdbSnapshotPublicationCancellationTest {
 				assertThat(pinned.csfBase().findLocalReference(0, 0, first)).isNotZero();
 				assertThat(pinned.csfBase().findLocalReference(0, 0, next)).isZero();
 			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void completedPayloadMoveCannotRestoreOnlyTheOldDescriptor(@TempDir Path root) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		var files = new LmdbSnapshotFiles(root, account);
+		var config = new byte[32];
+		var meta = root.resolve("adjacency.snapshot.meta");
+		var data = root.resolve("adjacency.snapshot");
+		var staging = root.resolve("triples/.adjacency.snapshot.part");
+		var stagedMeta = root.resolve("triples/.adjacency.snapshot.meta.part");
+		byte[] digest;
+		try (var base = build(root, account, 1)) {
+			digest = files.save(base, config);
+		}
+		var descriptor = new AtomicReference<Object>();
+		var payload = new AtomicReference<Object>();
+		try (var pinned = files.load(digest, config, 0, LmdbAdjacencyCoverage.full(), 1L << 20,
+				LmdbNodePredicateOptions.DISABLED);
+				var changed = build(Files.createDirectory(root.resolve("changed")), account, 4)) {
+			try (var ignored = mockStatic(LmdbSnapshotFileKey.class, invocation -> {
+				Object key = invocation.callRealMethod();
+				Path path = invocation.getArgument(0);
+				if (path.equals(stagedMeta)) {
+					descriptor.set(key);
+				} else if (path.equals(staging) && descriptor.get() != null && Files.notExists(stagedMeta)
+						&& payload.compareAndSet(null, key)) {
+					try {
+						Files.move(staging, data, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+					} catch (AccessDeniedException windows) {
+						LmdbSnapshotFileKey.replaceMapped(staging, key, data);
+					}
+					throw new IOException("reported error after move");
+				}
+				return key;
+			})) {
+				assertThatIOException().isThrownBy(() -> files.save(changed, config))
+						.withMessage("reported error after move");
+			}
+			assertThat(LmdbSnapshotFileKey.read(data)).isEqualTo(payload.get());
+			assertThat(LmdbSnapshotFileKey.read(meta)).isEqualTo(descriptor.get());
+			assertThatIOException().isThrownBy(() -> {
+				try (var unexpected = files.load(digest, config, 0, LmdbAdjacencyCoverage.full(), 1L << 20,
+						LmdbNodePredicateOptions.DISABLED)) {
+					throw new AssertionError("accepted successor under prior seal");
+				}
+			});
+			assertThat(pinned.csfBase().findLocalReference(0, 0, ValueIds.createId(ValueIds.T_URI, 1))).isNotZero();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}
