@@ -1446,7 +1446,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	static LmdbCompactLiteralPostings readSnapshot(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account,
 			KeyDomain domain, LmdbLexicalChanges changes, LmdbFoldedPostingRanks.Capture capture, int slot)
 			throws IOException {
-		return readSnapshot(in, account, domain, changes, false, false, capture, slot);
+		return readSnapshot(in, account, domain, changes, CorrectionMode.NONE, capture, slot);
 	}
 
 	// Exactly 2^18 ranks still fit in 18 bits, but the legacy reader requires
@@ -1461,11 +1461,61 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 
 	static LmdbCompactLiteralPostings readCorrectionSnapshot(LmdbSnapshotInput in,
 			LmdbAdjacencyMemoryAccount account, LmdbLexicalChanges changes, boolean wide) throws IOException {
-		return readSnapshot(in, account, null, changes, true, wide, null, -1);
+		return readSnapshot(in, account, null, changes, wide ? CorrectionMode.WIDE : CorrectionMode.PREFIX, null, -1);
+	}
+
+	private enum CorrectionMode {
+		NONE,
+		PREFIX,
+		WIDE,
+		PAIRED
+	}
+
+	// Both runs are independently sorted, but their ID ranges can interleave. The primary's
+	// ordered exception directory authenticates the union without consulting the dictionary.
+	static LmdbLexicalChanges.CorrectionPair readCorrectionPair(LmdbSnapshotInput in,
+			LmdbAdjacencyMemoryAccount account, LmdbLexicalChanges changes) throws IOException {
+		LmdbSnapshotCodec.checkCancelled();
+		var reservation = account.tryChargeSearch(LmdbLexicalChanges.CorrectionPair.OVERHEAD);
+		LmdbSnapshotCodec.admit(reservation != null);
+		LmdbCompactLiteralPostings first = null;
+		LmdbCompactLiteralPostings second = null;
+		boolean accepted = false;
+		try {
+			first = readSnapshot(in, account, null, changes, CorrectionMode.PAIRED, null, -1);
+			second = readSnapshot(in, account, null, changes, CorrectionMode.PAIRED, null, -1);
+			int count = changes.exceptionCount();
+			LmdbSnapshotCodec.check(first.roots + second.roots == count);
+			int a = 0;
+			int b = 0;
+			for (int i = 0; i < count; i++) {
+				if ((i & 255) == 0) {
+					LmdbSnapshotCodec.checkCancelled();
+				}
+				long key = b == second.roots || a < first.roots && first.ids[a] < second.ids[b]
+						? first.ids[a++]
+						: second.ids[b++];
+				LmdbSnapshotCodec.check(key == changes.keyAt(i));
+			}
+			var result = new LmdbLexicalChanges.CorrectionPair(first, second,
+					new LmdbAdjacencySharedCharge(reservation));
+			accepted = true;
+			return result;
+		} finally {
+			if (!accepted) {
+				if (first != null) {
+					first.close();
+				}
+				if (second != null) {
+					second.close();
+				}
+				reservation.close();
+			}
+		}
 	}
 
 	private static LmdbCompactLiteralPostings readSnapshot(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account,
-			KeyDomain domain, LmdbLexicalChanges changes, boolean correction, boolean wide,
+			KeyDomain domain, LmdbLexicalChanges changes, CorrectionMode mode,
 			LmdbFoldedPostingRanks.Capture capture,
 			int slot) throws IOException {
 		int ordinalMask = in.readInt();
@@ -1474,9 +1524,12 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		// A repair uses today's domain width. A retained owner can predate folded
 		// additions, which are outside its rank space. In either case
 		// the ordered IDs below must cover every uncorrected live key.
+		boolean correction = mode != CorrectionMode.NONE;
+		boolean pair = mode == CorrectionMode.PAIRED;
 		boolean valid = correction
-				? wide == wideCorrection(roots, ordinalMask) && supportsCorrections(roots)
-						&& (roots > LmdbLexicalChanges.BATCH_SIZE || roots == changes.exceptionCount())
+				? supportsCorrections(roots)
+						&& (pair || (mode == CorrectionMode.WIDE) == wideCorrection(roots, ordinalMask))
+						&& (pair || roots > LmdbLexicalChanges.BATCH_SIZE || roots == changes.exceptionCount())
 						&& roots <= changes.exceptionCount()
 						&& validWidth(ordinalMask, roots, MAX_CORRECTIONS)
 				: plausible(roots, ordinalMask, domain.keyCount(), changes);
@@ -1495,7 +1548,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				}
 				long id = in.readLong();
 				LmdbSnapshotCodec.check(supported(id) && (i == 0 || restored.ids[i - 1] < id)
-						&& (!correction || changes.keyAt(i) == id));
+						&& (!correction || pair || changes.keyAt(i) == id));
 				restored.dictionaryBacked |= ValueIds.isLiteralReference(id);
 				restored.ids[restored.roots++] = id;
 			}

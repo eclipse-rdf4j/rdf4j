@@ -12,9 +12,18 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.io.OutputStream;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.concurrent.TimeUnit;
@@ -312,13 +321,121 @@ class LmdbLaggingCorrectionIndexTest {
 				long predicate = backing.valueStore().getId(LABEL);
 				var merged = base.eager(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
 				assertThat(merged.changes.exceptionCount()).isEqualTo(POSITIONS * 3 / 2);
-				assertThat(candidates(direct, predicate)).isEqualTo(POSITIONS * 3 / 2 + 1);
-				results(reader, STABLE, FIRST, LAST);
+				var query = results(reader, STABLE, FIRST, LAST);
+				assertThat(candidates(direct, predicate)).isEqualTo(3);
+				assertThat(merged.pairedCorrections).isNotNull();
+				assertThat(merged.pairedCorrections.first().rootCount()).isEqualTo(POSITIONS * 3 / 4);
+				assertThat(merged.pairedCorrections.second().rootCount()).isEqualTo(POSITIONS * 3 / 4);
+				for (PairFrame frame : PairFrame.values()) {
+					checkPairFrame(directory, base, merged, frame);
+				}
+				var metrics = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				assertThat(work(metrics, "lexicalCandidateIdsActual")).isEqualTo(3);
+				assertThat(work(metrics, "lexicalProbeValuesVerifiedActual")).isEqualTo(3);
 			} finally {
 				restored.shutDown();
 			}
 			assertThat(account.totalChargedBytes()).isZero();
 		}
+	}
+
+	private enum PairFrame {
+		COMPLETE,
+		UNKNOWN,
+		OVERLAP,
+		INCOMPLETE,
+		FOOTER,
+		CANCEL,
+		PRESSURE
+	}
+
+	// Exercise the actual framed decoder with isolated staging planes. Recompute the frame
+	// checksum even for invalid unions so that descriptor validation alone cannot pass.
+	private static void checkPairFrame(File directory, LmdbInMemoryAdjacencyIndex base,
+			LmdbPageSummaries.Plane source, PairFrame frame) throws IOException {
+		var pair = source.pairedCorrections;
+		int slot = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var stamp = new byte[32];
+		var digest = LmdbSnapshotCodec.sha256();
+		digest.update(stamp);
+		var tag = digest.digest("RDF4J paired compact correction ranks up to 20 bits v1"
+				.getBytes(StandardCharsets.US_ASCII));
+		var buffer = new ByteArrayOutputStream();
+		var scratch = new LmdbAdjacencyMemoryAccount(16L << 20);
+		try (var out = new LmdbSnapshotOutput(buffer, OutputStream.nullOutputStream());
+				var writer = new LmdbSnapshotSection.Writer(out, scratch, 1)) {
+			out.writeInt(0xC04E0001);
+			out.writeInt(slot);
+			out.write(tag);
+			writer.write(section -> {
+				pair.first().writeSnapshot(section);
+				if (frame != PairFrame.INCOMPLETE) {
+					(frame == PairFrame.OVERLAP ? pair.first() : pair.second()).writeSnapshot(section);
+				}
+			});
+			out.writeInt(-1);
+		}
+		assertThat(scratch.totalChargedBytes()).isZero();
+		byte[] bytes = buffer.toByteArray();
+		if (frame == PairFrame.UNKNOWN) {
+			stamp[0]++;
+		} else if (frame == PairFrame.FOOTER) {
+			bytes[bytes.length - 5] ^= 1;
+		}
+		var raw = new ByteArrayInputStream(bytes) {
+			@Override
+			public synchronized int read(byte[] block, int off, int len) {
+				int n = super.read(block, off, len);
+				if (frame == PairFrame.CANCEL && pos > bytes.length / 2) {
+					Thread.currentThread().interrupt();
+				}
+				return n;
+			}
+		};
+		var account = new LmdbAdjacencyMemoryAccount(frame == PairFrame.PRESSURE ? 100L << 10 : 16L << 20);
+		var file = Files.createTempFile(directory.toPath(), "paired", ".bin");
+		try (var staged = LmdbPageSummaries.createForBuild(1, account);
+				var payload = FileChannel.open(file);
+				var input = new LmdbSnapshotInput(raw, payload)) {
+			var words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			words[5] = -1;
+			assertThat(staged.install(slot, 1, 0, words, 0)).isTrue();
+			var plane = staged.plane(slot);
+			plane.changes = source.changes.retain();
+			long held = account.totalChargedBytes();
+			long prior = staged.bytes;
+			var work = new LmdbSnapshotFiles.Work();
+			try (var reader = new LmdbSnapshotSection.Reader(input, account, 1)) {
+				input.postings = reader;
+				switch (frame) {
+				case INCOMPLETE, OVERLAP, FOOTER, CANCEL -> assertThatThrownBy(() -> {
+					try {
+						staged.readRecovered(input, base, work, stamp);
+					} finally {
+						if (frame == PairFrame.CANCEL) {
+							Thread.interrupted();
+						}
+					}
+				}).isInstanceOf(frame == PairFrame.CANCEL ? InterruptedIOException.class : IOException.class);
+				default -> staged.readRecovered(input, base, work, stamp);
+				}
+			}
+			assertThat(plane.changes).isSameAs(source.changes);
+			assertThat(work.refusedCompact).as(frame.name()).isEqualTo(frame == PairFrame.PRESSURE);
+			assertThat(plane.correctionIndex).isNull();
+			long delta = 0;
+			if (frame == PairFrame.COMPLETE) {
+				assertThat(plane.pairedCorrections).isNotNull();
+				delta = plane.pairedCorrections.bytes();
+			} else {
+				assertThat(plane.pairedCorrections).isNull();
+			}
+			assertThat(staged.bytes - prior).isEqualTo(delta);
+			assertThat(account.totalChargedBytes() - held).as(frame.name()).isEqualTo(delta);
+		} finally {
+			Files.deleteIfExists(file);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	// The published pair remains live. All private attempts also count against that same repository.

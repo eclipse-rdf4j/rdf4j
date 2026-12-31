@@ -342,7 +342,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	boolean hasCompactPostings() {
 		for (int slot = 0; slot < planes.length; slot++) {
-			if (planes[slot] != null && planes[slot].correctionIndex != null) {
+			if (planes[slot] != null
+					&& (planes[slot].correctionIndex != null || planes[slot].pairedCorrections != null)) {
 				return true;
 			}
 			var owner = planes[slot] == null ? null : LmdbLexicalChanges.postings(planes[slot]);
@@ -448,7 +449,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			boolean started = false;
 			for (int slot = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT; slot < planes.length; slot += 4) {
 				var plane = planes[slot];
-				if (plane == null || plane.correctionIndex == null) {
+				if (plane == null || plane.correctionIndex == null && plane.pairedCorrections == null) {
 					continue;
 				}
 				LmdbSnapshotCodec.checkCancelled();
@@ -458,8 +459,19 @@ final class LmdbPageSummaries implements AutoCloseable {
 					started = true;
 				}
 				out.writeInt(slot);
-				out.write(plane.correctionIndex.wideCorrection() ? wideCorrectionStamp(compactStamp) : compactStamp);
-				out.postings.write(plane.correctionIndex::writeSnapshot);
+				var pair = plane.pairedCorrections;
+				if (pair == null) {
+					out.write(
+							plane.correctionIndex.wideCorrection() ? wideCorrectionStamp(compactStamp) : compactStamp);
+					out.postings.write(plane.correctionIndex::writeSnapshot);
+				} else {
+					LmdbSnapshotCodec.check(plane.correctionIndex == null);
+					out.write(pairStamp(compactStamp));
+					out.postings.write(section -> {
+						pair.first().writeSnapshot(section);
+						pair.second().writeSnapshot(section);
+					});
+				}
 				any = true;
 			}
 		}
@@ -482,6 +494,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	// The compact stamp already binds casing and runtime semantics. Derive a distinct
 	// tag only for optional corrections which older readers must skip.
+	private static byte[] pairStamp(byte[] compactStamp) {
+		var hash = LmdbSnapshotCodec.sha256();
+		hash.update(compactStamp);
+		return hash
+				.digest("RDF4J paired compact correction ranks up to 20 bits v1".getBytes(StandardCharsets.US_ASCII));
+	}
+
 	private static byte[] wideCorrectionStamp(byte[] compactStamp) {
 		var hash = LmdbSnapshotCodec.sha256();
 		hash.update(compactStamp);
@@ -1055,6 +1074,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 			var pending = new LmdbTrigramIndex[planes.length];
 			var compact = typed ? new LmdbCompactLiteralPostings[planes.length] : null;
 			var corrections = typed ? new LmdbCompactLiteralPostings[planes.length / 4] : null;
+			LmdbLexicalChanges.CorrectionPair[] pairs = null;
+			Charge pairDirectory = null;
 			LmdbLiteralRanks[] ranks = null;
 			Charge rankDirectory = null;
 			// Retain the serialized role even if admission fails before adoption.
@@ -1134,8 +1155,34 @@ final class LmdbPageSummaries implements AutoCloseable {
 						last = slot;
 						var plane = planes[slot];
 						LmdbSnapshotCodec
-								.check(plane != null && plane.changes != null && plane.correctionIndex == null);
+								.check(plane != null && plane.changes != null && plane.correctionIndex == null
+										&& plane.pairedCorrections == null);
 						byte[] saved = in.readNBytes(compactStamp.length);
+						if (pending[slot] == null && MessageDigest.isEqual(saved, pairStamp(compactStamp))) {
+							LmdbSnapshotCodec.check(!plane.changes.derived());
+							if (pairs == null) {
+								pairDirectory = account.tryChargeSearchDirectory(32L + 8L * (planes.length / 4));
+								if (pairDirectory == null) {
+									work.refusedCompact = true;
+									in.postings.skip();
+									continue;
+								}
+								pairs = new LmdbLexicalChanges.CorrectionPair[planes.length / 4];
+								pairDirectory.searchArrayAllocated();
+							}
+							var staged = pairs;
+							in.postings.readOptional(section -> {
+								staged[slot / 4] = LmdbCompactLiteralPostings.readCorrectionPair(section, account,
+										plane.changes);
+								return true;
+							});
+							if (pairs[slot / 4] == null) {
+								work.refusedCompact = true;
+							} else {
+								total = Math.addExact(total, pairs[slot / 4].bytes());
+							}
+							continue;
+						}
 						boolean wide = !MessageDigest.isEqual(saved, compactStamp);
 						if (pending[slot] != null
 								|| wide && !MessageDigest.isEqual(saved, wideCorrectionStamp(compactStamp))) {
@@ -1232,6 +1279,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 							}
 						}
 					}
+					if (pairs != null && i % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && pairs[i / 4] != null) {
+						plane.pairedCorrections = pairs[i / 4];
+						plane.bytes += plane.pairedCorrections.bytes();
+						pairs[i / 4] = null;
+					}
 					if (typed && i % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && corrections[i / 4] != null) {
 						plane.correctionIndex = corrections[i / 4];
 						plane.bytes += plane.correctionIndex.bytes();
@@ -1269,6 +1321,16 @@ final class LmdbPageSummaries implements AutoCloseable {
 				bytes = total;
 				capture.install(base, this);
 			} finally {
+				if (pairDirectory != null) {
+					pairDirectory.close();
+				}
+				if (pairs != null) {
+					for (var pair : pairs) {
+						if (pair != null) {
+							pair.close();
+						}
+					}
+				}
 				if (rankDirectory != null) {
 					rankDirectory.close();
 				}

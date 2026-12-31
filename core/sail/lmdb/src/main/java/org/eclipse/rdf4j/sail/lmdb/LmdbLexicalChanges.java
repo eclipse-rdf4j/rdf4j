@@ -1577,10 +1577,12 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		return used == changed.length ? changed : Arrays.copyOf(changed, used);
 	}
 
-	// Runtime-only accelerator for the complete correction directory. The two
+	// Optional accelerator for the complete correction directory. The two
 	// sealed runs own disjoint IDs but need not occupy disjoint numeric ranges.
 	record CorrectionPair(LmdbCompactLiteralPostings first, LmdbCompactLiteralPostings second,
 			LmdbAdjacencySharedCharge charge) implements AutoCloseable {
+		static final long OVERHEAD = 192;
+
 		CorrectionPair retain() {
 			charge.retain();
 			return this;
@@ -1653,7 +1655,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				|| !prior.untouchedBy(rows, 0) || worker.unavailable() || worker.stopped()) {
 			return null;
 		}
-		var reservation = account.tryChargeSearch(192);
+		var reservation = account.tryChargeSearch(CorrectionPair.OVERHEAD);
 		if (reservation == null) {
 			return null;
 		}
