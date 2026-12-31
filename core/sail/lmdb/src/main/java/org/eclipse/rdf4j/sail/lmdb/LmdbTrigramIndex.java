@@ -4126,8 +4126,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			}
 		}
 
-		private boolean splice(Block source, int slot, Posting left, Posting right) {
-			if (right == null || account != source.account || !source.charge.exclusive()) {
+		private boolean splice(Block source, int slot, Posting left, Posting right, boolean folded) {
+			// Snapshot decoding can supply a sealed wildcard. Preserve the one-batch limit
+			// even when this slot is empty and only a sibling has populated the block.
+			if (right == null || !folded && right.multiBatch() || account != source.account
+					|| !source.charge.exclusive()) {
 				return false;
 			}
 			// A private worker may itself be the result of earlier joins. Transfer every
@@ -4152,9 +4155,13 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				transfer(source, slot, null, right, earliest, null);
 				return true;
 			}
+			if (!right.multiBatch() && (left == null || !left.multiBatch())
+					&& takeShortTail(slot, source, left, right)) {
+				return true;
+			}
+			// Positional wildcard slots must remain a single list.
 			// A repeated boundary, overlap or shared incoming header needs normal replay.
-			// Even two short tails can form a complete block together.
-			if (left == null
+			if (!folded || left == null
 					|| left.older == null && right.older == null
 							&& left.localEntries() + right.localEntries() <= POSTING_LIMIT
 					|| !left.ordered() || !right.ordered()) {
@@ -4197,6 +4204,52 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				System.arraycopy(source.ids, slot * LIMIT, ids, slot * LIMIT, LIMIT);
 			}
 			transfer(source, slot, above == null ? left : above.older, right, earliest, above);
+			return true;
+		}
+
+		// The donor has already paid for its short tail. Keep one contiguous list so the
+		// small-list API and snapshot layout stay valid even with no room for growth.
+		private boolean takeShortTail(int slot, Block source, Posting left, Posting right) {
+			int count = left == null ? sizes[slot] : left.size;
+			int total = count + right.size;
+			if (count <= 0 || total > right.capacity() || left != null && total <= left.capacity()
+					|| borrowedIds || ids == null || !idCharge.exclusive() || !charge.exclusive()
+					|| !ascending(slot) || !right.ordered()) {
+				return false;
+			}
+			int base = slot * LIMIT;
+			long last = left == null ? ids[base + count - 1] : left.id(count - 1);
+			boolean shift = Long.compareUnsigned(last, right.id(0)) < 0;
+			if (!shift && Long.compareUnsigned(right.id(right.size - 1), ids[base]) >= 0) {
+				return false;
+			}
+			if (right.common != 0) {
+				for (int i = 0; i < count; i++) {
+					if (Posting.prefix(left == null ? ids[base + i] : left.id(i)) != right.common) {
+						return false;
+					}
+				}
+			}
+			LmdbLexicalIdSort.checkpoint();
+			if (shift) {
+				Object values = right.ids == null ? right.ordinals : right.ids;
+				System.arraycopy(values, 0, values, count, right.size);
+				right.size = 0;
+			}
+			for (int i = 0; i < count; i++) {
+				right.append(left == null ? ids[base + i] : left.id(i));
+			}
+			right.size = total;
+			right.measureGaps();
+			for (int i = 0; i < LIMIT; i++) {
+				ids[base + i] = right.id(i);
+			}
+			sizes[slot] = LIMIT;
+			transfer(source, slot, null, right, right, null);
+			if (left != null) {
+				postingBytes -= left.bytes();
+				left.release();
+			}
 			return true;
 		}
 
@@ -4386,13 +4439,14 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					// Compare with the original tail before replay can push it into a
 					// sealed block. A repeated worker boundary must not consume the budget twice.
 					var tail = postings == INLINE_ONLY ? null : postings[i];
-					if (consume && batches == MAX_BATCHES && i >= firstFolded && i < firstWildcard
+					if (consume && batches == MAX_BATCHES && i >= firstFolded && i < firstMixed
 							&& sizes[i] >= 0 && source.sizes[i] > 0) {
-						if (splice(source, i, tail, list)) {
+						if (splice(source, i, tail, list, i < firstWildcard)) {
 							continue;
 						}
-						if (sizes[i] > 0 && (list != null && list.multiBatch() || tail != null && tail.multiBatch()
-								|| tail != null && list != null && tail.size + list.size > POSTING_LIMIT)
+						if (i < firstWildcard && sizes[i] > 0
+								&& (list != null && list.multiBatch() || tail != null && tail.multiBatch()
+										|| tail != null && list != null && tail.size + list.size > POSTING_LIMIT)
 								&& mergeWorkers(writer, source, i, i - firstFolded)) {
 							continue;
 						}
