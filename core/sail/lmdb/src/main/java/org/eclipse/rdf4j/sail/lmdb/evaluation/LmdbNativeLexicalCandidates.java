@@ -366,6 +366,32 @@ final class LmdbNativeLexicalCandidates {
 			return null;
 		}
 
+		// Each supplied subject estimates one probe. A delayed posting can already handle small
+		// complete lists in factorized execution. The serial VALUES hook has no such alternative.
+		static boolean priceValuesDirectory(RowState row, long predicate, NativeBooleanFilter filter, int slot,
+				int probes, boolean delayedPosting) {
+			var prior = LmdbNativeStaticPrior.DEFAULT;
+			double setup = prior.coefficient(Feature.OPEN) + probes * prior.coefficient(Feature.ADJACENCY_PROBE);
+			double residual = probes * prior.coefficient(Feature.INTERPRETED_ROW);
+			if (setup >= residual) {
+				return false;
+			}
+			var choices = LmdbNativeLexicalCandidates.anchors(filter, slot);
+			var recipe = choices == null ? null : choices.soleRecipe();
+			var metadata = row.source.accessMetadata();
+			if (recipe == null || recipe.kind() != Kind.CONTAINS || !recipe.supportsDefaultLocale()
+					|| metadata == null || metadata.scope() == null) {
+				return false;
+			}
+			var profile = metadata.lexicalPostings(predicate, recipe.needle(),
+					recipe.mode() == CaseMode.LOWER);
+			if (profile == null || delayedPosting && (profile.independentDriver() || profile.minimumReads() <= 0)) {
+				return false;
+			}
+			long keys = row.source.adjacencyKeyDomainCardinality(predicate, false).orElse(0);
+			return keys > 0 && setup < residual * (1D - (double) profile.maximumIds() / keys);
+		}
+
 		static boolean dualAccessEnabled() {
 			return Boolean.getBoolean("rdf4j.lmdb.adjacency.dualAccess");
 		}

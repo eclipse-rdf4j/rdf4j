@@ -31,8 +31,6 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.MembershipFilter;
-import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.CaseMode;
-import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Kind;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
@@ -1771,26 +1769,8 @@ final class LmdbNativeFactorizedRows {
 				return false;
 			}
 			int probes = Math.min(valueRows, probesBeforeFilter);
-			var prior = LmdbNativeStaticPrior.DEFAULT;
-			double setup = prior.coefficient(Feature.OPEN) + probes * prior.coefficient(Feature.ADJACENCY_PROBE);
-			double residual = probes * prior.coefficient(Feature.INTERPRETED_ROW);
-			if (setup >= residual) {
-				return false;
-			}
-			var choices = LmdbNativeLexicalCandidates.anchors(filters[0], pattern.o.slot);
-			var recipe = choices == null ? null : choices.soleRecipe();
-			var metadata = row.source.accessMetadata();
-			if (recipe == null || recipe.kind() != Kind.CONTAINS || !recipe.supportsDefaultLocale()
-					|| metadata == null || metadata.scope() == null) {
-				return false;
-			}
-			var profile = metadata.lexicalPostings(pattern.p.constant, recipe.needle(),
-					recipe.mode() == CaseMode.LOWER);
-			if (profile == null || profile.independentDriver() || profile.minimumReads() <= 0) {
-				return false;
-			}
-			long keys = row.source.adjacencyKeyDomainCardinality(pattern.p.constant, false).orElse(0);
-			return keys > 0 && setup < residual * (1D - (double) profile.maximumIds() / keys);
+			return MembershipFilter.priceValuesDirectory(row, pattern.p.constant, filters[0], pattern.o.slot, probes,
+					true);
 		}
 
 		private void openDirectory(RowState row) throws IOException {

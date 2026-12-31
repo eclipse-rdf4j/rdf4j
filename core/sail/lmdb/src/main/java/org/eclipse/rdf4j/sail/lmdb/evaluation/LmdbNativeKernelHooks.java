@@ -96,6 +96,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private int optionalRows;
 	private MembershipFilter.Scatter optionalScatter;
 	private MembershipFilter sharedExclusions;
+	private boolean valuesDirectory;
 	private int sharedFilterId;
 	private NativeLmdbQuerySource.NativeAdjacency peerView;
 	private LmdbNativeStructuralFilter.MaskTree peerMask;
@@ -582,7 +583,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	// reject individual incoming IDs. A possible hit always returns to the original expression.
 	void bindValuesDirectory(LmdbNativeKernelIr.Kernel kernel, LmdbNativeKernelBindings bindings,
 			BoundDomains domains, NativeLmdbQuerySource.NativeAdjacency[] views, RowState row) throws IOException {
-		if (domains.count() != 1 || domains.length(0) < CHAIN_POSTING_SAMPLE || bindings.keyDomains[0].literal == null
+		if (domains.count() != 1 || bindings.keyDomains[0].literal == null
 				|| filters.length != 1 || filters[0].argSlots.length != 1 || sharedExclusions != null
 				|| !(kernel.terminal instanceof LmdbNativeKernelIr.Emit emit) || emit.distinct
 				|| emit.mods.limit >= 0 || emit.mods.offset != 0 || emit.mods.orderKeys != null
@@ -618,11 +619,17 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			return;
 		}
 		var hook = filters[filter.filterId];
+		if (!MembershipFilter.priceValuesDirectory(row, request.predicate, hook.source.filter, hook.argSlots[0],
+				domains.length(0), false)) {
+			return;
+		}
+		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIrDirectoryAttemptsActual", 1);
 		var screen = MembershipFilter.openExclusions(request.predicate, hook.argSlots[0], hook.source.filter, scratch);
 		if (screen != null) {
 			if (screen.hasBoundDirectory()) {
 				sharedFilterId = filter.filterId;
 				sharedExclusions = screen;
+				valuesDirectory = true;
 			} else {
 				screen.close();
 			}
@@ -1796,7 +1803,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		if (sharedExclusions != null && sharedFilterId == filterId) {
 			boolean reject = sharedExclusions.rejects(scratch, id);
 			if ((optionalScatter != null && optionalScatter.retire(id, reject))
-					|| sharedExclusions.sparseRejections()) {
+					|| (valuesDirectory ? sharedExclusions.unproductive() : sharedExclusions.sparseRejections())) {
 				optionalScatter = null;
 				var retired = sharedExclusions;
 				sharedExclusions = null;

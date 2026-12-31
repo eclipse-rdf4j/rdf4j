@@ -18,6 +18,7 @@ import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 import java.io.File;
 import java.util.List;
 
+import org.assertj.core.api.SoftAssertions;
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
@@ -71,6 +72,9 @@ class LmdbValuesDualAccessTest {
 			assertThat(direct.rebuildNowForTest()).isTrue();
 			direct.awaitCompactionForTest();
 			direct.publishedStateForTest().base().awaitLexicalForTest();
+			if (dual) {
+				checkPrices(writer, reference);
+			}
 			var values = new StringBuilder("SELECT ?s ?o WHERE { VALUES ?s { <urn:a> ");
 			for (int i = 10000; i < 11023; i++) {
 				values.append("<urn:miss").append(i).append("> ");
@@ -100,6 +104,65 @@ class LmdbValuesDualAccessTest {
 			oracle.shutDown();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void checkPrices(RepositoryConnection writer, RepositoryConnection reference) {
+		var costs = new SoftAssertions();
+		for (int count : new int[] { 65, 129, 1033 }) {
+			// The short 000 posting fits in an array. IR can still use its bound directory.
+			for (String needle : List.of("e-6", "helme", "000")) {
+				for (boolean skew : List.of(false, true)) {
+					if (skew && (count != 1033 || !needle.equals("e-6"))) {
+						continue;
+					}
+					var values = new StringBuilder("SELECT ?s ?o WHERE { VALUES ?s { ");
+					int first = skew ? 60000 : 10000;
+					for (int i = 0; i < count - 1; i++) {
+						values.append("<urn:miss").append(first + i).append("> ");
+					}
+					String text = values + "<urn:miss60000> } ?s <" + LABEL
+							+ "> ?o FILTER(CONTAINS(LCASE(STR(?o)), '" + needle + "')) }";
+					var expected = reference.prepareTupleQuery(text);
+					expected.setIncludeInferred(false);
+					try (var oracle = expected.evaluate()) {
+						var truth = QueryResults.asList(oracle);
+						for (String route : List.of("irKernel", "irKernelInterpreted")) {
+							long baseline = LmdbQueryMemoryManager.process().usedBytes();
+							var query = (SailTupleQuery) writer.prepareTupleQuery(text);
+							query.setIncludeInferred(false);
+							query.setLmdbResultCacheRequested(false);
+							query.setForcedLmdbExecutionStrategy(route);
+							try (var rows = query.evaluate()) {
+								assertThat(QueryResults.asList(rows)).containsExactlyInAnyOrderElementsOf(truth);
+							}
+							var report = query.explain(Explanation.Level.Telemetry);
+							assertThat(report.toString()).contains("strategy: " + route);
+							var root = report.toGenericPlanNode();
+							long attempts = work(root, "lexicalIrDirectoryAttemptsActual");
+							long probes = work(root, "lexicalMembershipProbesActual");
+							long reads = work(root, "lexicalDualBoundReadsActual")
+									+ work(root, "lexicalDualEmptyGroupsActual");
+							long calls = work(root, "nativeIrValueFilterEvaluationsActual");
+							String shape = route + " n=" + count + " needle=" + needle + " skew=" + skew;
+							System.out.printf("DA3price %s probes=%d reads=%d calls=%d%n", shape, probes, reads, calls);
+							boolean worthwhile = count > 65 && !needle.equals("helme");
+							costs.assertThat(attempts).as(shape).isEqualTo(worthwhile ? 1L : 0L);
+							if (!worthwhile) {
+								costs.assertThat(probes + reads).as(shape).isZero();
+							} else if (skew) {
+								costs.assertThat(probes).as(shape).isEqualTo(64L);
+								costs.assertThat(calls).as(shape).isEqualTo(count);
+							} else {
+								costs.assertThat(reads).as(shape).isEqualTo(count);
+								costs.assertThat(calls).as(shape).isEqualTo(truth.size());
+							}
+							assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(baseline);
+						}
+					}
+				}
+			}
+		}
+		costs.assertAll();
 	}
 
 	static void seed(RepositoryConnection db) {
@@ -136,6 +199,7 @@ class LmdbValuesDualAccessTest {
 			var report = query.explain(Explanation.Level.Telemetry);
 			assertThat(report.toString()).contains("strategy: " + strategy);
 			var plan = report.toGenericPlanNode();
+			assertThat(work(plan, "lexicalIrDirectoryAttemptsActual")).isZero();
 			assertThat(work(plan, "lexicalMembershipProbesActual")).isZero();
 			assertThat(work(plan, "lexicalDualBoundReadsActual")).isZero();
 			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(baseline);
