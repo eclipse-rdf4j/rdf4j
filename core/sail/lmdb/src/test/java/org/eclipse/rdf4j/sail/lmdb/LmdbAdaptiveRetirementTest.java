@@ -246,6 +246,7 @@ class LmdbAdaptiveRetirementTest {
 				await(lateReader);
 			}
 			var acc = mock(LmdbLexicalAccumulator.class);
+			when(acc.groupFeatures()).thenCallRealMethod();
 			var last = new long[1];
 			if (lane == 0) {
 				doAnswer(call -> {
@@ -647,6 +648,7 @@ class LmdbAdaptiveRetirementTest {
 				return null;
 			}
 			var acc = mock(LmdbLexicalAccumulator.class);
+			when(acc.groupFeatures()).thenCallRealMethod();
 			var current = new AtomicReference<LmdbCharacterSummary>();
 			var claims = new AtomicInteger();
 			var id = new long[1];
