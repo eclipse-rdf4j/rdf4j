@@ -270,6 +270,16 @@ final class LmdbOverlayPages {
 		return extent[at] == 0 && page + length <= first[at + 1] ? source[at] + page - first[at] : -1;
 	}
 
+	// A row slice inherits necessary conditions from its source page. Replacements
+	// are decoded independently and have no such proof, even at an identical ID.
+	long groupMaskSlice(long page) {
+		if (page < 0 || page >= pages) {
+			return -1;
+		}
+		int at = range(page);
+		return extent[at] != 0 && source[at] >= 0 ? source[at] : -1;
+	}
+
 	final class Cursor {
 		private final LmdbDirectNativeAdjacency adjacency;
 		private final KeyDomain base;
@@ -319,8 +329,8 @@ final class LmdbOverlayPages {
 			return skipped;
 		}
 
-		boolean wholeBasePage(LmdbObjectSummaryAdjacency view) {
-			return view == adjacency && !partial && replacement == null && delegate != null;
+		boolean basePage(LmdbObjectSummaryAdjacency view, boolean allowSlice) {
+			return view == adjacency && (allowSlice || !partial) && replacement == null && delegate != null;
 		}
 
 		private PageCursor openBase(int at, long local) {

@@ -1280,6 +1280,12 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	}
 
 	@Override
+	long groupMaskSlice(long page) {
+		ensureOpen();
+		return baseKeys == null || baseOnly || overlayPages() == null ? -1 : overlayPages.groupMaskSlice(page);
+	}
+
+	@Override
 	public int lexicalGroupSpan(long page) {
 		int span = super.lexicalGroupSpan(page);
 		return baseOnly || overlayPages == null ? span : overlayPages.clipGroupSpan(page, span);
@@ -1526,8 +1532,9 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 			this.format = format;
 		}
 
-		long lexicalPage(LmdbObjectSummaryAdjacency view, ImmutablePagedQuadCsfIndex.KeyDomain keys) {
-			if (overlay != null && !overlay.wholeBasePage(view)) {
+		long lexicalPage(LmdbObjectSummaryAdjacency view, ImmutablePagedQuadCsfIndex.KeyDomain keys,
+				boolean allowSlice) {
+			if (overlay != null && !overlay.basePage(view, allowSlice)) {
 				return -1L;
 			}
 			return delegate == null ? -1L : keys.pageOfCursor(delegate);

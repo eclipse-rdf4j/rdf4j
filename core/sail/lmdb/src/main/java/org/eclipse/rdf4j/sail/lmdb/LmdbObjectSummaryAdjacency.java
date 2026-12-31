@@ -273,6 +273,10 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 		return base == null ? -2 : page;
 	}
 
+	long groupMaskSlice(long page) {
+		return -1;
+	}
+
 	// Unlike range reductions, point membership needs unmodified incoming page and row coordinates.
 	abstract KeyDomain lexicalKeys();
 
@@ -309,7 +313,7 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 		}
 		// The delegate already has physical coordinates. Applying the overlay translation twice
 		// would test a different page after a deletion or a split.
-		long page = direct.lexicalPage(this, keys);
+		long page = direct.lexicalPage(this, keys, false);
 		return page >= 0 && physicalMaskGap(page, probe, 1, compiled) > 0;
 	}
 
@@ -366,22 +370,35 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 		case PREFIX -> LmdbGroupFeatures.PREFIX;
 		case SUFFIX -> LmdbGroupFeatures.SUFFIX;
 		};
+		// The worker can rebind the same adapter. Each binding owns a fresh key domain,
+		// even when it later returns to this predicate in the same snapshot.
+		var keys = maskKeys();
+		if (keys == null) {
+			return null;
+		}
 		return new GroupProbe() {
 			@Override
 			public int gap(long page, int limit) {
+				if (keys != maskKeys()) {
+					return 0;
+				}
 				long physical = physicalPage(page, limit);
+				if (physical < 0 && limit > 0) {
+					physical = groupMaskSlice(page);
+					// Only this slice is known to be a subset. The next page may be a replacement.
+					limit = 1;
+				}
 				return physical < 0 || physical >= facts.pages ? 0
 						: facts.featureGap((int) physical, limit, index, bit);
 			}
 
 			@Override
 			public boolean excludesPage(AdjacencyPageCursor cursor) {
-				var keys = maskKeys();
-				if (keys == null || !(cursor instanceof LmdbDirectNativeAdjacency.DirectPageCursor direct)) {
+				if (keys != maskKeys() || !(cursor instanceof LmdbDirectNativeAdjacency.DirectPageCursor direct)) {
 					return false;
 				}
-				// A whole base page is already physical. Partial and replacement pages require the residual.
-				long page = direct.lexicalPage(LmdbObjectSummaryAdjacency.this, keys);
+				// Whole pages and their unchanged slices can use the same negative test.
+				long page = direct.lexicalPage(LmdbObjectSummaryAdjacency.this, keys, true);
 				return page >= 0 && page < facts.pages && facts.featureGap((int) page, 1, index, bit) > 0;
 			}
 		};

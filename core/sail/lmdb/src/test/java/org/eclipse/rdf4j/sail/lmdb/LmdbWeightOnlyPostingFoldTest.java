@@ -38,6 +38,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated
@@ -161,6 +162,7 @@ class LmdbWeightOnlyPostingFoldTest {
 		assertThat(candidates(rows)).containsExactly(hit);
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(ints = { 2_000, 10_000 })
 	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "1")

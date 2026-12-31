@@ -32,6 +32,8 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private long[] bounds;
 	private int scalarBand;
 	private IntUnaryOperator groupGap;
+	private NativeAdjacency.GroupProbe positionedGroup;
+	private AdjacencyPageCursor pendingGroupPage;
 	private String groupMetric;
 	private long groupSkipped;
 
@@ -45,7 +47,11 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	private void requireGroup(NativeAdjacency.GroupProbe probe, String metric) {
 		if (probe != null) {
-			groupGap = limit -> probe.gap(nextScalarPage, limit);
+			positionedGroup = probe;
+			groupGap = limit -> {
+				pendingGroupPage = null;
+				return probe.gap(nextScalarPage, limit);
+			};
 			groupMetric = metric;
 		}
 	}
@@ -739,6 +745,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	@Override
 	public int tryAdvanceShard(AdjacencyPageCursor pages, boolean reduce, long pageOrdinal) {
+		pendingGroupPage = null;
 		// Sparse seeks use a stateless lower bound and may jump across many shards. A landing
 		// can still be a false positive, so check its raw scalar and pair masks before decoding.
 		if (candidateSeek != null) {
@@ -760,6 +767,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		}
 		if (groupGap != null) {
 			nextScalarPage = pageOrdinal;
+			pendingGroupPage = pages;
 			int skipped = pages.trySkipShardPages(groupGap);
 			if (skipped > 0) {
 				groupSkipped += skipped;
@@ -807,7 +815,17 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		iriPage = null;
 		onlyIris = false;
 		lengthSum = reduceLengths ? view.lexicalLengthSum(pageOrdinal) : -1;
-		int result = lengthSum >= 0 ? 1 : classify(pageOrdinal, page);
+		// A clipped slice cannot participate in a whole-shard skip. Check it after positioning
+		// only if this same cursor did not already offer this ordinal to the gap probe.
+		boolean inspectGroup = pendingGroupPage != null && pendingGroupPage == page && nextScalarPage == pageOrdinal;
+		pendingGroupPage = null;
+		int result;
+		if (lengthSum < 0 && inspectGroup && positionedGroup.excludesPage(page)) {
+			groupSkipped++;
+			result = -1;
+		} else {
+			result = lengthSum >= 0 ? 1 : classify(pageOrdinal, page);
+		}
 		// A decisive language page skips matchingRows and every per-row observation.
 		// The tag proof covers all its roots, including an uneven last page.
 		if (result != 0 && lengthSum < 0 && rowOnly && trigram != 0 && mask != null
