@@ -277,6 +277,10 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 		return -1;
 	}
 
+	long groupSliceBounds(long page) {
+		return 0;
+	}
+
 	// Unlike range reductions, point membership needs unmodified incoming page and row coordinates.
 	abstract KeyDomain lexicalKeys();
 
@@ -353,7 +357,7 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 			return null;
 		}
 		var facts = lexicalPlane();
-		if (facts == null || facts.groupMasks == null) {
+		if (facts == null || !facts.hasGroupEvidence()) {
 			return null;
 		}
 		int bit = switch (field) {
@@ -383,13 +387,19 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 					return 0;
 				}
 				long physical = physicalPage(page, limit);
-				if (physical < 0 && limit > 0) {
+				boolean slice = physical < 0 && limit > 0;
+				if (slice) {
 					physical = groupMaskSlice(page);
 					// Only this slice is known to be a subset. The next page may be a replacement.
 					limit = 1;
 				}
-				return physical < 0 || physical >= facts.pages ? 0
-						: facts.featureGap((int) physical, limit, index, bit);
+				if (physical < 0 || physical >= facts.pages || limit <= 0) {
+					return 0;
+				}
+				int gap = facts.featureGap((int) physical, limit, index, bit);
+				return gap == 0 && facts.excludesSlice((int) physical, slice ? groupSliceBounds(page) : 0, index, bit)
+						? 1
+						: gap;
 			}
 
 			@Override
@@ -399,7 +409,8 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 				}
 				// Whole pages and their unchanged slices can use the same negative test.
 				long page = direct.lexicalPage(LmdbObjectSummaryAdjacency.this, keys, true);
-				return page >= 0 && page < facts.pages && facts.featureGap((int) page, 1, index, bit) > 0;
+				return page >= 0 && page < facts.pages && (facts.featureGap((int) page, 1, index, bit) > 0
+						|| facts.excludesSlice((int) page, direct.groupSliceBounds(), index, bit));
 			}
 		};
 	}

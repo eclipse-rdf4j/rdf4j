@@ -452,6 +452,78 @@ class LmdbScalarFoldCoverageTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 2, 3 })
+	void detachedAliasesChargeClippedGroupMasksOnce(int changed) {
+		try (var carried = LmdbPageSummaries.create(2, account)) {
+			try (var folded = LmdbPageSummaries.create(2, account)) {
+				try (var source = LmdbPageSummaries.create(2, account)) {
+					var words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+					words[1] = -2;
+					words[5] = 1;
+					words[6] = Long.MIN_VALUE;
+					assertThat(source.install(1, 1, 0, words, 0)).isTrue();
+					var masks = LmdbGroupMasks.create(account, 1);
+					masks.add(0, 0, new LmdbGroupFeatures());
+					assertThat(source.takeGroupMasks(1, 1, null, masks)).isTrue();
+					source.shareEquivalent(5, 1);
+					assertThat(source.bytes + folded.bytes + carried.bytes).isEqualTo(account.totalChargedBytes());
+					foldClippedAliases(source, folded, changed);
+				}
+				assertThat(folded.plane(1)).isNotSameAs(folded.plane(5));
+				for (int ordinal = 0; ordinal < 2; ordinal++) {
+					var plane = folded.plane(4 * ordinal + 1);
+					if ((changed & 1 << ordinal) != 0) {
+						assertThat(plane.excludesSlice(0, 0, LmdbGroupFeatures.LANGUAGE, 1)).isTrue();
+					} else {
+						assertThat(plane.featureGap(0, 1, LmdbGroupFeatures.LANGUAGE, 1)).isOne();
+					}
+				}
+				assertThat(folded.bytes + carried.bytes).isEqualTo(account.totalChargedBytes());
+				foldAliases(folded, carried, 0);
+			}
+			assertThat(carried.bytes).isEqualTo(account.totalChargedBytes());
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void foldClippedAliases(LmdbPageSummaries source, LmdbPageSummaries target, int changed) {
+		var previous = mock(LmdbInMemoryAdjacencyIndex.class);
+		var next = mock(LmdbInMemoryAdjacencyIndex.class);
+		var catalog = mock(LmdbAdjacencyPredicateCatalog.class);
+		var prefix = mock(LmdbAdjacencyOverlaySet.class);
+		var generation = mock(LmdbAdjacencyDeltaGeneration.class);
+		when(next.predicateCatalog()).thenReturn(catalog);
+		when(prefix.generationCount()).thenReturn(1);
+		when(prefix.generation(0)).thenReturn(generation);
+		when(generation.rowCount()).thenReturn(2L);
+		for (int ordinal = 0; ordinal < 2; ordinal++) {
+			long predicate = 1L + ordinal;
+			when(catalog.rawForOrdinal(ordinal)).thenReturn(predicate);
+			if ((changed & 1 << ordinal) == 0) {
+				continue;
+			}
+			when(prefix.hasApplicableRows(0, 1, predicate)).thenReturn(true);
+			when(generation.hasRows(1, predicate)).thenReturn(true);
+			when(generation.rowPredicateAt(ordinal)).thenReturn(predicate);
+			when(generation.rowPlaneAt(ordinal)).thenReturn(1);
+			when(generation.tombstoneAt(ordinal)).thenReturn(true);
+			var before = mock(KeyDomain.class);
+			var after = mock(KeyDomain.class);
+			when(previous.keyDomain(ordinal, 1)).thenReturn(before);
+			when(next.keyDomain(ordinal, 1)).thenReturn(after);
+			when(before.pageCount()).thenReturn(1L);
+			when(after.pageCount()).thenReturn(1L);
+			var cursor = mock(PageCursor.class);
+			when(after.pageCursor(0, 1)).thenReturn(cursor);
+			when(cursor.advance()).thenReturn(true);
+			when(cursor.firstRoot()).thenReturn(10L);
+			when(cursor.lastRoot()).thenReturn(20L);
+			when(before.firstPageStartingAfter(20)).thenReturn(1L);
+		}
+		target.fold(next, previous, source, prefix, null);
+	}
+
 	private static void foldAliases(LmdbPageSummaries source, LmdbPageSummaries target, int changed) {
 		var previous = mock(LmdbInMemoryAdjacencyIndex.class);
 		var next = mock(LmdbInMemoryAdjacencyIndex.class);

@@ -280,6 +280,11 @@ final class LmdbOverlayPages {
 		return extent[at] != 0 && source[at] >= 0 ? source[at] : -1;
 	}
 
+	long groupSliceBounds(long page) {
+		int at = range(page);
+		return source[at] >= 0 ? extent[at] : 0;
+	}
+
 	final class Cursor {
 		private final LmdbDirectNativeAdjacency adjacency;
 		private final KeyDomain base;

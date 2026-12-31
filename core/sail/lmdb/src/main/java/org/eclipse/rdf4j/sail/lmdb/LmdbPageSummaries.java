@@ -30,6 +30,7 @@ import java.util.function.BooleanSupplier;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.LookupCursor;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.PageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe.ShardResult;
@@ -2576,6 +2577,17 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 		LmdbLanguageHistogram languages;
 		LmdbGroupMasks groupMasks;
+		private SliceProof slices;
+
+		boolean hasGroupEvidence() {
+			return groupMasks != null || slices != null;
+		}
+
+		boolean excludesSlice(int page, long bounds, int field, int bit) {
+			return slices != null && page >= 0 && page < pages && bit >= 0
+					&& slices.excludes(page, bounds, field, bit);
+		}
+
 		LmdbCharacterSummary characters;
 		LmdbLexicalChanges changes;
 		// Private to this immutable plane. Later folds may retain the correction
@@ -2954,6 +2966,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 		void close() {
 			if (refs.decrementAndGet() == 0) {
+				if (slices != null) {
+					slices.close();
+				}
 				if (groupMasks != null) {
 					groupMasks.close();
 				}
@@ -3446,6 +3461,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 				});
 			}
 			merger.fill(source == null ? 0 : source.pages, target.pages);
+			if (worker == null && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+					&& source != null && source.groupMasks != null && target.known < target.pages
+					&& prefix.generationCount() == 1) {
+				retainSlices(source, previous.keyDomain(ordinal, direction), target, domain,
+						prefix.generation(0), predicate);
+			}
 			if (prepared && source.changes == null && merger.before != null && !worker.unavailable()
 					&& !worker.stopped()) {
 				// Without transition evidence we may have speculated on a weight-only edit.
@@ -3789,6 +3810,29 @@ final class LmdbPageSummaries implements AutoCloseable {
 	// Count a redirected live allocation only once. A checkpoint may materialize independent
 	// planes from its retained shards. Restore admits and charges those copies separately.
 	private long sharedMaskBytes(int slot, Plane source) {
+		long shared = sharedGroupBytes(slot, source.firstSlot, source.groupMasks);
+		if (source.slices != null) {
+			shared += sharedGroupBytes(slot, source.slices.firstSlot, source.slices.masks);
+		}
+		return shared + sharedPrefixBytes(slot, source);
+	}
+
+	// A detached sibling may retain the original masks through its slice proof, while
+	// another still uses them directly. Count each private range directory independently.
+	private long sharedGroupBytes(int slot, int first, LmdbGroupMasks masks) {
+		if (masks != null) {
+			for (int i = first; i >= 0 && i < slot; i += 4) {
+				var earlier = planes[i];
+				if (earlier != null && (earlier.groupMasks == masks
+						|| earlier.slices != null && earlier.slices.masks == masks)) {
+					return masks.bytes();
+				}
+			}
+		}
+		return 0;
+	}
+
+	private long sharedPrefixBytes(int slot, Plane source) {
 		var origin = source.maskOrigin();
 		if (origin == null) {
 			return 0;
@@ -3841,6 +3885,115 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 		});
 		return result;
+	}
+
+	// A changed physical page can still supply clean overlay slices. Retain the mask
+	// owner alone, without copying exact page facts or chaining historical planes.
+	private record SliceProof(int firstSlot, LmdbGroupMasks masks, Charge charge, long[] ranges, long[] required) {
+		boolean excludes(int page, long bounds, int field, int bit) {
+			// Zero addresses a whole page. Otherwise the high and low words are the
+			// inclusive first row and exclusive end of a physical base slice.
+			if (bounds < 0 || bounds != 0 && (int) bounds <= (int) (bounds >>> 32)) {
+				return false;
+			}
+			long range = ranges[page];
+			int edits = (int) range;
+			if (edits != 0 && (bounds == 0 || (int) bounds > (edits >>> 16)
+					&& (int) (bounds >>> 32) < (edits & 0xffff))) {
+				return false;
+			}
+			long all = required[page];
+			return all != 0 && (masks.excludedPages((int) (range >>> 32), field, bit) & all) == all;
+		}
+
+		void close() {
+			masks.close();
+			charge.close();
+		}
+	}
+
+	private void retainSlices(Plane source, KeyDomain before, Plane target, KeyDomain after,
+			LmdbAdjacencyDeltaGeneration generation, long predicate) {
+		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		if (generation.firstRevision() != generation.revision() || !generation.hasRows(plane, predicate)
+				|| before.pageCount() != source.pages || after.pageCount() != target.pages) {
+			return;
+		}
+		var rows = generation.incomingRows(predicate);
+		long visits = rows == null ? generation.rowCount() : rows.visits();
+		// Bound directory visits and avoid a plane-sized table for isolated holes.
+		if (visits > 4096L + GROUP * (long) target.pages
+				|| (long) (target.pages - target.known) * GROUP < target.pages) {
+			return;
+		}
+		var charge = account.tryChargeLexicalMetadata(192L + 16L * target.pages);
+		if (charge == null) {
+			return;
+		}
+		try {
+			// High word: prior mask group. Low word: two unsigned 16-bit row offsets
+			// delimiting the unproven interval, or zero for a deletion-only page.
+			long[] ranges = new long[target.pages];
+			long[] required = new long[target.pages];
+			// Mark every live replacement, even if its numeric ID and weight are unchanged.
+			// Clip only outside the hull of edited rows. Tombstones cannot survive in after.
+			try (var lookup = new LookupCursor()) {
+				for (int i = 0; i < visits; i++) {
+					if ((i & 255) == 0 && Thread.currentThread().isInterrupted()) {
+						return;
+					}
+					int row = rows == null ? i : rows.rowAt(i);
+					if (generation.rowPlaneAt(row) != plane || generation.rowPredicateAt(row) != predicate
+							|| generation.tombstoneAt(row)) {
+						continue;
+					}
+					long key = generation.rowKeyAt(row);
+					long address = after.findPageRow(key, lookup);
+					int page = (int) (address >>> 32);
+					int local = (int) address;
+					if (address < 0 || local < 0 || local >= 0xffff || after.firstPageStartingAfter(key) != page + 1L) {
+						return;
+					}
+					int old = (int) ranges[page];
+					int first = old == 0 ? local : Math.min(local, old >>> 16);
+					ranges[page] = (long) first << 16 | Math.max(local + 1, old & 0xffff);
+				}
+			}
+			boolean any = false;
+			PageCursor cursor = null;
+			for (int page = 0; page < target.pages; page++) {
+				if (target.knows(page)) {
+					cursor = null;
+					continue;
+				}
+				if (cursor == null) {
+					cursor = after.pageCursor(page, target.pages);
+				}
+				if (!cursor.advance() || Thread.currentThread().isInterrupted()) {
+					return;
+				}
+				int first = (int) before.firstPageEndingAtOrAfter(cursor.firstRoot());
+				int end = (int) before.firstPageStartingAfter(cursor.lastRoot());
+				if (first >= end || source.group(first) != source.group(end - 1)) {
+					continue;
+				}
+				// Every surviving unedited key lies in this closed interval of old pages.
+				// All contributing pages must certify the field, independently of other fields.
+				ranges[page] |= (long) source.group(first) << 32;
+				required[page] = (-1L >>> (Long.SIZE - (end - first))) << source.local(first);
+				any = true;
+			}
+			if (any) {
+				target.slices = new SliceProof(source.firstSlot, source.groupMasks.retain(), charge, ranges, required);
+				long growth = charge.bytes() + source.groupMasks.bytes();
+				target.bytes += growth;
+				bytes += growth;
+			}
+		} finally {
+			if (target.slices == null) {
+				charge.close();
+			}
+		}
 	}
 
 	private static final class ChangedPages {

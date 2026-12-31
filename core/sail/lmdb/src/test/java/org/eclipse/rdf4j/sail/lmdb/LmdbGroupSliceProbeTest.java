@@ -178,6 +178,122 @@ class LmdbGroupSliceProbeTest {
 		checks.assertAll();
 	}
 
+	@Test
+	void partialFoldExcludesOnlyUnchangedSlicesAcrossParentCuts(@TempDir File directory) throws Exception {
+		checkPartialFold(directory, false);
+	}
+
+	@Test
+	void partialFoldLeavesSameIdReplacementUnproven(@TempDir File directory) throws Exception {
+		checkPartialFold(directory, true);
+	}
+
+	private static void checkPartialFold(File directory, boolean sameId) throws Exception {
+		var seed = new SailRepository(new LmdbStore(directory, MappedPostingFixture.config(false)));
+		var inserted = sameId ? value(1440, "en") : value(3000, "fr");
+		try (var writer = seed.getConnection()) {
+			writer.begin();
+			for (int i = 0; i < 2048; i++) {
+				if (i == 1024 || i == 1200 || i == 1440 || i == 1800) {
+					writer.commit();
+					writer.begin();
+					if (i == 1440) {
+						writer.add(RDF.LIST, RDF.FIRST, inserted);
+					}
+					writer.commit();
+					writer.begin();
+				}
+				writer.add(RDF.BAG, RDF.VALUE, value(i, "en"));
+			}
+			writer.commit();
+		} finally {
+			seed.shutDown();
+		}
+		var store = new LmdbStore(directory, MappedPostingFixture.config(true));
+		var repository = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var writer = repository.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+			var backing = store.getBackingStore();
+			direct = backing.directAdjacencyStore();
+			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+			direct.eagerFoldingForTest(false);
+			var base = direct.publishedStateForTest().base();
+			base.awaitLexicalForTest();
+			long predicate = backing.valueStore().getId(RDF.VALUE);
+			long ordinal = base.bindPredicate(predicate);
+			long added = backing.valueStore().getId(inserted);
+			var before = base.keyDomain(ordinal, PLANE_INCOMING_EXPLICIT);
+			assertThat(before.pageCount()).isEqualTo(2);
+			try (var original = direct.acquire(base.baseRevision());
+					var prior = direct.adjacency(original, predicate, false, true)) {
+				writer.begin();
+				writer.remove(RDF.BAG, RDF.VALUE, value(100, "en"));
+				if (sameId) {
+					writer.remove(RDF.BAG, RDF.VALUE, inserted);
+				}
+				writer.add(RDF.SEQ, RDF.VALUE, inserted);
+				writer.commit();
+				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				writer.begin();
+				writer.remove(RDF.BAG, RDF.VALUE, value(1200, "en"));
+				writer.remove(RDF.BAG, RDF.VALUE, value(1800, "en"));
+				writer.add(RDF.SEQ, RDF.VALUE, value(1200, "en"));
+				writer.commit();
+				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				direct.consolidatePrefixNowForTest(1);
+				var state = direct.publishedStateForTest();
+				assertThat(state.baseRevision()).isEqualTo(base.baseRevision() + 1);
+				assertThat(state.overlays().generationCount()).isOne();
+				assertThat(state.base().summaries().incomingFoldReads).isZero();
+				var plane = state.base().eager(ordinal, PLANE_INCOMING_EXPLICIT);
+				assertThat(plane.known).isZero();
+				assertThat(before.contains(added)).isEqualTo(sameId);
+				assertThat(plane.featureGap(0, 2, LmdbGroupFeatures.LANGUAGE,
+						LmdbGroupFeatures.languageBit("fr"))).isZero();
+				try (var pin = direct.acquire(state.appliedRevision());
+						var view = (LmdbDirectNativeAdjacency) direct.adjacency(pin, predicate, false, true);
+						var cursor = view.openPageCursor()) {
+					var fr = view.groupProbe(GroupField.LANGUAGE, "fr");
+					assertThat(fr).isNotNull();
+					int clean = 0;
+					int mixed = 0;
+					int replacements = 0;
+					int visible = 0;
+					for (int page = 0; cursor.advance(); page++) {
+						boolean originalRows = view.physicalPage(page, 1) >= 0 || view.groupMaskSlice(page) >= 0;
+						boolean hit = false;
+						for (int row = 0; row < cursor.rowCount(); row++) {
+							long id = cursor.rowAt(row);
+							visible++;
+							hit |= id == added;
+							assertThat(id == added || before.contains(id)).isTrue();
+						}
+						if (!originalRows) {
+							replacements++;
+						} else if (hit) {
+							mixed++;
+						} else {
+							clean++;
+						}
+						boolean skip = originalRows && !hit;
+						assertThat(fr.gap(page, 1)).as("page %s", page).isEqualTo(skip ? 1 : 0);
+						assertThat(fr.excludesPage(cursor)).isEqualTo(skip);
+						assertThat(view.groupProbe(GroupField.LANGUAGE, "en").excludesPage(cursor)).isFalse();
+					}
+					assertThat(visible).isEqualTo(sameId ? 2046 : 2047);
+					assertThat(clean).isGreaterThanOrEqualTo(3);
+					assertThat(mixed).isOne();
+					assertThat(replacements).isOne();
+				}
+				assertThat(prior.groupProbe(GroupField.LANGUAGE, "fr").gap(0, 2)).isEqualTo(2);
+			}
+		} finally {
+			repository.shutDown();
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+	}
+
 	private static void seed(File directory) {
 		var repository = new SailRepository(new LmdbStore(directory, MappedPostingFixture.config(false)));
 		try (var writer = repository.getConnection()) {
