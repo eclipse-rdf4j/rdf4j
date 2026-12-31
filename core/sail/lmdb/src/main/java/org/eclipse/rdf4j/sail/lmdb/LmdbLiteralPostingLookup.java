@@ -24,7 +24,7 @@ public final class LmdbLiteralPostingLookup {
 	}
 
 	/** Borrow a negative-only screen for the lifetime of the pinned incoming view. */
-	public static LongPredicate exclusions(NativeAdjacency view, String needle, boolean lower) {
+	static LongPredicate exclusions(NativeAdjacency view, String needle, boolean lower) {
 		return exclusions(view, needle, lower, bytes -> false);
 	}
 
@@ -32,7 +32,12 @@ public final class LmdbLiteralPostingLookup {
 	public static LongPredicate exclusions(NativeAdjacency view, String needle, boolean lower, LongPredicate reserve) {
 		if (!(view instanceof LmdbObjectSummaryAdjacency local)
 				|| local.plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
-				|| !local.basePostingKeysVisible() || local.lexicalKeys() == null) {
+				|| !local.basePostingKeysVisible()) {
+			return null;
+		}
+		// Weight-only overlays preserve object IDs. The caller resolves visible rows and multiplicities.
+		var keys = local.postingGapKeys();
+		if (keys == null) {
 			return null;
 		}
 		var facts = local.lexicalPlane();
@@ -44,7 +49,7 @@ public final class LmdbLiteralPostingLookup {
 			screen = facts.characters.compactPostings().exclusions(needle, lower);
 		} else if (Boolean.getBoolean("rdf4j.lmdb.adjacency.dualAccess") && facts.foldedRanks == null
 				&& facts.known == facts.pages && facts.literals == facts.pages
-				&& facts.pages == local.lexicalKeys().pageCount()
+				&& local.lexicalKeys() == keys && facts.pages == keys.pageCount()
 				&& facts.characters.covers(local.base.csfBase().quadCount(local.summaryOrdinal(), local.plane))) {
 			screen = facts.characters.foldedExclusions(needle, lower, reserve);
 		} else {
@@ -53,10 +58,9 @@ public final class LmdbLiteralPostingLookup {
 		if (screen == null) {
 			return null;
 		}
-		var keys = local.lexicalKeys();
 		long predicate = local.summaryPredicate();
 		return id -> {
-			if (local.lexicalKeys() != keys || local.summaryPredicate() != predicate) {
+			if (local.postingGapKeys() != keys || local.summaryPredicate() != predicate) {
 				throw new IllegalStateException("Posting screen used after predicate rebind");
 			}
 			return screen.test(id);

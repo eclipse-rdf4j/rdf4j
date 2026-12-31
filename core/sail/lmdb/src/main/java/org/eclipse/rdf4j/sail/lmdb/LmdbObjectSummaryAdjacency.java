@@ -279,7 +279,7 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 	// A page proof needs only the physical incoming partition. It grants no row lookup or posting access.
 	abstract KeyDomain maskKeys();
 
-	// Candidate recovery only. The caller separately merges changed IDs and resolves visible rows.
+	// Base posting keys only. Callers must prove key preservation or merge changes, and resolve visible rows.
 	KeyDomain postingGapKeys() {
 		return lexicalKeys();
 	}
