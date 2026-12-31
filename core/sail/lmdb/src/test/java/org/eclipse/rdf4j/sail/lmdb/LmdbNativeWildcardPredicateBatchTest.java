@@ -3058,23 +3058,24 @@ class LmdbNativeWildcardPredicateBatchTest {
 
 	@ParameterizedTest
 	@CsvSource({
-			"'VALUES ?root { ex:s1 ex:s2 } OPTIONAL { ?root ?q ?x }', true",
-			"'VALUES ?root { ex:s2 ex:s2 UNDEF } OPTIONAL { ?root ?q ?x }', false",
-			"'VALUES ?root { ex:s1 ex:s2 } ex:s1 ?q ?x', false",
-			"'VALUES ?root { ex:s1 ex:s2 } { SELECT ?x WHERE { ?root ?q ?x } }', false"
+			"'VALUES ?root { ex:s1 ex:s2 } OPTIONAL { ?root ?q ?x }', 4",
+			"'VALUES ?root { ex:s2 ex:s2 UNDEF } OPTIONAL { ?root ?q ?x }', 12",
+			"'VALUES ?root { ex:s1 ex:s2 } ex:s1 ?q ?x', 3",
+			"'VALUES ?root { ex:s1 ex:s2 } { SELECT ?x WHERE { ?root ?q ?x } }', 4"
 	})
-	void onlyConflictingVisibleValuesRequireGenericRoot(String body, boolean conflict, @TempDir File dataDir) {
+	void restrictedValuesKeepWildcardRootNative(String body, int count, @TempDir File dataDir) {
 		open(dataDir);
 		String query = "PREFIX ex: <" + NS + "> SELECT ?root (COUNT(*) AS ?count) WHERE { " + body
 				+ " } GROUP BY ?root";
 		System.setProperty(NATIVE_ENGINE_PROPERTY, "false");
 		List<String> generic = groupedRootRows(query, true, false);
+		// setBinding excludes conflicting VALUES before OPTIONAL. Duplicates and UNDEF still contribute.
+		assertThat(generic).containsExactly("count=" + count + "|root=" + NS + "s2");
 		System.setProperty(NATIVE_ENGINE_PROPERTY, "true");
 		long before = KernelExecutionTestAccess.hostedGenericCompiles();
 		assertThat(groupedRootRows(query, true, false)).containsExactlyElementsOf(generic);
-		assertThat(KernelExecutionTestAccess.hostedGenericCompiles() > before).isEqualTo(conflict);
-		if (conflict) {
-			assertThat(generic).containsExactly("count=8|root=" + NS + "s2");
+		assertThat(KernelExecutionTestAccess.hostedGenericCompiles()).isEqualTo(before);
+		if (body.contains("OPTIONAL")) {
 			assertThat(groupedRootRows(query, true, true)).containsExactlyElementsOf(generic);
 		}
 	}
