@@ -1702,7 +1702,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			}
 			fresh = LmdbCompactLiteralPostings.createCorrections(account, live, null);
 			if (fresh == null || tailRows(rows, cut, predicate, worker, fresh) != live
-					|| fresh.rootCount() != live || worker.unavailable() || worker.stopped() || !fresh.seal()) {
+					|| fresh.rootCount() != live || worker.unavailable() || worker.stopped() || !fresh.sealPaired()) {
 				return null;
 			}
 			var identities = new ArrayList<WeakReference<LmdbAdjacencyDeltaGeneration>>(count);

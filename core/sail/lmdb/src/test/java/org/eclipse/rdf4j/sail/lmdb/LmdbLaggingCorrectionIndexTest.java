@@ -952,6 +952,32 @@ class LmdbLaggingCorrectionIndexTest {
 		int live = target.changes.exceptionCount();
 		assertThat(target.liveTail).isNotNull();
 		try (var snapshot = values.tryLexicalBuildSnapshot()) {
+			long peak = 0;
+			for (int attempt = 0; attempt < 3; attempt++) {
+				long cap = attempt == 0 ? 64L << 20 : attempt == 1 ? peak - 1 : peak;
+				var child = account.childBudget(cap);
+				try (var worker = snapshot.openWorker(() -> false)) {
+					var preview = LmdbLexicalChanges.preview(target, predicate, rows, 3, worker, child);
+					assertThat(worker.dictionaryReads()).isEqualTo(live);
+					assertThat(preview).as("complete preview at %d bytes", cap).isNotNull();
+					try (var pin = preview.postings().retain()) {
+						preview.postings().close();
+						assertThat(pin.first()).isSameAs(target.correctionIndex);
+						assertThat(child.totalChargedBytes()).isEqualTo(target.liveTail.extraBytes());
+						assertThat(snapshotBytes(pin.second()))
+								.isEqualTo(snapshotBytes(target.liveTail.postings().second()));
+						if (attempt == 0) {
+							peak = child.highWaterBytes();
+						} else if (attempt == 1) {
+							assertThat(child.highWaterBytes()).isLessThan(peak);
+						} else {
+							assertThat(child.highWaterBytes()).isEqualTo(peak);
+						}
+					}
+				}
+				assertThat(child.totalChargedBytes()).isZero();
+				assertThat(target.correctionIndex.rootCount()).isEqualTo(live);
+			}
 			for (boolean cancel : new boolean[] { false, true }) {
 				var child = account.childBudget(cancel ? 64L << 20 : target.liveTail.extraBytes());
 				var calls = new AtomicInteger();
