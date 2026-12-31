@@ -343,7 +343,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 	boolean hasCompactPostings() {
 		for (int slot = 0; slot < planes.length; slot++) {
 			if (planes[slot] != null
-					&& (planes[slot].correctionIndex != null || planes[slot].pairedCorrections != null)) {
+					&& (planes[slot].correctionIndex != null || planes[slot].pairedCorrections != null
+							|| planes[slot].partialPair != null)) {
 				return true;
 			}
 			var owner = planes[slot] == null ? null : LmdbLexicalChanges.postings(planes[slot]);
@@ -449,7 +450,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 			boolean started = false;
 			for (int slot = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT; slot < planes.length; slot += 4) {
 				var plane = planes[slot];
-				if (plane == null || plane.correctionIndex == null && plane.pairedCorrections == null) {
+				if (plane == null || plane.correctionIndex == null && plane.pairedCorrections == null
+						&& plane.partialPair == null) {
 					continue;
 				}
 				LmdbSnapshotCodec.checkCancelled();
@@ -459,15 +461,23 @@ final class LmdbPageSummaries implements AutoCloseable {
 					started = true;
 				}
 				out.writeInt(slot);
-				var pair = plane.pairedCorrections;
+				var partial = plane.partialPair;
+				LmdbSnapshotCodec.check(partial == null || plane.pairedCorrections == null);
+				var pair = partial == null ? plane.pairedCorrections : partial.indexes();
 				if (pair == null) {
 					out.write(
 							plane.correctionIndex.wideCorrection() ? wideCorrectionStamp(compactStamp) : compactStamp);
 					out.postings.write(plane.correctionIndex::writeSnapshot);
 				} else {
 					LmdbSnapshotCodec.check(plane.correctionIndex == null);
-					out.write(pairStamp(compactStamp));
+					out.write(partial == null ? pairStamp(compactStamp) : partialPairStamp(compactStamp));
 					out.postings.write(section -> {
+						if (partial != null) {
+							section.writeInt(partial.count());
+							for (int i = 0; i < partial.count(); i++) {
+								section.writeLong(partial.touched()[i]);
+							}
+						}
 						pair.first().writeSnapshot(section);
 						pair.second().writeSnapshot(section);
 					});
@@ -499,6 +509,14 @@ final class LmdbPageSummaries implements AutoCloseable {
 		hash.update(compactStamp);
 		return hash
 				.digest("RDF4J paired compact correction ranks up to 20 bits v1".getBytes(StandardCharsets.US_ASCII));
+	}
+
+	// A partial pair cannot certify absence for IDs touched after its cutoff.
+	private static byte[] partialPairStamp(byte[] compactStamp) {
+		var hash = LmdbSnapshotCodec.sha256();
+		hash.update(compactStamp);
+		return hash.digest(
+				"RDF4J partial compact correction ranks with touched IDs v1".getBytes(StandardCharsets.US_ASCII));
 	}
 
 	private static byte[] wideCorrectionStamp(byte[] compactStamp) {
@@ -1074,7 +1092,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			var pending = new LmdbTrigramIndex[planes.length];
 			var compact = typed ? new LmdbCompactLiteralPostings[planes.length] : null;
 			var corrections = typed ? new LmdbCompactLiteralPostings[planes.length / 4] : null;
-			LmdbLexicalChanges.CorrectionPair[] pairs = null;
+			CorrectionRuns[] pairs = null;
 			Charge pairDirectory = null;
 			LmdbLiteralRanks[] ranks = null;
 			Charge rankDirectory = null;
@@ -1156,9 +1174,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 						var plane = planes[slot];
 						LmdbSnapshotCodec
 								.check(plane != null && plane.changes != null && plane.correctionIndex == null
-										&& plane.pairedCorrections == null);
+										&& plane.pairedCorrections == null && plane.partialPair == null);
 						byte[] saved = in.readNBytes(compactStamp.length);
-						if (pending[slot] == null && MessageDigest.isEqual(saved, pairStamp(compactStamp))) {
+						boolean partial = MessageDigest.isEqual(saved, partialPairStamp(compactStamp));
+						if (pending[slot] == null
+								&& (partial || MessageDigest.isEqual(saved, pairStamp(compactStamp)))) {
 							LmdbSnapshotCodec.check(!plane.changes.derived());
 							if (pairs == null) {
 								pairDirectory = account.tryChargeSearchDirectory(32L + 8L * (planes.length / 4));
@@ -1167,13 +1187,14 @@ final class LmdbPageSummaries implements AutoCloseable {
 									in.postings.skip();
 									continue;
 								}
-								pairs = new LmdbLexicalChanges.CorrectionPair[planes.length / 4];
+								pairs = new CorrectionRuns[planes.length / 4];
 								pairDirectory.searchArrayAllocated();
 							}
 							var staged = pairs;
 							in.postings.readOptional(section -> {
-								staged[slot / 4] = LmdbCompactLiteralPostings.readCorrectionPair(section, account,
-										plane.changes);
+								staged[slot / 4] = partial ? PartialPair.read(section, account, plane.changes)
+										: LmdbCompactLiteralPostings.readCorrectionPair(section, account,
+												plane.changes);
 								return true;
 							});
 							if (pairs[slot / 4] == null) {
@@ -1280,8 +1301,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 						}
 					}
 					if (pairs != null && i % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && pairs[i / 4] != null) {
-						plane.pairedCorrections = pairs[i / 4];
-						plane.bytes += plane.pairedCorrections.bytes();
+						var runs = pairs[i / 4];
+						if (runs instanceof PartialPair partial) {
+							plane.partialPair = partial;
+						} else {
+							plane.pairedCorrections = (LmdbLexicalChanges.CorrectionPair) runs;
+						}
+						plane.bytes += runs.bytes();
 						pairs[i / 4] = null;
 					}
 					if (typed && i % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && corrections[i / 4] != null) {
@@ -2642,9 +2668,54 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 	}
 
+	sealed interface CorrectionRuns extends AutoCloseable permits PartialPair, LmdbLexicalChanges.CorrectionPair {
+		long bytes();
+
+		@Override
+		void close();
+	}
+
 	record PartialPair(LmdbLexicalChanges.CorrectionPair indexes, long[] touched, int count,
 			LmdbAdjacencySharedCharge charge)
-			implements AutoCloseable {
+			implements CorrectionRuns {
+		static long reservationBytes(int count) {
+			return 224L + Long.BYTES * (long) count;
+		}
+
+		@Override
+		public long bytes() {
+			return charge.bytes() + indexes.bytes();
+		}
+
+		static PartialPair read(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account,
+				LmdbLexicalChanges changes) throws IOException {
+			int count = in.readInt();
+			LmdbSnapshotCodec.check(changes.exceptionCount() > LmdbLexicalChanges.BATCH_SIZE && count > 0
+					&& count <= LmdbLexicalChanges.BATCH_SIZE);
+			var reservation = account.tryChargeSearch(reservationBytes(count));
+			LmdbSnapshotCodec.admit(reservation != null);
+			LmdbLexicalChanges.CorrectionPair pair = null;
+			boolean retained = false;
+			try {
+				long[] touched = new long[count];
+				for (int i = 0; i < count; i++) {
+					touched[i] = in.readLong();
+				}
+				var shared = new LmdbAdjacencySharedCharge(reservation);
+				pair = LmdbCompactLiteralPostings.readCorrectionPair(in, account, changes, touched);
+				var result = new PartialPair(pair, touched, count, shared);
+				retained = true;
+				return result;
+			} finally {
+				if (!retained) {
+					reservation.close();
+					if (pair != null) {
+						pair.close();
+					}
+				}
+			}
+		}
+
 		PartialPair retain() {
 			charge.retain();
 			return this;
@@ -3819,7 +3890,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 		int rows = (int) edit.rowCount();
 		// Include the shared reservation and reference counter used by same-base completion.
-		var charge = account.tryChargeSearch(224L + Long.BYTES * (long) rows);
+		var charge = account.tryChargeSearch(PartialPair.reservationBytes(rows));
 		if (charge == null) {
 			return;
 		}
@@ -3842,7 +3913,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			var partial = new PartialPair(pair, touched, count, new LmdbAdjacencySharedCharge(charge));
 			partial.indexes().retain();
 			target.partialPair = partial;
-			long retained = charge.bytes() + partial.indexes().bytes();
+			long retained = partial.bytes();
 			target.bytes += retained;
 			bytes += retained;
 		} finally {
@@ -4028,7 +4099,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				}
 				if (source.partialPair != null) {
 					target.partialPair = source.partialPair.retain();
-					long retained = target.partialPair.charge().bytes() + target.partialPair.indexes().bytes();
+					long retained = target.partialPair.bytes();
 					target.bytes += retained;
 					bytes += retained;
 				}

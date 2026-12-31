@@ -1543,7 +1543,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	static LmdbCompactLiteralPostings readSnapshot(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account,
 			KeyDomain domain, LmdbLexicalChanges changes, LmdbFoldedPostingRanks.Capture capture, int slot)
 			throws IOException {
-		return readSnapshot(in, account, domain, changes, CorrectionMode.NONE, capture, slot);
+		return readSnapshot(in, account, domain, changes, CorrectionMode.NONE, capture, slot, 0);
 	}
 
 	// Exactly 2^18 ranks still fit in 18 bits, but the legacy reader requires
@@ -1558,7 +1558,8 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 
 	static LmdbCompactLiteralPostings readCorrectionSnapshot(LmdbSnapshotInput in,
 			LmdbAdjacencyMemoryAccount account, LmdbLexicalChanges changes, boolean wide) throws IOException {
-		return readSnapshot(in, account, null, changes, wide ? CorrectionMode.WIDE : CorrectionMode.PREFIX, null, -1);
+		return readSnapshot(in, account, null, changes, wide ? CorrectionMode.WIDE : CorrectionMode.PREFIX, null,
+				-1, 0);
 	}
 
 	private enum CorrectionMode {
@@ -1572,6 +1573,23 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	// ordered exception directory authenticates the union without consulting the dictionary.
 	static LmdbLexicalChanges.CorrectionPair readCorrectionPair(LmdbSnapshotInput in,
 			LmdbAdjacencyMemoryAccount account, LmdbLexicalChanges changes) throws IOException {
+		return restorePair(in, account, changes, null);
+	}
+
+	static LmdbLexicalChanges.CorrectionPair readCorrectionPair(LmdbSnapshotInput in,
+			LmdbAdjacencyMemoryAccount account, LmdbLexicalChanges changes, long[] touched) throws IOException {
+		LmdbSnapshotCodec
+				.check(touched != null && touched.length > 0 && touched.length <= LmdbLexicalChanges.BATCH_SIZE);
+		long previous = 0;
+		for (long id : touched) {
+			LmdbSnapshotCodec.check(id > previous);
+			previous = id;
+		}
+		return restorePair(in, account, changes, touched);
+	}
+
+	private static LmdbLexicalChanges.CorrectionPair restorePair(LmdbSnapshotInput in,
+			LmdbAdjacencyMemoryAccount account, LmdbLexicalChanges changes, long[] touched) throws IOException {
 		LmdbSnapshotCodec.checkCancelled();
 		var reservation = account.tryChargeSearch(LmdbLexicalChanges.CorrectionPair.OVERHEAD);
 		LmdbSnapshotCodec.admit(reservation != null);
@@ -1579,20 +1597,46 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		LmdbCompactLiteralPostings second = null;
 		boolean accepted = false;
 		try {
-			first = readSnapshot(in, account, null, changes, CorrectionMode.PAIRED, null, -1);
-			second = readSnapshot(in, account, null, changes, CorrectionMode.PAIRED, null, -1);
 			int count = changes.exceptionCount();
-			LmdbSnapshotCodec.check(first.roots + second.roots == count);
+			int witnesses = touched == null ? 0 : touched.length;
+			long maximum = (long) count + witnesses;
+			first = readSnapshot(in, account, null, changes, CorrectionMode.PAIRED, null, -1, maximum);
+			second = readSnapshot(in, account, null, changes, CorrectionMode.PAIRED, null, -1, maximum - first.roots);
+			LmdbSnapshotCodec.check(first.roots + second.roots >= count - witnesses);
+			// Merge both old runs against the live directory. A touched key may occur on just
+			// one side of that comparison, but never in both old runs.
 			int a = 0;
 			int b = 0;
-			for (int i = 0; i < count; i++) {
-				if ((i & 255) == 0) {
+			int live = 0;
+			int witness = 0;
+			while (a < first.roots || b < second.roots || live < count) {
+				if (((a + b + live) & 255) < 2) {
 					LmdbSnapshotCodec.checkCancelled();
 				}
-				long key = b == second.roots || a < first.roots && first.ids[a] < second.ids[b]
-						? first.ids[a++]
-						: second.ids[b++];
-				LmdbSnapshotCodec.check(key == changes.keyAt(i));
+				boolean old = a < first.roots || b < second.roots;
+				if (a < first.roots && b < second.roots) {
+					LmdbSnapshotCodec.check(first.ids[a] != second.ids[b]);
+				}
+				boolean left = b == second.roots || a < first.roots && first.ids[a] < second.ids[b];
+				long key = old ? (left ? first.ids[a] : second.ids[b]) : 0;
+				long current = live < count ? changes.keyAt(live) : 0;
+				if (!old || live == count || key != current) {
+					long mismatch = !old || live < count && current < key ? current : key;
+					while (witness < witnesses && touched[witness] < mismatch) {
+						witness++;
+					}
+					LmdbSnapshotCodec.check(witness < witnesses && touched[witness++] == mismatch);
+				}
+				if (old && (live == count || key <= current)) {
+					if (left) {
+						a++;
+					} else {
+						b++;
+					}
+				}
+				if (!old || current <= key && live < count) {
+					live++;
+				}
 			}
 			var result = new LmdbLexicalChanges.CorrectionPair(first, second,
 					new LmdbAdjacencySharedCharge(reservation));
@@ -1614,7 +1658,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	private static LmdbCompactLiteralPostings readSnapshot(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account,
 			KeyDomain domain, LmdbLexicalChanges changes, CorrectionMode mode,
 			LmdbFoldedPostingRanks.Capture capture,
-			int slot) throws IOException {
+			int slot, long maximumPairRoots) throws IOException {
 		int ordinalMask = in.readInt();
 		int roots = in.readInt();
 		int events = in.readInt();
@@ -1627,7 +1671,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				? supportsCorrections(roots)
 						&& (pair || (mode == CorrectionMode.WIDE) == wideCorrection(roots, ordinalMask))
 						&& (pair || roots > LmdbLexicalChanges.BATCH_SIZE || roots == changes.exceptionCount())
-						&& roots <= changes.exceptionCount()
+						&& roots <= (pair ? maximumPairRoots : changes.exceptionCount())
 						&& validWidth(ordinalMask, roots, MAX_CORRECTIONS)
 				: plausible(roots, ordinalMask, domain.keyCount(), changes);
 		LmdbSnapshotCodec.check(valid && events > 0 && events <= Integer.MAX_VALUE - 8L

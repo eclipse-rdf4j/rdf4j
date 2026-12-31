@@ -1662,7 +1662,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	// Optional accelerator for the complete correction directory. The two
 	// sealed runs own disjoint IDs but need not occupy disjoint numeric ranges.
 	record CorrectionPair(LmdbCompactLiteralPostings first, LmdbCompactLiteralPostings second,
-			LmdbAdjacencySharedCharge charge) implements AutoCloseable {
+			LmdbAdjacencySharedCharge charge) implements LmdbPageSummaries.CorrectionRuns {
 		static final long OVERHEAD = 192;
 
 		CorrectionPair retain() {
@@ -1670,7 +1670,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			return this;
 		}
 
-		long bytes() {
+		@Override
+		public long bytes() {
 			return charge.bytes() + first.bytes() + second.bytes();
 		}
 
