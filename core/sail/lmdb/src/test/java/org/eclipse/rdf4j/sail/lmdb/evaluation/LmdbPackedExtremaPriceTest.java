@@ -26,10 +26,12 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -88,6 +90,64 @@ class LmdbPackedExtremaPriceTest {
 			assertThat(cold.expectedFeatures()[sort]).isPositive().isLessThan(hot.expectedFeatures()[sort]);
 			assertThat(hot.lowFeatures()[sort]).isZero();
 			assertThat(hot.highFeatures()[sort]).isInfinite();
+		} finally {
+			try {
+				repo.shutDown();
+			} finally {
+				oracle.shutDown();
+			}
+		}
+	}
+
+	@Test
+	void retainsOnlyPrimitiveExtrema(@TempDir File directory) throws Exception {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		try (var actual = repo.getConnection(); var ref = oracle.getConnection()) {
+			seed(actual);
+			seed(ref);
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String text = QUERY.formatted("hot");
+			Set<BindingSet> expected = new HashSet<>(QueryResults.asList(ref.prepareTupleQuery(text).evaluate()));
+			assertThat(expected).hasSize(PEOPLE);
+			for (String strategy : List.of(IR, IR + "Interpreted")) {
+				var query = (SailTupleQuery) actual.prepareTupleQuery(text);
+				query.setIncludeInferred(false);
+				query.setLmdbResultCacheRequested(false);
+				query.setForcedLmdbExecutionStrategy(strategy);
+				// Executed explanation runs the query again. Give each execution a fresh ledger
+				// so neither its peak nor its selected strategy can come from the other run.
+				for (boolean telemetry : List.of(false, true)) {
+					var opened = new ArrayList<Selected>();
+					var manager = LmdbQueryMemoryManager.createForTesting(64L << 20, 64L << 20);
+					LmdbNativeHashJoin.queryMemoryOverride = manager;
+					try (var selected = LmdbNativeDecisionTestAccess.captureSelections(opened)) {
+						if (telemetry) {
+							String plan = query.explain(Explanation.Level.Telemetry).toJson();
+							assertThat(plan).containsPattern(
+									"\"nativeIrParallelReductionActual\"\\s*:\\s*\"canonical-group-partials\"");
+						} else {
+							try (var rows = query.evaluate()) {
+								var values = QueryResults.asList(rows);
+								assertThat(values).hasSize(PEOPLE);
+								assertThat(new HashSet<>(values)).isEqualTo(expected);
+							}
+						}
+					} finally {
+						LmdbNativeHashJoin.queryMemoryOverride = null;
+					}
+					assertThat(opened).extracting(Selected::id).contains(strategy);
+					assertThat(manager.usedBytes()).isZero();
+					// Two winners and presence flags fit below 4 MiB. Full numeric, sample and
+					// DISTINCT arrays per partial exceeded that budget on this fixture.
+					assertThat(manager.peakUsedBytes()).isPositive().isLessThan(4L << 20);
+				}
+			}
 		} finally {
 			try {
 				repo.shutDown();

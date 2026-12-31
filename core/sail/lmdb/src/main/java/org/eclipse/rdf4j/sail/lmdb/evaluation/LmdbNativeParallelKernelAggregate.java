@@ -1566,7 +1566,7 @@ final class LmdbNativeParallelKernelAggregate {
 	private static final class PartitionedGroups implements PartialConsumer, AutoCloseable {
 		private final RowState row;
 		private final Aggregate aggregate;
-		private final boolean countOnly;
+		private final PartialShape shape;
 		private final KernelHooks distinctSemantics;
 		private final LmdbNativeKernelHooks hooks;
 		private final Runnable cancellationPoll;
@@ -1602,7 +1602,7 @@ final class LmdbNativeParallelKernelAggregate {
 			spillBytes = layout == null || !NativeExecutionContext.aggregateSpillAllowed() ? 0L
 					: NativeTypedGroupStore.startupBytes(layout.groupEngineSlots, specs, row, runBytes);
 			this.aggregate = aggregate;
-			countOnly = plainCounts(aggregate);
+			shape = partialShape(aggregate);
 			this.distinctSemantics = row.keyAuthority() == null ? null : new AuthorityTermSemantics(row.keyAuthority());
 			this.hooks = hooks;
 			this.cancellationPoll = () -> checkCoordinator(row, emitter);
@@ -1637,8 +1637,8 @@ final class LmdbNativeParallelKernelAggregate {
 		Partial group(GroupPartition partition, LongsKey key) {
 			Partial group = partition.groups.get(key);
 			if (group == null) {
-				partition.memory.retainGroup(key, aggregate.outputs.length, countOnly);
-				group = new Partial(aggregate.outputs.length, countOnly);
+				partition.memory.retainGroup(key, aggregate.outputs.length, shape);
+				group = new Partial(aggregate.outputs.length, shape);
 				partition.groups.put(key, group);
 				size++;
 			}
@@ -3112,7 +3112,7 @@ final class LmdbNativeParallelKernelAggregate {
 		boolean completeRanges = completion != null;
 		LmdbNativeKernelBindings bindings = lowered.bindings;
 		KernelGroupLayout layout = bindings.groupLayout;
-		boolean countOnly = plainCounts(aggregate);
+		PartialShape shape = partialShape(aggregate);
 		var keyWindows = donation == null ? null : new KeyWindowCursor(donation, source);
 		boolean workerNeedsHooks = false;
 		for (LmdbNativeKernelIr.AggregateOutput output : aggregate.outputs) {
@@ -3331,7 +3331,7 @@ final class LmdbNativeParallelKernelAggregate {
 									for (int r = 0; r < filled; r++) {
 										mergeRow(batch.groups, buffer, r * stride, layout, aggregate, hooks,
 												keyAuthority, workerKeySemantics, memory, cancellationPoll,
-												distinct, countOnly, rootOrdinal, localOrdinal);
+												distinct, shape, rootOrdinal, localOrdinal);
 										localOrdinal = Math.addExact(localOrdinal, 1L);
 										if (batch.groups.size() == PARTIAL_BATCH_GROUPS) {
 											exchange.publish(batch, cancellationPoll);
@@ -4067,6 +4067,26 @@ final class LmdbNativeParallelKernelAggregate {
 		throw new QueryEvaluationException(problem);
 	}
 
+	// Both sides of the exchange need only the winning ids and their presence bits for plain MIN/MAX.
+	private enum PartialShape {
+		COUNTS,
+		EXTREMA,
+		GENERAL
+	}
+
+	private static PartialShape partialShape(Aggregate aggregate) {
+		if (plainCounts(aggregate)) {
+			return PartialShape.COUNTS;
+		}
+		for (AggregateOutput output : aggregate.outputs) {
+			if (output.hookDistinct || (output.kind != LmdbNativeKernelIr.AGG_MIN_ID
+					&& output.kind != LmdbNativeKernelIr.AGG_MAX_ID)) {
+				return PartialShape.GENERAL;
+			}
+		}
+		return PartialShape.EXTREMA;
+	}
+
 	private static boolean plainCounts(Aggregate aggregate) {
 		for (LmdbNativeKernelIr.AggregateOutput output : aggregate.outputs) {
 			if (output.kind != LmdbNativeKernelIr.AGG_COUNT && output.kind != LmdbNativeKernelIr.AGG_COUNT_STAR) {
@@ -4079,7 +4099,7 @@ final class LmdbNativeParallelKernelAggregate {
 	private static void mergeRow(HashMap<LongsKey, Partial> merged, long[] buffer, int base, KernelGroupLayout layout,
 			Aggregate aggregate, LmdbNativeKernelHooks hooks, NativeTermAuthority keyAuthority,
 			KernelHooks keySemantics,
-			PartialMemory memory, Runnable cancellationPoll, DistinctPhase distinct, boolean countOnly,
+			PartialMemory memory, Runnable cancellationPoll, DistinctPhase distinct, PartialShape shape,
 			long rootOrdinal, long localOrdinal) {
 		cancellationPoll.run();
 		int groupLength = layout.groupEngineSlots.length;
@@ -4087,8 +4107,8 @@ final class LmdbNativeParallelKernelAggregate {
 				cancellationPoll);
 		Partial partial = merged.get(key);
 		if (partial == null) {
-			memory.retainGroup(key, layout.outs.length, countOnly);
-			partial = new Partial(layout.outs.length, countOnly);
+			memory.retainGroup(key, layout.outs.length, shape);
+			partial = new Partial(layout.outs.length, shape);
 			merged.put(key, partial);
 		}
 		partial.observe(rootOrdinal, localOrdinal);
@@ -4642,7 +4662,7 @@ final class LmdbNativeParallelKernelAggregate {
 			return add(arrayBytes(bufferLength(stride), Long.BYTES), arrayBytes(slotCount, 32L));
 		}
 
-		void retainGroup(LongsKey key, int outputCount, boolean countOnly) {
+		void retainGroup(LongsKey key, int outputCount, PartialShape shape) {
 			if (key == null || outputCount < 0 || groupCount == Integer.MAX_VALUE) {
 				throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory("aggregate-memory-overflow");
 			}
@@ -4661,12 +4681,13 @@ final class LmdbNativeParallelKernelAggregate {
 				reserve(arrayBytes(desired - mapCapacity, HASH_BUCKET_BYTES));
 				mapCapacity = desired;
 			}
-			reserve(groupBytes(key, outputCount, countOnly));
+			reserve(groupBytes(key, outputCount, shape));
 			groupCount = needed;
 		}
 
 		void releaseGroup(LongsKey key, Partial partial, Runnable cancellationPoll) {
-			long bytes = groupBytes(key, partial.counts.length, partial.valueBytes.length == 0);
+			int outputs = partial.shape == PartialShape.EXTREMA ? partial.winners.length : partial.counts.length;
+			long bytes = groupBytes(key, outputs, partial.shape);
 			for (int output = 0; output < partial.valueBytes.length; output++) {
 				if ((output & 1023) == 0) {
 					cancellationPoll.run();
@@ -4769,8 +4790,12 @@ final class LmdbNativeParallelKernelAggregate {
 			return bytes;
 		}
 
-		private static long groupBytes(LongsKey key, int outputCount, boolean countOnly) {
-			long arrays = countOnly ? arrayBytes(outputCount, Long.BYTES) : partialArraysBytes(outputCount);
+		private static long groupBytes(LongsKey key, int outputCount, PartialShape shape) {
+			long arrays = switch (shape) {
+			case COUNTS -> arrayBytes(outputCount, Long.BYTES);
+			case EXTREMA -> add(arrayBytes(outputCount, Long.BYTES), arrayBytes(outputCount, Byte.BYTES));
+			case GENERAL -> partialArraysBytes(outputCount);
+			};
 			long partialBytes = add(PARTIAL_OBJECT_BYTES, arrays);
 			return add(add(groupKeyBytes(key), key.valueBytes), partialBytes);
 		}
@@ -4814,6 +4839,7 @@ final class LmdbNativeParallelKernelAggregate {
 		private static final Value[] NO_SAMPLES = new Value[0];
 		private static final KernelRuntime.LongHashSet[] NO_MEMBERSHIPS = new KernelRuntime.LongHashSet[0];
 
+		final PartialShape shape;
 		final long[] counts;
 		final Literal[] sums;
 		final long[] valueBytes;
@@ -4833,16 +4859,17 @@ final class LmdbNativeParallelKernelAggregate {
 			}
 		}
 
-		Partial(int outs, boolean countOnly) {
-			counts = new long[outs];
-			sums = countOnly ? NO_SUMS : new Literal[outs];
-			valueBytes = countOnly ? NO_LONGS : new long[outs];
-			avgCounts = countOnly ? NO_LONGS : new long[outs];
-			errors = countOnly ? NO_FLAGS : new boolean[outs];
-			winners = countOnly ? NO_LONGS : new long[outs];
-			hasWinner = countOnly ? NO_FLAGS : new boolean[outs];
-			samples = countOnly ? NO_SAMPLES : new Value[outs];
-			distinctIds = countOnly ? NO_MEMBERSHIPS : new KernelRuntime.LongHashSet[outs];
+		Partial(int outs, PartialShape shape) {
+			this.shape = shape;
+			counts = shape == PartialShape.EXTREMA ? NO_LONGS : new long[outs];
+			sums = shape == PartialShape.GENERAL ? new Literal[outs] : NO_SUMS;
+			valueBytes = shape == PartialShape.GENERAL ? new long[outs] : NO_LONGS;
+			avgCounts = shape == PartialShape.GENERAL ? new long[outs] : NO_LONGS;
+			errors = shape == PartialShape.GENERAL ? new boolean[outs] : NO_FLAGS;
+			winners = shape == PartialShape.COUNTS ? NO_LONGS : new long[outs];
+			hasWinner = shape == PartialShape.COUNTS ? NO_FLAGS : new boolean[outs];
+			samples = shape == PartialShape.GENERAL ? new Value[outs] : NO_SAMPLES;
+			distinctIds = shape == PartialShape.GENERAL ? new KernelRuntime.LongHashSet[outs] : NO_MEMBERSHIPS;
 		}
 	}
 
