@@ -28,6 +28,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
+/** Planning is priced by work instead of the clock, so that a cold JVM finds the same range proofs as a warm one. */
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", value = "1000")
+@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.auto.maxPlanningMillis", value = "60000")
 class LmdbNativeIntegerRangeCountTest {
 	@Test
 	void pushedRangeUsesPhysicalQuadRanks(@TempDir File dir) {
@@ -67,8 +70,16 @@ class LmdbNativeIntegerRangeCountTest {
 			check(con, query.replace("?o >=", "?o <"), 3072, true);
 			check(con, query.replace("?o >=", "?o <="), 3074, true);
 			check(con, query.replace("?o >= 2147882675", "2147882675 <= ?o"), 3072, true);
-			check(con, query.replace("2147882675", "2325672138"), 0, true);
-			check(con, query.replace("2147882675", "-12"), 6144, true);
+			// The planner proves from the stored object domain that no value reaches this bound.
+			String beyond = query.replace("2147882675", "2325672138");
+			check(con, beyond, 0, false);
+			assertThat(con.prepareTupleQuery(beyond).explain(Explanation.Level.Telemetry).toString())
+					.contains("rule=packed-predicate-range-empty");
+			// Every stored value is above this bound, so the planner drops the filter and no range is left to count.
+			String below = query.replace("2147882675", "-12");
+			check(con, below, 6144, false);
+			assertThat(con.prepareTupleQuery(below).explain(Explanation.Level.Telemetry).toString())
+					.contains("rule=packed-predicate-range-tautology");
 			// An ill-typed bound is a FILTER error, even if BigInteger can read its digits.
 			String typedQuery = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> " + query;
 			for (String invalid : List.of("\"２147882675\"^^xsd:integer", "\"2147882675\"^^xsd:byte")) {

@@ -167,11 +167,18 @@ final class LmdbNativeFilteredScanQuote {
 		if (NativeFilterLease.inspect(predicate) instanceof RecordingNativeBooleanFilter recorded
 				&& recorded.filter != null && recorded.filter.getArg() != null) {
 			var filter = recorded.filter;
+			// Without evidence the planner assumes a uniform pass ratio, which says nothing about this filter.
+			boolean priorOnly = filter.getDoubleMetricPlanned("optimizer.filterConfidence") == 0D;
 			double ratio = filter.getDoubleMetricPlanned(TelemetryMetricNames.PLANNED_FILTER_PASS_RATIO);
 			if (ratio >= 0D && ratio <= 1D
+					&& !(priorOnly && "heuristic"
+							.equals(filter.getStringMetricPlanned(TelemetryMetricNames.FILTER_SELECTIVITY_SOURCE)))
 					&& (ratio < 1D
 							|| filter.getDoubleMetricPlanned(TelemetryMetricNames.PLANNED_FILTER_CONFIDENCE) > 0D)) {
 				return ratio;
+			}
+			if (priorOnly) {
+				return Double.NaN;
 			}
 			double inputs = filter.getArg().getResultSizeEstimate();
 			double outputs = filter.getResultSizeEstimate();

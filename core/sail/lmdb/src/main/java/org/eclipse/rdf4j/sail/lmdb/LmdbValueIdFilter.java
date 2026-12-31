@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -380,6 +381,33 @@ public final class LmdbValueIdFilter {
 		};
 		return required.getValue() == Kind.LITERAL && variable != null && !variable.hasValue()
 				&& literalVariable.equals(variable.getName());
+	}
+
+	/**
+	 * Whether the filters directly above the pattern test every restricted component for the same kind. These filters
+	 * see each row of the pattern, so a scan that leaves the restriction out returns no extra row through them.
+	 */
+	public static boolean coveredByEnclosingFilters(StatementPattern pattern) {
+		var restriction = fromStatementPattern(pattern);
+		if (restriction.namedDomain) {
+			return false;
+		}
+		Map<Component, Kind> open = new HashMap<>(restriction.requiredKinds);
+		TupleExpr input = pattern;
+		while (!open.isEmpty() && input.getParentNode() instanceof Filter filter && filter.getArg() == input) {
+			for (ValueExpr condition : LmdbJoinPlanSupport.splitConjuncts(filter.getCondition())) {
+				var tested = LmdbFilterSimplifierOptimizer.idKindCandidate(condition);
+				if (tested != null) {
+					String name = LmdbFilterSimplifierOptimizer.localPatternComponent(pattern, tested.bindingName());
+					Component component = name == null ? null : Component.fromMetric(name);
+					if (component != null) {
+						open.remove(component, tested.kind());
+					}
+				}
+			}
+			input = filter;
+		}
+		return open.isEmpty();
 	}
 
 	private enum Component {

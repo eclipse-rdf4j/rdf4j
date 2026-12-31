@@ -24,6 +24,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy.Predi
 public final class LmdbNativeGroupedCountPlanning {
 	private static final String ROWS = "rowAggregate";
 	private static final String ADAPTIVE = "adaptivePredicateGroups";
+	/** The quotes of a fixed-predicate count did not separate, so the GROUP dispatch chooses at execution. */
+	static final String ADAPTIVE_SCALAR = "adaptivePredicateCount";
 
 	private LmdbNativeGroupedCountPlanning() {
 	}
@@ -57,7 +59,7 @@ public final class LmdbNativeGroupedCountPlanning {
 			var prefixFloor = directWork.plus(LmdbNativeCostVector.builder().add(Feature.OPEN, 1d).build());
 			selected &= directPrice.beats(prior.price(prefixFloor));
 		}
-		return new Decision(selected ? LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT : "adaptivePredicateCount",
+		return new Decision(selected ? LmdbNativeAttemptMetrics.PATH_INDEXED_COUNT : ADAPTIVE_SCALAR,
 				facts.offers(), facts.offers(), prior.expected(directWork), 0d, direct.point(), 1d, channels, 1d);
 	}
 

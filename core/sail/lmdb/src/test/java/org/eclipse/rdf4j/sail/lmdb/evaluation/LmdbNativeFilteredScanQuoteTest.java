@@ -17,6 +17,8 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import java.util.Arrays;
@@ -57,7 +59,9 @@ class LmdbNativeFilteredScanQuoteTest {
 				.thenAnswer(invocation -> invocation.getArgument(1));
 		var layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
 		layout.freeze(List.of("s", "o"));
-		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		var evaluation = new SyntheticValueSource(source, PlanValueCatalog.EMPTY).forEvaluation();
+		var context = evaluation.executionContext();
+		var row = new RowState(evaluation, layout, EmptyBindingSet.getInstance());
 		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
 		var pattern = new PatternPlan(Term.slot(0), Term.constant(11L), Term.slot(1), Term.unbound(),
 				ContextConstraint.UNRESTRICTED, false, 8D);
@@ -84,8 +88,16 @@ class LmdbNativeFilteredScanQuoteTest {
 			lease.discard();
 		} else {
 			lease.commit();
-			verify(stats).recordFilterOutcome(algebra, 7L, 1L);
+			// The outcome is published once the root has decided whether the filter saw its whole input.
+			verifyNoInteractions(stats);
+			context.filterRootExhausted();
 		}
+		context.close();
+		if (!cancel) {
+			verify(stats).recordFilterOutcome(algebra,
+					EvaluationStatistics.FilterOutcomeObservation.completed(7L, 1L));
+		}
+		verifyNoMoreInteractions(stats);
 		verify(keys).close();
 		verify(probe).close();
 	}

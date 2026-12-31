@@ -45,6 +45,7 @@ import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
+import org.eclipse.rdf4j.sail.lmdb.ValueStoreTestSeams;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcherTest.ObservedStore;
 import org.junit.jupiter.api.Test;
@@ -123,8 +124,13 @@ class LmdbNativeLexicalSumTest {
 	private static String assertSum(File directory, ValueExpr expression, Input input, int expected,
 			String... labels) throws Exception {
 		File root = Files.createTempDirectory(directory.toPath(), "store").toFile();
-		var store = input == Input.STORED ? new ObservedStore(root, false)
-				: new ValueStore(root, new LmdbStoreConfig().setInlineLiterals(input == Input.INLINE));
+		var config = new LmdbStoreConfig().setInlineLiterals(input == Input.INLINE);
+		// A fresh standalone dictionary writes core datatype references, so only the seam leaves the proof out.
+		var store = switch (input) {
+		case INLINE -> new ValueStore(root, config);
+		case STORED -> new ObservedStore(root, false);
+		case STANDALONE -> ValueStoreTestSeams.openWithoutWriterCapabilities(root, config);
+		};
 		try {
 			store.startTransaction(true);
 			long[] ids = new long[labels.length];

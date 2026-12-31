@@ -766,7 +766,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		}
 		LmdbValueIdFilter restriction = LmdbValueIdFilter.fromStatementPattern(statement);
 		int components = restriction.componentMask();
-		if (components == 0) {
+		if (components == 0 || LmdbValueIdFilter.coveredByEnclosingFilters(statement)) {
 			return scan;
 		}
 		Term[] fields = { scan.s, scan.p, scan.o, scan.c };

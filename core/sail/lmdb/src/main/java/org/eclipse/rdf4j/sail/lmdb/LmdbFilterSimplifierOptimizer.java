@@ -1826,7 +1826,7 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 		}
 	}
 
-	private static IdKindCandidate idKindCandidate(ValueExpr condition) {
+	static IdKindCandidate idKindCandidate(ValueExpr condition) {
 		if (condition instanceof IsURI isURI) {
 			return idKindCandidate(isURI.getArg(), LmdbValueIdFilter.Kind.IRI);
 		}
@@ -1939,7 +1939,7 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 		// before the outer condition. Other operators need their own pushdown proof.
 	}
 
-	private static String localPatternComponent(StatementPattern pattern, String bindingName) {
+	static String localPatternComponent(StatementPattern pattern, String bindingName) {
 		if (matchesUnboundVar(pattern.getSubjectVar(), bindingName)) {
 			return "subject";
 		}
@@ -1978,7 +1978,7 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 		}
 	}
 
-	private record IdKindCandidate(String bindingName, LmdbValueIdFilter.Kind kind) {
+	record IdKindCandidate(String bindingName, LmdbValueIdFilter.Kind kind) {
 	}
 
 }

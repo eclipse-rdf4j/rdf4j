@@ -95,6 +95,8 @@ class LmdbNativeWildcardPredicateBatchTest {
 
 	private SailRepository repository;
 	private LmdbStore store;
+	/** Without samples the planner knows nothing about a filter until its first evaluation. */
+	private boolean optimizerSampling = true;
 	private final String previousSynchronous = System.getProperty(JANINO_SYNCHRONOUS_PROPERTY);
 
 	@AfterEach
@@ -1729,12 +1731,11 @@ class LmdbNativeWildcardPredicateBatchTest {
 			long before = KernelExecutionTestAccess.projectedRows();
 			List<String> results = new ArrayList<>();
 			try (var rows = query.evaluate()) {
-				// The result declares the SELECT order. The redundant projection is removed from the mapping,
-				// which keeps the native pattern's encounter order.
+				// The planner keeps the projection, so every mapping has the declared SELECT order.
 				assertThat(rows.getBindingNames()).containsExactly("o", "p", "s");
 				while (rows.hasNext()) {
 					BindingSet row = rows.next();
-					assertThat(row.getBindingNames()).containsExactly("s", "p", "o");
+					assertThat(row.getBindingNames()).containsExactly("o", "p", "s");
 					results.add(canonicalRow(row));
 					LmdbValue predicate = (LmdbValue) row.getValue("p");
 					assertThat(predicate.getInternalID()).isEqualTo(values.getId(
@@ -2207,8 +2208,9 @@ class LmdbNativeWildcardPredicateBatchTest {
 				} else if (strategy.startsWith("irKernel")) {
 					assertThat(plan).contains("where: JaninoScan[").doesNotContain("operation=KERNEL]");
 				} else if (strategy.equals("batch")) {
-					String direction = input.endsWith(" LIMIT 1") ? "subject-to-object" : "object-to-subject";
-					assertThat(plan).contains("direction=" + direction + ",operation=PAYLOAD]");
+					// The planner has learned the filter's pass fraction from the unlimited query, so also LIMIT 1
+					// tests the object roots first.
+					assertThat(plan).contains("direction=object-to-subject,operation=PAYLOAD]");
 				}
 				var actual = QueryResults.asList(query.evaluate())
 						.stream()
@@ -2324,6 +2326,8 @@ class LmdbNativeWildcardPredicateBatchTest {
 			for (int i = 0; i < 192; i++) {
 				connection.add(vf.createIRI(NS, "s"), predicate, vf.createIRI(NS, "object" + i));
 			}
+			// With only IRIs the planner would prove the filter true from the stored object domain and drop it.
+			connection.add(vf.createIRI(NS, "s"), predicate, vf.createLiteral(1));
 			connection.commit();
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			for (boolean wildcard : new boolean[] { true, false }) {
@@ -2342,6 +2346,7 @@ class LmdbNativeWildcardPredicateBatchTest {
 
 	@Test
 	void filteredBatchAmortizesEmptyFillsWithoutIncreasingOutput(@TempDir File dataDir) {
+		optimizerSampling = false;
 		openEmpty(dataDir, false);
 		System.setProperty(PARALLEL_PROPERTY, "false");
 		try (RepositoryConnection connection = repository.getConnection()) {
@@ -2376,6 +2381,7 @@ class LmdbNativeWildcardPredicateBatchTest {
 
 	@Test
 	void filteredBatchHonorsDemandAndTheConfiguredCandidateCeiling(@TempDir File dataDir) {
+		optimizerSampling = false;
 		open(dataDir);
 		System.setProperty(PARALLEL_PROPERTY, "false");
 		try (RepositoryConnection connection = repository.getConnection()) {
@@ -2386,11 +2392,17 @@ class LmdbNativeWildcardPredicateBatchTest {
 					var rooted = (SailTupleQuery) connection.prepareTupleQuery(
 							"SELECT * WHERE { ?s ?p ?o . FILTER(isBlank(?o)) }" + slice);
 					rooted.setForcedLmdbExecutionStrategy("batch");
+					// The first LIMIT 1 rejects every row, which the planner knows when the same query returns.
+					boolean learned = demand == 1 && configured == 512;
+					if (learned) {
+						assertThat(rooted.explain(Explanation.Level.Optimized).toString())
+								.contains("filterSelectivitySource=learned_filter");
+					}
 					long before = LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded();
 					assertThat(QueryResults.asList(rooted.evaluate())).isEmpty();
 					assertThat(LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded() - before)
 							.as("rooted capacity %s%s", configured, slice)
-							.isEqualTo(demand == 1 ? 349L : 0L);
+							.isEqualTo(demand == 1 && !learned ? 349L : 0L);
 
 					// Requiring both endpoints keeps the scalar batch control on the original traversal.
 					var query = (SailTupleQuery) connection.prepareTupleQuery(
@@ -2422,7 +2434,32 @@ class LmdbNativeWildcardPredicateBatchTest {
 	}
 
 	@Test
+	void sampledFilterStartsAtTheSelectiveRoots(@TempDir File dataDir) {
+		openEmpty(dataDir, false);
+		System.setProperty(PARALLEL_PROPERTY, "false");
+		try (RepositoryConnection connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			IRI predicate = vf.createIRI(NS, "predicate");
+			connection.begin();
+			for (int i = 0; i < 2048; i++) {
+				connection.add(vf.createIRI(NS, "s" + i), predicate, vf.createIRI(NS, "resource"));
+			}
+			connection.add(vf.createIRI(NS, "last"), predicate, vf.createLiteral(1));
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var query = (SailTupleQuery) connection.prepareTupleQuery(FILTERED_WILDCARD_QUERY + " LIMIT 1");
+			query.setForcedLmdbExecutionStrategy("batch");
+			assertThat(query.explain(Explanation.Level.Optimized).toString())
+					.contains("filterSelectivitySource=sampled");
+			long before = LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded();
+			assertThat(QueryResults.asList(query.evaluate())).hasSize(1);
+			assertThat(LmdbNativeKernelIrTestAccess.wildcardPayloadRowsDecoded() - before).isOne();
+		}
+	}
+
+	@Test
 	void filteredScanPricesARejectedPrefixAtTheSameLimit(@TempDir File dataDir) {
+		optimizerSampling = false;
 		openEmpty(dataDir, false);
 		System.setProperty(PARALLEL_PROPERTY, "false");
 		System.setProperty(JANINO_PROPERTY, "true");
@@ -3035,7 +3072,8 @@ class LmdbNativeWildcardPredicateBatchTest {
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(mode != DirectAdjacencyMode.DISABLED)
 				.setDirectAdjacencyMode(mode)
-				.setDirectAdjacencyMaxBytes(1L << 30);
+				.setDirectAdjacencyMaxBytes(1L << 30)
+				.setOptimizerSamplingEnabled(optimizerSampling);
 		store = new LmdbStore(dataDir, config);
 		repository = new SailRepository(store);
 		repository.init();

@@ -639,6 +639,16 @@ class LmdbNativeValueRunAggregateTest {
 						      "2024-11-23"^^<http://www.w3.org/2001/XMLSchema#date> .
 						}
 						""").execute();
+				// With a single subject the planner binds it, and one seek to its three values is the cheaper plan.
+				var vf = connection.getValueFactory();
+				connection.begin();
+				for (int i = 0; i < 64; i++) {
+					for (String value : new String[] { "z", "a", "aa" }) {
+						connection.add(vf.createIRI("urn:ex:short" + i), vf.createIRI("urn:ex:short"),
+								vf.createLiteral(value));
+					}
+				}
+				connection.commit();
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			try (var connection = repository.getConnection()) {

@@ -1769,7 +1769,8 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 	 * priced keeps its alternatives in competition instead, so that they are compared and reported.
 	 */
 	private boolean dispatchOwnsGroupChoice() {
-		return groupChoice == null || groupChoice.payload() instanceof LmdbGroupDecisionProgram;
+		return groupChoice == null || groupChoice.payload() instanceof LmdbGroupDecisionProgram
+				|| LmdbNativeGroupedCountPlanning.ADAPTIVE_SCALAR.equals(groupChoice.strategy());
 	}
 
 	private void offerIndexedCount(RowState row, LmdbNativeAttemptMetrics metrics,
@@ -1911,9 +1912,12 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				return;
 			}
 		}
+		SlotPlan extremaInput = replaySafe && groupSlots.length == 0 && havingCondition == null
+				? LmdbNativeValueRunExtrema.wholePlane(arg, aggregates, row)
+				: arg;
 		if (mayAnswerFromMetadata && !opaque && groupSlots.length == 0
-				&& (arg instanceof PatternPlan || arg instanceof ExtensionPlan)) {
-			var extrema = LmdbNativeLexicalExtrema.prepare(arg, aggregates, row);
+				&& (extremaInput instanceof PatternPlan || extremaInput instanceof ExtensionPlan)) {
+			var extrema = LmdbNativeLexicalExtrema.prepare(extremaInput, aggregates, row);
 			if (extrema != null) {
 				long[] winners = extrema.lookup();
 				if (winners != null) {
@@ -2074,7 +2078,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 					termDomain.estimateWork(row, row.boundMask())));
 		}
 		if (replaySafe && !typeMatrixOwned && groupSlots.length == 0 && havingCondition == null) {
-			var extrema = LmdbNativeValueRunExtrema.prepare(arg, aggregates, row);
+			var extrema = LmdbNativeValueRunExtrema.prepare(extremaInput, aggregates, row);
 			if (extrema != null) {
 				String tag = LmdbNativeValueRunExtrema.PATH;
 				arbiter.offer(tag, () -> {
