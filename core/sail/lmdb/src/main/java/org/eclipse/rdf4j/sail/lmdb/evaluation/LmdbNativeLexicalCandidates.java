@@ -274,19 +274,31 @@ final class LmdbNativeLexicalCandidates {
 			if (mask == null && (capacity > 0 || !LmdbNativeStructuralFilter.canProbe(pattern, filter, row))) {
 				return null;
 			}
-			return borrow(pattern.p.constant, pattern.o.slot, row, mask, capacity, filter, false);
+			return borrow(pattern.p.constant, pattern.o.slot, row, mask, capacity, filter, Scope.ANY);
 		}
 
 		// After exact membership and posting admission have declined, retain the original
 		// filter for every possible match. No prior learning or complete coverage is needed.
 		static MembershipFilter openExclusions(long predicate, int slot, NativeBooleanFilter filter, RowState row)
 				throws IOException {
-			return row.remainingDemand().bounded() ? null : openJoinedExclusions(predicate, slot, filter, row);
+			return openBatchExclusions(predicate, slot, filter, row, false);
+		}
+
+		static MembershipFilter openBatchExclusions(long predicate, int slot, NativeBooleanFilter filter,
+				RowState row, boolean freshObject) throws IOException {
+			return row.remainingDemand().bounded() ? null
+					: openJoinedExclusions(predicate, slot, filter, row,
+							freshObject && dualAccessEnabled() ? Scope.GROUPS_OR_DIRECTORY : Scope.GROUPS);
 		}
 
 		// Unlike a whole batch, this view is also useful after a sustained run of OPTIONAL probes.
 		static MembershipFilter openJoinedExclusions(long predicate, int slot, NativeBooleanFilter filter, RowState row)
 				throws IOException {
+			return openJoinedExclusions(predicate, slot, filter, row, Scope.GROUPS);
+		}
+
+		private static MembershipFilter openJoinedExclusions(long predicate, int slot, NativeBooleanFilter filter,
+				RowState row, Scope scope) throws IOException {
 			// A generated arm can fill a whole output batch even when the caller only needs one row.
 			var demand = row.remainingDemand();
 			if ((demand.bounded() && demand.rows() <= SAMPLE) || !Start.reorderable(row)
@@ -295,11 +307,17 @@ final class LmdbNativeLexicalCandidates {
 					|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
 				return null;
 			}
-			return borrow(predicate, slot, row, null, 0, filter, true);
+			return borrow(predicate, slot, row, null, 0, filter, scope);
+		}
+
+		private enum Scope {
+			ANY,
+			GROUPS,
+			GROUPS_OR_DIRECTORY
 		}
 
 		private static MembershipFilter borrow(long predicate, int slot, RowState row, MaskTree mask, int capacity,
-				NativeBooleanFilter filter, boolean requireGroups) throws IOException {
+				NativeBooleanFilter filter, Scope scope) throws IOException {
 			long bytes = 65536L + 256 + (capacity > 0
 					? 2L * PostingFilter.WINDOW * Long.BYTES + (long) capacity * Integer.BYTES
 					: 32L + 2L * SAMPLE * Long.BYTES);
@@ -325,9 +343,14 @@ final class LmdbNativeLexicalCandidates {
 				cancellation.checkpointNow();
 				// Ask for a stable directory first. On a direct overlay even pageCount()
 				// could construct a merged domain, while a position lookup must decline.
-				boolean correctedIdsOnly = requireGroups && view != null && view.hasDeferredCounts();
-				if (view != null && (!requireGroups || correctedIdsOnly || view.shardStartPage(0) == 0
-						&& view.pageCount() >= NativeAdjacency.LEXICAL_GROUP_PAGES)) {
+				boolean correctedIdsOnly = scope != Scope.ANY && view != null && view.hasDeferredCounts();
+				// A wide hash or merge batch can justify direct ID probes even when the
+				// entire incoming plane is shorter than one group. Borrow the view only once.
+				boolean positioned = view != null && scope != Scope.ANY && !correctedIdsOnly;
+				boolean eligible = !positioned || view.shardStartPage(0) == 0;
+				boolean directoryOnly = positioned && eligible
+						&& view.pageCount() < NativeAdjacency.LEXICAL_GROUP_PAGES;
+				if (view != null && eligible && (!directoryOnly || scope == Scope.GROUPS_OR_DIRECTORY)) {
 					var membership = new MembershipFilter(mask, memory, probe, view, capacity, slot, exclusionsOnly);
 					// Overlay corrections preserve candidate IDs but not page coordinates. Only a
 					// complete list can screen these rows. Never fall through to positional probes.
@@ -355,7 +378,9 @@ final class LmdbNativeLexicalCandidates {
 								&& !row.hashedExpressionDomains && Start.reorderable(row)) {
 							membership.tinyPosting(row, predicate, filter);
 						}
-						return membership;
+						if (!directoryOnly || membership.hasBoundDirectory()) {
+							return membership;
+						}
 					}
 				}
 			} catch (IOException | RuntimeException | Error failure) {

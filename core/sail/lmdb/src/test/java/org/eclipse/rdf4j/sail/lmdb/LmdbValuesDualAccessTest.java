@@ -16,7 +16,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.File;
+import java.nio.file.Files;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongPredicate;
+import java.util.function.LongUnaryOperator;
 
 import org.assertj.core.api.SoftAssertions;
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
@@ -257,6 +261,93 @@ class LmdbValuesDualAccessTest {
 				}
 				assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(baseline);
 			}
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.dualAccess", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
+	void borrowedScreensAcrossCleanRestoresAndFold(@TempDir File directory) throws Exception {
+		var oracle = new SailRepository(new MemoryStore());
+		var seed = new SailRepository(
+				new LmdbStore(directory, MappedPostingFixture.config(false).setInlineLiterals(false)));
+		try (var reference = oracle.getConnection()) {
+			try (var writer = seed.getConnection()) {
+				seed(writer);
+				seed(reference);
+			} finally {
+				seed.shutDown();
+			}
+			var values = new StringBuilder("SELECT ?s ?o WHERE { VALUES ?s { <urn:a> ");
+			for (int i = 10000; i < 11023; i++) {
+				values.append("<urn:miss").append(i).append("> ");
+			}
+			for (int i = 60000; i < 60008; i++) {
+				values.append("<urn:miss").append(i).append("> ");
+			}
+			String text = values + "<urn:miss60000> } ?s <" + LABEL
+					+ "> ?o FILTER(CONTAINS(LCASE(STR(?o)), 'e-6')) }";
+			for (int pass = 0; pass < 3; pass++) {
+				var store = new LmdbStore(directory, MappedPostingFixture.config(true).setInlineLiterals(false));
+				var repo = new SailRepository(store);
+				LmdbAdjacencyMemoryAccount account;
+				try (var db = repo.getConnection()) {
+					assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+					var backing = store.getBackingStore();
+					var direct = backing.directAdjacencyStore();
+					account = direct.memoryAccount();
+					assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+					var base = direct.publishedStateForTest().base();
+					base.awaitLexicalForTest();
+					if (pass == 0) {
+						var image = directory.toPath().resolve("adjacency.snapshot");
+						assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(image)
+								&& direct.checkpointIdleForTest(), 30, TimeUnit.SECONDS)).isTrue();
+					} else {
+						assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+						assertThat(base.lexicalDiagnostics()).contains("lexical=restored")
+								.doesNotContain("postingRepairReads=");
+					}
+					var vf = db.getValueFactory();
+					var predicate = vf.createIRI(LABEL);
+					var ids = backing.valueStore();
+					long label = ids.getId(predicate);
+					long hit = ids.getId(vf.createLiteral("helme-60000-474", "en"));
+					long miss = ids.getId(vf.createLiteral("helme-10000", "en"));
+					long revision = base.baseRevision();
+					LongPredicate screen;
+					LongUnaryOperator rank;
+					try (var pin = direct.acquire(revision); var view = direct.adjacency(pin, label, false, true)) {
+						screen = LmdbLiteralPostingLookup.exclusions(view, "e-6", true);
+						rank = LmdbLiteralPostingLookup.borrow(view);
+						assertThat(screen).as("pass %d", pass).isNotNull();
+						assertThat(rank).as("pass %d", pass).isNotNull();
+						assertThat(rank.applyAsLong(hit)).isEqualTo(view.find(hit));
+						assertThat(screen.test(hit)).isFalse();
+						assertThat(screen.test(miss)).isTrue();
+						System.out.println("MA2 pass=" + pass);
+						check(db, reference, text, true);
+						limited(db, text);
+						if (pass == 2) {
+							direct.eagerFoldingForTest(false);
+							db.add(vf.createIRI("urn:new"), predicate, vf.createLiteral("e-6 new", "en"));
+							assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+							direct.consolidateNowForTest();
+							assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(revision + 1);
+						}
+						assertThat(rank.applyAsLong(miss)).isEqualTo(view.find(miss));
+						assertThat(screen.test(hit)).isFalse();
+						assertThat(screen.test(miss)).isTrue();
+					}
+					assertThatThrownBy(() -> rank.applyAsLong(hit)).isInstanceOf(IllegalStateException.class);
+					assertThatThrownBy(() -> screen.test(miss)).isInstanceOf(IllegalStateException.class);
+				} finally {
+					repo.shutDown();
+				}
+				assertThat(account.totalChargedBytes()).isZero();
+			}
+		} finally {
+			oracle.shutDown();
 		}
 	}
 }
