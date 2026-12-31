@@ -45,6 +45,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbOverlayRootCursorBoundTest {
 	private static final long PREDICATE = uri(100);
@@ -89,6 +90,7 @@ class LmdbOverlayRootCursorBoundTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "256")
 	void learnedRejectionResistsPeriodicCoverage() throws Exception {
 		var account = new LmdbAdjacencyMemoryAccount(1L << 27);
 		long[] roots = new long[64 * 1024];
@@ -116,6 +118,7 @@ class LmdbOverlayRootCursorBoundTest {
 
 	@ParameterizedTest
 	@ValueSource(ints = { 64, 512 })
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "256")
 	void learnedBlockCostsIncludeOnlyKnownRejections(int fullPages) throws Exception {
 		var account = new LmdbAdjacencyMemoryAccount(1L << 28);
 		long[] roots = new long[fullPages * 1024 + 1];
@@ -171,6 +174,7 @@ class LmdbOverlayRootCursorBoundTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "256")
 	void learnedRejectionSamplesLogicalStrataInsteadOfOverweightingTheTail() throws Exception {
 		var account = new LmdbAdjacencyMemoryAccount(1L << 27);
 		long[] roots = new long[8193];
