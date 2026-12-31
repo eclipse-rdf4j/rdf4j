@@ -637,6 +637,12 @@ final class LmdbAdjacencyDeltaGeneration {
 		return runRefs[index] == 0 ? ROW_TOMBSTONE : catalog.packHandle(1, runRefs[index]);
 	}
 
+	/** Includes tombstones. Unlike nodeRange, this need not walk a high-fanout node to find the end. */
+	boolean touchesNode(long rawKey, int plane) {
+		int first = lowerBound(rawKey, plane, 0);
+		return first < rowKeys.length && rowKeys[first] == rawKey && rowPlanes[first] == plane;
+	}
+
 	/**
 	 * The row-directory index range {@code [from, to)} holding every {@code (rawKey, plane, *)} row, for the
 	 * unbound-predicate node merge. Rows within the range are raw-predicate ascending.

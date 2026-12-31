@@ -3215,10 +3215,21 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		if (!exactFullSnapshot(view) || view.snapshotRevision() != view.state().appliedRevision()) {
 			return false;
 		}
-		// Tombstones and repeated groups across overlay generations can invalidate the bound.
+		int direction = plane(bySubject, explicit);
+		if (nodePredicateDecline(view, node, direction) != null) {
+			return false;
+		}
+		// Tombstones and repeated groups only invalidate the bound for the affected node and plane.
 		var overlays = view.state().overlays();
-		return (overlays == null || overlays.generationCount() == 0)
-				&& nodePredicateDecline(view, node, plane(bySubject, explicit)) == null;
+		if (overlays != null) {
+			for (int i = 0; i < overlays.generationCount(); i++) {
+				var generation = overlays.generation(i);
+				if (generation.revision() <= view.snapshotRevision() && generation.touchesNode(node, direction)) {
+					return false;
+				}
+			}
+		}
+		return true;
 	}
 
 	/** Only for pricing unordered bound probes. Never use a fanout bound as the actual result count. */

@@ -496,6 +496,73 @@ class LmdbDirectAdjacencyQueryTest {
 	}
 
 	@Test
+	void projectedNodePricingIgnoresUnrelatedOverlayRows() throws Exception {
+		openPreferStore("spoc,posc");
+		try (var connection = repo.getConnection()) {
+			connection.begin();
+			for (int i = 0; i < 64; i++) {
+				connection.add(S2, F.createIRI("urn:fan:" + i), O1);
+			}
+			connection.add(S1, P1, O1, G1);
+			connection.commit();
+		}
+		LmdbTestUtil.awaitPostReadyInitialization(sail, 30L, TimeUnit.SECONDS);
+		awaitDirectAdjacencyReady();
+		assertThat(direct.rebuildNowForTest()).isTrue();
+		var base = direct.publishedStateForTest().base();
+		direct.eagerFoldingForTest(false);
+		direct.pauseApplierForTest(true);
+		direct.inlineSmallPreparesForTest(true);
+		try {
+			// Same raw key in the opposite plane and a different incoming key.
+			try (var connection = repo.getConnection()) {
+				connection.add(O1, P2, O2);
+			}
+			awaitProjectedEdit();
+			assertThat(direct.publishedStateForTest().base()).isSameAs(base);
+			try (var pinned = dataset()) {
+				assertProjectedPrice(pinned.source, 68, false);
+				// Remove an entire projected group. Pricing must still consider the tombstone.
+				try (var connection = repo.getConnection()) {
+					connection.remove(S1, P2, O1);
+				}
+				awaitProjectedEdit();
+				assertThat(direct.publishedStateForTest().base()).isSameAs(base);
+				assertProjectedPrice(pinned.source, 68, false);
+				try (var current = dataset();
+						var parallel = current.source.openParallelSources(1)[0]) {
+					assertProjectedPrice(current.source, 67, true);
+					assertProjectedPrice(parallel, 67, true);
+				}
+			}
+		} finally {
+			direct.pauseApplierForTest(false);
+		}
+	}
+
+	private void awaitProjectedEdit() {
+		long revision = backing.getTripleStore().getDataRevision();
+		assertThat(direct.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
+		ApplierStepping.stepUntil(direct, () -> direct.publishedStateForTest().appliedRevision() >= revision,
+				"the committed edit reached the projection");
+		assertThat(direct.publishedStateForTest().overlays().generationCount()).isPositive();
+	}
+
+	private void assertProjectedPrice(NativeLmdbQuerySource source, int count, boolean priced) throws IOException {
+		List<String> events = new ArrayList<>();
+		var observer = recordingObserver(events);
+		assertThat(source.has(-1, -1, o1, -1, observer)).isTrue();
+		try (var probe = source.newProbe()) {
+			var rows = CloseableDataset.collect(probe.open(-1, -1, o1, -1, observer));
+			assertThat(rows).hasSize(count).allSatisfy(quad -> assertThat(quad[TripleIndex.OBJ_IDX]).isEqualTo(o1));
+			assertThat(rows).filteredOn(quad -> quad[TripleIndex.PRED_IDX] == p1).hasSize(3);
+			assertThat(rows).filteredOn(quad -> quad[TripleIndex.PRED_IDX] == p2).hasSize(count - 67);
+		}
+		assertThat(events).filteredOn(reason -> reason.startsWith("SELECTED_ADJACENCY")).hasSize(2);
+		assertThat(events).filteredOn(reason -> reason.startsWith("CANDIDATE_LMDB")).hasSize(priced ? 2 : 0);
+	}
+
+	@Test
 	void lowDegreePointsDoNotResolveRowsJustForStatementPricing() throws Exception {
 		openPreferStore("spoc,posc,cspo");
 		for (int degree = 5; degree <= 6; degree++) {
