@@ -327,14 +327,11 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			if (!metadata.statisticsHeadroom(peak) || !LmdbAdjacencyMemoryAccount.fitsHeap(peak)) {
 				return null;
 			}
-			var charge = metadata.trySibling(LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA, peak);
-			if (charge == null) {
-				return null;
-			}
+			Charge charge = null;
 			boolean retained = false;
 			try {
 				PlaneKindWeights[] columns = null;
-				long[] scratch = new long[ValueIds.TERM_KIND_BNODE + 1];
+				long[] scratch = null;
 				int filled = 0;
 				for (int p = 0; p < predicates; p++) {
 					for (int plane = 0; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane += 2) {
@@ -344,6 +341,13 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 						var keys = csf.keyDomain(p, plane);
 						if (keys.pageCount() == 0 || keys.shardStartPage(keys.pageCount() - 1) <= 0) {
 							continue;
+						}
+						if (charge == null) {
+							charge = metadata.trySibling(LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA, peak);
+							if (charge == null) {
+								return null;
+							}
+							scratch = new long[ValueIds.TERM_KIND_BNODE + 1];
 						}
 						// A fold can keep both marginals only if no row changed in this predicate and plane.
 						// Equal keys or degrees alone cannot prove identical neighbors or contexts.
@@ -374,7 +378,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 				retained = true;
 				return result;
 			} finally {
-				if (!retained) {
+				if (!retained && charge != null) {
 					charge.close();
 				}
 			}
