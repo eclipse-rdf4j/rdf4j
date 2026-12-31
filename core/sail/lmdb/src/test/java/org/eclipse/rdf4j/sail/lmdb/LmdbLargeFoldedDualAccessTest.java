@@ -17,9 +17,11 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
+import java.util.concurrent.CancellationException;
 import java.util.function.Consumer;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
@@ -110,6 +112,96 @@ class LmdbLargeFoldedDualAccessTest {
 				assertEquals(Decision.MISS, fences.probe(id(1) - 128));
 			}
 			assertEquals(retained, account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void probeAcrossOrderedWorkerTails() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var sampling = new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL).fixedFolded(true);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		int boundary = 9 * FRAME + 3;
+		int end = 18 * FRAME + 9;
+		try (var front = LmdbTrigramIndex.createWorker(account, sampling, ROOTS, alphabet, false);
+				var back = LmdbTrigramIndex.createWorker(account, sampling, ROOTS, alphabet, false)) {
+			var text = FEATURE.toCharArray();
+			for (int i = 0; i < end; i++) {
+				var worker = i < boundary ? front : back;
+				worker.add(id(i), text, text.length, 1);
+			}
+			front.sealWorker();
+			back.sealWorker();
+			front.absorbWorker(back);
+			front.finishPublication();
+			// A logical 4096-entry frame can cross the physical split. Raw frame borrowing still declines.
+			assertNull(front.orderedFrames(FEATURE, true, end));
+			long before = account.totalChargedBytes();
+			long[] requested = { 0 };
+			assertNull(front.foldedExclusions(FEATURE, true, bytes -> {
+				requested[0] += bytes;
+				return false;
+			}));
+			var screen = front.foldedExclusions(FEATURE, true, bytes -> bytes == requested[0] && bytes < 4096);
+			assertNotNull(screen);
+			assertTrue(requested[0] > 0);
+			assertTrue(screen.test(id(0) - 128));
+			for (int i = 0; i < end; i++) {
+				assertFalse(screen.test(id(i)));
+				assertTrue(screen.test(id(i) + 128));
+			}
+			assertTrue(screen.test(id(end)));
+			assertEquals(before, account.totalChargedBytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void reversedWorkersKeepShortInteriorRunAcrossUnsignedBoundary() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var sampling = new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL).fixedFolded(true);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		int cut = 9 * FRAME + 17;
+		long start = Long.MAX_VALUE - (256L * cut - 1);
+		try (var high = LmdbTrigramIndex.createWorker(account, sampling, ROOTS, alphabet, false);
+				var low = LmdbTrigramIndex.createWorker(account, sampling, ROOTS, alphabet, false);
+				var middle = LmdbTrigramIndex.createWorker(account, sampling, ROOTS, alphabet, false)) {
+			var text = FEATURE.toCharArray();
+			for (int i = 0; i < 2 * cut; i++) {
+				var worker = i < cut ? low : i < cut + 13 ? middle : high;
+				worker.add(start + i * 256L + ValueIds.T_LITERAL, text, text.length, 1);
+			}
+			high.sealWorker();
+			low.sealWorker();
+			middle.sealWorker();
+			high.absorbWorker(low);
+			high.absorbWorker(middle);
+			high.finishPublication();
+			assertNull(high.orderedFrames(FEATURE, true, 2L * cut));
+			var budget = new LmdbQueryMemoryManager(4096, 4096);
+			try (var query = budget.openQuery(); var reservation = query.reserveIfAvailable(1)) {
+				try {
+					assertThrows(CancellationException.class, () -> high.foldedExclusions(FEATURE, true, bytes -> {
+						boolean granted = reservation.tryGrowIfAvailable(bytes);
+						Thread.currentThread().interrupt();
+						return granted;
+					}));
+				} finally {
+					Thread.interrupted();
+				}
+				assertTrue(budget.usedBytes() > 1);
+			}
+			assertEquals(0, budget.usedBytes());
+			try (var query = budget.openQuery(); var reservation = query.reserveIfAvailable(1)) {
+				var screen = high.foldedExclusions(FEATURE, true, reservation::tryGrowIfAvailable);
+				assertNotNull(screen);
+				for (int i = 2 * cut - 1; i >= 0; i--) {
+					long id = start + i * 256L + ValueIds.T_LITERAL;
+					assertFalse(screen.test(id));
+					assertTrue(screen.test(id - 128));
+				}
+			}
+			assertEquals(0, budget.usedBytes());
 		}
 		assertEquals(0, account.totalChargedBytes());
 	}

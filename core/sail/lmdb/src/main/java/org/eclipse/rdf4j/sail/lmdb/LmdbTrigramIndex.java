@@ -1804,13 +1804,64 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return null;
 		}
 		var driver = lists[0];
-		// orderedFrames certifies only the sealed prefix. A backstep or overlap
-		// in the remaining live batch would invalidate a negative binary probe.
-		if (driver.older != null || !driver.extended() || driver.sealed.count > POSTING_LIMIT
-				|| !driver.ordered() || !reserve.test(256L + Long.BYTES * (long) driver.sealed.count)) {
+		if (!driver.extended()) {
 			return null;
 		}
-		var blocks = new LmdbLexicalPostingBlock[driver.sealed.count];
+		if (driver.older != null) {
+			return splicedExclusions(driver, reserve);
+		}
+		// orderedFrames certifies only the sealed prefix. A backstep or overlap
+		// in the remaining live batch would invalidate a negative binary probe.
+		if (driver.sealed.count > POSTING_LIMIT || !driver.ordered()
+				|| !reserve.test(256L + Long.BYTES * (long) driver.sealed.count)) {
+			return null;
+		}
+		return segmentExclusions(driver);
+	}
+
+	// Worker tails break logical frame alignment. Check each physical run and its two neighbours
+	// before borrowing independent block directories, with one bounded reservation for all of them.
+	private static LongPredicate splicedExclusions(Posting driver, LongPredicate reserve) {
+		int count = 0;
+		int blocks = 0;
+		for (var part = driver; part != null; part = part.older) {
+			int local = part.sealed == null ? 0 : part.sealed.count;
+			if (++count > 32 || local > POSTING_LIMIT - blocks || !part.ordered()) {
+				return null;
+			}
+			blocks += local;
+			var older = part.older;
+			if (older != null && Long.compareUnsigned(older.id(older.size - 1), part.firstLocalId()) >= 0) {
+				return null;
+			}
+		}
+		if (!reserve.test(256L + 256L * count + Long.BYTES * (long) blocks)) {
+			return null;
+		}
+		var probes = new LongPredicate[count];
+		long[] last = new long[count];
+		for (var part = driver; part != null; part = part.older) {
+			LmdbLexicalIdSort.checkpoint();
+			last[--count] = part.id(part.size - 1);
+			probes[count] = segmentExclusions(part);
+		}
+		return id -> {
+			int low = 0;
+			int high = last.length - 1;
+			while (low < high) {
+				int mid = (low + high) >>> 1;
+				if (Long.compareUnsigned(last[mid], id) < 0) {
+					low = mid + 1;
+				} else {
+					high = mid;
+				}
+			}
+			return probes[low].test(id);
+		};
+	}
+
+	private static LongPredicate segmentExclusions(Posting driver) {
+		var blocks = new LmdbLexicalPostingBlock[driver.sealed == null ? 0 : driver.sealed.count];
 		for (var block = driver.sealed; block != null; block = block.previous) {
 			if (Thread.currentThread().isInterrupted()) {
 				throw new CancellationException();
