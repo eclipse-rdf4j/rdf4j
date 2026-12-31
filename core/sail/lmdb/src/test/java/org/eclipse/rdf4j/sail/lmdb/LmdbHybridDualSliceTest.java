@@ -30,6 +30,7 @@ import java.util.concurrent.CancellationException;
 import java.util.function.Consumer;
 import java.util.stream.IntStream;
 
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbHybridDirectory.Hits;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPostingSlotReader.Scope;
 import org.eclipse.rdf4j.sail.lmdb.csf.CsfFragmentTestSupport;
@@ -92,6 +93,84 @@ class LmdbHybridDualSliceTest {
 			}
 			assertEquals(0, account.totalChargedBytes());
 		}
+	}
+
+	@Test
+	void affineRankPredictionsMustMatchTheCompleteId() {
+		int roots = 8192;
+		for (int stride : new int[] { 1, 2, 64 }) {
+			var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+			var telemetry = new LmdbPostingTelemetry();
+			try (var scope = new LmdbRuntimeProperties(null, telemetry).activate();
+					var base = CsfFragmentTestSupport.buildFragments(1,
+							List.of(builder -> {
+								for (int i = 0; i < roots; i++) {
+									builder.beginRow(0, PLANE_INCOMING_EXPLICIT, compactId(i * stride));
+									builder.pair(subject(i, 0), 0);
+									builder.endRow();
+								}
+							}), (nativeBytes, javaBytes) -> () -> {
+							});
+					var owner = LmdbCompactLiteralPostings.create(account, roots)) {
+				for (int i = 0; i < roots; i++) {
+					assertTrue(owner.add(compactId(i * stride), (i % 32 == 0 ? "abc" : "def").toCharArray(), 3));
+				}
+				assertTrue(owner.seal());
+				owner.indexGroups(base.keyDomain(0, PLANE_INCOMING_EXPLICIT));
+				var screen = owner.exclusions("abc", true);
+				var absent = owner.exclusions("xyz", true);
+				assertNotNull(screen);
+				assertNotNull(absent);
+				for (int i = roots - 1; i >= 0; i--) {
+					long id = compactId(i * stride);
+					assertEquals(i % 32 != 0, screen.test(id));
+					assertTrue(absent.test(id));
+				}
+				for (long id : new long[] { Long.MIN_VALUE, Long.MAX_VALUE, compactId(0) - 128,
+						compactId(stride * roots), compactId(stride) + 2 }) {
+					assertFalse(screen.test(id));
+					assertFalse(absent.test(id));
+				}
+				var node = new SingletonSet();
+				node.setRuntimeTelemetryEnabled(true);
+				telemetry.report(node);
+				assertEquals(roots, node.getLongMetricActual("lexicalDualBoundReadsActual"));
+				assertEquals(roots, node.getLongMetricActual("lexicalDualEmptyGroupsActual"));
+				assertEquals(2L * roots, node.getLongMetricActual("lexicalDualDirectRanksActual"));
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	void interiorHoleCannotBeExcludedByAnAffinePrediction() {
+		int roots = 8192;
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var base = CsfFragmentTestSupport.buildFragments(1, List.of(builder -> {
+			for (int i = 0; i < roots; i++) {
+				builder.beginRow(0, PLANE_INCOMING_EXPLICIT, compactId(2 * i - (i == 4096 ? 1 : 0)));
+				builder.pair(subject(i, 0), 0);
+				builder.endRow();
+			}
+		}), (nativeBytes, javaBytes) -> () -> {
+		}); var owner = LmdbCompactLiteralPostings.create(account, roots)) {
+			for (int i = 0; i < roots; i++) {
+				var term = i == 4096 ? "abc" : "zzz";
+				assertTrue(owner.add(compactId(2 * i - (i == 4096 ? 1 : 0)), term.toCharArray(), 3));
+			}
+			assertTrue(owner.seal());
+			owner.indexGroups(base.keyDomain(0, PLANE_INCOMING_EXPLICIT));
+			var screen = owner.exclusions("abc", true);
+			var absent = owner.exclusions("xyz", true);
+			assertNotNull(screen);
+			assertNotNull(absent);
+			assertTrue(screen.test(compactId(8190)));
+			assertFalse(screen.test(compactId(8191)));
+			assertTrue(absent.test(compactId(8191)));
+			assertFalse(absent.test(compactId(8192)));
+			assertTrue(screen.test(compactId(8194)));
+		}
+		assertEquals(0, account.totalChargedBytes());
 	}
 
 	@Test

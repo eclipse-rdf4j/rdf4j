@@ -29,6 +29,7 @@ final class LmdbPostingTelemetry {
 	private long dualEnumerated;
 	private long dualBoundReads;
 	private long dualEmptyGroups;
+	private long dualDirectRanks;
 	private long foldedFenceMisses;
 	private long foldedBlockProbes;
 	private long foldedTailProbes;
@@ -55,6 +56,10 @@ final class LmdbPostingTelemetry {
 		} else {
 			dualBoundReads++;
 		}
+	}
+
+	synchronized void directRank() {
+		dualDirectRanks++;
 	}
 
 	synchronized void emptyGroup() {
@@ -127,6 +132,7 @@ final class LmdbPostingTelemetry {
 			target.setLongMetricActual("lexicalDualEnumeratedActual", dualEnumerated);
 			target.setLongMetricActual("lexicalDualBoundReadsActual", dualBoundReads);
 			target.setLongMetricActual("lexicalDualEmptyGroupsActual", dualEmptyGroups);
+			target.setLongMetricActual("lexicalDualDirectRanksActual", dualDirectRanks);
 		}
 		if (carriedRanks > 0) {
 			target.setLongMetricActual("lexicalFoldedCarriedRanksActual", carriedRanks);

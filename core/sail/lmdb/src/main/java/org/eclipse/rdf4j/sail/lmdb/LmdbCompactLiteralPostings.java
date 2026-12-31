@@ -191,11 +191,12 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		if (driver == null) {
 			return null;
 		}
+		int shift = strideShift();
 		var telemetry = LmdbRuntimeProperties.active().postingTelemetry;
 		// An absent feature may have an insertion point beyond the last directory entry.
 		if (driver.groups == 0 || driver.size == 0) {
 			return id -> {
-				if (Arrays.binarySearch(ids, 0, roots, id) < 0) {
+				if (boundRank(id, shift, telemetry) < 0) {
 					return false;
 				}
 				if (telemetry != null) {
@@ -208,7 +209,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			int start = driver.start;
 			int end = start + driver.size;
 			return id -> {
-				int rank = Arrays.binarySearch(ids, 0, roots, id);
+				int rank = boundRank(id, shift, telemetry);
 				if (rank < 0) {
 					return false;
 				}
@@ -222,7 +223,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		long bits = directory.presence[driver.feature];
 		int first = directory.first[driver.feature];
 		return id -> {
-			int rank = Arrays.binarySearch(ids, 0, roots, id);
+			int rank = boundRank(id, shift, telemetry);
 			if (rank < 0) {
 				return false;
 			}
@@ -241,6 +242,33 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			int at = rankLowerBound(directory.offsets[slice], end, rank);
 			return at == end || rankAt(at) != rank;
 		};
+	}
+
+	// The endpoints are a cost hint only. An irregular interior, a different tag or a recycled slot
+	// must never turn a failed prediction into an exclusion.
+	private int strideShift() {
+		if (roots < 2) {
+			return -1;
+		}
+		long stride = ids[1] - ids[0];
+		if (stride <= 0 || (stride & (stride - 1)) != 0) {
+			return -1;
+		}
+		int shift = Long.numberOfTrailingZeros(stride);
+		return (ids[roots - 1] - ids[0]) >>> shift == roots - 1 ? shift : -1;
+	}
+
+	private int boundRank(long id, int shift, LmdbPostingTelemetry telemetry) {
+		if (shift >= 0) {
+			long rank = (id - ids[0]) >>> shift;
+			if (Long.compareUnsigned(rank, roots) < 0 && ids[(int) rank] == id) {
+				if (telemetry != null) {
+					telemetry.directRank();
+				}
+				return (int) rank;
+			}
+		}
+		return rootRank(id);
 	}
 
 	private boolean dictionaryBacked;
