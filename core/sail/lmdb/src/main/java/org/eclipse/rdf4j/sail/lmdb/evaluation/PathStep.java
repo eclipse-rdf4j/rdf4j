@@ -3170,6 +3170,16 @@ final class PathCursor implements RowCursor {
 				failure = addCloseFailure(failure, problem);
 			}
 		}
+		// Keep per-counter updates off the ordinary close path. A physical copy may report to a logical origin.
+		if (LmdbNativeExplain.recordsRuntimeTelemetry(row.telemetryTarget)) {
+			recordPathMetrics();
+		}
+		if (failure != null) {
+			rethrowCloseFailure(failure);
+		}
+	}
+
+	private void recordPathMetrics() {
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "nativePathExpansionsActual", expansions);
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "nativePathFrontierLevelsActual", frontierLevels);
 		LmdbNativeExplain.maxRuntimeMetric(row.telemetryTarget, "nativePathMaximumFrontierWidthActual",
@@ -3193,9 +3203,6 @@ final class PathCursor implements RowCursor {
 				bidirectionalForwardExpansions);
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "nativePathBidirectionalBackwardExpansionsActual",
 				bidirectionalBackwardExpansions);
-		if (failure != null) {
-			rethrowCloseFailure(failure);
-		}
 	}
 
 	private static Throwable addCloseFailure(Throwable failure, Throwable problem) {
