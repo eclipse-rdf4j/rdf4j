@@ -109,6 +109,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 	private final String[] groupNames;
 	private final int[] groupPositionMasks;
 	private final int[] groupFields;
+	private final IntegerExpression objectGroup;
 	private final Channel[] channels;
 	private final boolean[] acceptedKinds;
 	private final int kindMask;
@@ -136,6 +137,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 		groupNames = original.groupNames;
 		groupPositionMasks = original.groupPositionMasks;
 		groupFields = original.groupFields;
+		objectGroup = original.objectGroup;
 		channels = original.channels;
 		acceptedKinds = original.acceptedKinds;
 		kindMask = original.kindMask;
@@ -562,7 +564,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 	private LmdbNativeCensusAggregate(NativeLmdbQuerySource source, LmdbNativeEvaluationStrategy strategy,
 			QueryEvaluationContext context, Group group, TupleExpr explainTarget, StatementPattern pattern,
 			ContextConstraint contexts, long[] constants, boolean named, String[] groupNames, int[] groupFields,
-			Channel[] channels, BooleanExpression filter) {
+			Channel[] channels, BooleanExpression filter, IntegerExpression objectGroup) {
 		this.source = source;
 		this.strategy = strategy;
 		this.valuePositions = strategy.valuePositionSnapshot();
@@ -579,13 +581,16 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 			groupPositionMasks[i] = positions.getOrDefault(groupNames[i], 0);
 		}
 		this.groupFields = groupFields;
+		this.objectGroup = objectGroup;
 		this.channels = channels;
 		this.acceptedKinds = filter.acceptedKinds();
 		this.distinctFields = new boolean[4];
-		int kinds = filter.mask;
+		int kinds = objectGroup == null ? filter.mask : filter.mask | objectGroup.mask;
 		int ids = 0;
 		for (int field : groupFields) {
-			ids |= 1 << field;
+			if (field != Collector.KIND_GROUP) {
+				ids |= 1 << field;
+			}
 		}
 		for (int field = 0; field < 4; field++) {
 			if (constants[field] != UNKNOWN) {
@@ -712,10 +717,17 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 		}
 		String[] names = group.getGroupBindingNames().toArray(String[]::new);
 		int[] groups = new int[names.length];
+		IntegerExpression objectGroup = null;
 		for (int i = 0; i < groups.length; i++) {
-			groups[i] = expressions.field(new Var(names[i]));
+			Var key = new Var(names[i]);
+			groups[i] = expressions.field(key);
 			if (groups[i] < 0) {
-				return null;
+				// Marginal kind weights suffice for an object-kind classifier.
+				objectGroup = expressions.integer(key);
+				if (groups.length != 1 || objectGroup == null || objectGroup.mask != (1 << O)) {
+					return null;
+				}
+				groups[i] = Collector.KIND_GROUP;
 			}
 		}
 		Channel[] channels = new Channel[group.getGroupElements().size()];
@@ -741,11 +753,15 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 				return null;
 			}
 		}
+		if (objectGroup != null && (channels.length != 1 || !channels[0].distinct || channels[0].field != P)) {
+			return null;
+		}
 		// Closed kind predicates need the census coefficients even when every consumer is COUNT. Other COUNT-only
 		// demands retain the existing root/domain alternatives; admission never makes this algorithm mandatory.
 		// A context-restricted count (GRAPH <g> or GRAPH rdf4j:nil) is a header census too: the root/domain
 		// alternatives refuse any context restriction, so without the census it fell to a full scan.
-		boolean needsCensus = Arrays.stream(channels).anyMatch(channel -> channel.sum || channel.field == C)
+		boolean needsCensus = objectGroup != null
+				|| Arrays.stream(channels).anyMatch(channel -> channel.sum || channel.field == C)
 				|| Arrays.stream(groups).anyMatch(field -> field == C) || filter.mask != 0
 				|| constants[C] != UNKNOWN
 				|| Arrays.stream(channels)
@@ -755,7 +771,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 		}
 		return new LmdbNativeCensusAggregate(source, strategy, context, group, explainTarget, pattern,
 				boundGraph != null ? boundGraph : contextCompiler.apply(pattern), constants, named, names, groups,
-				channels, filter);
+				channels, filter, objectGroup);
 	}
 
 	/**
@@ -1562,6 +1578,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 	/** Finite coefficient rows use the same bounded reducers and payload authority as ordinary native groups. */
 	private final class Collector implements AutoCloseable {
 		private static final int ARGUMENT = 4;
+		private static final int KIND_GROUP = ARGUMENT + 1;
 		private static final int[] NONE = new int[0];
 		private final long[] exactDistinct;
 		private final SyntheticValueSource evaluation;
@@ -1574,6 +1591,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 		private RowState row;
 		private long[][] expressionIds;
 		private long[] constantIds;
+		private long[] kindKeys;
 		private int[][] selected;
 		private int[] keys, aliases;
 		private NativeResultRow.Schema schema;
@@ -1588,6 +1606,9 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 				// Specs, selectors, finite-domain cache references, row slots, schema and aliases are query-owned.
 				long bytes = Math.addExact(1024L, Math.addExact(Math.multiplyExact(256L, channels.length),
 						Math.multiplyExact(24L, groupNames.length)));
+				if (objectGroup != null) {
+					bytes += 16L + KINDS * Long.BYTES;
+				}
 				if (!metadata.tryReserve(bytes)) {
 					throw new QueryEvaluationException("Census reducer metadata refused by query memory ledger");
 				}
@@ -1597,7 +1618,11 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 				}
 				List<String> names = new ArrayList<>();
 				Map<String, Integer> slots = new LinkedHashMap<>();
-				for (int slot = 0; slot <= ARGUMENT; slot++) {
+				if (objectGroup != null) {
+					kindKeys = new long[KINDS];
+					Arrays.fill(kindKeys, UNKNOWN);
+				}
+				for (int slot = 0; slot <= (objectGroup == null ? ARGUMENT : KIND_GROUP); slot++) {
 					String name = "__census" + slot;
 					while (!usedNames.add(name)) {
 						name += '_';
@@ -1703,7 +1728,15 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 				return;
 			}
 			sawRow = true;
-			if (keys.length != 0) {
+			if (objectGroup != null) {
+				// Intern through the evaluation authority so equal branches share a group. Distinct
+				// predicate membership is then deduplicated across kinds, pages and contexts.
+				if (kindKeys[objectKind] == UNKNOWN) {
+					kindKeys[objectKind] = evaluation.internComputedValue(objectGroup.terms[kind]);
+				}
+				row.slots[KIND_GROUP] = kindKeys[objectKind];
+				row.recomputeBoundMask();
+			} else if (keys.length != 0) {
 				for (int key : keys) {
 					row.slots[key] = ids[key] == NULL_CONTEXT_ID ? UNKNOWN : ids[key];
 				}
