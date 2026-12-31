@@ -320,6 +320,27 @@ class LmdbDirectAdjacencyQueryTest {
 	}
 
 	@Test
+	void readinessDistinguishesCurrentMemoryFromHighWater() {
+		// No startup build or writes: only the test reservation changes this adjacency account.
+		var config = new LmdbStoreConfig().setDirectAdjacencyEnabled(true).setDirectAdjacencyBuildOnStart(false);
+		sail = new LmdbStore(dataDir, config);
+		repo = new SailRepository(sail);
+		repo.init();
+		var account = sail.getBackingStore().directAdjacencyStore().memoryAccount();
+		long baseline = account.totalChargedBytes();
+		try (var charge = account.tryCharge(LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA, 8192)) {
+			assertThat(charge).isNotNull();
+			long peak = account.highWaterBytes();
+			assertThat(charge.adjustTo(1024)).isTrue();
+			long live = baseline + charge.bytes();
+			assertThat(live).isPositive().isLessThan(peak);
+			assertThat(peak).isLessThan(account.maxBytes());
+			assertThat(sail.getDirectAdjacencyReadinessDescription()).contains(", totalChargedBytes=" + live
+					+ ", highWaterBytes=" + peak + ", effectiveMaxBytes=" + account.maxBytes() + ",");
+		}
+	}
+
+	@Test
 	void statusExposesOnlyMetadata() {
 		assertThat(LmdbStore.class.getMethods())
 				.filteredOn(method -> method.getName().equals("getStatus"))
