@@ -4517,12 +4517,15 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					// Compare with the original tail before replay can push it into a
 					// sealed block. A repeated worker boundary must not consume the budget twice.
 					var tail = postings == INLINE_ONLY ? null : postings[i];
-					if (consume && batches == MAX_BATCHES && i >= firstFolded && i < firstMixed
-							&& sizes[i] >= 0 && source.sizes[i] > 0) {
-						if (splice(source, i, tail, list, i < firstWildcard)) {
+					if (consume && i >= firstFolded && i < firstMixed && sizes[i] >= 0 && source.sizes[i] > 0) {
+						// An empty folded slot can take an already funded worker list even on a
+						// partial offer. Never widen the common batch limit or join partial runs.
+						boolean transfer = i < firstWildcard && sizes[i] == 0 && tail == null
+								&& list != null && list.older == null && list.localEntries() <= batches * POSTING_LIMIT;
+						if ((batches == MAX_BATCHES || transfer) && splice(source, i, tail, list, i < firstWildcard)) {
 							continue;
 						}
-						if (i < firstWildcard && sizes[i] > 0
+						if (batches == MAX_BATCHES && i < firstWildcard && sizes[i] > 0
 								&& (list != null && list.multiBatch() || tail != null && tail.multiBatch()
 										|| tail != null && list != null && tail.size + list.size > POSTING_LIMIT)
 								&& mergeWorkers(writer, source, i, i - firstFolded)) {
