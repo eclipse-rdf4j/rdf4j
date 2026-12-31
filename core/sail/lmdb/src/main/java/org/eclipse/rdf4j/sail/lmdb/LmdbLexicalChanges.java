@@ -982,11 +982,18 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				|| !LmdbCompactLiteralPostings.supportsCorrections((rows + 3L) / 4)) {
 			return null;
 		}
-		// Use the same retention ceiling as orderedCorrections. The owner and directory
-		// remain useful even if no optional index or dictionary reader can be admitted.
+		// Apply the same per-input live-row allowance as incremental merges, including
+		// rows overwritten in a later generation. Reserve the exact final array only once.
 		long allowance = stagingBytes(Math.toIntExact(LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS - 1));
+		for (int i = 0; i < prefix.generationCount(); i++) {
+			var generation = prefix.generation(i);
+			if (retainedBytes(Math.toIntExact(generation.rowCount())) > allowance
+					&& countLiveCorrections(generation, allowance) < 0) {
+				return null;
+			}
+		}
 		int count = liveIncoming(prefix, null);
-		if (count <= BATCH_SIZE || rows > 4L * count || retainedBytes(count) > allowance) {
+		if (count <= BATCH_SIZE || rows > 4L * count || !LmdbCompactLiteralPostings.supportsCorrections(count)) {
 			return null;
 		}
 		var charge = account.tryChargeSearch(retainedBytes(count));
@@ -1007,6 +1014,21 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				charge.close();
 			}
 		}
+	}
+
+	private static int countLiveCorrections(LmdbAdjacencyDeltaGeneration generation, long allowance) {
+		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		int count = 0;
+		for (int row = 0; row < generation.rowCount(); row++) {
+			if ((row & 1023) == 0) {
+				LmdbLexicalIdSort.checkpoint();
+			}
+			if (generation.rowPlaneAt(row) == plane && !generation.tombstoneAt(row)
+					&& retainedBytes(++count) > allowance) {
+				return -1;
+			}
+		}
+		return count;
 	}
 
 	private static int liveIncoming(LmdbAdjacencyOverlaySet prefix, long[] keys) {
@@ -1261,15 +1283,9 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			LmdbAdjacencyDeltaGeneration generation, KeyDomain checkDomain, LmdbAdjacencyMemoryAccount account) {
 		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 		long allowance = stagingBytes(Math.toIntExact(LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS - 1));
-		int count = 0;
-		for (int row = 0; row < generation.rowCount(); row++) {
-			if ((row & 1023) == 0) {
-				LmdbLexicalIdSort.checkpoint();
-			}
-			if (generation.rowPlaneAt(row) == plane && !generation.tombstoneAt(row)
-					&& retainedBytes(++count) > allowance) {
-				return null;
-			}
+		int count = countLiveCorrections(generation, allowance);
+		if (count < 0) {
+			return null;
 		}
 		var charge = account.tryChargeSearch(retainedBytes(count));
 		if (charge == null) {
