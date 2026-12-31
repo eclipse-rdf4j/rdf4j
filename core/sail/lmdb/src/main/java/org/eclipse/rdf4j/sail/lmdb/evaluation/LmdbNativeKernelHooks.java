@@ -989,13 +989,14 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		}
 		if (label < 0 || label == subject || kernel.pipeline.size() < at + 2
 				|| !(kernel.pipeline.get(at) instanceof LmdbNativeKernelIr.FilterValue filter)
-				|| !filter.probesUnaryMemo() || filter.args[0].kind != LmdbNativeKernelIr.Operand.COL
+				|| !filter.reusable || filter.args.length != 1 || filter.direct != null || filter.packed != null
+				|| filter.args[0].kind != LmdbNativeKernelIr.Operand.COL
 				|| filter.args[0].index != label || !adjacencyRequests[outgoing].bySubject) {
 			return;
 		}
 		// The label is mandatory before this optional subject lookup. Screen only the label
 		// filter, leaving all matches and null extensions to the original left probe.
-		if (domains == 1 && kernel.pipeline.size() == at + 2
+		if (filter.probesUnaryMemo() && domains == 1 && kernel.pipeline.size() == at + 2
 				&& kernel.pipeline.getLast() instanceof LmdbNativeKernelIr.LeftProbe optional
 				&& optional.key.kind == LmdbNativeKernelIr.Operand.COL && optional.key.index == subject
 				&& optional.valueCol != label && optional.valueCol != subject) {
@@ -1053,7 +1054,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			if (MembershipFilter.sparseRejections(peerSamples, peerMisses)) {
 				retirePeer();
 				// The outgoing label is mandatory even when the incoming peer uses another predicate.
-				if (sharedRows == null) {
+				if (sharedRows == null && filters[sharedFilterId].scalar != null) {
 					openMandatoryRows(peerPredicate, peerSamples);
 				}
 			}
@@ -1069,7 +1070,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		// A compound exclusion may hide a folded leaf behind a language or prefix condition.
 		// Only preflight a short, already partitioned plane. Row-level proofs can reject
 		// individual IDs even on a page with no gap.
-		if (peerMask.left() == null || peerView.hasDeferredCounts() || !pageOnly(peerMask)) {
+		if (peerMask.left() == null && peerMask.probe() == null
+				|| peerView.hasDeferredCounts() || !pageOnly(peerMask)) {
 			return true;
 		}
 		long pages = peerView.pageCount();
@@ -1085,7 +1087,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	}
 
 	private static boolean pageOnly(LmdbNativeStructuralFilter.MaskTree mask) {
-		return mask.left() == null ? mask.key() == 0 && mask.probe() == null
+		return mask.left() == null ? mask.key() == 0 && (mask.probe() == null || mask.probe().length == 1)
 				: pageOnly(mask.left()) && pageOnly(mask.right());
 	}
 
@@ -1897,6 +1899,11 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 	@Override
 	public boolean testFilter(int filterId, long a0, long a1, long a2) {
+		// A unary expression without a scalar binding reaches this callback directly in both tiers.
+		if (peerView != null && sharedFilterId == filterId && filters[filterId].scalar == null
+				&& a0 > 0 && rejectLabel(a0)) {
+			return false;
+		}
 		if (fragmentFastPaths != null) {
 			LongPredicateFragment fragment = fragmentFastPaths[filterId];
 			if (fragment != null) {

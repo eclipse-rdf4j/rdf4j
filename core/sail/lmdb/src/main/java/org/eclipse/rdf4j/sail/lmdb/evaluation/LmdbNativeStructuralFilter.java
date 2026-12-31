@@ -107,12 +107,7 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 
 	// Necessary conditions for a cold scan or probe. No learned row key is required or implied.
 	static MaskTree exclusionMask(NativeBooleanFilter filter, int slot, Reservation memory) {
-		var inspected = LmdbNativeStructuralPlan.inspect(filter);
-		var plan = purePlan(inspected, slot);
-		if (plan == null) {
-			return null;
-		}
-		var tree = MaskTree.compile(plan, slot, plan.expression(), MaskTree.MAX_LEAVES, new Exclusions(memory));
+		var tree = new Exclusions(memory).compile(filter, slot, MaskTree.MAX_LEAVES);
 		return tree != null && tree.canSkipPrefix() ? tree : null;
 	}
 
@@ -124,6 +119,28 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 
 		Exclusions(Reservation memory) {
 			this.memory = memory;
+		}
+
+		MaskTree compile(NativeBooleanFilter source, int slot, int budget) {
+			var filter = LmdbNativeStructuralPlan.inspect(source);
+			// Separately compiled siblings can have different slot maps. Keep each leaf's own
+			// proof and require both arms before screening the combined callback.
+			if (filter instanceof BooleanCombinationFilter pair) {
+				if (budget < 2 || remaining-- <= 0) {
+					return null;
+				}
+				long before = memory.bytes();
+				var left = compile(pair.left, slot, budget - 1);
+				var right = left == null ? null : compile(pair.right, slot, budget - left.leaves);
+				if (right == null) {
+					memory.release(memory.bytes() - before);
+					return null;
+				}
+				return new MaskTree(0, left, right, left.leaves + right.leaves, !pair.conjunction,
+						"(" + left.shape + (pair.conjunction ? "&" : "|") + right.shape + ")");
+			}
+			var plan = purePlan(filter, slot);
+			return plan == null ? null : MaskTree.compile(plan, slot, plan.expression(), budget, this);
 		}
 	}
 
@@ -375,6 +392,12 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 				}
 				return new MaskTree(0, left, right, left.leaves + right.leaves, expression instanceof Or,
 						"(" + left.shape + (expression instanceof Or ? "|" : "&") + right.shape + ")");
+			}
+			if (exclusionMemory != null && expression instanceof Compare comparison) {
+				int minimum = plan.minimumStringLength(comparison, slot);
+				if (minimum > 0 && exclusionMemory.tryGrowIfAvailable(24)) {
+					return new MaskTree(0, null, null, 1, false, "x", new int[] { minimum << 16 });
+				}
 			}
 			var leaf = lexical(plan, slot, expression);
 			var op = leaf == null ? null : leaf.pageOperation();

@@ -43,6 +43,15 @@ class LmdbNestedRangeMaskTest {
 
 	@Test
 	void rangeArmsRejectColdGroupsBeforePeerExpansion(@TempDir File directory) {
+		checkGroups(directory, CONDITION, 4);
+	}
+
+	@Test
+	void explicitLengthRejectsShortGroupsBeforePeerExpansion(@TempDir File directory) {
+		checkGroups(directory, "STRLEN(STR(?label)) > 10 || LANGMATCHES(LANG(?label), 'FR')", 4);
+	}
+
+	private void checkGroups(File directory, String filter, int matches) {
 		var store = new LmdbStore(directory, MappedPostingFixture.config(true).setInlineLiterals(false));
 		var repo = new SailRepository(store);
 		var oracle = new SailRepository(new MemoryStore());
@@ -67,6 +76,8 @@ class LmdbNestedRangeMaskTest {
 				}
 				connection.add(hit, label, vf.createLiteral("a", "fr"));
 				connection.add(hit, label, vf.createLiteral("abcdefgh", "de"));
+				connection.add(hit, label, vf.createLiteral("012345678😀", "en"));
+				connection.add(hit, label, vf.createLiteral("0123456789😀", "en"));
 				connection.add(hit, vf.createIRI("urn:mixed"), vf.createBNode("error"));
 				connection.add(hit, vf.createIRI("urn:mixed"), vf.createLiteral("abc", "fr-CA"));
 				connection.commit();
@@ -75,7 +86,7 @@ class LmdbNestedRangeMaskTest {
 			for (String route : List.of("irKernel", "irKernelInterpreted")) {
 				for (boolean errors : List.of(false, true)) {
 					String edge = errors ? "<urn:mixed>" : "<urn:label>";
-					String condition = errors ? "(" + CONDITION + ") || isBlank(?label)" : CONDITION;
+					String condition = errors ? "(" + filter + ") || isBlank(?label)" : filter;
 					String text = "SELECT * { ?item <urn:member> <urn:company> . ?item " + edge
 							+ " ?label . ?peer " + edge + " ?label . FILTER(" + condition + ") } LIMIT 100";
 					var query = (SailTupleQuery) db.prepareTupleQuery(text);
@@ -83,11 +94,11 @@ class LmdbNestedRangeMaskTest {
 					query.setLmdbResultCacheRequested(false);
 					query.setForcedLmdbExecutionStrategy(route);
 					long before = LmdbQueryMemoryManager.process().usedBytes();
+					var trace = query.explain(Explanation.Level.Telemetry);
 					try (var actual = query.evaluate(); var expected = generic.prepareTupleQuery(text).evaluate()) {
-						assertThat(QueryResults.asList(actual)).hasSize(errors ? 2 : 4)
+						assertThat(QueryResults.asList(actual)).hasSize(errors ? 2 : matches)
 								.containsExactlyInAnyOrderElementsOf(QueryResults.asList(expected));
 					}
-					var trace = query.explain(Explanation.Level.Telemetry);
 					assertThat(trace.toString()).contains("nativeExecutionPath=" + route + ",");
 					assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
 					var plan = trace.toGenericPlanNode();

@@ -620,6 +620,26 @@ final class NativeScalarPlan {
 				: null;
 	}
 
+	// Only a necessary raw code-point bound. Longer values saturate the shard length sketch.
+	int minimumStringLength(Compare comparison, int slot) {
+		boolean reverse = comparison.getRightArg() instanceof FunctionCall;
+		if (!stringLength(reverse ? comparison.getRightArg() : comparison.getLeftArg(), slot)) {
+			return 0;
+		}
+		Long value = LmdbNativeScalarExpressionCompiler.exactLongIntegerConstant(
+				reverse ? comparison.getLeftArg() : comparison.getRightArg());
+		if (value == null || value < 0) {
+			return 0;
+		}
+		var op = reverse ? LmdbNativeAggregatePatternCompiler.reverseRangeOperator(comparison.getOperator())
+				: comparison.getOperator();
+		return switch (op) {
+		case EQ, GE -> (int) Math.min(64, value);
+		case GT -> (int) Math.min(63, value) + 1;
+		default -> 0;
+		};
+	}
+
 	private boolean stringLength(ValueExpr expression, int slot) {
 		if (!(expression instanceof FunctionCall call) || call.getArgs().size() != 1
 				|| !FN.STRING_LENGTH.stringValue().equals(call.getURI())

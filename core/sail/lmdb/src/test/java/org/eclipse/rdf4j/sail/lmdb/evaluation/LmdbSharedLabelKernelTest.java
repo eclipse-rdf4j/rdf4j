@@ -271,6 +271,14 @@ class LmdbSharedLabelKernelTest {
 					} LIMIT 100
 					""";
 			String longer = text.replace("helmet", "helmet corporation");
+			for (String filter : List.of("STRLEN(STR(?label)) > 5",
+					"STRLEN(STR(?label)) > 5 || LANGMATCHES(LANG(?label), 'fr')")) {
+				String allLong = text.substring(0, text.indexOf("FILTER(")) + "FILTER(" + filter + ") } LIMIT 500";
+				var rows = reference(generic, allLong);
+				assertThat(rows).hasSize(440);
+				var all = verifyLate(actual, allLong, rows, route, reporter);
+				assertThat(metric(all.toGenericPlanNode(), "lexicalMembershipProbesActual")).as(filter).isNull();
+			}
 			var control = verifyLate(actual, longer, reference(generic, longer), route, reporter);
 			assertThat(metric(control.toGenericPlanNode(), "lexicalMembershipRowsActual")).isGreaterThan(100L);
 			var expected = reference(generic, text);

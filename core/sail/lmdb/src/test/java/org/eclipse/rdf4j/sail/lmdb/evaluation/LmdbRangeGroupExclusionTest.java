@@ -20,8 +20,12 @@ import static org.mockito.Mockito.when;
 import java.util.function.ObjLongConsumer;
 
 import org.eclipse.rdf4j.model.util.Values;
+import org.eclipse.rdf4j.model.vocabulary.FN;
+import org.eclipse.rdf4j.query.algebra.Compare;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Lang;
 import org.eclipse.rdf4j.query.algebra.LangMatches;
+import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
@@ -30,6 +34,23 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 import org.junit.jupiter.api.Test;
 
 class LmdbRangeGroupExclusionTest {
+	@Test
+	void lowerBoundUsesOnlyRawLengthAndClampsBeforeIncrement() {
+		var length = new FunctionCall(FN.STRING_LENGTH.stringValue(), new Str(Var.of("o")));
+		var plan = NativeScalarPlan.create(length, name -> 1, NativeScalarPlan.ResultKind.BOOLEAN, false, 0L, false,
+				false);
+		var ten = new ValueConstant(Values.literal(10));
+		assertThat(plan.minimumStringLength(new Compare(ten, length, Compare.CompareOp.LT), 1)).isEqualTo(11);
+		assertThat(plan.minimumStringLength(new Compare(length, ten, Compare.CompareOp.EQ), 1)).isEqualTo(10);
+		assertThat(plan.minimumStringLength(new Compare(length, ten, Compare.CompareOp.GE), 0)).isZero();
+		assertThat(plan.minimumStringLength(new Compare(length, ten, Compare.CompareOp.LE), 1)).isZero();
+		assertThat(plan.minimumStringLength(new Compare(length, new ValueConstant(Values.literal(Long.MAX_VALUE)),
+				Compare.CompareOp.GT), 1)).isEqualTo(64);
+		var lower = new FunctionCall(FN.LOWER_CASE.stringValue(), Var.of("o"));
+		var transformed = new FunctionCall(FN.STRING_LENGTH.stringValue(), lower);
+		assertThat(plan.minimumStringLength(new Compare(transformed, ten, Compare.CompareOp.GE), 1)).isZero();
+	}
+
 	private static LmdbNativeCompiledBoolean french() {
 		var expr = new LangMatches(new Lang(Var.of("o")), new ValueConstant(Values.literal("FR")));
 		var plan = NativeScalarPlan.create(expr, name -> 1, NativeScalarPlan.ResultKind.BOOLEAN, false, 0L, false,

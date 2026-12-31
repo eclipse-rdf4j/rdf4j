@@ -2511,8 +2511,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 		int maskGap(long page, int[] probe, int limit, NativeLexicalProbe.WordTest compiled,
 				LmdbObjectSummaryAdjacency.ShardCounters counters) {
-			// A compiled test can supply all hashes directly and carry just the raw length bound.
-			if (probe == null || probe.length < (compiled == null ? 2 : 1)
+			// A raw length comparison or compiled hash test can carry just the length header.
+			if (probe == null || probe.length == 0
+					|| probe.length == 1 && compiled == null && NativeLexicalProbe.minimumLength(probe) == 0
 					|| NativeLexicalProbe.scalarCount(probe) >= probe.length
 					|| NativeLexicalProbe.minimumLength(probe) > 64
 					|| page < 0 || limit <= 0 || page > pages - limit) {
