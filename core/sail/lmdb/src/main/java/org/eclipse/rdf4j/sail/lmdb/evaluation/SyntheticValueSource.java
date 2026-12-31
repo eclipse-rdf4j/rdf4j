@@ -42,7 +42,10 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.ValueResolutionScope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 
 /**
  * Query source over a compiled plan's synthetic id spaces. Two lifetimes share this class:
@@ -297,7 +300,29 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 			}
 			return internComputedValue(assignment, toValue(value), positionMask);
 		}
+		long id = inlineDateTime(value);
+		if (id != UNKNOWN) {
+			ValuePosition.validateMask(positionMask);
+			return id;
+		}
 		return internComputedValue(assignment, toValue(value), positionMask);
+	}
+
+	/** Keep a computed packed dateTime in its owning store's ID space without formatting and parsing it again. */
+	private long inlineDateTime(LmdbNativeValueCodec.DecodedValue value) {
+		long id = value == null ? 0L : value.packedCalendarId();
+		if (id <= 0 || ValueIds.getIdType(id) != ValueIds.T_DATETIME || value.calendarHasNegativeZeroOffset()
+				|| !acceptsInlineArithmetic()) {
+			return UNKNOWN;
+		}
+		var codec = nativeValueCodec();
+		var store = codec == null ? null : codec.storeForSource(this);
+		if (store == null || !authority.ownsStoreIds(store) || authority.kind(id) != NativeIdKind.STORE) {
+			return UNKNOWN;
+		}
+		var format = store.getFormat();
+		return KernelTermKindProof.validatedInline(id, format) && format.usesZeroFractionDateTimeIds()
+				&& LmdbNativePackedCalendar.valid(ValueIds.T_DATETIME, ValueIds.getValue(id)) ? id : UNKNOWN;
 	}
 
 	/** Makes this evaluation's context inheritable by semantic-native steps invoked recursively on the same thread. */
