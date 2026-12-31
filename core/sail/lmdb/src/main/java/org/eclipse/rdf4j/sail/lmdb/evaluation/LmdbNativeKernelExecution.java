@@ -1048,6 +1048,7 @@ final class LmdbNativeKernelExecution {
 				if (restriction != null) {
 					domains = restriction.afterBinding(domains);
 				}
+				hooks.bindValuesDirectory(lowered.kernel, lowered.bindings, domains, views, row);
 			}
 			scanner = lowered.kernel.requirements.scans > 0
 					? new LmdbNativeKernelScanner(row, lowered.bindings.scanSites, lowered.kernel,

@@ -579,14 +579,25 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		return !first.bySubject && !second.bySubject && first.predicate != second.predicate ? filter : null;
 	}
 
+	private static boolean valuesDirectoryTerminal(LmdbNativeKernelIr.Terminal terminal) {
+		if (terminal.mods.limit >= 0 || terminal.mods.offset != 0 || terminal.mods.orderKeys != null) {
+			return false;
+		}
+		// COUNT(*) consumes the original weighted rows after verification. No directory
+		// entry supplies a count or certifies the truth of a positive candidate.
+		return terminal instanceof LmdbNativeKernelIr.Emit emit ? !emit.distinct
+				: terminal instanceof LmdbNativeKernelIr.Aggregate aggregate && aggregate.groupCols.length == 0
+						&& aggregate.having == null && aggregate.outputs.length == 1
+						&& aggregate.outputs[0].kind == LmdbNativeKernelIr.AGG_COUNT_STAR;
+	}
+
 	// A short VALUES domain may not justify enumerating a global posting. Bind only a directory that can
 	// reject individual incoming IDs. A possible hit always returns to the original expression.
 	void bindValuesDirectory(LmdbNativeKernelIr.Kernel kernel, LmdbNativeKernelBindings bindings,
 			BoundDomains domains, NativeLmdbQuerySource.NativeAdjacency[] views, RowState row) throws IOException {
 		if (domains.count() != 1 || bindings.keyDomains[0].literal == null
 				|| filters.length != 1 || filters[0].argSlots.length != 1 || sharedExclusions != null
-				|| !(kernel.terminal instanceof LmdbNativeKernelIr.Emit emit) || emit.distinct
-				|| emit.mods.limit >= 0 || emit.mods.offset != 0 || emit.mods.orderKeys != null
+				|| !valuesDirectoryTerminal(kernel.terminal)
 				|| !LmdbNativeLexicalCandidates.Start.unrestricted(row) || row.hashedExpressionDomains
 				|| !MembershipFilter.dualAccessEnabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return;
