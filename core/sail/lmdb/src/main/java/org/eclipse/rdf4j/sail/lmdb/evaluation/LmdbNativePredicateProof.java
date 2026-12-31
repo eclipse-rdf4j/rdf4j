@@ -898,65 +898,97 @@ final class LmdbNativePredicateProof {
 				|| !(comparison.getLeftArg() instanceof Str) || !(comparison.getRightArg() instanceof Str)) {
 			return false;
 		}
-		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L)) {
+		// The proof holds both views until the last comparison, under one revision-valid probe.
+		long bytes = 65536L + 2L * 4096L;
+		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes)) {
 			if (memory == null) {
 				return false;
 			}
 			row.cancellation.check();
-			try (var probe = row.source.newProbe(row.cursorCancellation())) {
-				StringDomain a;
-				try (var view = probe.adjacency(left.p.constant, false)) {
-					a = StringDomain.read(view, row);
-				}
-				if (a == null) {
+			try (var probe = row.source.newProbe(row.cursorCancellation());
+					var a = probe.adjacency(left.p.constant, false)) {
+				Object space = a == null ? null : a.explicitRelationSpace();
+				if (space == null) {
 					return false;
 				}
-				try (var view = probe.adjacency(right.p.constant, false)) {
-					var b = StringDomain.read(view, row);
-					return b != null && a.disjoint(b);
+				long size = a.pageCount();
+				if (size <= 0 || size > NativeAdjacency.LEXICAL_GROUP_PAGES) {
+					return false;
+				}
+				try (var b = probe.adjacency(right.p.constant, false)) {
+					if (b == null || b.explicitRelationSpace() != space) {
+						return false;
+					}
+					long otherSize = b.pageCount();
+					return otherSize > 0 && otherSize <= NativeAdjacency.LEXICAL_GROUP_PAGES
+							&& StringDomain.disjoint(a, size, b, otherSize, row);
 				}
 			}
 		}
 	}
 
 	// A bounded union of resident incoming page summaries. Unknown or edited inputs must keep the residual.
-	private record StringDomain(Object space, int shortest, int longest, long lower, long upper, long endings) {
-		static StringDomain read(NativeAdjacency view, RowState row) {
-			Object space = view == null ? null : view.explicitRelationSpace();
-			if (space == null) {
-				return null;
-			}
-			long pages = view.pageCount();
-			if (pages <= 0 || pages > NativeAdjacency.LEXICAL_GROUP_PAGES) {
-				return null;
-			}
+	private static final class StringDomain {
+		private int shortest = Integer.MAX_VALUE;
+		private int longest;
+		private long lower = -1;
+		private long upper;
+		private long endings;
+
+		private static boolean disjoint(NativeAdjacency a, long size, NativeAdjacency b, long otherSize, RowState row) {
+			var left = new StringDomain();
+			var right = new StringDomain();
 			long[] bounds = new long[12];
-			int shortest = Integer.MAX_VALUE, longest = 0;
-			long lower = -1, upper = 0, endings = 0;
-			for (long page = 0; page < pages; page++) {
-				row.cancellation.check();
-				if (!view.readLexicalBounds(page, bounds)) {
-					return null;
+			long pages = 0;
+			try {
+				for (long page = 0; page < Math.max(size, otherSize); page++) {
+					row.cancellation.check();
+					if (page < size) {
+						if (!left.include(a, page, bounds)) {
+							return false;
+						}
+						pages++;
+					}
+					if (page < otherSize) {
+						if (!right.include(b, page, bounds)) {
+							return false;
+						}
+						pages++;
+					}
+					// Ranges only widen and masks only gain bits. Overlap can end the proof early,
+					// but rejection needs every page on both sides, including unequal tails.
+					if (!left.disjoint(right)) {
+						return false;
+					}
 				}
-				shortest = Math.min(shortest, (int) (bounds[4] >>> 32));
-				longest = Math.max(longest, (int) bounds[4]);
-				if (Long.compareUnsigned(bounds[2], lower) < 0) {
-					lower = bounds[2];
-				}
-				if (Long.compareUnsigned(bounds[3], upper) > 0) {
-					upper = bounds[3];
-				}
-				// Learned bounds need not carry a certified mask of the last UTF-16 unit.
-				endings |= bounds[6] < 0 ? bounds[7] : -1L;
+				return true;
+			} finally {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateStringDomainPagesActual", pages);
 			}
-			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateStringDomainPagesActual", pages);
-			return new StringDomain(space, shortest, longest, lower, upper, endings);
 		}
 
-		boolean disjoint(StringDomain other) {
-			return space == other.space && (longest < other.shortest || other.longest < shortest
+		private boolean include(NativeAdjacency view, long page, long[] bounds) {
+			// A five-word summary cannot inherit the preceding page's optional suffix proof.
+			bounds[6] = 0;
+			if (!view.readLexicalBounds(page, bounds)) {
+				return false;
+			}
+			shortest = Math.min(shortest, (int) (bounds[4] >>> 32));
+			longest = Math.max(longest, (int) bounds[4]);
+			if (Long.compareUnsigned(bounds[2], lower) < 0) {
+				lower = bounds[2];
+			}
+			if (Long.compareUnsigned(bounds[3], upper) > 0) {
+				upper = bounds[3];
+			}
+			endings |= bounds[6] < 0 ? bounds[7] : -1L;
+			return true;
+		}
+
+		private boolean disjoint(StringDomain other) {
+			return longest < other.shortest || other.longest < shortest
 					|| Long.compareUnsigned(upper, other.lower) < 0 || Long.compareUnsigned(other.upper, lower) < 0
-					|| (shortest > 0 || other.shortest > 0) && (endings & other.endings) == 0);
+					|| (shortest > 0 || other.shortest > 0) && (endings & other.endings) == 0;
 		}
 	}
 
