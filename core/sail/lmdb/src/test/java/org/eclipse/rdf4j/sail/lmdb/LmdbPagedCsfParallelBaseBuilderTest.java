@@ -724,11 +724,14 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 				var plane = table.plane(p * 4 + 1);
 				assertThat(plane.known).isEqualTo(3);
 				assertThat(plane.sum).isEqualTo(1026 * 5);
-				// CSF isolates the continued row on its own page before the final 511 objects.
+				// The second shard starts a new group with the continuation before the final 511 objects.
+				assertThat(plane.groupCount()).isEqualTo(2);
+				assertThat(plane.groupSize(0)).isEqualTo(1);
+				assertThat(plane.groupSize(1)).isEqualTo(2);
 				int[] weights = p == 2 ? new int[] { 514, 1, 511 } : new int[] { 513, 2, 511 };
 				for (int page = 0; page < weights.length; page++) {
 					var block = plane.block(page);
-					assertThat(block.data[block.offset(page) + 5]).isEqualTo(weights[page] * 5);
+					assertThat(block.data[block.offset(plane.local(page)) + 5]).isEqualTo(weights[page] * 5);
 				}
 			}
 		}

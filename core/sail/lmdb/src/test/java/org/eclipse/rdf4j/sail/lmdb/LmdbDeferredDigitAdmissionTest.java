@@ -30,6 +30,7 @@ import java.util.BitSet;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
@@ -255,6 +256,8 @@ class LmdbDeferredDigitAdmissionTest {
 	// Each physical page stands for one bounded sample. The broad key count is used for planning only.
 	private static LmdbLexicalAccumulator reader(AtomicInteger primaryHits) throws Exception {
 		var acc = mock(LmdbLexicalAccumulator.class);
+		var features = new LmdbGroupFeatures();
+		when(acc.groupFeatures()).thenReturn(features);
 		var current = new AtomicReference<LmdbCharacterSummary>();
 		doAnswer(call -> {
 			current.set(call.getArgument(0));
@@ -268,8 +271,12 @@ class LmdbDeferredDigitAdmissionTest {
 			}
 			int first = Math.toIntExact(ValueIds.getValue(root[0]) - 1) * ROWS;
 			var summary = current.get();
+			features.reset();
+			features.language(null, 0);
+			features.datatype(XSD.STRING.stringValue());
 			for (int i = first; i < first + ROWS; i++) {
 				char[] term = (Integer.toString(10_000 + i) + (i == first ? "倀一" : "")).toCharArray();
+				features.endpoints(term, term.length);
 				summary.add(literal(i), term, term.length, term.length, 2);
 			}
 			if (summary.candidates(Integer.toString(10_000 + first), false) != null) {

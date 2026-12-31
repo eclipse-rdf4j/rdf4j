@@ -89,6 +89,7 @@ class LmdbEarlyPrefixAdmissionTest {
 		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
 		when(snapshot.availableWorkers()).thenReturn(1);
 		var worker = mock(LmdbLexicalAccumulator.class);
+		when(worker.groupFeatures()).thenCallRealMethod();
 		when(snapshot.openWorker(any())).thenReturn(worker);
 		when(worker.pageSlices()).thenReturn(0xfff);
 		long[] row = new long[1];
