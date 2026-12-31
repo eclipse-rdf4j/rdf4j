@@ -402,7 +402,7 @@ final class LmdbNativeLexicalPageBounds {
 
 	// Every matching label must contain every consecutive triple. Lists can include deleted IDs,
 	// disjoint occurrences and wrong order. Even a singleton intersection requires exact verification.
-	// Only ordinary COUNT(*) on an all-literal population can use this complement. In particular, STR on
+	// Only counts of all surviving rows on an all-literal population can use this complement. STR on
 	// a blank node is an error, so a failed positive FILTER would not imply that its negation passes.
 	private static BigInteger negativeCount(FilterPlan input, int slot, PatternPlan pattern, RowState row)
 			throws IOException {
@@ -885,7 +885,9 @@ final class LmdbNativeLexicalPageBounds {
 		boolean distinct = aggregates[0].distinct;
 		boolean bySubject = pattern.s.hasSlot() && input.filterMask == (1L << pattern.s.slot);
 		int slot = bySubject ? pattern.s.slot : pattern.o.slot;
-		if (!distinct && !bySubject && aggregates[0].isWildcardCount() && input.filterMask == 1L << slot) {
+		// countPattern admits only * or a mandatory endpoint of this single unrestricted pattern.
+		// Each surviving solution contributes the same weight to all three non-distinct counts.
+		if (!distinct && !bySubject && input.filterMask == 1L << slot) {
 			var negative = negativeCount(input, slot, pattern, row);
 			if (negative != null) {
 				return negative;
