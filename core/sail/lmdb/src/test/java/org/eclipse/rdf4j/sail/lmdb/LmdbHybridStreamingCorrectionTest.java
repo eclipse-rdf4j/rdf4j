@@ -21,6 +21,7 @@ import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -29,6 +30,7 @@ import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -53,18 +55,7 @@ class LmdbHybridStreamingCorrectionTest {
 			int correctionCollisions, @TempDir File directory)
 			throws Exception {
 		var survivor = VF.createLiteral(needle + "-base", "en");
-		var seed = new SailRepository(new LmdbStore(directory, MappedPostingFixture.config(false)));
-		try (var writer = seed.getConnection()) {
-			writer.begin();
-			writer.add(RDF.BAG, RDF.VALUE, survivor);
-			for (int i = 0; i < 32_768; i++) {
-				writer.add(RDF.BAG, RDF.VALUE, VF.createLiteral("base-" + i, "en"));
-			}
-			writer.commit();
-		} finally {
-			seed.shutDown();
-		}
-
+		seed(directory, survivor, 32_768);
 		var expected = new HashSet<Value>();
 		expected.add(survivor);
 		var image = directory.toPath().resolve("adjacency.snapshot");
@@ -163,16 +154,147 @@ class LmdbHybridStreamingCorrectionTest {
 		assertThat(work).containsExactly(drain, prefix, drain, prefix);
 	}
 
+	private static void seed(File directory, Literal survivor, int labels) {
+		var seed = new SailRepository(new LmdbStore(directory, MappedPostingFixture.config(false)));
+		try (var writer = seed.getConnection()) {
+			writer.begin();
+			writer.add(RDF.BAG, RDF.VALUE, survivor);
+			for (int i = 0; i < labels; i++) {
+				writer.add(RDF.BAG, RDF.VALUE, VF.createLiteral("base-" + i, "en"));
+			}
+			writer.commit();
+		} finally {
+			seed.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.blockOverlay", value = "false")
+	void pinnedReaderStreamsOnlyTwoVisibleWaves(@TempDir File directory) throws Exception {
+		var survivor = VF.createLiteral("hel-base", "en");
+		// Keep the live rows below the automatic quarter-base fold before the explicit partial fold.
+		seed(directory, survivor, 65_536);
+		var removed = VF.createLiteral("hel-first", "fr");
+		var second = VF.createLiteral("hel-second", "fr");
+		var hidden = VF.createLiteral("hel-hidden", "fr");
+		var store = new LmdbStore(directory,
+				MappedPostingFixture.config(true).setDirectAdjacencyMaxBytes(512L << 20));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var writer = repo.getConnection(); var history = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+			var backing = store.getBackingStore();
+			direct = backing.directAdjacencyStore();
+			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+			direct.eagerFoldingForTest(false);
+			var base = direct.publishedStateForTest().base();
+			base.awaitLexicalForTest();
+			long start = base.baseRevision();
+			long predicate = backing.valueStore().getId(RDF.VALUE);
+			direct.pauseApplierForTest(true);
+			try {
+				writer.begin();
+				writer.add(RDF.LIST, RDF.VALUE, removed);
+				for (int i = 1; i < ADDITIONS; i++) {
+					writer.add(RDF.LIST, RDF.VALUE, VF.createLiteral("other-" + i, "fr"));
+				}
+				commitWave(writer, direct, start + 1);
+				writer.begin();
+				writer.remove(RDF.LIST, RDF.VALUE, removed);
+				writer.add(RDF.LIST, RDF.VALUE, second);
+				commitWave(writer, direct, start + 2);
+				history.begin(IsolationLevels.SNAPSHOT);
+				assertThat(history.hasStatement(RDF.LIST, RDF.VALUE, second, false)).isTrue();
+				writer.begin();
+				writer.remove(RDF.LIST, RDF.VALUE, second);
+				writer.add(RDF.LIST, RDF.VALUE, hidden);
+				commitWave(writer, direct, start + 3);
+				try (var pin = direct.acquire(start + 2);
+						var view = direct.adjacency(pin, predicate, false, true);
+						var earlier = direct.acquire(start + 1);
+						var single = direct.adjacency(earlier, predicate, false, true)) {
+					assertThat(pin.state().overlays().generationCount()).isEqualTo(3);
+					assertThat(direct.lexicalPostings(earlier, predicate, true, "hel", false)).isNull();
+					assertThat(single.lexicalCandidateBatches("hel", false, null)).isNull();
+					var price = direct.lexicalPostings(pin, predicate, true, "hel", false);
+					assertThat(price).isNotNull();
+					assertThat(price.maximumIds()).isGreaterThanOrEqualTo(ADDITIONS + 1);
+					assertThat(price.searchSteps()).isGreaterThan(ADDITIONS);
+					var stream = view.lexicalCandidateBatches("hel", false, null);
+					assertThat(stream).isNotNull();
+					var seen = new HashSet<Long>();
+					long[] ids = new long[4096];
+					for (int n; (n = stream.applyAsInt(ids)) != 0;) {
+						assertThat(n).isBetween(1, ids.length);
+						for (int i = 0; i < n; i++) {
+							assertThat(seen.add(ids[i])).isTrue();
+						}
+					}
+					assertThat(seen).hasSize(ADDITIONS + 1);
+					assertThat(check(history, "hel", Set.of(survivor, second), 0).candidates())
+							.isEqualTo(ADDITIONS + 1);
+					assertThat(check(writer, "hel", Set.of(survivor, hidden), 0).candidates()).isEqualTo(ADDITIONS + 1);
+					assertThat(check(history, "hel", Set.of(survivor, second), 0, false).candidates())
+							.isEqualTo(ADDITIONS + 1);
+					var retained = view.lexicalCandidateBatches("hel", false, null);
+					int count = retained.applyAsInt(ids);
+					assertThat(count).isEqualTo(4096);
+					for (int i = 0; i < count; i++) {
+						assertThat(seen.remove(ids[i])).isTrue();
+					}
+					direct.pauseApplierForTest(false);
+					direct.consolidatePrefixNowForTest(1);
+					var partial = direct.publishedStateForTest();
+					assertThat(partial.baseRevision()).isEqualTo(start + 1);
+					assertThat(partial.overlays().generationCount()).isEqualTo(2);
+					for (int n; (n = retained.applyAsInt(ids)) != 0;) {
+						assertThat(n).isBetween(1, ids.length);
+						for (int i = 0; i < n; i++) {
+							assertThat(seen.remove(ids[i])).isTrue();
+						}
+						count += n;
+					}
+					assertThat(count).isEqualTo(ADDITIONS + 1);
+					assertThat(seen).isEmpty();
+					assertThat(direct.lexicalPostings(pin, predicate, true, "hel", false)).isEqualTo(price);
+					check(history, "hel", Set.of(survivor, second), 0);
+					check(writer, "hel", Set.of(survivor, hidden), 0);
+				}
+			} finally {
+				direct.pauseApplierForTest(false);
+				if (history.isActive()) {
+					history.rollback();
+				}
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+	}
+
+	private static void commitWave(RepositoryConnection writer, LmdbDirectAdjacencyStore direct, long revision) {
+		writer.commit();
+		ApplierStepping.stepUntil(direct, () -> direct.publishedStateForTest().appliedRevision() == revision,
+				"wave published");
+	}
+
 	private record Work(long candidates, long probes, long verifications) {
 	}
 
 	private static Work check(RepositoryConnection connection, String needle, Set<Value> expected, int limit) {
+		return check(connection, needle, expected, limit, true);
+	}
+
+	private static Work check(RepositoryConnection connection, String needle, Set<Value> expected, int limit,
+			boolean force) {
 		var query = (SailTupleQuery) connection.prepareTupleQuery(
 				"SELECT ?o WHERE { ?s <" + RDF.VALUE + "> ?o FILTER(CONTAINS(STR(?o), '" + needle + "')) }"
 						+ (limit == 0 ? "" : " LIMIT " + limit));
 		query.setIncludeInferred(false);
 		query.setLmdbResultCacheRequested(false);
-		query.setForcedLmdbExecutionStrategy("nestedLoop");
+		if (force) {
+			query.setForcedLmdbExecutionStrategy("nestedLoop");
+		}
 		try (var result = query.evaluate()) {
 			var rows = result.stream().map(row -> row.getValue("o")).toList();
 			if (limit == 0) {
