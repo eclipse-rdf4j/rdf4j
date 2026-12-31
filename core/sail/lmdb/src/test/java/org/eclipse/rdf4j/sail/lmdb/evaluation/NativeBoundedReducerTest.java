@@ -120,6 +120,7 @@ class NativeBoundedReducerTest {
 				EmptyBindingSet.getInstance(), null, null, false, null);
 		RowState row = row(source);
 		long before = NativeSortBuffer.SORTS.get();
+		long packed = NativeSortBuffer.PACKED_ROWS.get();
 		try (var table = new NativeTypedGroupStore(groups, specs, context, row, null, true, false)) {
 			// Later workers deliver first. The logical root/local pair determines SAMPLE and group order.
 			for (long[] event : new long[][] { { 10, 7, 2, 0 }, { 20, 5, 1, 1 }, { 20, 9, 1, 0 }, { 10, 4, 2, 1 } }) {
@@ -140,6 +141,45 @@ class NativeBoundedReducerTest {
 				assertNull(cursor.next());
 			}
 			assertEquals(2L, NativeSortBuffer.SORTS.get() - before);
+			assertEquals(4L * 3 + 2, NativeSortBuffer.PACKED_ROWS.get() - packed);
+		} finally {
+			context.close();
+			iteration.close();
+		}
+	}
+
+	@Test
+	void residentExtremaCarryGroupIdentityButEmptyGroupsStillNeedMarkers() {
+		var source = source();
+		when(source.hasCanonicalIds()).thenReturn(true);
+		var context = new AggContext(source, true);
+		AggregateSpec[] specs = { AggregateSpec.slot("max", 1, false, AggKind.MAX) };
+		int[] groups = { 0 };
+		var iteration = new NativeGroupIteration(source, SlotPlan.empty(), layout(), groups, specs, true,
+				EmptyBindingSet.getInstance(), null, null, false, null);
+		RowState row = row(source);
+		long packed = NativeSortBuffer.PACKED_ROWS.get();
+		try (var table = new NativeTypedGroupStore(groups, specs, context, row, null, true, true)) {
+			for (long[] event : new long[][] { { 20, 5 }, { 10 }, { 20, 9 } }) {
+				int mark = row.mark();
+				assertTrue(row.bind(0, event[0]));
+				if (event.length > 1) {
+					assertTrue(row.bind(1, event[1]));
+				}
+				table.add(row, 7L);
+				row.rollback(mark);
+			}
+			try (var cursor = table.cursor(iteration)) {
+				var first = cursor.next().toBindingSet();
+				assertEquals(20L, ((Literal) first.getValue("group")).longValue());
+				assertEquals(9L, ((Literal) first.getValue("max")).longValue());
+				var second = cursor.next().toBindingSet();
+				assertEquals(10L, ((Literal) second.getValue("group")).longValue());
+				assertFalse(second.hasBinding("max"));
+				assertNull(cursor.next());
+			}
+			// One checkpoint, one empty marker, two outputs.
+			assertEquals(4L, NativeSortBuffer.PACKED_ROWS.get() - packed);
 		} finally {
 			context.close();
 			iteration.close();

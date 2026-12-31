@@ -426,9 +426,10 @@ final class NativeTypedGroupStore implements AutoCloseable {
 			}
 			scratch[ordinalOffset] = rootOrdinal;
 			scratch[ordinalOffset + 1] = localOrdinal;
-			if (compact == null) {
-				// Retains empty/error-only groups and their first spelling. The compact store supplies this
-				// marker once per group when both encodings are in use.
+			// Ordered events already carry this encounter's key, spelling and ordinal. Only DISTINCT
+			// can discard such an event before rendering. The compact store supplies its own markers.
+			boolean needsMarker = compact == null && encounter == null;
+			if (compact == null && encounter != null) {
 				addMembership(scratch, rootOrdinal, directInput);
 			}
 			AggState residentState = null;
@@ -454,6 +455,7 @@ final class NativeTypedGroupStore implements AutoCloseable {
 					if (residentState != null) {
 						try {
 							residentState.addExternal(index, spec.value(row), weight);
+							needsMarker = false;
 							lastResidentOrdinal = rootOrdinal;
 							continue;
 						} catch (AggState.PrefixValueRefused pressure) {
@@ -477,7 +479,13 @@ final class NativeTypedGroupStore implements AutoCloseable {
 					addMembership(scratch, rootOrdinal, directInput);
 				} else {
 					membership.add(scratch, rootOrdinal);
+					needsMarker = false;
 				}
+			}
+			if (needsMarker) {
+				// Empty or error-only input may have emitted no event.
+				scratch[tagOffset] = 0L;
+				addMembership(scratch, rootOrdinal, directInput);
 			}
 		} catch (IOException failure) {
 			fail(new UncheckedIOException(failure));
@@ -569,6 +577,7 @@ final class NativeTypedGroupStore implements AutoCloseable {
 			ResidentGroup prefix = resident.states[group];
 			long[] record = prefix.record();
 			AggState state = prefix.state();
+			boolean needsMarker = compact == null && encounter == null;
 			for (int index = 0; index < specs.length; index++) {
 				poll();
 				AggregateSpec spec = specs[index];
@@ -587,6 +596,12 @@ final class NativeTypedGroupStore implements AutoCloseable {
 				record[tagOffset] = -(specs.length + index + 1L);
 				record[valueOffset] = value;
 				record[weightOffset] = error ? -1L : numeric ? state.avgCounts[index] : 0L;
+				membership.add(record, record[ordinalOffset]);
+				needsMarker = false;
+			}
+			if (needsMarker) {
+				// A resident group without a checkpoint still owns its first encounter.
+				record[tagOffset] = 0L;
 				membership.add(record, record[ordinalOffset]);
 			}
 		}
