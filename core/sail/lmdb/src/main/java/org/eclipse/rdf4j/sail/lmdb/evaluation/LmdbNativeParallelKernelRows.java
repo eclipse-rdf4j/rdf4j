@@ -628,7 +628,7 @@ final class LmdbNativeParallelKernelRows {
 			Supplier<JaninoKernel> workerFactory = () -> kernelFactory.apply(workerKernelFinal);
 			int fillRows = LmdbNativeKernelExecution.boundedScanFill(arg, row, FILL_ROWS);
 			RowCursor cursor = start(lowered, rootAdjacency, rootDomain, rootWildcard, rootScan, domains, ranges,
-					pageWindows, shared == null ? null : shared.keys(),
+					pageWindows, shared == null ? null : shared.keys(), rootDomain == 0 && shared == null,
 					scanPartitions,
 					sources, threads, row, workerFactory, composedWork, kernelFactory, reservation, emit,
 					distinctAuthority,
@@ -680,7 +680,7 @@ final class LmdbNativeParallelKernelRows {
 	 */
 	private static RowCursor start(LmdbNativeKernelLowering.Lowered lowered, int rootAdjacency, int rootDomain,
 			int rootWildcard, int rootScan, LmdbNativeKernelBindings.BoundDomains domains,
-			ConcurrentLinkedQueue<long[]> ranges, boolean pageWindows, long[] postingKeys,
+			ConcurrentLinkedQueue<long[]> ranges, boolean pageWindows, long[] postingKeys, boolean screenValues,
 			LmdbRootScanPartition[] scanPartitions,
 			NativeLmdbQuerySource.ParallelSource[] sources, int threads, RowState row,
 			Supplier<JaninoKernel> kernelFactory, List<Morsel> composedWork,
@@ -770,7 +770,8 @@ final class LmdbNativeParallelKernelRows {
 										row.cancellation);
 								runWorker(lowered, rootAdjacency, rootDomain, rootWildcard, rootScan, domains, source,
 										row, workerCancellation,
-										workerRanges, pageWindows, postingKeys, scanQueue, output, kernelFactory,
+										workerRanges, pageWindows, postingKeys, screenValues, scanQueue, output,
+										kernelFactory,
 										failure,
 										ownerCancellation,
 										cancelled,
@@ -1061,7 +1062,7 @@ final class LmdbNativeParallelKernelRows {
 	private static void runWorker(LmdbNativeKernelLowering.Lowered lowered, int rootAdjacency, int rootDomain,
 			int rootWildcard, int rootScan, LmdbNativeKernelBindings.BoundDomains domains,
 			NativeLmdbQuerySource source, RowState consumerRow, NativeCancellationToken workerCancellation,
-			Queue<long[]> ranges, boolean pageWindows, long[] postingKeys,
+			Queue<long[]> ranges, boolean pageWindows, long[] postingKeys, boolean screenValues,
 			Queue<LmdbRootScanPartition> scanQueue,
 			PageOutput output, Supplier<JaninoKernel> kernelFactory, AtomicReference<Throwable> failure,
 			AtomicReference<RuntimeException> ownerCancellation, AtomicBoolean cancelled,
@@ -1130,6 +1131,8 @@ final class LmdbNativeParallelKernelRows {
 			if (hooks != null && composedQueue == null && ranking == null
 					&& unrestrictedRows(consumerRow, (Emit) lowered.kernel.terminal)) {
 				hooks.bindNeedle(lowered.kernel, bindings, domains, views, workerRow);
+			} else {
+				screenValues = false;
 			}
 			if (hooks != null && lowered.kernel.terminal.mods.orderKeys != null
 					&& lowered.kernel.terminal.mods.valueOrder) {
@@ -1225,6 +1228,13 @@ final class LmdbNativeParallelKernelRows {
 										range[0], range[1], postingKeys);
 					} else if (rootDomain >= 0) {
 						windowDomains = domains.window(rootDomain, range[0], range[1]);
+						// Price one worker-owned directory against just its first claimed VALUES window.
+						// Only the subject slice changes across windows. Both backends keep using this
+						// worker's filter and pinned view, including the original residual on every possible hit.
+						if (screenValues) {
+							screenValues = false;
+							hooks.bindValuesDirectory(lowered.kernel, bindings, windowDomains, views, workerRow);
+						}
 					} else {
 						NativeLmdbQuerySource.WildcardAdjacency[] wildcards = variableViews.wildcards().clone();
 						wildcards[rootWildcard] = new LmdbNativeKernelPartitions.WildcardPredicateWindow(
