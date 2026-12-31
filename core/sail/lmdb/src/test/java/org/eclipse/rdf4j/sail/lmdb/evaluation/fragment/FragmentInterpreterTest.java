@@ -188,18 +188,18 @@ class FragmentInterpreterTest {
 	}
 
 	/**
-	 * One id is one triple term. The comparison of values also answers true for one and the same triple term without a
-	 * look at its parts, so the memory store and this tier agree even when a part is NaN.
+	 * One id is one triple term, but the comparison of values compares its parts, and a part can be NaN, which does not
+	 * equal itself. The id does not show the parts, so the exact tier decides.
 	 */
 	@Test
-	void sameTripleTermIdDecidesEquality() {
+	void sameTripleTermIdDoesNotDecideEquality() {
 		long id = ValueIds.createId(ValueIds.T_TRIPLE, 5);
 		assertThat(FragmentInterpreter.testPredicate(
 				FragmentIR.predicate(new Compare(FragmentCompareOp.EQ, new Argument(0), new Argument(1))), id, id,
-				UNBOUND, FragmentBinding.EMPTY)).isEqualTo(PredicateStatus.TRUE);
+				UNBOUND, FragmentBinding.EMPTY)).isEqualTo(PredicateStatus.ESCAPE);
 		assertThat(FragmentInterpreter.testPredicate(
 				FragmentIR.predicate(new Compare(FragmentCompareOp.NE, new Argument(0), new Argument(1))), id, id,
-				UNBOUND, FragmentBinding.EMPTY)).isEqualTo(PredicateStatus.FALSE);
+				UNBOUND, FragmentBinding.EMPTY)).isEqualTo(PredicateStatus.ESCAPE);
 	}
 
 	@Test

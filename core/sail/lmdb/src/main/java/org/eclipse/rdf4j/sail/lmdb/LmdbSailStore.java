@@ -10595,7 +10595,7 @@ class LmdbSailStore implements SailStore {
 				if (optional) {
 					valueStore.startRetirementTransaction(transaction);
 				} else {
-					valueStore.startTransaction(true, transaction);
+					valueStore.startRetiredIdDrain(transaction);
 				}
 				Set<Long> roots = new HashSet<>(batch.ids);
 				Set<Long> frontier = new HashSet<>();

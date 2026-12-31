@@ -3998,12 +3998,7 @@ public class ValueStoreTest {
 		assertFormatProfile(legacyFormat);
 		valueStore.startTransaction(true);
 		long replacementId = valueStore.storeValue(replacement);
-		if (legacyFormat) {
-			assertEquals("The format-2 writer reuses the appended compound ID after rollback", id, replacementId);
-		} else {
-			assertTrue("format 6 must reserve the aborted reference ordinal across reopen",
-					ValueIds.referenceOrdinal(replacementId) > ValueIds.referenceOrdinal(id));
-		}
+		assertEquals("The next writer reuses the appended ID after rollback", id, replacementId);
 		valueStore.commit();
 		assertThrows(SailException.class, escaped::init,
 				"An aborted append capability cannot decode a later environment's association");

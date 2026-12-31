@@ -738,9 +738,12 @@ public final class LmdbCacheValueCopies {
 
 	/**
 	 * A plan node without its children: the fields every node has (208 bytes of numbers, eight flags and ten
-	 * references) and the most that a node without children adds to them (two longs; three references).
+	 * references) and the most that a node without children adds to them: two longs and three references, or the five
+	 * references and two flags of a {@link BindingSetAssignment}. Which one is larger depends on the size of a
+	 * reference.
 	 */
-	private static final long NODE_BYTES = RetainedMemoryLayout.objectBytes(10 + 3, 208 + 8 + 16);
+	private static final long NODE_BYTES = Math.max(RetainedMemoryLayout.objectBytes(10 + 3, 208 + 8 + 16),
+			RetainedMemoryLayout.objectBytes(10 + 5, 208 + 8 + 2));
 
 	static boolean account(TupleExpr source, RetainedMemoryAccount account) {
 		account = PackedCacheMemory.ownedAccount(account);

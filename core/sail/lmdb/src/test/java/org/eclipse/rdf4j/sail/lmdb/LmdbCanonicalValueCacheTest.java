@@ -392,12 +392,7 @@ class LmdbCanonicalValueCacheTest {
 			reopened.startTransaction(true);
 			long replacementId = reopened.storeValue(replacement);
 			reopened.commit();
-			if (format == LmdbStoreFormat.LEGACY_VERSION) {
-				assertEquals(id, replacementId, "Format 2 rebuilds the aborted append from committed dictionary IDs");
-			} else {
-				assertTrue(ValueIds.getValue(replacementId) > ValueIds.getValue(id),
-						"The current format retains the aborted ordinal in its persisted next-ID high-water mark");
-			}
+			assertEquals(id, replacementId, "The next writer gives the ID of the aborted append out again");
 			LmdbValue newValue = reopened.getLazyValue(replacementId);
 			assertNotSame(aborted, newValue);
 			assertEquals(replacement, newValue);

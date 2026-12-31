@@ -20,8 +20,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -39,12 +41,14 @@ import org.eclipse.rdf4j.sail.lmdb.TripleStore.RdfTermDomainStartup;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
@@ -57,11 +61,15 @@ class LmdbDeferredDomainScanRepeatTest {
 	private static final String INDEX_WORKER = "rdf4j-lmdb-term-index-maintenance";
 	private static final int ROWS = 100;
 	private static final IRI VALUE = VF.createIRI(NS + "value");
+	private static final IRI OTHER = VF.createIRI(NS + "other");
+	private static final IRI JOINED = VF.createIRI(NS + "joined");
 
 	@TempDir
 	Path directory;
 
 	private final ExecutorService writer = Executors.newSingleThreadExecutor();
+	private final ExecutorService joiner = Executors.newSingleThreadExecutor();
+	private long freed = -1L;
 	private File data;
 
 	@BeforeEach
@@ -87,6 +95,7 @@ class LmdbDeferredDomainScanRepeatTest {
 	@AfterEach
 	void stopWriter() {
 		writer.shutdownNow();
+		joiner.shutdownNow();
 	}
 
 	/** Every reopen starts the index worker, whose commit to the dictionary changes no value and no statement. */
@@ -186,6 +195,82 @@ class LmdbDeferredDomainScanRepeatTest {
 		}
 	}
 
+	/** The cleanup of the dictionary removes values that no statement uses, so it changes nothing that the scan read. */
+	@ParameterizedTest(name = "the cleanup drains a checkpoint range: {0}")
+	@ValueSource(booleans = { true, false })
+	void aCleanupOfUnusedValuesDuringTheScanDoesNotRepeatIt(boolean checkpointRange) throws Exception {
+		ObservedStore store = new ObservedStore(data, config());
+		store.duringScan = (scan, plan) -> {
+			if (scan == 1) {
+				// this writer makes the value to remove, and rightly outdates the first scan
+				store.commitOfIndexWorker();
+				commitValue(store);
+			} else if (scan == 2) {
+				removeUnusedValue(store, checkpointRange);
+				assertTrue(store.values().lastTransactionId() > plan.valueTransaction(),
+						"COVERAGE_PREREQUISITE: the dictionary has moved on under the scan");
+			}
+		};
+		try {
+			store.init();
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+
+			assertNull(store.failure);
+			assertAll(
+					() -> assertEquals(2, store.scans.size(), "scans of the open"),
+					() -> assertNotNull(LmdbTestUtil.completeRdfTermDomainVersion(store), "the domains are published"),
+					() -> assertEquals(range(0, ROWS - 1), domain(store)));
+		} finally {
+			store.close();
+		}
+	}
+
+	/**
+	 * A caller on another thread that stores a value while the cleanup has its writer open joins that writer. The
+	 * commit of the cleanup then gives an ID a value, a new ID or one that an earlier cleanup has freed.
+	 */
+	@ParameterizedTest(name = "the cleanup drains a checkpoint range: {0}, the joined value gets a freed ID: {1}")
+	@CsvSource({ "true,true", "true,false", "false,true", "false,false" })
+	void aValueStoredInTheWriterOfTheCleanupRepeatsTheScan(boolean checkpointRange, boolean freedId) throws Exception {
+		ObservedStore store = new ObservedStore(data, config());
+		long[] commits = { -1L, -1L };
+		store.duringScan = (scan, plan) -> {
+			if (scan == 1) {
+				store.commitOfIndexWorker();
+			} else if (scan == 2) {
+				commits[0] = plan.valueTransaction();
+				commits[1] = joinCleanup(store, checkpointRange, freedId);
+			}
+		};
+		AtomicBoolean prepared = new AtomicBoolean();
+		store.beforePublication = () -> {
+			// The first scan is over and its snapshots, which would keep the ID in use, are closed.
+			if (prepared.compareAndSet(false, true)) {
+				commitValue(store);
+				if (freedId) {
+					freeUnusedId(store);
+				}
+			}
+		};
+		try {
+			store.init();
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+
+			DeferredRdfTermDomainPlan published = store.published;
+			assertNull(store.failure);
+			assertAll(
+					() -> assertTrue(commits[1] > commits[0],
+							"COVERAGE_PREREQUISITE: the cleanup has committed under the scan"),
+					() -> assertEquals(3, store.scans.size(), "scans of the open"),
+					() -> assertNotNull(published),
+					() -> assertTrue(published.valueTransaction() >= commits[1],
+							"the published domains come from a scan that saw the stored value"),
+					() -> assertEquals(range(0, ROWS - 1), domain(store)));
+		} finally {
+			store.close();
+		}
+	}
+
 	/**
 	 * Statements that arrive during the scan are not in it. The scan is repeated once for each scan that a commit falls
 	 * into, without a limit, and the domains stay withheld until a scan has met none.
@@ -251,12 +336,79 @@ class LmdbDeferredDomainScanRepeatTest {
 			ValueStore values = store.values();
 			values.startTransaction(false);
 			try {
-				values.getId(VF.createIRI(NS + "other"), true);
+				values.getId(OTHER, true);
 				values.commit();
 			} catch (IOException | RuntimeException | Error failure) {
 				values.rollback();
 				throw failure;
 			}
+			return values.lastTransactionId();
+		}).get(30, TimeUnit.SECONDS);
+	}
+
+	/** Removes the value of {@link #commitValue} in a writer of the cleanup. */
+	private void removeUnusedValue(ObservedStore store, boolean checkpointRange) throws Exception {
+		writer.submit(() -> {
+			ValueStore values = store.values();
+			long id = values.getId(OTHER);
+			assertTrue(id > 0L, "COVERAGE_PREREQUISITE: the value is there");
+			WriterTransaction transaction = new WriterTransaction();
+			try {
+				if (checkpointRange) {
+					values.startCheckpointCleanup(transaction);
+				} else {
+					values.startRetiredIdDrain(transaction);
+				}
+				values.gcIds(new HashSet<>(Set.of(id)), new HashSet<>());
+				transaction.invoke(values::commit);
+			} catch (IOException | RuntimeException | Error failure) {
+				values.rollback(transaction);
+				throw failure;
+			}
+			assertEquals(LmdbValue.UNKNOWN_ID, values.getId(OTHER), "COVERAGE_PREREQUISITE: the value is gone");
+			return null;
+		}).get(30, TimeUnit.SECONDS);
+	}
+
+	/** Removes the value of {@link #commitValue} and puts its ID on the free list. */
+	private void freeUnusedId(ObservedStore store) throws Exception {
+		long id = store.values().getId(OTHER);
+		removeUnusedValue(store, false);
+		writer.submit(() -> {
+			ValueStore values = store.values();
+			// the ID is given out again only when no value of its revision is in use
+			values.startNewRevision();
+			values.reclaimPersistedUnusedIdsBatch(100);
+			return null;
+		}).get(30, TimeUnit.SECONDS);
+		freed = id;
+	}
+
+	/** Opens a writer of the cleanup, stores a value on another thread and commits. Returns the native transaction. */
+	private long joinCleanup(ObservedStore store, boolean checkpointRange, boolean freedId) throws Exception {
+		ValueStore values = store.values();
+		WriterTransaction transaction = new WriterTransaction();
+		writer.submit(() -> {
+			if (checkpointRange) {
+				values.startCheckpointCleanup(transaction);
+			} else {
+				values.startRetiredIdDrain(transaction);
+			}
+			return null;
+		}).get(30, TimeUnit.SECONDS);
+		try {
+			long id = joiner.submit(() -> values.getId(JOINED, true)).get(30, TimeUnit.SECONDS);
+			assertEquals(freedId, id == freed, "COVERAGE_PREREQUISITE: whether the value got the freed ID");
+		} catch (Exception | AssertionError failure) {
+			writer.submit(() -> {
+				values.rollback(transaction);
+				return null;
+			}).get(30, TimeUnit.SECONDS);
+			throw failure;
+		}
+		return writer.submit(() -> {
+			transaction.invoke(values::commit);
+			assertTrue(values.getId(JOINED) > 0L, "COVERAGE_PREREQUISITE: the cleanup has committed the value");
 			return values.lastTransactionId();
 		}).get(30, TimeUnit.SECONDS);
 	}

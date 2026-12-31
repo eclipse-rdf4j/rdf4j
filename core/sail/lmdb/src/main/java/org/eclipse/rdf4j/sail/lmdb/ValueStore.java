@@ -1190,8 +1190,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private volatile boolean lastNativeCommitSucceeded;
 	/** Last native transaction ID whose dictionary/ref-count state this instance has established as trustworthy. */
 	private volatile long lastTrustedNativeTransactionId = -1L;
-	/** The last unbroken run of commits by the triple-term index worker, null before its first one. */
-	private volatile IndexWorkerCommits indexWorkerCommits;
+	/** The last unbroken run of commits that changed no used term, null before the first one. */
+	private volatile MaintenanceCommits maintenanceCommits;
 	private long closingTripleTransactionId = -1L;
 	private boolean cleanCloseInvalidated;
 	private boolean durableCleanupCloseRequested;
@@ -1253,8 +1253,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	/** Published before writer IDs, and released only after commit or abort metadata has settled. */
 	private volatile WriterPublication writerPublication;
 
-	/** Native transactions {@code after + 1} to {@code last} of this dictionary, all committed by the index worker. */
-	private record IndexWorkerCommits(long after, long last) {
+	/** Native transactions {@code after + 1} to {@code last} of this dictionary, none of which changed a used term. */
+	private record MaintenanceCommits(long after, long last) {
 	}
 
 	private static final class WriterPublication {
@@ -1341,6 +1341,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private enum DictionaryTransactionPurpose {
 		OWNER_MUTATION,
 		BOUNDED_RECLAMATION,
+		/** As bounded reclamation, but with the periodic eviction of an ordinary writer. */
+		RETIRED_ID_DRAIN,
 		DERIVED_INDEX,
 		LANGUAGE_MIGRATION_PLANNING
 	}
@@ -3500,6 +3502,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		openedTermIndexes.clear();
 		termIndexGenerations = List.of();
 		lastTrustedNativeTransactionId = -1L;
+		maintenanceCommits = null;
 		closingTripleTransactionId = -1L;
 		cleanCloseInvalidated = false;
 		durableCleanupCloseRequested = false;
@@ -17119,16 +17122,19 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	 * Called before the commit becomes the last trusted one, so whoever sees its ID as the current one also sees it
 	 * here. The writer was checked to follow the last trusted commit directly.
 	 */
-	private void recordIndexWorkerCommit(long transactionId) {
-		IndexWorkerCommits previous = indexWorkerCommits;
+	private void recordMaintenanceCommit(long transactionId) {
+		MaintenanceCommits previous = maintenanceCommits;
 		long after = previous != null && previous.last() == transactionId - 1L ? previous.after() : transactionId - 1L;
-		indexWorkerCommits = new IndexWorkerCommits(after, transactionId);
+		maintenanceCommits = new MaintenanceCommits(after, transactionId);
 	}
 
 	/**
-	 * Whether every ID has the same value in both of these own transactions. It is known only where nothing but the
-	 * index worker has committed after the older one: it writes the indexes of triple terms and their manifest, and no
-	 * term. Any other commit, also a foreign one, is not in the run that is recorded here.
+	 * Whether every ID that a statement uses has the same value in both of these own transactions, provided that the
+	 * statements are the same too. It is known only where nothing but maintenance has committed after the older one: the
+	 * index worker writes the indexes of triple terms and their manifest, and no term; the cleanup removes values that
+	 * no statement uses. A caller on another thread can join the writer of the cleanup and store a term in it, also
+	 * under a removed ID. Such a commit, any commit of another writer and a foreign one are not in the run that is
+	 * recorded here, see {@link #removesOnlyUnusedTerms}.
 	 *
 	 * @param current an ID that {@link #currentOwnedDomainTransaction()} has returned
 	 */
@@ -17136,8 +17142,20 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		if (scanned == current) {
 			return true;
 		}
-		IndexWorkerCommits commits = indexWorkerCommits;
+		MaintenanceCommits commits = maintenanceCommits;
 		return commits != null && commits.after() <= scanned && scanned < current && current <= commits.last();
+	}
+
+	/**
+	 * Whether the open writer belongs to the cleanup, which removes only terms that no statement and no other term
+	 * uses, and has given no ID to a term. To be asked before the commit, which resets what it looks at. An active fresh
+	 * session counts as a given ID: it numbers predicates within a range that the allocator has reserved already.
+	 */
+	private boolean removesOnlyUnusedTerms(WriterPublication publication) {
+		return (publication.purpose == DictionaryTransactionPurpose.BOUNDED_RECLAMATION
+				|| publication.purpose == DictionaryTransactionPurpose.RETIRED_ID_DRAIN)
+				&& activeFreshValueSession == null && writerReusedIds.isEmpty() && nextId == writerFirstAppendedId
+				&& (format.isLegacy() || !allocations.changed());
 	}
 
 	/** No snapshot, native barrier or writer authority may be retained while awaiting this state. */
@@ -19611,6 +19629,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 	}
 
+	/** Starts a batch that removes retired IDs, with the periodic eviction and the map growth of an ordinary writer. */
+	void startRetiredIdDrain(WriterTransaction transaction) throws IOException {
+		transaction.invoke(() -> startTransaction(true, DictionaryTransactionPurpose.RETIRED_ID_DRAIN));
+	}
+
 	/** Starts only the bounded retirement batch, leaving unrelated periodic eviction for its normal owner. */
 	void startRetirementTransaction(WriterTransaction transaction) throws IOException {
 		transaction.invoke(() -> startTransaction(false, DictionaryTransactionPurpose.BOUNDED_RECLAMATION));
@@ -19737,7 +19760,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 			// delete unused IDs if required on a regular basis
 			// this is also run after opening the database
-			if (!asyncValueCleanup && purpose == DictionaryTransactionPurpose.OWNER_MUTATION
+			if (!asyncValueCleanup && (purpose == DictionaryTransactionPurpose.OWNER_MUTATION
+					|| purpose == DictionaryTransactionPurpose.RETIRED_ID_DRAIN)
 					&& hasTrustedReferenceCounts()
 					&& lazyRevisions.nextValueEvictionTime >= 0
 					&& System.currentTimeMillis() >= lazyRevisions.nextValueEvictionTime) {
@@ -20165,6 +20189,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		boolean mutated = nativeMutation;
 		boolean indexesOnly = publication.purpose == DictionaryTransactionPurpose.DERIVED_INDEX && !mutated
 				&& nextId == writerFirstAppendedId && (format.isLegacy() || !allocations.changed());
+		boolean maintenance = indexesOnly || removesOnlyUnusedTerms(publication);
 		long nativeId = mdb_txn_id(writeTxn);
 		long priorNativeId = lastTransactionId();
 		try {
@@ -20196,8 +20221,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					if (startupInitializationInProgress) {
 						startupExpectedLastTransactionId = observed;
 					}
-					if (indexesOnly && observed == nativeId) {
-						recordIndexWorkerCommit(nativeId);
+					if (maintenance && observed == nativeId) {
+						recordMaintenanceCommit(nativeId);
 					}
 					lastTrustedNativeTransactionId = observed;
 				}
@@ -20239,6 +20264,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private int commitAndReleaseRetirementWriteTransaction(WriterPublication publication,
 			RetirementNativeTransaction retirement) throws IOException {
 		boolean mutated = nativeMutation;
+		boolean maintenance = removesOnlyUnusedTerms(publication);
 		long nativeId = mdb_txn_id(writeTxn);
 		long priorNativeId = lastTransactionId();
 		try {
@@ -20326,6 +20352,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				long observed = trustedPostCommitTransactionId(nativeId, priorNativeId);
 				if (startupInitializationInProgress) {
 					startupExpectedLastTransactionId = observed;
+				}
+				if (maintenance && observed == nativeId) {
+					recordMaintenanceCommit(nativeId);
 				}
 				lastTrustedNativeTransactionId = observed;
 			}
