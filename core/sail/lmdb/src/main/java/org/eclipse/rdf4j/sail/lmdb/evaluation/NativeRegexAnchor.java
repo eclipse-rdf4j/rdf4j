@@ -90,6 +90,11 @@ final class NativeRegexAnchor {
 						return null;
 					}
 					point = pattern.charAt(i++);
+					// Word boundaries consume no characters. Keep adjacent literals contiguous
+					// and leave the assertion itself to the residual regex.
+					if (point == 'b' || point == 'B') {
+						continue;
+					}
 					if ("dDsSwW".indexOf(point) >= 0) {
 						point = -1;
 					} else if ("\\.^$|?*+()[]{}-".indexOf(point) < 0) {
