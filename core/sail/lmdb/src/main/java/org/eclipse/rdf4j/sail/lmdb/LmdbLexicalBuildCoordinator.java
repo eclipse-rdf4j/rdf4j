@@ -1305,6 +1305,22 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			heap[index] = lane;
 		}
 
+		// A mixed writer can cross its own protected heap threshold while the root still has ample
+		// room. Probe one ordinary posting tail (256-byte header and 32 IDs) before any lane binds
+		// its writer. A failed probe is advisory. Every allocation still passes the normal guard.
+		void prepareMixedWriter(Chunk first) {
+			if (mixedOffer == null) {
+				return;
+			}
+			for (int i = 0; i < Math.max(1, size); i++) {
+				Chunk chunk = i == 0 ? first : chunks[i];
+				if (chunk.characters && mixedOffer.includes(chunk.slot)) {
+					mixedOffer.account.buildSearchHeadroom(256L + 32 * Long.BYTES, () -> !stop, "mixed-writer");
+					return;
+				}
+			}
+		}
+
 		boolean reducePages(LmdbLexicalAccumulator owner, LmdbLanguageHistogram.Worker languages) throws IOException {
 			for (int i = 0; i < size; i++) {
 				if (lanes[i] == null) {
@@ -1910,6 +1926,7 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 			Chunk chunk;
 			while ((chunk = claim(window, languages, runs)) != null) {
 				account.buildLexicalHeadroom(0, () -> !stop);
+				window.prepareMixedWriter(chunk);
 				long begin = System.nanoTime();
 				if (window.size > 1) {
 					boolean available = window.reducePages(acc, languages);
