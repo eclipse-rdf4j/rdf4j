@@ -632,6 +632,15 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				&& rows.latestRowCount() > DIRECTORY_LIMIT && rows.supportsLatestCursor();
 	}
 
+	// At a current-head fold without a preview, a small trailing transaction can
+	// join the same ordered merge. The suffix is built from the final live keys.
+	// Preview reuse has a separate, stricter proof of generation identity.
+	private static boolean boundedPairRewrite(Plane source, LmdbAdjacencyOverlaySet rows) {
+		int count = rows.generationCount();
+		return count <= 3 || count == 4 && source.liveTail == null && source.correctionIndex != null
+				&& rows.generation(count - 1).rowCount() <= BATCH_SIZE;
+	}
+
 	// Only a single complete generation guarantees unique current keys without a
 	// latest-version walk. Its physical row offset is a resumable cursor.
 	private static LmdbAdjacencyDeltaGeneration.IncomingRows liveRange(LmdbAdjacencyOverlaySet rows,
@@ -1227,7 +1236,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			}
 		}
 		if (!sameKeys && incoming == null) {
-			if (pairedRewrite && domain != null && source.changes != null && rows.generationCount() <= 3
+			if (pairedRewrite && domain != null && source.changes != null && boundedPairRewrite(source, rows)
 					&& largeDirectory(rows, rows.generationCount())) {
 				for (int i = 0; i < rows.generationCount(); i++) {
 					var generation = rows.generation(i);
@@ -1874,7 +1883,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				&& !worker.unavailable() && !worker.stopped()) {
 			return source.liveTail.postings.retain();
 		}
-		if (prefix != null || derived() || rows.generationCount() < 2 || rows.generationCount() > 3
+		if (prefix != null || derived() || rows.generationCount() < 2 || !boundedPairRewrite(source, rows)
 				|| !largeDirectory(rows, rows.generationCount())
 				|| source.correctionIndex.rootCount() != prior.exceptionCount()
 				|| added <= BATCH_SIZE || !LmdbCompactLiteralPostings.canOfferCorrections(account, added)

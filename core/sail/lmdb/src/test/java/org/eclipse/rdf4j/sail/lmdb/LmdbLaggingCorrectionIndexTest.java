@@ -1778,6 +1778,12 @@ class LmdbLaggingCorrectionIndexTest {
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "false")
+	void disjointSeventhCommitBuildsCurrentPairWithoutPreview(@TempDir File directory) throws Exception {
+		disrupted(directory, false, true);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "false")
 	void interveningCommitStrandsSpeculativeDictionaryReads(@TempDir File directory) throws Exception {
 		var off = disrupted(new File(directory, "off"), false, false);
 		System.setProperty("rdf4j.lmdb.adjacency.previewCorrections", "true");
@@ -1873,7 +1879,14 @@ class LmdbLaggingCorrectionIndexTest {
 				current.awaitLexicalForTest();
 				var merged = current.eager(current.bindPredicate(predicate),
 						LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
-				assertThat(merged.pairedCorrections).isNull();
+				if (preview) {
+					assertThat(merged.pairedCorrections).isNull();
+				} else {
+					assertThat(merged.pairedCorrections).as("index the live suffix at full fold").isNotNull();
+					assertThat(merged.partialPair).isNull();
+					assertThat(merged.changes.exceptionCount()).isEqualTo(2 * live + (appendOnly ? 1 : 0));
+					assertThat(candidates(direct, predicate)).isEqualTo(expected.length);
+				}
 				assertThat(merged.liveTail).isNull();
 				assertThat(pin.servesSnapshot()).isTrue();
 				try (var view = direct.adjacency(pin, predicate, false, true)) {
