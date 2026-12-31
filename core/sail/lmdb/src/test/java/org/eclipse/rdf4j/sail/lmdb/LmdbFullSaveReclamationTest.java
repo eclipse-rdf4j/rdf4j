@@ -118,6 +118,13 @@ class LmdbFullSaveReclamationTest {
 				var vf = reader.getValueFactory();
 				assertThat(reader.hasStatement(vf.createIRI("urn:other"), vf.createIRI("urn:edited"),
 						vf.createLiteral("newly inserted", "en"), false)).isTrue();
+				long predicate = store.getBackingStore().valueStore().getId(vf.createIRI("urn:edited"));
+				var added = base.eager(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				assertThat(added.featureGap(0, 1, LmdbGroupFeatures.LANGUAGE, LmdbGroupFeatures.languageBit("en")))
+						.isZero();
+				assertThat(added.featureGap(0, 1, LmdbGroupFeatures.LANGUAGE, LmdbGroupFeatures.languageBit("fr")))
+						.as("absent language on a newly introduced predicate")
+						.isOne();
 			}
 			assertThat(base.lexicalDiagnostics()).contains(repair ? "lexical=ready" : "lexical=restored")
 					.doesNotContain("+replay");

@@ -3191,11 +3191,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 			long reads = worker == null ? 0 : worker.dictionaryReads();
 			var merger = new Merger(target, domain, worker, scratch);
-			if (source != null && !LmdbAdjacencyPlane.isOutgoing(direction)) {
-				// A partial fold can leave every page unknown, so no mask survives to copy.
-				// Rebuild coverage while reading the missing literal pages at the head.
-				merger.rebuildGroupMasks = source.groupMasks != null || source.known < source.pages;
-				merger.rebuildRuns = source.runs == null ? null : replacementRuns;
+			if (!LmdbAdjacencyPlane.isOutgoing(direction)) {
+				// New predicates and partial folds can have no masks to copy. Collect
+				// coverage while reading their literal pages at the head.
+				merger.rebuildGroupMasks = source == null || source.groupMasks != null || source.known < source.pages;
+				merger.rebuildRuns = source != null && source.runs != null ? replacementRuns : null;
 			}
 			boolean prepared = false;
 			boolean firstBatch = false;
