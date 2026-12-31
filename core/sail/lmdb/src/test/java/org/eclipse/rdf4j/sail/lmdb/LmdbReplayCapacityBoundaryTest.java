@@ -16,6 +16,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -73,6 +75,74 @@ class LmdbReplayCapacityBoundaryTest {
 	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "requireRestore")
 	void neutralReplayRestoresDefaultHeadroomWithoutRefreshing(@TempDir File directory) throws Exception {
 		checkNeutralReplay(directory, (CAPACITY - 2) / 2, true);
+	}
+
+	@Test
+	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds")
+	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "requireRestore")
+	void neutralReplayWithoutMoreCommitsIgnoresStaleRedo(@TempDir File directory) throws Exception {
+		String strict = LmdbAdjacencyCheckpoint.PREFIX + "requireRestore";
+		String limit = LmdbAdjacencyCheckpoint.PREFIX + "maxReplayBytes";
+		System.setProperty(limit, Integer.toString(4 * LmdbSnapshotJournal.EVENT));
+		try {
+			seed(directory);
+			var image = directory.toPath().resolve("adjacency.snapshot");
+			var redo = directory.toPath().resolve("adjacency.snapshot.redo");
+			var initial = new LmdbStore(directory, config(true));
+			var writer = new SailRepository(initial);
+			LmdbDirectAdjacencyStore direct;
+			try (var c = writer.getConnection()) {
+				direct = ready(initial);
+				awaitImage(direct, image);
+				var zero = c.getValueFactory().createLiteral(0);
+				c.add(RDF.VALUE, RDF.VALUE, zero);
+				c.remove(RDF.VALUE, RDF.VALUE, zero);
+				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			} finally {
+				writer.shutDown();
+			}
+			assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+			var primary = LmdbSnapshotFileKey.read(image);
+			var journal = LmdbSnapshotFileKey.read(redo);
+			var original = Files.readAllBytes(redo);
+			assertThat(original).hasSize(Long.BYTES + 2 * LmdbSnapshotJournal.EVENT);
+			var digest = MessageDigest.getInstance("SHA-256")
+					.digest(Arrays.copyOfRange(original, Long.BYTES, original.length));
+			byte[] expected = null;
+			System.setProperty(strict, "true");
+			// Consume the authenticated replay once. Neither later open may use the leftover file.
+			for (int open = 0; open < 3; open++) {
+				var store = new LmdbStore(directory, config(true));
+				var repo = new SailRepository(store);
+				try (var c = repo.getConnection()) {
+					direct = ready(store);
+					var backing = store.getBackingStore();
+					long tx = backing.getTripleStore().trustedTransactionId();
+					byte[] seal = backing.valueStore().verifiedAdjacencyDigest(tx);
+					assertThat(seal).hasSize(64);
+					assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+					assertThat(direct.applierStateForTest().base().lexicalDiagnostics().contains("restored+replay"))
+							.isEqualTo(open == 0);
+					if (open == 0) {
+						assertThat(Arrays.copyOfRange(seal, 32, 64)).isEqualTo(digest);
+						expected = Arrays.copyOf(seal, 64);
+						Arrays.fill(expected, 32, 64, (byte) 0);
+					} else {
+						assertThat(seal).isEqualTo(expected);
+					}
+					assertAnswers(c, 0, Trace.BOUNDARY);
+				} finally {
+					repo.shutDown();
+				}
+				assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+				assertThat(LmdbSnapshotFileKey.read(image)).isEqualTo(primary);
+				assertThat(LmdbSnapshotFileKey.read(redo)).isEqualTo(journal);
+				assertThat(Files.readAllBytes(redo)).isEqualTo(original);
+			}
+		} finally {
+			System.clearProperty(strict);
+			System.clearProperty(limit);
+		}
 	}
 
 	private static void checkNeutralReplay(File directory, int pairs, boolean neutral) throws Exception {
