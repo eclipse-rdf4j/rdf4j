@@ -1047,7 +1047,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 
 	/** Waits until no merge or fold is running or queued (and nothing else is in flight). */
 	void awaitCompactionForTest() {
-		awaitApplierIdleForTest(60, TimeUnit.SECONDS);
+		if (!awaitApplierIdleForTest(60, TimeUnit.SECONDS)) {
+			throw new IllegalStateException("Adjacency compaction did not become idle within 60 seconds");
+		}
 	}
 
 	boolean compactionInFlightForTest() {
