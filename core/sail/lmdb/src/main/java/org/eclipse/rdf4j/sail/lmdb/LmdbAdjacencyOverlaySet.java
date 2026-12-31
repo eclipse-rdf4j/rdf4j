@@ -689,10 +689,36 @@ final class LmdbAdjacencyOverlaySet {
 
 	private static LatestRowNode with(LatestRowNode root, LmdbAdjacencyDeltaGeneration generation,
 			int generationIndex) {
-		for (int row = 0; row < generation.rowCount(); row++) {
+		int rows = Math.toIntExact(generation.rowCount());
+		if (root == null && rows > 1 && strictlyOrdered(generation, rows)) {
+			// No older keys to retain. Build one immutable node per row without copying insertion paths.
+			return balancedRows(generation, generationIndex, 0, rows);
+		}
+		for (int row = 0; row < rows; row++) {
 			root = put(root, generation, generationIndex, row);
 		}
 		return root;
+	}
+
+	private static boolean strictlyOrdered(LmdbAdjacencyDeltaGeneration generation, int rows) {
+		for (int i = 1; i < rows; i++) {
+			if (compare(generation.rowKeyAt(i), generation.rowPlaneAt(i), generation.rowPredicateAt(i),
+					generation, i - 1) <= 0) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private static LatestRowNode balancedRows(LmdbAdjacencyDeltaGeneration generation, int generationIndex,
+			int from, int to) {
+		if (from == to) {
+			return null;
+		}
+		int middle = (from + to) >>> 1;
+		return new LatestRowNode(generation, generationIndex, middle,
+				balancedRows(generation, generationIndex, from, middle),
+				balancedRows(generation, generationIndex, middle + 1, to));
 	}
 
 	private static LatestRowNode put(LatestRowNode node, LmdbAdjacencyDeltaGeneration generation,
