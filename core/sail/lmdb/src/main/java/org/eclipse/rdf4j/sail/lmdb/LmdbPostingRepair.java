@@ -419,11 +419,19 @@ final class LmdbPostingRepair {
 					// Preserve the scanned range and its gaps until a split replacement has a
 					// directory. Otherwise a late refusal throws away every successful sibling.
 					boolean split = part.owner.count > 1;
+					// Two damaged adjacent ranges can share a serial writer. Bound the lease to
+					// one stripe. Never widen a replay across an intact or still pending range.
+					Part peer = i + 1 < parts.size() ? parts.get(i + 1) : null;
+					boolean pair = part.owner.keys >= STRIPE_KEYS && part.owner.changes == null
+							&& part.owner.foldedPlane == null && part.owner.proof == null
+							&& peer != null && peer.owner == part.owner && peer.heapLoss && peer.resume < 0
+							&& peer.from == part.to && peer.to - part.from <= STRIPE_KEYS;
+					long end = pair ? peer.to : part.to;
 					if (split) {
 						// One scratch lane does not cover insertions during replay. Forecast the two
 						// 64-byte allowances per key, including the preceding serial scan's transient
 						// heap growth when larger. Cap the advisory probe at one stripe's forecast.
-						long remaining = Math.min(STRIPE_KEYS, part.to - part.from);
+						long remaining = Math.min(STRIPE_KEYS, end - part.from);
 						long forecast = Math.min(128L * STRIPE_KEYS,
 								Math.max(128L * remaining, part.owner.replayGrowth));
 						account.buildSearchHeadroom(forecast, this::current, "posting-repair-scan");
@@ -434,13 +442,18 @@ final class LmdbPostingRepair {
 						part.postings.close();
 						part.postings = null;
 					}
-					var replacement = new Part(part.owner, part.from, part.to);
+					var replacement = new Part(part.owner, part.from, end);
 					long before = account.searchHeapRefusals();
 					if (replacement.allocatePostings() || account.recoverPublication(before, this::current,
 							"posting-repair-directory") && replacement.allocatePostings()) {
 						parts.set(i, replacement);
 						if (split) {
 							part.postings.close();
+						}
+						if (pair) {
+							peer.postings.close();
+							peer.postings = null;
+							i++;
 						}
 						part = replacement;
 						if (!current()) {
