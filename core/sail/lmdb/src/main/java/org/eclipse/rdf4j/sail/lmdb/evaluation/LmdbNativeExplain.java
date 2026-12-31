@@ -234,6 +234,28 @@ final class LmdbNativeExplain {
 		}
 	}
 
+	static void maxRuntimeMetric(TupleExpr expr, String metricName, long sample) {
+		if (sample == 0L) {
+			return;
+		}
+		expr = logicalOrigin(expr);
+		if (expr == null || !expr.isRuntimeTelemetryEnabled()) {
+			return;
+		}
+		maxRuntimeMetricNode(expr, metricName, sample);
+		if (expr instanceof QueryRoot root) {
+			maxRuntimeMetricNode(root.getArg(), metricName, sample);
+		}
+	}
+
+	private static void maxRuntimeMetricNode(TupleExpr expr, String metricName, long sample) {
+		synchronized (expr) {
+			if (sample > expr.getLongMetricActual(metricName)) {
+				expr.setLongMetricActual(metricName, sample);
+			}
+		}
+	}
+
 	/** Publish a measured zero as well, so an absent observation cannot masquerade as a negative control. */
 	static void addObservedMetric(TupleExpr expr, String metricName, long delta) {
 		expr = logicalOrigin(expr);

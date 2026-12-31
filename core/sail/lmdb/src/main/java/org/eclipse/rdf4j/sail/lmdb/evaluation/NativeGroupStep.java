@@ -3059,6 +3059,9 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 					RowCursor opened = input.open(row);
 					try (RowCursor cursor = row.aggregateInput(
 							opaque ? LmdbNativeFactorAlgebra.logical(opened, row) : opened)) {
+						if (row.runtimePlan != null && input instanceof JoinPlan join && opened instanceof JoinCursor) {
+							row.runtimePlan.openedNestedLoop(join);
+						}
 						int probePollTick1 = 0;
 						while (advance(cursor)) {
 							LmdbNativeProbeDeadline.poll(++probePollTick1);

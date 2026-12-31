@@ -3172,7 +3172,7 @@ final class PathCursor implements RowCursor {
 		}
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "nativePathExpansionsActual", expansions);
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "nativePathFrontierLevelsActual", frontierLevels);
-		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "nativePathMaximumFrontierWidthActual",
+		LmdbNativeExplain.maxRuntimeMetric(row.telemetryTarget, "nativePathMaximumFrontierWidthActual",
 				maximumFrontierWidth);
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "nativePathCsrFrontierLevelsActual",
 				csrFrontierLevels);

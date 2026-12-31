@@ -414,6 +414,19 @@ final class LmdbNativeRuntimePlan {
 					+ expected + (run == 1D ? "" : " meanRun=" + run) + " upper=full-scan";
 		}
 
+		// A sequential aggregate can open a binary join directly, outside multi-join activation.
+		// Keep any more specific child order or fallback already recorded for this invocation.
+		void openedNestedLoop(JoinPlan join) {
+			synchronized (this) {
+				if (!"NOT_ACTIVATED".equals(strategy) || !actualOrder.isEmpty()) {
+					return;
+				}
+				strategy = LmdbNativeAttemptMetrics.PATH_NESTED_LOOP;
+				setActualOrder(new SlotPlan[] { join });
+			}
+			publishIfAllowed();
+		}
+
 		void activate(String strategy, SlotPlan[] order) {
 			synchronized (this) {
 				if (strategy.equals(this.strategy) && (order == null || order == lastRenderedOrder)) {
