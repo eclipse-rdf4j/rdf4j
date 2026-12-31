@@ -1659,7 +1659,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				return null;
 			}
 			try {
-				return fold(saved, overlay, 1).base();
+				// The outer build classifies replay failures after checkpoint cleanup. Recording
+				// a private cancellation as a serving fold failure would poison strict commits.
+				return foldBase(saved, overlay, 1).base();
 			} finally {
 				overlay.release();
 			}
@@ -1948,6 +1950,22 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		@Override
 		public Fold<LmdbInMemoryAdjacencyIndex> fold(LmdbInMemoryAdjacencyIndex base,
 				LmdbAdjacencyOverlaySet overlays, int prefixCount) {
+			try {
+				return foldBase(base, overlays, prefixCount);
+			} catch (RuntimeException | Error failure) {
+				// Shutdown interrupts active workers after the applier has published CLOSED. Propagate the
+				// cancelled outcome for normal retirement without recording it as a strict maintenance fault.
+				boolean cancelledOnClose = closed && failure instanceof CancellationException
+						&& Thread.currentThread().isInterrupted() && failure.getSuppressed().length == 0;
+				if (!cancelledOnClose && !(failure instanceof LmdbAdjacencyMemoryRefusedException)) {
+					rememberUnexpectedMaintenanceFailure(failure);
+				}
+				throw failure;
+			}
+		}
+
+		private Fold<LmdbInMemoryAdjacencyIndex> foldBase(LmdbInMemoryAdjacencyIndex base,
+				LmdbAdjacencyOverlaySet overlays, int prefixCount) {
 			long started = System.nanoTime();
 			LmdbAdjacencyOverlaySet prefix = overlays;
 			boolean ownsPrefix = false;
@@ -1980,15 +1998,6 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 						result.rewrite().sharedShardCount(), result.rewrite().replacedShardCount(),
 						result.rewrite().allocatedNativeBytes());
 				return new Fold<>(result.base(), prefix.generation(prefixCount - 1).revision());
-			} catch (RuntimeException | Error failure) {
-				// Shutdown interrupts active workers after the applier has published CLOSED. Propagate the
-				// cancelled outcome for normal retirement without recording it as a strict maintenance fault.
-				boolean cancelledOnClose = closed && failure instanceof CancellationException
-						&& Thread.currentThread().isInterrupted() && failure.getSuppressed().length == 0;
-				if (!cancelledOnClose && !(failure instanceof LmdbAdjacencyMemoryRefusedException)) {
-					rememberUnexpectedMaintenanceFailure(failure);
-				}
-				throw failure;
 			} finally {
 				if (ownsPrefix) {
 					prefix.release();

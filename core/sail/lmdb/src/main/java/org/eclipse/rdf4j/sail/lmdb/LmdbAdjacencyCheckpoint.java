@@ -17,6 +17,7 @@ import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
@@ -138,11 +139,39 @@ final class LmdbAdjacencyCheckpoint {
 		LmdbInMemoryAdjacencyIndex apply(LmdbInMemoryAdjacencyIndex base, SealedDirectDelta delta);
 	}
 
+	// A null restore starts a primary scan, and a generic I/O failure schedules one on retry.
+	// Cancellation permits neither. An unchanged pair may authenticate the old seal again on
+	// clean close, but a newer commit or a discarded journal always wins.
+	private synchronized void checkRestoreActive(Throwable cause) {
+		if (!stopping && !Thread.currentThread().isInterrupted()) {
+			return;
+		}
+		if (startupSeal == StartupSeal.ATTEMPTED && journal == null) {
+			startupSeal = StartupSeal.DEFERRED;
+		}
+		var cancelled = new LmdbAdjacencyBuildUnavailableException("LMDB adjacency checkpoint restore cancelled");
+		if (cause != null) {
+			cancelled.initCause(cause);
+		}
+		throw cancelled;
+	}
+
 	/** Invoked on the build worker after pinning both the data revision and the native transaction family. */
 	LmdbInMemoryAdjacencyIndex restore(LmdbAdjacencyBuildTxnFamily source, LmdbAdjacencyCoverage coverage,
 			long regionBytes, boolean restoreOnly, boolean requireExistingPostings, Replay replay) throws IOException {
+		var result = tryRestore(source, coverage, regionBytes, restoreOnly, requireExistingPostings, replay);
+		if (result == null) {
+			// Rejection diagnostics and private cleanup can themselves race shutdown.
+			checkRestoreActive(null);
+		}
+		return result;
+	}
+
+	private LmdbInMemoryAdjacencyIndex tryRestore(LmdbAdjacencyBuildTxnFamily source, LmdbAdjacencyCoverage coverage,
+			long regionBytes, boolean restoreOnly, boolean requireExistingPostings, Replay replay) throws IOException {
 		synchronized (this) {
-			if (startupSeal != StartupSeal.UNUSED || stopping || source.snapshotRevision() != 0
+			checkRestoreActive(null);
+			if (startupSeal != StartupSeal.UNUSED || source.snapshotRevision() != 0
 					|| !coverage.isFull() || journal != null) {
 				return null;
 			}
@@ -213,10 +242,10 @@ final class LmdbAdjacencyCheckpoint {
 					}
 				} catch (IOException | UncheckedIOException | LmdbAdjacencyMemoryRefusedException
 						| UnsupportedOperationException unavailable) {
-					if (requireExistingPostings) {
+					if (requireExistingPostings || unavailable.getSuppressed().length != 0) {
 						throw unavailable;
 					}
-					LmdbSnapshotCodec.checkCancelled();
+					checkRestoreActive(unavailable);
 					logger.info("Declining optional recovered postings for {}: {}", account.repositoryId(),
 							unavailable.toString());
 					// Keep the authenticated reference on a live refusal. Future opens still verify every byte.
@@ -339,7 +368,8 @@ final class LmdbAdjacencyCheckpoint {
 				restoredLexical = index.lexicalDiagnostics();
 			}
 			synchronized (this) {
-				if (stopping || requireExistingPostings && startupSeal != StartupSeal.DEFERRED) {
+				checkRestoreActive(null);
+				if (requireExistingPostings && startupSeal != StartupSeal.DEFERRED) {
 					return null;
 				}
 				if (requireExistingPostings) {
@@ -384,13 +414,17 @@ final class LmdbAdjacencyCheckpoint {
 					!numeric ? "skipped" : stats.tracksIntegers() ? "rebuilt" : "refused", statisticsNanos,
 					work.restore, pricingBytes, pricingNanos);
 			return index;
-		} catch (LmdbAdjacencyBuildInvalidatedException invalidated) {
-			throw invalidated;
+		} catch (LmdbAdjacencyBuildInvalidatedException | CancellationException failure) {
+			if (failure.getSuppressed().length == 0) {
+				checkRestoreActive(failure);
+			}
+			throw failure;
 		} catch (IOException | UncheckedIOException | LmdbAdjacencyMemoryRefusedException
 				| UnsupportedOperationException rejected) {
-			if (Thread.currentThread().isInterrupted()) {
-				throw new IOException("Interrupted while restoring LMDB adjacency checkpoint", rejected);
+			if (rejected.getSuppressed().length != 0) {
+				throw rejected;
 			}
+			checkRestoreActive(rejected);
 			if (rejected instanceof LmdbSnapshotCodec.AdmissionRefusedException
 					|| rejected instanceof LmdbAdjacencyMemoryRefusedException
 					|| rejected instanceof LmdbRoutingResidency.Refused || restoreOnly) {
