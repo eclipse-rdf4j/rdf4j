@@ -34,7 +34,10 @@ public interface LmdbValue extends Value {
 		boolean resolve(long id, LmdbValue value);
 	}
 
-	/** A native ID and revision, with provenance for a completed dictionary decode when available. */
+	/**
+	 * A native ID and revision, with provenance for a completed dictionary decode when available. This identity is
+	 * metadata, not a reservation of a read snapshot or value epoch.
+	 */
 	record InternalIdentity(long id, ValueStoreRevision revision, boolean decodedFromDictionary) {
 		public InternalIdentity(long id, ValueStoreRevision revision) {
 			this(id, revision, false);
@@ -137,7 +140,10 @@ public interface LmdbValue extends Value {
 	}
 
 	/**
-	 * Gets the ID that is used in the lmdb store for this Value.
+	 * Gets the ID that is used in the LMDB store for this Value. A dictionary-backed ID is not a durable RDF term
+	 * identity. Callers must retain its originating snapshot or corresponding value epoch protection (or its active
+	 * writer's valid association) while retaining or using the number. Keeping a fully initialized value or its
+	 * revision metadata alone does not establish ID ownership. See {@link org.eclipse.rdf4j.sail.lmdb.ValueStore}.
 	 *
 	 * @return The value's ID, or {@link #UNKNOWN_ID} if not yet set.
 	 */
@@ -183,8 +189,9 @@ public interface LmdbValue extends Value {
 	}
 
 	/**
-	 * Gets the revision of the value store that created this value. The value's internal ID is only valid when it's
-	 * value store revision is equal to the value store's current revision.
+	 * Gets the revision of the value store that last assigned this value's internal ID. Revision equality is used to
+	 * validate cached ID associations, but the revision alone is not a lifetime guarantee. A retained older snapshot or
+	 * epoch may still own its association; a caller must not reassign a stale ID to a newer revision.
 	 *
 	 * @return The revision of the value store that created this value at the time it last set the value's internal ID.
 	 */
