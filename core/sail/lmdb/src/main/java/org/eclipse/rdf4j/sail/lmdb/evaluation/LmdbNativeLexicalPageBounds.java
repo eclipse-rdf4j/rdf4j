@@ -442,40 +442,72 @@ final class LmdbNativeLexicalPageBounds {
 					return null;
 				}
 				long[] candidates = view.lexicalCandidates(needle, false);
-				if (candidates == null) {
+				if (candidates != null) {
+					return subtractMatches(input, slot, row, view, weight, candidates, null, candidates.length);
+				}
+				// A folded correction may include tombstones. Only consume a complete, bounded set
+				// resolved on this immutable binding. Live changes retain the ordinary fallback.
+				if (view.hasDeferredCounts()) {
 					return null;
 				}
-				// Only a complete necessary-feature list can narrow the search. Verify the original expression
-				// once per remaining ID and remove the full visible weight of rejected objects.
-				long total = weight;
-				for (long id : candidates) {
-					row.cancellation.check();
-					long handle = view.find(id);
-					if (handle <= 0) {
+				try (var extra = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
+						.reserveIfAvailable(3L * (32L + 4096L * Long.BYTES))) {
+					if (extra == null) {
 						return null;
 					}
-					int mark = row.mark();
-					try {
-						if (!row.bind(slot, id)) {
-							return null;
-						}
-						if (!input.filter.accept(row)) {
-							long amount = view.size(handle);
-							if (amount <= 0 || amount > total) {
-								return null;
-							}
-							total -= amount;
-						}
-					} finally {
-						row.rollback(mark);
+					var batches = view.lexicalCandidateBatches(needle, false, row.cancellation::check);
+					if (!(batches instanceof NativeAdjacency.ResolvedLexicalBatches resolved)
+							|| batches instanceof NativeAdjacency.LexicalPostingBatches) {
+						return null;
 					}
+					long[] ids = new long[4096];
+					long[] handles = new long[4096];
+					int count = resolved.readResolved(ids, handles);
+					if (count < 0 || count > ids.length || !resolved.hasResolvedHandles()
+							|| count > 0 && resolved.applyAsInt(new long[4096]) != 0) {
+						return null;
+					}
+					return subtractMatches(input, slot, row, view, weight, ids, handles, count);
 				}
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "negativeLiteralWeightActual", weight);
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "negativeLiteralVerificationsActual",
-						candidates.length);
-				return BigInteger.valueOf(total);
 			}
 		}
+	}
+
+	private static BigInteger subtractMatches(FilterPlan input, int slot, RowState row, NativeAdjacency view,
+			long weight, long[] candidates, long[] handles, int count) throws IOException {
+		long total = weight;
+		int verified = 0;
+		for (int i = 0; i < count; i++) {
+			row.cancellation.check();
+			long id = candidates[i];
+			long handle = handles == null ? view.find(id) : handles[i];
+			if (handles != null && handle == NativeAdjacency.NOT_FOUND) {
+				continue;
+			}
+			if (handle <= 0) {
+				return null;
+			}
+			verified++;
+			int mark = row.mark();
+			try {
+				if (!row.bind(slot, id)) {
+					return null;
+				}
+				if (!input.filter.accept(row)) {
+					long amount = view.size(handle);
+					if (amount <= 0 || amount > total) {
+						return null;
+					}
+					total -= amount;
+				}
+			} finally {
+				row.rollback(mark);
+			}
+		}
+		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "negativeLiteralWeightActual", weight);
+		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "negativeLiteralVerificationsActual",
+				verified);
+		return BigInteger.valueOf(total);
 	}
 
 	private static long countCandidates(RowState row, NativeAdjacency view, LmdbNativeStructuralFilter filter,
