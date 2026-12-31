@@ -92,7 +92,12 @@ class LmdbPopulationAggregateTest {
 			bounded.setIncludeInferred(false);
 			bounded.setLmdbResultCacheRequested(false);
 			assertThat(QueryResults.asList(bounded.evaluate())).isEqualTo(expected.subList(0, 2));
-			assertThat(bounded.explain(Explanation.Level.Telemetry).toJson()).doesNotContain("orderedFullSort");
+			String limited = bounded.explain(Explanation.Level.Telemetry).toJson();
+			assertThat(limited).doesNotContain("orderedFullSort").contains("orderedTopK");
+			var boundedOrder = mapper.readTree(limited).path("plans").path(0);
+			assertThat(boundedOrder.path("type").asString()).isEqualTo("Order");
+			assertThat(boundedOrder.path("stringMetricsActual").path(LmdbNativeExplain.EXECUTION_PATH).asString())
+					.isEqualTo("orderedTopK");
 			assertThat(plan).containsPattern("\"nativeExecutionPath\"\\s*:\\s*\"nestedLoop\"");
 			assertThat(plan).containsPattern("\"packedFusedValuesActual\"\\s*:\\s*1000\\b");
 			assertThat(plan).containsPattern("\"nativeGroupInputRowsActual\"\\s*:\\s*895\\b");

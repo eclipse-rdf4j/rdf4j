@@ -633,13 +633,13 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 	}
 
 	/** Offers a complete producer/consumer pair only for an unfiltered, fixed-plane grouped COUNT stream. */
-	QueryEvaluationStep adjacencyTopK(String[] names, boolean[] ascending, boolean strict, int offset, int retained,
+	QueryEvaluationStep adjacencyTopK(NativeRootPipeline.GroupRank rank, boolean strict, int offset, int retained,
 			QueryEvaluationStep fallback) {
 		if (adjacencyAggregate == null || groupSlots.length != 1 || havingCondition != null
 				|| forcedExecutionStrategyName() != null) {
 			return null;
 		}
-		int[] keys = adjacencyAggregate.directionalOrderColumns(layout.slotName(groupSlots[0]), names);
+		int[] keys = adjacencyAggregate.directionalOrderColumns(layout.slotName(groupSlots[0]), rank.variables());
 		if (keys == null || offset == retained) {
 			return null;
 		}
@@ -662,7 +662,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 					try (NativeCancellationToken.Scope ignored = owner.cancellation.enter()) {
 						RowState row = new RowState(evaluation, layout, bindings, originalExpr, owner.cancellation);
 						CloseableIteration<BindingSet> result = initializeRow(row, bindings, evaluation, layout)
-								? adjacencyAggregate.directionalTopK(owner, row, keys, ascending,
+								? adjacencyAggregate.directionalTopK(owner, row, keys, rank.ascending(),
 										owner.aggContext.comparator, offset, retained)
 								: null;
 						try {
@@ -675,6 +675,8 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 							LmdbNativeDispatchLoop.logDirect(originalExpr, "ORDER BY dispatch",
 									LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K,
 									"Bounded TopK over adjacency group counts");
+							LmdbNativeExplain.recordExecutionPath(rank.target(),
+									LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K);
 							return result;
 						} catch (RuntimeException | Error failure) {
 							KernelRuntime.rethrowCloseFailureIfNotPrimary(KernelRuntime.closeResource(result, failure),
@@ -1280,6 +1282,8 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				}
 				LmdbNativeDispatchLoop.logDirect(explainTarget, "ORDER BY dispatch",
 						LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K, "Bounded top-K over completed group rows");
+				LmdbNativeExplain.recordExecutionPath(rankedOutput.order().target(),
+						LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K);
 				ranking.complete();
 			}
 			inputPhases.complete();

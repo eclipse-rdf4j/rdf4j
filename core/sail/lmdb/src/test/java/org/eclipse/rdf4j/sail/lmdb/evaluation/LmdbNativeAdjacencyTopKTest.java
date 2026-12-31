@@ -842,6 +842,11 @@ class LmdbNativeAdjacencyTopKTest {
 					.contains("physical-group-top-k", "spill");
 			assertThat(invocations).hasValue(32);
 			assertThat(memory.usedBytes()).isZero();
+			assertThat(connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toJson())
+					.contains("orderedTopK")
+					.doesNotContain("orderedFullSort");
+			assertThat(invocations).hasValue(64);
+			assertThat(memory.usedBytes()).isZero();
 		} finally {
 			LmdbNativeHashJoin.queryMemoryOverride = previous;
 			FunctionRegistry.getInstance().remove(orderKey);
@@ -927,6 +932,9 @@ class LmdbNativeAdjacencyTopKTest {
 						.containsExactlyInAnyOrder("resource", "count", "sample"));
 			}
 			assertBoundedExecution(trace, "physical-group-top-k", "physical grouped TopK");
+			assertThat(connection.prepareTupleQuery(query + " OFFSET 3 LIMIT 10")
+					.explain(Explanation.Level.Telemetry)
+					.toJson()).contains("orderedTopK").doesNotContain("orderedFullSort");
 		} finally {
 			repository.shutDown();
 			restoreProperty(property, previous);
@@ -994,6 +1002,9 @@ class LmdbNativeAdjacencyTopKTest {
 			assertThat(bounded).allSatisfy(row -> assertThat(((Literal) row.getValue("count")).longValue())
 					.isEqualTo(outgoingDistinct ? 1 : 3));
 			assertBoundedExecution(trace, "adjacency-group-top-k", "adjacency grouped TopK");
+			assertThat(connection.prepareTupleQuery(boundedQuery)
+					.explain(Explanation.Level.Telemetry)
+					.toJson()).contains("orderedTopK").doesNotContain("orderedFullSort");
 		} finally {
 			repository.shutDown();
 			restoreProperty(property, previous);

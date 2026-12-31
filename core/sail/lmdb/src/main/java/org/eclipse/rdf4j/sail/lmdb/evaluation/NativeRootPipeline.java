@@ -157,7 +157,7 @@ final class NativeRootPipeline {
 				// ORDER BY directly under a bounded LIMIT: keep only the offset+limit best rows (stable among equal
 				// keys, exactly as the complete sort followed by the slice would) instead of staging every row.
 				long retained = Math.max(0L, slice.getOffset()) + slice.getLimit();
-				step = new NativeTopKStep(step, compiledOrderKeys.get(order), strict,
+				step = new NativeTopKStep(step, order, compiledOrderKeys.get(order), strict,
 						strategy.getQueryExecutionPolicy(), Math.max(0L, slice.getOffset()), slice.getLimit(),
 						retained, planner.invocationSource(PlanValueCatalog.EMPTY)).withGroupedInput();
 				description = "TopK(offset=" + Math.max(0L, slice.getOffset()) + ", limit=" + slice.getLimit()
@@ -199,7 +199,8 @@ final class NativeRootPipeline {
 		}
 		if (input instanceof NativeOrderStep order) {
 			long offset = Math.max(0L, slice.getOffset());
-			return new NativeTopKStep(order.arg, order.keys, order.strict, order.policy, offset, slice.getLimit(),
+			return new NativeTopKStep(order.arg, order.order, order.keys, order.strict, order.policy, offset,
+					slice.getLimit(),
 					offset + slice.getLimit(), source).withGroupedInput();
 		}
 		return null;
@@ -386,6 +387,7 @@ final class NativeRootPipeline {
 	private static final class NativeTopKStep implements QueryEvaluationStep, LmdbNativePhysicalPlan {
 		private final QueryEvaluationStep arg;
 		private final OrderKey[] keys;
+		private final Order target;
 		private final boolean strict;
 		private final QueryExecutionPolicy policy;
 		private final long offset;
@@ -394,14 +396,17 @@ final class NativeRootPipeline {
 		private final NativeLmdbQuerySource source;
 		private final QueryEvaluationStep fused;
 
-		private NativeTopKStep(QueryEvaluationStep arg, OrderKey[] keys, boolean strict, QueryExecutionPolicy policy,
-				long offset, long limit, long retained, NativeLmdbQuerySource source) {
-			this(arg, keys, strict, policy, offset, limit, retained, source, null);
+		private NativeTopKStep(QueryEvaluationStep arg, Order target, OrderKey[] keys, boolean strict,
+				QueryExecutionPolicy policy, long offset, long limit, long retained,
+				NativeLmdbQuerySource source) {
+			this(arg, target, keys, strict, policy, offset, limit, retained, source, null);
 		}
 
-		private NativeTopKStep(QueryEvaluationStep arg, OrderKey[] keys, boolean strict, QueryExecutionPolicy policy,
-				long offset, long limit, long retained, NativeLmdbQuerySource source, QueryEvaluationStep fused) {
+		private NativeTopKStep(QueryEvaluationStep arg, Order target, OrderKey[] keys, boolean strict,
+				QueryExecutionPolicy policy, long offset, long limit, long retained,
+				NativeLmdbQuerySource source, QueryEvaluationStep fused) {
 			this.arg = arg;
+			this.target = target;
 			this.keys = keys;
 			this.strict = strict;
 			this.policy = policy;
@@ -413,10 +418,10 @@ final class NativeRootPipeline {
 		}
 
 		QueryEvaluationStep withGroupedInput() {
-			GroupRank order = GroupRank.create(keys);
+			GroupRank order = GroupRank.create(target, keys);
 			QueryEvaluationStep fused = order == null ? null : groupedTopK(arg, order);
 			return fused == null ? this
-					: new NativeTopKStep(arg, keys, strict, policy, offset, limit, retained, source, fused);
+					: new NativeTopKStep(arg, target, keys, strict, policy, offset, limit, retained, source, fused);
 		}
 
 		private QueryEvaluationStep groupedTopK(QueryEvaluationStep child, GroupRank order) {
@@ -437,13 +442,13 @@ final class NativeRootPipeline {
 			}
 			int first = Math.toIntExact(offset);
 			int capacity = Math.toIntExact(retained);
-			QueryEvaluationStep fallback = new NativeTopKStep(order.withFilters(child), keys, strict, policy,
+			QueryEvaluationStep fallback = new NativeTopKStep(order.withFilters(child), target, keys, strict, policy,
 					offset, limit, retained, source);
 			QueryEvaluationStep ranked = group.rankCompletedGroups(order, first, capacity, fallback);
 			if (order.variables() == null || !order.filters().isEmpty()) {
 				return ranked;
 			}
-			QueryEvaluationStep adjacency = group.adjacencyTopK(order.variables(), order.ascending(), strict, first,
+			QueryEvaluationStep adjacency = group.adjacencyTopK(order, strict, first,
 					capacity,
 					ranked == null ? fallback : ranked);
 			return adjacency == null ? ranked : adjacency;
@@ -465,8 +470,8 @@ final class NativeRootPipeline {
 			LmdbNativeDispatchLoop.logDirect(null, "ORDER BY dispatch", LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K,
 					"Bounded top-K over the staged input");
 			CloseableIteration<BindingSet> delegate = arg.evaluate(bindings);
-			return new TopKIteration(delegate, keys, strict, NativeExecutionContextCarrier.contextOf(delegate), policy,
-					offset, limit, retained);
+			return new TopKIteration(delegate, target, keys, strict, NativeExecutionContextCarrier.contextOf(delegate),
+					policy, offset, limit, retained);
 		}
 
 		private CloseableIteration<BindingSet> evaluatePhysical(BindingSet bindings, NativeResultStep nativeStep) {
@@ -563,6 +568,7 @@ final class NativeRootPipeline {
 				}
 				LmdbNativeDispatchLoop.logDirect(null, "ORDER BY dispatch", LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K,
 						"Bounded top-K over completed native result rows");
+				LmdbNativeExplain.recordExecutionPath(target, LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K);
 				return new CloseableIteratorIteration<BindingSet>(ordered.iterator()) {
 					@Override
 					protected void handleClose() {
@@ -589,9 +595,10 @@ final class NativeRootPipeline {
 	}
 
 	/** ORDER and HAVING closures whose input names survive every intervening wrapper. */
-	record GroupRank(OrderKey[] keys, String[] variables, boolean[] ascending, Set<String> keyInputs, String[] inputs,
+	record GroupRank(Order target, OrderKey[] keys, String[] variables, boolean[] ascending, Set<String> keyInputs,
+			String[] inputs,
 			List<NativeHavingStep> filters) {
-		static GroupRank create(OrderKey[] keys) {
+		static GroupRank create(Order target, OrderKey[] keys) {
 			String[] variables = new String[keys.length];
 			boolean[] ascending = new boolean[keys.length];
 			Set<String> inputs = new HashSet<>();
@@ -606,7 +613,7 @@ final class NativeRootPipeline {
 				ascending[index] = key.ascending();
 				bare &= key.variable() != null;
 			}
-			return new GroupRank(keys, bare ? variables : null, ascending, Set.copyOf(inputs),
+			return new GroupRank(target, keys, bare ? variables : null, ascending, Set.copyOf(inputs),
 					inputs.toArray(String[]::new), List.of());
 		}
 
@@ -615,7 +622,7 @@ final class NativeRootPipeline {
 			required.addAll(filterInputs);
 			List<NativeHavingStep> predicates = new ArrayList<>(filters);
 			predicates.add(having);
-			return new GroupRank(keys, variables, ascending, keyInputs, required.toArray(String[]::new),
+			return new GroupRank(target, keys, variables, ascending, keyInputs, required.toArray(String[]::new),
 					List.copyOf(predicates));
 		}
 
@@ -704,6 +711,7 @@ final class NativeRootPipeline {
 			implements CooperativeCancellation, NativeExecutionContextCarrier {
 		private CloseableIteration<BindingSet> source;
 		private final OrderKey[] keys;
+		private final Order target;
 		private final ValueComparator comparator;
 		private final NativeExecutionContext executionContext;
 		private final NativeExecutionContext.Lease lease;
@@ -712,11 +720,12 @@ final class NativeRootPipeline {
 		private final int retained;
 		private volatile boolean cancellationRequested;
 
-		private TopKIteration(CloseableIteration<BindingSet> source, OrderKey[] keys, boolean strict,
+		private TopKIteration(CloseableIteration<BindingSet> source, Order target, OrderKey[] keys, boolean strict,
 				NativeExecutionContext executionContext, QueryExecutionPolicy policy, long offset, long limit,
 				long retained) {
 			this.source = source;
 			this.keys = keys;
+			this.target = target;
 			this.comparator = new ValueComparator(policy);
 			this.comparator.setStrict(strict);
 			this.executionContext = executionContext;
@@ -758,6 +767,9 @@ final class NativeRootPipeline {
 						(int) Math.min(ordered.size(), Math.max(0L, ordered.size() - offset)));
 				for (int i = (int) Math.min(ordered.size(), offset); i < ordered.size(); i++) {
 					rows.add(ordered.get(i).row);
+				}
+				if (!cancellationRequested) {
+					LmdbNativeExplain.recordExecutionPath(target, LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K);
 				}
 				return new CloseableIteratorIteration<>(rows.iterator());
 			} finally {
