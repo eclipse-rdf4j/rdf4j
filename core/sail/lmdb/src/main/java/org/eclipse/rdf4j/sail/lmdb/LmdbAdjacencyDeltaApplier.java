@@ -19,6 +19,7 @@ import java.util.function.LongPredicate;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDirectAdjacencyCommitDelta.SealedDirectDelta;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.ContextSpan;
 
 /**
  * Builds one immutable {@link LmdbAdjacencyDeltaGeneration} from a sealed commit (plan 27): two directional passes over
@@ -841,27 +842,52 @@ final class LmdbAdjacencyDeltaApplier {
 		plan.recordChanged(old, null, rewrite, distinct);
 	}
 
+	// One common graph across the entire CSF row proves that each unique pair introduces a
+	// different neighbor. Per-page uniqueness alone would miss a duplicate across a boundary.
+	private static boolean singleGraph(LmdbAdjacencyRunCodec.RunCursor row) {
+		var span = new ContextSpan();
+		long graph = -1;
+		for (long from = 0; from < row.edgeCount(); from = span.end()) {
+			LmdbAdjacencyRunCodec.contextSpan(row, from, span);
+			if (span.end() <= from || span.end() > row.edgeCount()) {
+				throw new IllegalStateException("invalid CSF context span");
+			}
+			if (!span.hasCommonContext() || from != 0 && graph != span.commonContext()) {
+				return false;
+			}
+			graph = span.commonContext();
+		}
+		return true;
+	}
+
 	// Each touched neighbor contributes once even if its contexts span several shared leaves.
 	private long updatedDistinctCount(OldRun old, RowMutations mutations, RowPlan plan, long key, int plane,
 			long predicate, long editOrdinal) {
 		long count = old.distinctCount;
+		LmdbAdjacencyRunCodec.RunCursor cursor = null;
+		if (mutations.size() == 1 && editOrdinal >= 0) {
+			cursor = new LmdbAdjacencyRunCodec.RunCursor();
+			LmdbAdjacencyRunCodec.resolve(old.catalog, old.handle, cursor);
+		}
 		if (count < 0 && old.catalog == base.arenaCatalog() && old.catalog.isCsfHandle(old.handle)) {
-			var domain = base.keyDomain(base.bindPredicate(predicate), plane);
-			long ordinal = domain.lowerBoundOrdinal(key);
-			var cursor = domain.cursor(ordinal, ordinal + 1);
-			if (!cursor.advance() || cursor.key() != key) {
-				throw new IllegalStateException("missing previous CSF row");
+			if (cursor != null && (old.contexts.size() == 1 || singleGraph(cursor))) {
+				count = cursor.edgeCount();
+			} else {
+				var domain = base.keyDomain(base.bindPredicate(predicate), plane);
+				long ordinal = domain.lowerBoundOrdinal(key);
+				var keys = domain.cursor(ordinal, ordinal + 1);
+				if (!keys.advance() || keys.key() != key) {
+					throw new IllegalStateException("missing previous CSF row");
+				}
+				count = keys.distinctNeighborCount();
 			}
-			count = cursor.distinctNeighborCount();
 		}
 		if (count < 0) {
 			count = LmdbAdjacencyDeltaGeneration.countNeighbors(old.catalog, old.handle);
 		}
-		if (mutations.size() == 1 && editOrdinal >= 0) {
+		if (cursor != null) {
 			// Equal neighbors are contiguous, even across reused leaf boundaries. For a changed
 			// pair, only the predecessor and successor in the old logical row can retain it.
-			var cursor = new LmdbAdjacencyRunCodec.RunCursor();
-			LmdbAdjacencyRunCodec.resolve(old.catalog, old.handle, cursor);
 			boolean add = mutations.addAt(0);
 			long next = add ? editOrdinal : editOrdinal + 1;
 			long neighbor = mutations.neighborAt(0);
