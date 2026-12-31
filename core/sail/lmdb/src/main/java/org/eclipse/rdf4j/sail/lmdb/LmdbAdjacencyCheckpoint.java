@@ -681,6 +681,8 @@ final class LmdbAdjacencyCheckpoint {
 					complete = !companion.omittedFoldedOwner;
 				} catch (IOException | UncheckedIOException | LmdbAdjacencyMemoryRefusedException
 						| UnsupportedOperationException unavailable) {
+					// Even a rank-only companion carries serving handles absent from the fresh primary.
+					complete = false;
 					LmdbSnapshotCodec.checkCancelled();
 					logger.info("Cannot save optional companion postings for {}: {}", account.repositoryId(),
 							unavailable.toString());
