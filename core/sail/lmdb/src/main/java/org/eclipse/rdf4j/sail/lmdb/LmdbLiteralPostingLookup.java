@@ -84,12 +84,25 @@ public final class LmdbLiteralPostingLookup {
 			return null;
 		}
 		long predicate = local.summaryPredicate();
-		return id -> {
+		LongPredicate checked = id -> {
 			if (local.postingGapKeys() != keys || local.summaryPredicate() != predicate) {
 				throw new IllegalStateException("Posting screen used after predicate rebind");
 			}
 			return (changes == null || !changes.contains(id)) && screen.test(id);
 		};
+		if (changes == null && facts.characters.hasCompactPostings() && dualAccessEnabled()
+				&& facts.known == facts.pages && facts.literals == facts.pages && local.lexicalKeys() == keys
+				&& facts.pages == keys.pageCount()) {
+			return facts.characters.compactPostings().buffered(checked, reserve, needle, lower);
+		}
+		return checked;
+	}
+
+	/** Return the first unchecked position or ~from for a checked survivor in a pinned join buffer. */
+	public static int skipExcluded(LongPredicate screen, long[] batch, int from, int end, Runnable poll) {
+		return screen instanceof LmdbCompactLiteralPostings.Buffered buffered
+				? buffered.skip(batch, from, end, poll)
+				: from;
 	}
 
 	/** Borrow for one candidate array while the predicate binding is pinned. Null requires ordinary lookup. */

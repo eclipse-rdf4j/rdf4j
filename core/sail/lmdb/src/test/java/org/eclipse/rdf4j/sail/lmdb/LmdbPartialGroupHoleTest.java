@@ -88,6 +88,16 @@ class LmdbPartialGroupHoleTest {
 			assertThat(plane.groupCount()).isOne();
 			try (var pin = direct.acquire(state.appliedRevision());
 					var view = direct.adjacency(pin, predicate, false, true)) {
+				var screen = LmdbLiteralPostingLookup.exclusions(view, "newx", true, bytes -> true);
+				if (screen != null) {
+					assertThat(screen.test(id)).isFalse();
+				}
+				long[] batch = new long[256 * 4];
+				for (int i = 0; i < 256; i++) {
+					batch[(i << 2) + TripleIndex.OBJ_IDX] = i == 128 ? id : keys.keyAt(i);
+				}
+				assertThat(LmdbLiteralPostingLookup.skipExcluded(screen, batch, 0, 256, () -> {
+				})).isZero();
 				var probe = view.groupProbe(GroupField.LANGUAGE, "fr");
 				assertThat(probe).isNotNull();
 				checks.assertThat(probe.gap(0, 3)).as("prefix").isOne();

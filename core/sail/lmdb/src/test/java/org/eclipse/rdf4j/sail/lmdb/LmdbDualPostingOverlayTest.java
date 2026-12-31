@@ -114,6 +114,7 @@ class LmdbDualPostingOverlayTest {
 								assertThat(first).as("unchanged incoming keys").isNotNull();
 								assertThat(first.test(positive)).isFalse();
 								assertThat(first.test(negative)).isTrue();
+								assertScalarOnly(first, negative, positive);
 								view.rebind(comment, base.bindPredicate(comment));
 								assertThatIllegalStateException().isThrownBy(() -> first.test(negative));
 								view.rebind(label, base.bindPredicate(label));
@@ -204,6 +205,7 @@ class LmdbDualPostingOverlayTest {
 					assertThat(probe).as("certified keys over sealed corrections").isNotNull();
 					assertThat(probe.test(changedId)).isFalse();
 					assertThat(probe.test(positive)).isFalse();
+					assertScalarOnly(probe, decoy, changedId);
 					assertThat(probe.test(decoy)).isTrue();
 					check(prior, truth, 6);
 					check(writer, reference, 8);
@@ -242,6 +244,15 @@ class LmdbDualPostingOverlayTest {
 		try (var pin = direct.acquire(revision); var view = direct.adjacency(pin, label, false, true)) {
 			assertThat(LmdbLiteralPostingLookup.exclusions(view, "helmet", true)).isNull();
 		}
+	}
+
+	private static void assertScalarOnly(LongPredicate screen, long miss, long possible) {
+		long[] batch = new long[256 * 4];
+		for (int i = 0; i < 256; i++) {
+			batch[(i << 2) + TripleIndex.OBJ_IDX] = i == 128 ? possible : miss;
+		}
+		assertThat(LmdbLiteralPostingLookup.skipExcluded(screen, batch, 0, 256, () -> {
+		})).isZero();
 	}
 
 	private static void decline(LmdbDirectAdjacencyStore direct, long revision, long label) {

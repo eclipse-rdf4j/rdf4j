@@ -594,7 +594,13 @@ final class LmdbNativeLexicalCandidates {
 			int start = join.patternBatchPosition;
 			int end = join.patternBatchRows;
 			long[] batch = join.patternBatchMemory.values();
-			int next = start;
+			int next = exclusions != null && end - start >= 64
+					? LmdbLiteralPostingLookup.skipExcluded(exclusions, batch, start, end,
+							join.row.cursorCancellation()::checkpointNow)
+					: start;
+			if (next < 0) {
+				return;
+			}
 			while (next < end) {
 				long id = batch[(next << 2) + TripleIndex.OBJ_IDX];
 				if (exclusions != null ? id <= 0 || !exclusions.test(id) : !outsidePosting(id, postingSize)) {

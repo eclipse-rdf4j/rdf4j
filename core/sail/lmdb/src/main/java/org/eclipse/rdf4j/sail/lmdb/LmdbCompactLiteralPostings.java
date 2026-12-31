@@ -250,6 +250,98 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		};
 	}
 
+	LongPredicate buffered(LongPredicate checked, LongPredicate reserve, String needle, boolean lower) {
+		int shift = strideShift();
+		return slices != null && shift >= 0 ? new Buffered(checked, reserve, needle, lower, shift) : checked;
+	}
+
+	// The scalar screen guards the pinned predicate. Only the original, uncorrected
+	// owner's directory can supply ranks for the remainder of a join buffer.
+	final class Buffered implements LongPredicate {
+		private final LongPredicate checked;
+		private final LongPredicate reserve;
+		private final String needle;
+		private final boolean lower;
+		private final int shift;
+		private Probe driver;
+		private boolean declined;
+
+		private Buffered(LongPredicate checked, LongPredicate reserve, String needle, boolean lower, int shift) {
+			this.checked = checked;
+			this.reserve = reserve;
+			this.needle = needle;
+			this.lower = lower;
+			this.shift = shift;
+		}
+
+		@Override
+		public boolean test(long id) {
+			return checked.test(id);
+		}
+
+		int skip(long[] batch, int from, int end, Runnable poll) {
+			int count = Math.min(end - from, 256);
+			if (declined || count < 64) {
+				return from;
+			}
+			long first = batch[(from << 2) + TripleIndex.OBJ_IDX];
+			if (first <= 0 || !test(first)) {
+				return ~from;
+			}
+			if (driver == null) {
+				if (reserve.test(256L)) {
+					driver = probe(needle, lower, true);
+				}
+				if (driver == null || driver.feature < 0 || driver.groups == 0) {
+					declined = true;
+					return from + 1;
+				}
+			}
+			int rank = boundRank(first, shift, null);
+			if (rank < 0) {
+				return from + 1;
+			}
+			int group = slices.group(rank);
+			long bit = 1L << group;
+			if ((driver.groups & bit) == 0) {
+				return from + 1;
+			}
+			int start = slices.firstOffset(driver.feature, bit);
+			int limit = slices.endOffset(driver.feature, bit);
+			if (limit - start > count / 8) {
+				return from + 1;
+			}
+			poll.run();
+			// Stop before the first possible survivor. A LIMIT must not cause a
+			// second mapping pass over the suffix of a partially consumed batch.
+			int at = rankLowerBound(start, limit, rank);
+			var telemetry = LmdbRuntimeProperties.active().postingTelemetry;
+			if (telemetry != null) {
+				telemetry.slice(packed, start, limit, 0);
+				if (at < limit) {
+					telemetry.slice(packed, start, limit, 1);
+				}
+			}
+			long stop = at < limit ? ids[rankAt(at)] : Long.MAX_VALUE;
+			long previous = first;
+			for (int i = 1; i < count; i++) {
+				long id = batch[((from + i) << 2) + TripleIndex.OBJ_IDX];
+				if (id < previous) {
+					return from + 1;
+				}
+				if (id >= stop) {
+					return from + i;
+				}
+				int current = boundRank(id, shift, telemetry);
+				if (current < rank || current >= slices.ranks[group + 1]) {
+					return from + i;
+				}
+				previous = id;
+			}
+			return from + count;
+		}
+	}
+
 	// The endpoints are a cost hint only. An irregular interior, a different tag or a recycled slot
 	// must never turn a failed prediction into an exclusion.
 	private int strideShift() {
