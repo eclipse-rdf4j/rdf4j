@@ -178,6 +178,10 @@ final class LmdbNativeLexicalCandidates {
 	/** Exact learned outcomes on a mandatory object slot. Stage batch decisions until every row is covered. */
 	static final class MembershipFilter implements AutoCloseable {
 		private static final int SAMPLE = 64;
+		// Spend a quarter of the sample on consecutive IDs and spread the rest over one window.
+		private static final int DIRECTORY_PREFIX = SAMPLE / 4;
+		private static final int DIRECTORY_STRIDE = (PostingFilter.WINDOW - DIRECTORY_PREFIX)
+				/ (SAMPLE - DIRECTORY_PREFIX);
 		static final int EXCLUSION_SAMPLE = 2 * PostingFilter.WINDOW;
 		private final MaskTree mask;
 		private final boolean exclusionsOnly;
@@ -190,6 +194,7 @@ final class LmdbNativeLexicalCandidates {
 		private int samples;
 		private int misses;
 		private boolean productiveExclusions;
+		private int directoryCountdown = -1;
 		private int memoSize;
 		private int postingSize = -1;
 		private boolean postingAttempted;
@@ -298,6 +303,9 @@ final class LmdbNativeLexicalCandidates {
 			if (screen != null && !screen.hasBoundDirectory()) {
 				screen.close();
 				return null;
+			}
+			if (screen != null) {
+				screen.directoryCountdown = 0;
 			}
 			return screen;
 		}
@@ -567,6 +575,13 @@ final class LmdbNativeLexicalCandidates {
 					outcome = memo[index] < 0 ? -1 : exclusionsOnly ? 0 : 1;
 					return outcome;
 				}
+				// A VALUES prefix can consist entirely of hits even when later subjects
+				// have no matching label. Spread the remaining probes over that input.
+				// Bypassed rows always go through the original expression.
+				if (directoryCountdown > 0) {
+					directoryCountdown--;
+					return 0;
+				}
 				int result = exclusions != null && exclusions.test(id) ? -1
 						: index >= 0 ? mask.probe(view, id) : outsidePosting(id, postingSize) ? -1 : 0;
 				if (exclusionsOnly && result > 0) {
@@ -593,6 +608,15 @@ final class LmdbNativeLexicalCandidates {
 				previous = id;
 				outcome = result;
 				samples++;
+				if (directoryCountdown == 0 && !productiveExclusions) {
+					if (result < 0 && samples > DIRECTORY_PREFIX && misses == samples - 1) {
+						// The sparse sample found a rejection. Judge the new region afresh.
+						samples = 1;
+						misses = 0;
+					} else if (samples >= DIRECTORY_PREFIX && misses == samples) {
+						directoryCountdown = DIRECTORY_STRIDE - 1;
+					}
+				}
 			}
 			return outcome;
 		}

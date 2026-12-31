@@ -119,11 +119,11 @@ class LmdbValuesDualAccessTest {
 
 	private static void checkPrices(RepositoryConnection writer, RepositoryConnection reference) {
 		var costs = new SoftAssertions();
-		for (int count : new int[] { 65, 129, 1033 }) {
+		for (int count : new int[] { 65, 129, 348, 1033 }) {
 			// The short 000 posting fits in an array. IR can still use its bound directory.
 			for (String needle : List.of("e-6", "helme", "000")) {
 				for (boolean skew : List.of(false, true)) {
-					if (skew && (count != 1033 || !needle.equals("e-6"))) {
+					if (skew && (count < 348 || !needle.equals("e-6"))) {
 						continue;
 					}
 					var values = new StringBuilder("SELECT ?s ?o WHERE { VALUES ?s { ");
@@ -160,6 +160,10 @@ class LmdbValuesDualAccessTest {
 							costs.assertThat(attempts).as(shape).isEqualTo(worthwhile ? 1L : 0L);
 							if (!worthwhile) {
 								costs.assertThat(probes + reads).as(shape).isZero();
+							} else if (skew && count == 348) {
+								// Back off on possible hits without spending the entire probe allowance up front.
+								costs.assertThat(probes).as(shape).isBetween(1L, 32L);
+								costs.assertThat(calls).as(shape).isEqualTo(count);
 							} else if (skew) {
 								costs.assertThat(probes).as(shape).isEqualTo(64L);
 								costs.assertThat(calls).as(shape).isEqualTo(count);
