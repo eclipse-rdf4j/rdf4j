@@ -169,6 +169,35 @@ final class LmdbPostingRepair {
 			}
 		}
 
+		boolean admitFresh(int slot, long count) {
+			if (!active()) {
+				return false;
+			}
+			if (count <= LmdbLexicalBuildCoordinator.repairKeyCapacity(account)
+					|| recoverForecast(count) && count <= LmdbLexicalBuildCoordinator.repairKeyCapacity(account)) {
+				return true;
+			}
+			decision(slot, "retained-capacity");
+			return false;
+		}
+
+		private boolean active() {
+			return !Thread.currentThread().isInterrupted() && current.getAsBoolean();
+		}
+
+		// Invert searchHeadroom's 3/4 forecast for the two 64-byte allowances. This is a
+		// bounded recovery request before opening readers, never a reservation or a waiver.
+		private boolean recoverForecast(long count) {
+			long publication = account.lexicalPublicationBytes();
+			long room = account.availableBytes();
+			if (count <= 0 || room <= publication || count > (room - publication) / 128
+					|| publication > (Long.MAX_VALUE / 2 - count * 128) / 2) {
+				return false;
+			}
+			long needed = count * 128 + 2 * publication;
+			return active() && account.buildLexicalHeadroom(needed + (needed - 1) / 3, current) && active();
+		}
+
 		boolean build(LmdbInMemoryAdjacencyIndex base, int slot, long count, LmdbCharacterSummary target,
 				LmdbLexicalChanges changes) throws IOException {
 			int limit = Math.min(snapshot.availableWorkers(), LmdbLexicalBuildCoordinator.repairWorkerLimit());
@@ -178,11 +207,27 @@ final class LmdbPostingRepair {
 					if (reservation == null) {
 						continue;
 					}
-					var nextRepair = new LmdbPostingRepair(snapshot, account, current, width,
-							LmdbLexicalBuildCoordinator.repairSampling(account, count), reservation);
+					// A lane reservation can expose a tighter heap forecast than the earlier
+					// capacity check. Reprice once before collecting any evidence. Keep the
+					// original partial offer when pressure persists and leave restore unchanged.
+					var offer = LmdbLexicalBuildCoordinator.repairSampling(account, count);
+					if (primary == null && offer.folded() < LmdbLexicalAnchors.ALL && recoverForecast(count)) {
+						offer = LmdbLexicalBuildCoordinator.repairSampling(account, count);
+					}
+					if (!active()) {
+						return false;
+					}
+					var nextRepair = new LmdbPostingRepair(snapshot, account, current, width, offer, reservation);
 					try {
 						if (!nextRepair.add(base, slot, target, changes) || !nextRepair.finish()) {
-							decision(slot, nextRepair.current() ? "supplement-declined" : "supplement-interrupted");
+							String reason = nextRepair.current() ? "supplement-declined" : "supplement-interrupted";
+							if (!nextRepair.owners.isEmpty() && nextRepair.owners.getFirst().declineReason != null) {
+								reason = nextRepair.owners.getFirst().declineReason;
+							}
+							decision(slot, reason);
+							logger.info("Adjacency posting supplement declined: ordinal={} reason={} keys={} "
+									+ "dictionaryReads={} workers={} anchors={} folded={}", slot / 4, reason,
+									nextRepair.keys, nextRepair.reads, width, offer.anchors(), offer.folded());
 							return false;
 						}
 						if (primary != null) {
@@ -506,7 +551,10 @@ final class LmdbPostingRepair {
 					: weight == domain.quadsBeforeKey(keys) && length == foldedPlane.sum;
 		}
 
+		volatile String declineReason;
+
 		boolean decline(String reason) {
+			declineReason = reason;
 			if (slot >= 0) {
 				LmdbLexicalCoverage.restoreDecision(slot, reason);
 			}

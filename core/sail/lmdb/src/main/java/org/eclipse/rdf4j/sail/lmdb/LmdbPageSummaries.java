@@ -550,15 +550,14 @@ final class LmdbPageSummaries implements AutoCloseable {
 			if (!build.skippedPostingOwner(slot, keys)) {
 				continue;
 			}
-			if (keys > LmdbLexicalBuildCoordinator.repairKeyCapacity(account)) {
-				supplements.decision(slot, "retained-capacity");
-				continue;
-			}
 			long growth;
 			if (plane.characters != null) {
 				var original = plane.characters;
 				if (plane.literals != plane.pages || original.hasTrigrams() || original.hasCompactPostings()
 						|| !original.covers(base.csfBase().quadCount(slot / 4, incoming))) {
+					continue;
+				}
+				if (!supplements.admitFresh(slot, keys)) {
 					continue;
 				}
 				original.offerMissingPostings();
@@ -584,6 +583,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 				}
 				long predicate = base.predicateCatalog().rawForOrdinal(slot / 4);
 				if (base.planeStatistics().inlineLiteralRoots(predicate) < 0) {
+					continue;
+				}
+				if (!supplements.admitFresh(slot, keys)) {
 					continue;
 				}
 				plane.changes = LmdbLexicalChanges.missingMixed(plane, domain, predicate, base.planeStatistics(),
