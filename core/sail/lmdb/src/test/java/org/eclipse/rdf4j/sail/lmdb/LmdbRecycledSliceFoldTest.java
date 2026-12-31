@@ -146,6 +146,7 @@ class LmdbRecycledSliceFoldTest {
 					checkReplacement(pending, id);
 					// Leave a third revision pending so the replacement also folds without a dictionary.
 					writer.remove(filler, label, vf.createLiteral("abcd-8000-abcd", "en"));
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 					assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
 					assertThat(direct.publishedStateForTest().overlays().generationCount()).isEqualTo(2);
 					direct.consolidatePrefixNowForTest(1);
