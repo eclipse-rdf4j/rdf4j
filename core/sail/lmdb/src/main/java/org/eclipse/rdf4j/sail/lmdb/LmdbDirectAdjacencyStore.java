@@ -4802,6 +4802,34 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		return domain.characters;
 	}
 
+	LexicalPostingProfile residentResidualPosting(LmdbAdjacencyReadView view, long predicate, boolean explicit,
+			String needle, boolean lower) {
+		long ordinal = completeBasePredicateOrdinal(view, predicate, false);
+		if (ordinal < 0) {
+			return null;
+		}
+		int incoming = plane(false, explicit);
+		var domain = view.base().eager(ordinal, incoming);
+		// Residual IR cannot drive an incoming view with deferred counts, even for weight-only edits.
+		if (domain == null || hasApplicableRows(view, incoming, predicate)) {
+			return null;
+		}
+		var index = LmdbLexicalChanges.postings(domain);
+		var price = index == null ? null : index.residentSmallPosting(needle, lower);
+		if (price == null || domain.changes == null) {
+			return price;
+		}
+		// The directory omits exceptional IDs. Charge the complete physical tail without
+		// opening either posting, reading corrections, or converting a quote to a proof.
+		int extra = domain.changes.exceptionCount();
+		if (!explicit || domain.changes.derived() || extra <= 0
+				|| price.maximumIds() > LmdbLexicalChanges.BATCH_SIZE - extra) {
+			return null;
+		}
+		return new LexicalPostingProfile(price.maximumIds() + extra, price.minimumReads() + extra,
+				price.smallListEntries(), price.sortUnits(), price.searchSteps() + extra, false);
+	}
+
 	LexicalPostingTrial lexicalTrialPrice(LmdbAdjacencyReadView view, long predicate, boolean explicit,
 			String needle, boolean lower) {
 		long ordinal = completeBasePredicateOrdinal(view, predicate, false);

@@ -356,6 +356,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	// Evaluation-local. A bare pattern produced by proof elimination can still use the
 	// standalone adjacency producer that competed before the filter disappeared.
 	private boolean elidedScanFilter;
+	private MultiJoinPlan.IncomingPair incomingPair;
 	/** Whether the entry bindings are those of the row around an EXISTS, which are constants of the whole body. */
 	private final boolean existsBody;
 	/** Optional route label recorded before this step's ordinary bulk dispatcher chooses its concrete strategy. */
@@ -825,6 +826,14 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		boolean forced = forcedExecutionStrategyName() != null;
 		// Prefer a bounded set of direct key probes over filtering an entire integer population.
 		var input = arg;
+		MultiJoinPlan.IncomingPair selected = null;
+		if (arg instanceof MultiJoinPlan pair && !distinct && !snapshotRows && orderSlots.length == 0
+				&& offset == 0 && limit < 0) {
+			selected = pair.preferSelectiveIncoming(row);
+			if (selected != null) {
+				input = selected.plan();
+			}
+		}
 		// An unordered root LIMIT may stop after any matching prefix. Keep its demand on the joined rows,
 		// never on the projected label input. Inherited bounds still require the original producer.
 		if (arg instanceof JoinPlan join && !distinct && !snapshotRows && orderSlots.length == 0
@@ -842,6 +851,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			return this;
 		}
 		var result = withInput(input);
+		result.incomingPair = selected;
 		result.elidedScanFilter = arg instanceof FilterPlan filter && filter.arg == input
 				&& input instanceof PatternPlan && !distinct && orderSlots.length == 0 && limit < 0 && offset == 0;
 		return result;
@@ -2246,6 +2256,35 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		};
 	}
 
+	private LmdbNativeStrategyProposal<NativeUnorderedInput> priceIncomingPair(
+			LmdbNativeStrategyProposal<NativeUnorderedInput> proposal) {
+		boolean generated = LmdbNativeAttemptMetrics.PATH_IR_KERNEL.equals(proposal.tag);
+		var scan = proposal.costQuote();
+		if ((!generated && !LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED.equals(proposal.tag))
+				|| scan == null || scan.fullDrain() != null || scan.chunked() != null || scan.outputProvenEmpty()) {
+			return proposal;
+		}
+		double rows = incomingPair.visits();
+		var work = LmdbNativeCostVector.builder()
+				.add(generated ? LmdbNativeCostVector.Feature.GENERATED_ROW
+						: LmdbNativeCostVector.Feature.INTERPRETED_ROW, rows)
+				.add(NativeScalarCosts.additionalFilter(incomingPair.plan().filters[0].filter).scale(rows))
+				.add(LmdbNativeCostVector.Feature.INDEX_SEEK, rows * 2)
+				.add(LmdbNativeCostVector.Feature.DECODED_ROW, rows * 2)
+				.add(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION, rows)
+				.build();
+		// At open the directory can still decline. Keep the original scan in the upper envelope.
+		var estimated = LmdbNativeCostVector.builder();
+		for (var feature : LmdbNativeCostVector.Feature.values()) {
+			estimated.add(feature, 0, work.expected(feature), work.high(feature) + scan.streaming().high(feature));
+		}
+		var setup = scan.startup()
+				.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.SCANNED_ROW,
+						incomingPair.steps()));
+		return proposal.withCostQuote(new LmdbNativeCostQuote(setup, estimated.build(), rows, false, false, null,
+				scan.inputSpread()));
+	}
+
 	private LmdbNativeOffers<NativeUnorderedInput> rowOffers(RowState row, NativeTupleDistinctPlan distinctPlan,
 			MultiJoinPlan multiJoin, boolean correlatedEntry, int[] retainedSlots,
 			LmdbNativeLexicalCandidates.Offer lexical) throws IOException {
@@ -2261,6 +2300,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			price = proposal -> LmdbNativeLexicalCandidates.Offer.TAG.equals(proposal.tag)
 					? proposal
 					: scan.price(proposal);
+		} else if (incomingPair != null && arg == incomingPair.plan() && !correlatedEntry && direct == null) {
+			price = this::priceIncomingPair;
 		} else if (sample != null) {
 			price = sample::priceSerial;
 		} else if (!correlatedEntry) {

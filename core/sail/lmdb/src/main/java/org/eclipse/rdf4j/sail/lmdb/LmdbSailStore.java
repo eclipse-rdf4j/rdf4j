@@ -15420,6 +15420,13 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public LexicalPostingProfile residentResidualPosting(long predicate, String needle, boolean lower) {
+			return scope() == null ? null
+					: directAdjacency.residentResidualPosting(exactAdjacencyView(false), predicate, explicit, needle,
+							lower);
+		}
+
+		@Override
 		public LexicalPostingProfile lexicalPostings(long predicate, String needle, boolean lower) {
 			return scope() == null ? null
 					: directAdjacency.lexicalPostings(exactAdjacencyView(false), predicate, explicit, needle, lower);
@@ -18581,6 +18588,13 @@ class LmdbSailStore implements SailStore {
 		public LexicalPostingProfile residentSmallPosting(long predicate, String needle, boolean lower) {
 			return withNativeSourceRead(() -> directEligible()
 					? directAdjacency.residentSmallPosting(adjacencyView, predicate, explicit, needle, lower)
+					: null);
+		}
+
+		@Override
+		public LexicalPostingProfile residentResidualPosting(long predicate, String needle, boolean lower) {
+			return withNativeSourceRead(() -> directEligible()
+					? directAdjacency.residentResidualPosting(adjacencyView, predicate, explicit, needle, lower)
 					: null);
 		}
 

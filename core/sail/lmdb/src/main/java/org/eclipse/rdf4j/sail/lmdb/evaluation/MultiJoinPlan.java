@@ -203,6 +203,77 @@ final class MultiJoinPlan implements SlotPlan {
 		return mergeJoin != null ? mergeJoin : LmdbNativeHashJoin.propose(this, row, capacity, forced);
 	}
 
+	// A resident estimate may break a close tie for an unrestricted, fixed-graph inner join.
+	// Keep it on this specialization only. Another graph, binding or revision needs a new estimate.
+	record IncomingPair(MultiJoinPlan plan, double steps, double visits) {
+	}
+
+	IncomingPair preferSelectiveIncoming(RowState row) {
+		if (children.length != 2 || filters.length != 1
+				|| !(children[0] instanceof PatternPlan peer)
+				|| !(children[1] instanceof PatternPlan labels)) {
+			return null;
+		}
+		var filter = filters[0];
+		var proof = filter.filter.capabilities();
+		if (proof.fixedPlacement() || proof.requiresCompleteReads() || proof.correlationReads() != filter.mask
+				|| !Double.isFinite(labels.staticEstimate) || !Double.isFinite(peer.staticEstimate)
+				|| peer.staticEstimate <= 0 || labels.staticEstimate < peer.staticEstimate
+				|| labels.staticEstimate - peer.staticEstimate > Math.max(1D, peer.staticEstimate / 64D)
+				|| labels.namedContextScope != peer.namedContextScope
+				|| !sameGraphArm(peer) || !sameGraphArm(labels) || labels.c.constant != peer.c.constant
+				|| labels.c.slot != peer.c.slot || labels.s.slot != peer.s.slot || labels.o.slot == peer.o.slot
+				|| labels.p.constant == peer.p.constant || filter.mask != 1L << labels.o.slot
+				|| !LmdbNativeLexicalCandidates.Start.unrestricted(row) || !LmdbNativeStructuralPlan.cleanInput(row)
+				|| !canReorderForLowering(row, 0) || proof.effects() != EffectClass.PURE) {
+			return null;
+		}
+		var anchors = LmdbNativeLexicalCandidates.anchors(filter.filter, labels.o.slot);
+		var recipe = anchors == null ? null : anchors.soleRecipe();
+		var metadata = recipe == null ? null : row.source.accessMetadata();
+		if (metadata == null || metadata.scope() == null) {
+			return null;
+		}
+		var quote = metadata.residentResidualPosting(labels.p.constant, recipe.needle(),
+				recipe.mode() == LmdbNativeStringMatcher.CaseMode.LOWER);
+		if (quote == null || !LmdbNativeLexicalCandidates.boundedPosting(quote, row)) {
+			return null;
+		}
+		// Match the residual branch of LmdbNativeKernelHooks.pageProgram. A necessary
+		// anchor alone does not give structural masks or a scalar string tree a posting driver.
+		var scalar = filter.filter.scalarBinding();
+		if (row.pageProgram != null || scalar != null && scalar.tree() != null && !scalar.tree().strings().isEmpty()
+				|| LmdbNativePagePredicate.compile(filter.filter, labels.o.slot) != null
+				|| LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(filter.filter),
+						labels.o.slot) != null) {
+			return null;
+		}
+		long rows = labels.population.predicateRows();
+		long objects = row.source.adjacencyKeyDomainCardinality(labels.p.constant, false).orElse(0);
+		long tags = peer.population.predicateRows();
+		long subjects = row.source.adjacencyKeyDomainCardinality(peer.p.constant, true).orElse(0);
+		if (objects <= 0 || subjects <= 0 || rows < objects || tags < subjects
+				|| quote.maximumIds() > objects / 8 || quote.searchSteps() > objects) {
+			return null;
+		}
+		// Even concentrated fan-out must leave substantial headroom over scanning the peer.
+		double visits = quote.maximumIds() * (double) (rows - objects + 1) * (tags - subjects + 1);
+		double steps = (double) quote.searchSteps() + quote.smallListEntries() + quote.minimumReads();
+		if (visits + steps >= Math.min(subjects, peer.staticEstimate) / 8D) {
+			return null;
+		}
+		var early = new MaskedFilter(filter.filter, filter.mask, filter.adaptive, 0);
+		var plan = new MultiJoinPlan(new SlotPlan[] { labels, peer }, new MaskedFilter[] { early });
+		return new IncomingPair(plan, steps, visits);
+	}
+
+	private static boolean sameGraphArm(PatternPlan pattern) {
+		return pattern.p.isConstant() && !pattern.p.hasSlot() && pattern.s.hasSlot() && !pattern.s.isConstant()
+				&& pattern.o.hasSlot() && !pattern.o.isConstant() && pattern.c.isConstant() && pattern.c.constant > 0
+				&& !pattern.contexts.isFixed() && !pattern.hasRepeatedSlot() && pattern.range == null
+				&& pattern.statementOrder == null;
+	}
+
 	/** The ordered physical children and filter placement for the given entry row, memoized per bound-slot mask. */
 	OrderedPlan derivedPlan(RowState row) {
 		return derivedPlan(row.boundMask());

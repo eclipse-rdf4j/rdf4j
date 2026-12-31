@@ -3874,6 +3874,12 @@ public interface NativeLmdbQuerySource {
 			return null;
 		}
 
+		/** Resident price for a residual IR driver. Deferred incoming counts preclude this route. */
+		@InternalUseOnly
+		default LexicalPostingProfile residentResidualPosting(long predicate, String needle, boolean lower) {
+			return null;
+		}
+
 		/** Optional grouped-only offer for an uncorrected mapped posting. */
 		@InternalUseOnly
 		default LexicalPostingTrial lexicalTrialPrice(long predicate, String needle, boolean lower) {
