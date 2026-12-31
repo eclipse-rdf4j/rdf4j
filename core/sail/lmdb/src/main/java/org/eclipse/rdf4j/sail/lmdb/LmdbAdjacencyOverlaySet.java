@@ -481,6 +481,38 @@ final class LmdbAdjacencyOverlaySet {
 		return blocks != null ? blocks.size : latestRows == null ? 0 : latestRows.size;
 	}
 
+	// Only the AVL representation has this cursor. The caller pins this overlay
+	// through the last read, just as for findLatest. Pricing needs no path array.
+	boolean supportsLatestCursor() {
+		return latestRows != null;
+	}
+
+	LatestRowCursor latestCursor() {
+		return new LatestRowCursor(latestRows);
+	}
+
+	static final class LatestRowCursor {
+		private final LatestRowNode[] path;
+		private LatestRowNode subtree;
+		private int depth;
+
+		private LatestRowCursor(LatestRowNode root) {
+			path = new LatestRowNode[root.height];
+			subtree = root;
+		}
+
+		// Called exactly latestRowCount() times for a full drain.
+		LatestRowNode next() {
+			while (subtree != null) {
+				path[depth++] = subtree;
+				subtree = subtree.left;
+			}
+			var row = path[--depth];
+			subtree = row.right;
+			return row;
+		}
+	}
+
 	void forEachLatestRow(LatestRowConsumer consumer) {
 		if (blocks != null) {
 			blocks.forEach(node -> consumer.accept(node.generation, node.generationIndex, node.rowIndex));

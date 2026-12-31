@@ -569,11 +569,14 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		var incoming = incoming(rows, predicate, generations);
 		if (incoming == null) {
 			var range = liveRange(rows, generations, predicate);
-			var base = range == null ? null : profile(source, 0, needle, lower);
+			if (range == null && !largeDirectory(rows, generations)) {
+				return null;
+			}
+			var base = profile(source, 0, needle, lower);
 			if (base == null) {
 				return null;
 			}
-			long visits = range.visits();
+			long visits = range == null ? rows.latestRowCount() : range.visits();
 			long previous = source.changes == null ? 0 : source.changes.exceptionCount();
 			long checks = base.maximumIds() * Integer.SIZE + membershipSteps(visits, previous, false);
 			return new LexicalPostingProfile(base.maximumIds() + visits, Math.max(1L, base.minimumReads()),
@@ -583,6 +586,13 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			return profile(source, rows.latestRowCount(), needle, lower);
 		}
 		return profile(source, incoming.versions, needle, lower, incoming);
+	}
+
+	// The full directory contains only the newest version of each (key, plane, predicate).
+	// Never use it to answer a historical prefix. Retain the short and sparse paths first.
+	private static boolean largeDirectory(LmdbAdjacencyOverlaySet rows, int generations) {
+		return generations > 1 && generations <= SINGLE_PASS && generations == rows.generationCount()
+				&& rows.latestRowCount() > DIRECTORY_LIMIT && rows.supportsLatestCursor();
 	}
 
 	// Only a single complete generation guarantees unique current keys without a
@@ -1272,7 +1282,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 		var incoming = rows == null ? null : incoming(rows, predicate, generations);
 		var range = rows != null && incoming == null ? liveRange(rows, generations, predicate) : null;
-		if (rows != null && incoming == null && range == null) {
+		boolean latest = rows != null && incoming == null && range == null;
+		if (latest && !largeDirectory(rows, generations)) {
 			return null;
 		}
 		// A corrected stream must filter even a short list. Keep its ranks instead of
@@ -1296,7 +1307,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				&& suffix > BATCH_SIZE - rows.latestRowCount();
 		var selection = indexedCorrections(source, separateDirectory ? null : incoming, needle, lower, checkpoint,
 				suffix, deletionsOnly);
-		boolean directory = (separateDirectory || range != null) && selection != null;
+		boolean directory = (separateDirectory || range != null || latest) && selection != null;
 		long[] selected = selection == null ? null : selection.ids();
 		int previous = source.changes == null ? 0 : source.changes.exceptionCount();
 		int capacity = incoming == null || selected != null ? previous : capacity(source, incoming, checkpoint);
@@ -1314,8 +1325,9 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			merged = collect(source, incoming, capacity, checkpoint);
 		}
 		int sealed = merged == null ? previous : 0;
-		int liveLimit = range != null ? range.visits() : directory ? rows.latestRowCount() : capacity - previous;
-		boolean stream = range != null || directory || merged == null && liveLimit > BATCH_SIZE;
+		int liveLimit = range != null ? range.visits()
+				: directory || latest ? rows.latestRowCount() : capacity - previous;
+		boolean stream = range != null || latest || directory || merged == null && liveLimit > BATCH_SIZE;
 		// Keep the complete sealed set for suppressing stale base hits.
 		long[] changed = selected != null ? selected
 				: merged != null ? merged
@@ -1323,6 +1335,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 								: collectSorted(source, incoming, capacity, checkpoint, previous);
 		var ranked = batches instanceof LexicalPostingBatches priced ? LmdbPostingTelemetry.ranks(priced) : null;
 		return new CorrectedBatches() {
+			private final LmdbAdjacencyOverlaySet.LatestRowCursor cursor = latest ? rows.latestCursor() : null;
 			private int sealedOffset = selected == null ? 0 : sealed;
 			private int liveOffset;
 			private int offset;
@@ -1337,7 +1350,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			}
 
 			private int readRange(long[] ids) {
-				var generation = rows.generation(0);
+				var generation = cursor == null ? rows.generation(0) : null;
 				int n = 0;
 				while (liveOffset < liveLimit && n < BATCH_SIZE) {
 					if ((liveOffset & 127) == 0) {
@@ -1347,7 +1360,15 @@ final class LmdbLexicalChanges implements AutoCloseable {
 							return -1;
 						}
 					}
-					int row = range.rowAt(liveOffset++);
+					int row;
+					if (cursor == null) {
+						row = range.rowAt(liveOffset);
+					} else {
+						var node = cursor.next();
+						generation = node.generation();
+						row = node.rowIndex();
+					}
+					liveOffset++;
 					if (generation.rowPlaneAt(row) != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
 							|| generation.rowPredicateAt(row) != predicate || generation.tombstoneAt(row)) {
 						continue;
@@ -1403,7 +1424,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 						return n;
 					}
 					if (stream && liveOffset < liveLimit) {
-						if (range != null) {
+						if (range != null || latest) {
 							int n = readRange(ids);
 							if (n != 0) {
 								return n;

@@ -13,6 +13,11 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.atMost;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -27,6 +32,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPageSummaries.Plane;
 import org.junit.jupiter.api.Test;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbLiveCorrectionCursorTest {
 	private static final int INCOMING = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
@@ -39,11 +45,24 @@ class LmdbLiveCorrectionCursorTest {
 
 	@Test
 	void streamsOnlyTheTargetAcrossBatchBoundaries() throws IOException {
-		check(true);
-		check(false);
+		check(true, false);
+		check(false, false);
 	}
 
-	private static void check(boolean mixed) throws IOException {
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.blockOverlay", value = "false")
+	void streamsLatestRowsOnceAcrossOverlappingWaves() throws IOException {
+		check(true, true);
+		check(false, true);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.blockOverlay", value = "true")
+	void declinesLargeWavesWithoutAnAvlDirectory() throws IOException {
+		check(true, true);
+	}
+
+	private static void check(boolean mixed, boolean overlap) throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
 		try (var arena = new LmdbAdjacencyArena(4096);
 				var catalog = LmdbAdjacencyArenaCatalog.of(arena);
@@ -56,13 +75,25 @@ class LmdbLiveCorrectionCursorTest {
 			var expected = new BitSet();
 			expected.set(1, SEALED + 1);
 			expected.set(CLEAN);
-			var rows = generation(arena, catalog, account, expected, mixed);
+			var rows = generation(arena, catalog, account, expected, mixed, overlap);
 			try {
 				source.changes = sealed(owner, account);
 				long held = account.totalChargedBytes();
 				assertThat(rows.latestRowCount()).isGreaterThan(8192);
 				assertThat(rows.generation(0).incomingRows(PREDICATE) != null).isEqualTo(mixed);
+				if (overlap) {
+					assertThat(rows.generationCount()).isEqualTo(2);
+					assertThat(rows.latestRowCount()).isEqualTo(LAST);
+					assertThat(LmdbLexicalChanges.profile(source, rows, 1, PREDICATE, "helmet", true)).isNull();
+					assertThat(LmdbLexicalChanges.batches(source, rows, 1, PREDICATE, "helmet", true, null, null))
+							.isNull();
+				}
 				var profile = LmdbLexicalChanges.profile(source, rows, PREDICATE, "helmet", true);
+				if (overlap && Boolean.getBoolean("rdf4j.lmdb.directAdjacency.blockOverlay")) {
+					assertThat(profile).isNull();
+					assertThat(LmdbLexicalChanges.batches(source, rows, PREDICATE, "helmet", true, null)).isNull();
+					return;
+				}
 				assertThat(profile).isNotNull();
 				assertThat(profile.maximumIds()).isGreaterThanOrEqualTo(expected.cardinality());
 				var stop = new AtomicBoolean();
@@ -82,7 +113,8 @@ class LmdbLiveCorrectionCursorTest {
 				stop.set(true);
 				assertThatThrownBy(() -> interrupted.applyAsInt(batch)).isInstanceOf(CancellationException.class);
 
-				var live = LmdbLexicalChanges.batches(source, rows, PREDICATE, "helmet", true, null);
+				var measured = overlap ? spy(rows) : rows;
+				var live = LmdbLexicalChanges.batches(source, measured, PREDICATE, "helmet", true, null);
 				assertThat(live).isNotNull();
 				var seen = new BitSet();
 				int total = 0;
@@ -96,6 +128,13 @@ class LmdbLiveCorrectionCursorTest {
 				// A reintroduced key belongs to both histories but must appear once.
 				assertThat(seen.get(REINTRODUCED)).isTrue();
 				assertThat(seen.get(TOMBSTONE)).isFalse();
+				if (overlap) {
+					// Only the three original posting hits can need point lookups.
+					verify(measured).latestCursor();
+					verify(measured, atMost(3)).findLatest(anyLong(), anyInt(), anyLong());
+					assertThat(seen.get(8216)).isTrue();
+					assertThat(seen.get(8194)).isFalse();
+				}
 				assertThat(total).isEqualTo(expected.cardinality());
 				assertThat(seen).isEqualTo(expected);
 				var old = LmdbLexicalChanges.batches(source, null, PREDICATE, "helmet", true, null);
@@ -110,8 +149,9 @@ class LmdbLiveCorrectionCursorTest {
 				rows.release();
 				source.close();
 			}
+		} finally {
+			assertThat(account.totalChargedBytes()).isZero();
 		}
-		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	private static LmdbLexicalChanges sealed(LmdbCharacterSummary owner, LmdbAdjacencyMemoryAccount account)
@@ -129,34 +169,43 @@ class LmdbLiveCorrectionCursorTest {
 	}
 
 	private static LmdbAdjacencyOverlaySet generation(LmdbAdjacencyArena arena, LmdbAdjacencyArenaCatalog catalog,
-			LmdbAdjacencyMemoryAccount account, BitSet expected, boolean mixed) {
+			LmdbAdjacencyMemoryAccount account, BitSet expected, boolean mixed, boolean overlap) {
 		var contexts = LmdbAdjacencyContextCatalog.base(arena, new long[0]);
+		var first = wave(catalog, account, expected, mixed, contexts, 1);
+		var waves = overlap ? new LmdbAdjacencyDeltaGeneration[] { first,
+				wave(catalog, account, expected, mixed, contexts, 2) } : new LmdbAdjacencyDeltaGeneration[] { first };
+		return new LmdbAdjacencyOverlaySet(waves, contexts, new long[0]);
+	}
+
+	private static LmdbAdjacencyDeltaGeneration wave(LmdbAdjacencyArenaCatalog catalog,
+			LmdbAdjacencyMemoryAccount account, BitSet expected, boolean mixed, LmdbAdjacencyContextCatalog contexts,
+			int step) {
+		int count = LAST / step;
 		var delta = new LmdbAdjacencyArena(4096);
 		var encoder = LmdbAdjacencyRunCodec.writingEncoder(contexts, delta);
 		encoder.accept(130, 0);
 		long ref = encoder.finish().rootRef;
-		long[] keys = new long[LAST];
-		byte[] planes = new byte[LAST];
-		long[] predicates = new long[LAST];
-		long[] runs = new long[LAST];
-		for (int i = 0; i < LAST; i++) {
-			int rank = i + 1;
+		long[] keys = new long[count];
+		byte[] planes = new byte[count];
+		long[] predicates = new long[count];
+		long[] runs = new long[count];
+		for (int i = 0; i < count; i++) {
+			int rank = (i + 1) * step;
 			boolean target = !mixed || rank % 7 != 0;
 			boolean incoming = rank % 11 != 0;
-			boolean live = rank != TOMBSTONE && rank % 13 != 0;
+			boolean live = rank != TOMBSTONE && (step == 1 ? rank % 13 != 0 : rank != 8194 && rank % 17 != 0);
 			keys[i] = incoming ? id(rank) : ValueIds.createId(ValueIds.T_URI, rank);
 			planes[i] = (byte) (incoming ? INCOMING : LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT);
 			predicates[i] = target ? PREDICATE : PREDICATE + 128;
 			runs[i] = live ? ref : 0;
-			if (target && incoming && live) {
-				expected.set(rank);
+			if (target && incoming && rank > SEALED) {
+				expected.set(rank, live);
 			}
 		}
-		var generation = new LmdbAdjacencyDeltaGeneration(2, delta, catalog.appendRetained(delta),
+		return new LmdbAdjacencyDeltaGeneration(step + 1, delta, catalog.appendRetained(delta),
 				account.tryCharge(MemoryKind.DELTA, delta.capacityBytes()),
-				account.tryCharge(MemoryKind.JAVA_METADATA, LmdbAdjacencyDeltaGeneration.modeledJavaBytes(LAST)),
+				account.tryCharge(MemoryKind.JAVA_METADATA, LmdbAdjacencyDeltaGeneration.modeledJavaBytes(count)),
 				keys, planes, predicates, runs);
-		return new LmdbAdjacencyOverlaySet(new LmdbAdjacencyDeltaGeneration[] { generation }, contexts, new long[0]);
 	}
 
 	private static long id(int rank) {
