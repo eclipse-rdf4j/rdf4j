@@ -27,6 +27,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -37,6 +38,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
+import org.eclipse.rdf4j.repository.sail.SailBooleanQuery;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
@@ -142,6 +144,12 @@ class LmdbLaggingCorrectionIndexTest {
 			direct.eagerFoldingForTest(false);
 			account = direct.memoryAccount();
 			writer.begin();
+			if (mode == Churn.EDIT || mode == Churn.DISJOINT) {
+				writer.add(ITEM, VF.createIRI("urn:country"), VF.createIRI("urn:no"));
+				writer.add(OTHER, VF.createIRI("urn:country"), VF.createIRI("urn:no"));
+				writer.add(VF.createIRI("urn:edit"), VF.createIRI("urn:country"), VF.createIRI("urn:no"));
+				writer.add(VF.createIRI("urn:owner:1"), VF.createIRI("urn:country"), VF.createIRI("urn:no"));
+			}
 			writer.add(OTHER, LABEL, STABLE);
 			for (int i = 0; i < 165000; i++) {
 				writer.add(i < POSITIONS * 2 ? VF.createIRI("urn:source:" + i) : OTHER, LABEL, prior(i));
@@ -160,7 +168,7 @@ class LmdbLaggingCorrectionIndexTest {
 			long predicate = backing.valueStore().getId(LABEL);
 			old.begin(IsolationLevels.SNAPSHOT);
 			results(old, STABLE);
-			mixedWave(writer, direct, 0, Churn.DISJOINT);
+			mixedWave(writer, direct, 0, mode);
 			middle.begin(IsolationLevels.SNAPSHOT);
 			results(middle, STABLE, FIRST);
 			mixedWave(writer, direct, 1, mode);
@@ -313,6 +321,21 @@ class LmdbLaggingCorrectionIndexTest {
 								assertThat(original.servesSnapshot()).isTrue();
 							}
 							assertThat(limited.totalChargedBytes()).isZero();
+							try (var pin = direct.acquire(start + revisions);
+									var view = direct.adjacency(pin, predicate, false, true)) {
+								var values = backing.valueStore();
+								var funded = LmdbLiteralPostingLookup.exclusions(view, "helmet", false, bytes -> true);
+								assertThat(funded).isNotNull();
+								assertThat(funded.test(values.getId(FIRST))).isFalse();
+								assertThat(funded.test(values.getId(LAST))).isFalse();
+								assertThat(funded.test(values.getId(replacement(4)))).isTrue();
+								assertThat(funded.test(values.getId(replacement(5)))).isTrue();
+								var restricted = LmdbLiteralPostingLookup.exclusions(view, "helmet", false,
+										bytes -> bytes <= 48);
+								assertThat(restricted).isNotNull();
+								assertThat(restricted.test(values.getId(replacement(4)))).isFalse();
+								assertThat(restricted.test(values.getId(replacement(5)))).isFalse();
+							}
 							var budget = new LmdbAdjacencyMemoryAccount(1);
 							var cancellable = new LmdbAdjacencyMemoryAccount(64L << 20);
 							var calls = new AtomicInteger();
@@ -366,6 +389,9 @@ class LmdbLaggingCorrectionIndexTest {
 			results(writer, visible);
 			results(middle, STABLE, FIRST);
 			results(old, STABLE);
+			if (mode == Churn.DISJOINT || mode == Churn.EDIT) {
+				demand(writer, Phase.FRESH);
+			}
 			if (mode == Churn.EDIT) {
 				try (var pinned = repo.getConnection()) {
 					pinned.begin(IsolationLevels.SNAPSHOT);
@@ -376,8 +402,10 @@ class LmdbLaggingCorrectionIndexTest {
 					writer.commit();
 					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 					results(writer, STABLE, LAST, VF.createLiteral("next helmet", "fr"));
+					late(writer, Phase.OVERLAY);
 					direct.consolidateNowForTest();
 					results(writer, STABLE, LAST, VF.createLiteral("next helmet", "fr"));
+					late(writer, Phase.REFOLDED);
 					results(pinned, STABLE, FIRST, LAST);
 					pinned.rollback();
 				}
@@ -414,6 +442,11 @@ class LmdbLaggingCorrectionIndexTest {
 				assertThat(merged.pairedCorrections).isNotNull();
 				assertThat(merged.pairedCorrections.first().rootCount()).isEqualTo(POSITIONS * 3 / 4);
 				assertThat(merged.pairedCorrections.second().rootCount()).isEqualTo(POSITIONS * 3 / 4);
+				if (mode == Churn.DISJOINT) {
+					mappedPrefix(direct, base.baseRevision(), predicate, merged,
+							backing.valueStore().getId(prior(4)));
+					demand(reader, Phase.MAPPED);
+				}
 				for (PairFrame frame : PairFrame.values()) {
 					checkPairFrame(directory, base, merged, frame);
 				}
@@ -588,6 +621,117 @@ class LmdbLaggingCorrectionIndexTest {
 		}
 	}
 
+	private static void mappedPrefix(LmdbDirectAdjacencyStore direct, long revision, long predicate,
+			LmdbPageSummaries.Plane plane, long miss) {
+		try (var pin = direct.acquire(revision); var view = direct.adjacency(pin, predicate, false, true)) {
+			var batch = new long[4 * 256];
+			for (int i = 0; i < 256; i++) {
+				batch[(i << 2) + TripleIndex.OBJ_IDX] = miss;
+			}
+			var declined = LmdbLiteralPostingLookup.exclusions(view, "helmet", false, bytes -> bytes <= 48);
+			assertThat(declined).isNotNull();
+			assertThat(LmdbLiteralPostingLookup.skipExcluded(declined, batch, 0, 256, () -> {
+			})).isOne();
+			assertThat(LmdbLiteralPostingLookup.skipExcluded(declined, batch, 0, 256, () -> {
+			})).isZero();
+			var screen = LmdbLiteralPostingLookup.exclusions(view, "helmet", false, bytes -> true);
+			assertThat(screen).isNotNull();
+			assertThatThrownBy(() -> LmdbLiteralPostingLookup.skipExcluded(screen, batch, 0, 256, () -> {
+				throw new CancellationException();
+			})).isInstanceOf(CancellationException.class);
+			assertThat(LmdbLiteralPostingLookup.skipExcluded(screen, batch, 0, 256, () -> {
+			})).isEqualTo(256);
+			int slot = (128 << 2) + TripleIndex.OBJ_IDX;
+			batch[slot] = miss + 1;
+			assertThat(LmdbLiteralPostingLookup.skipExcluded(screen, batch, 0, 256, () -> {
+			})).isEqualTo(128);
+			long changed = plane.changes.firstExceptionAtOrAfter(miss);
+			assertThat(changed).isLessThan(Long.MAX_VALUE);
+			batch[slot] = changed;
+			assertThat(LmdbLiteralPostingLookup.skipExcluded(screen, batch, 0, 256, () -> {
+			})).isEqualTo(128);
+		}
+	}
+
+	private enum Phase {
+		FRESH,
+		MAPPED,
+		OVERLAY,
+		REFOLDED
+	}
+
+	private static void demand(RepositoryConnection db, Phase phase) {
+		String pattern = "{ ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), 'helmet')) }";
+		for (String needle : new String[] { "helmet", "last helmet", "helmet-not-here", "label" }) {
+			String where = pattern.replace("helmet", needle);
+			boolean any = !needle.equals("helmet-not-here");
+			var query = (SailTupleQuery) db.prepareTupleQuery("SELECT ?o WHERE " + where + " LIMIT 1");
+			query.setIncludeInferred(false);
+			query.setLmdbResultCacheRequested(false);
+			try (var rows = query.evaluate()) {
+				assertThat(rows.hasNext()).isEqualTo(any);
+				if (any) {
+					assertThat(rows.next().getValue("o").stringValue()).contains(needle);
+					assertThat(rows.hasNext()).isFalse();
+				}
+			}
+			checkDemand(needle, query.explain(Explanation.Level.Telemetry));
+			var ask = (SailBooleanQuery) db.prepareBooleanQuery("ASK WHERE " + where);
+			ask.setIncludeInferred(false);
+			ask.setLmdbResultCacheRequested(false);
+			assertThat(ask.evaluate()).isEqualTo(any);
+			checkDemand(needle, ask.explain(Explanation.Level.Telemetry));
+		}
+		late(db, phase);
+	}
+
+	private static void late(RepositoryConnection db, Phase phase) {
+		boolean changed = phase == Phase.OVERLAY || phase == Phase.REFOLDED;
+		var bound = (SailTupleQuery) db.prepareTupleQuery("SELECT ?o WHERE { "
+				+ "VALUES ?s { <urn:owner:1> <urn:owner:1> <urn:other> <urn:edit> <urn:item> } "
+				+ "?s <urn:country> <urn:no> . ?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'helmet')) }");
+		bound.setIncludeInferred(false);
+		bound.setLmdbResultCacheRequested(false);
+		bound.setForcedLmdbExecutionStrategy("nestedLoop");
+		try (var rows = bound.evaluate()) {
+			var expected = changed ? new Literal[] { LAST, LAST, STABLE, VF.createLiteral("next helmet", "fr") }
+					: new Literal[] { LAST, LAST, STABLE };
+			assertThat(rows.stream().map(row -> row.getValue("o"))).containsExactlyInAnyOrder(expected);
+		}
+		var explanation = bound.explain(Explanation.Level.Telemetry);
+		var root = explanation.toGenericPlanNode();
+		long reads = work(root, "lexicalDualBoundReadsActual");
+		long skips = work(root, "lexicalPostingBatchSkipsActual");
+		long evaluations = work(root, "nativeRowTermDomainEvaluationsActual");
+		if (phase == Phase.OVERLAY) {
+			// The new membership invalidates both directories until the fold.
+			assertThat(reads).isZero();
+			assertThat(skips).isZero();
+			assertThat(evaluations).isGreaterThan(140_000);
+		} else if (phase == Phase.REFOLDED) {
+			// The replacement base drops the pair. Changed IDs need the original filter.
+			assertThat(evaluations).isBetween(3070L, 3074L);
+			assertThat(skips).isGreaterThan(140_000);
+		} else {
+			assertThat(evaluations).isEqualTo(3);
+			assertThat(skips).isGreaterThan(140_000);
+			assertThat(reads).as(phase.name()).isBetween(1L, 1024L);
+		}
+	}
+
+	private static void checkDemand(String needle, Explanation explain) {
+		var root = explain.toGenericPlanNode();
+		if (needle.equals("label")) {
+			assertThat(work(root, "lexicalCandidateScansActual")).isZero();
+			assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).isBetween(1L, 3L);
+			return;
+		}
+		int ids = needle.equals("helmet") ? 2 : needle.equals("last helmet") ? 1 : 0;
+		assertThat(work(root, "lexicalCandidateScansActual")).isOne();
+		assertThat(work(root, "lexicalCandidateIdsActual")).isEqualTo(ids);
+		assertThat(work(root, "lexicalProbeValuesVerifiedActual")).isEqualTo(Math.min(ids, 1));
+	}
+
 	private static Literal prior(int i) {
 		return VF.createLiteral("prior label " + i, "en");
 	}
@@ -610,12 +754,15 @@ class LmdbLaggingCorrectionIndexTest {
 					writer.remove(VF.createIRI("urn:source:" + i), LABEL, prior(i));
 				}
 				if (kind != 1) {
-					writer.add(VF.createIRI("urn:owner:" + i), LABEL, kind == 3 ? prior(i) : replacement(i), ITEM);
+					var subject = (mode == Churn.EDIT || mode == Churn.DISJOINT) && i > 1 && i < 4096
+							? VF.createIRI("urn:edit")
+							: VF.createIRI("urn:owner:" + i);
+					writer.add(subject, LABEL, kind == 3 ? prior(i) : replacement(i), ITEM);
 				}
 			}
-			if ((mode == Churn.DELETED || mode == Churn.TRANSIENT) && cut == 55) {
+			if (parity == 1 && (mode == Churn.DELETED || mode == Churn.TRANSIENT) && cut == 55) {
 				writer.remove(VF.createIRI("urn:owner:0"), LABEL, FIRST, ITEM);
-			} else if (mode == Churn.TRANSIENT && cut == 100) {
+			} else if (parity == 1 && mode == Churn.TRANSIENT && cut == 100) {
 				writer.add(VF.createIRI("urn:owner:0"), LABEL, FIRST, OTHER);
 			}
 			writer.commit();

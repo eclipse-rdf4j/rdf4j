@@ -213,6 +213,12 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				return true;
 			};
 		}
+		int soleRank = directory == null && !singleGroup && allowWholeFeature && driver.size == 1
+				? rankAt(driver.start)
+				: -1;
+		if (soleRank >= 0 && telemetry != null) {
+			telemetry.slice(packed, driver.start, driver.start + 1, 1);
+		}
 		return new LongPredicate() {
 			private int hits;
 
@@ -231,7 +237,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				}
 				int start = directory == null ? driver.start : directory.firstOffset(driver.feature, bit);
 				int end = directory == null ? start + driver.size : directory.endOffset(driver.feature, bit);
-				if (missing(rank, start, end, telemetry)) {
+				if (soleRank >= 0 ? rank != soleRank : missing(rank, start, end, telemetry)) {
 					return true;
 				}
 				int peer = driver.peerFeature;
@@ -267,7 +273,11 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	LongPredicate buffered(LongPredicate checked, LongPredicate reserve, String needle, boolean lower,
 			LmdbLexicalChanges changes) {
 		int shift = strideShift();
-		return slices != null && (shift >= 0 || changes != null)
+		// Restored corrections have no reusable group cuts. The sealed owner still
+		// provides exact ranks for bounded walks over a packed whole feature.
+		boolean whole = slices == null && packed != null && !singleGroup
+				&& changes != null && changes.exceptionCount() > LmdbLexicalChanges.BATCH_SIZE;
+		return whole || slices != null && (shift >= 0 || changes != null)
 				? new Buffered(checked, reserve, needle, lower, shift, changes)
 				: checked;
 	}
@@ -321,13 +331,14 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			if (rank < 0) {
 				return from + 1;
 			}
-			int group = slices.group(rank);
+			int group = slices == null ? 0 : slices.group(rank);
 			long bit = 1L << group;
 			if ((driver.groups & bit) == 0) {
 				return from + 1;
 			}
-			int start = slices.firstOffset(driver.feature, bit);
-			int limit = slices.endOffset(driver.feature, bit);
+			int start = slices == null ? driver.start : slices.firstOffset(driver.feature, bit);
+			int limit = slices == null ? start + driver.size : slices.endOffset(driver.feature, bit);
+			int rankLimit = slices == null ? roots : slices.ranks[group + 1];
 			poll.run();
 			// Stop before the first possible survivor. A LIMIT must not cause a
 			// second mapping pass over the suffix of a partially consumed batch.
@@ -373,12 +384,12 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				}
 				if (shift < 0) {
 					// Do not repeat a whole-owner binary search for every irregular ID.
-					if (++rank >= slices.ranks[group + 1] || ids[rank] != id) {
+					if (++rank >= rankLimit || ids[rank] != id) {
 						return from + i;
 					}
 				} else {
 					int current = boundRank(id, shift, telemetry);
-					if (current < rank || current >= slices.ranks[group + 1]) {
+					if (current < rank || current >= rankLimit) {
 						return from + i;
 					}
 				}
