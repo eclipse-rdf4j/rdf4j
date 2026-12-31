@@ -764,7 +764,9 @@ final class PathResultMemo {
 	long[][] reachable;
 	int size;
 	long storedValues;
+	private Reservation memory;
 	long traversals;
+	long existenceSearches;
 	long hits;
 	long misses;
 	long stores;
@@ -859,6 +861,7 @@ final class PathResultMemo {
 	}
 
 	void storeExistence(long key, boolean found) {
+		existenceSearches++;
 		retain(PathCursor.MODE_EXISTENCE, key, found ? FOUND : ABSENT, 1);
 	}
 
@@ -875,18 +878,59 @@ final class PathResultMemo {
 			bypasses++;
 			return false;
 		}
+		int capacity = reachable == null ? 0 : reachable.length;
+		int replacement = capacity == 0 ? INITIAL_CAPACITY : (size + 1L) * 4L > capacity * 3L ? capacity * 2 : 0;
+		// Existence entries share immutable sentinels. A single-source entry owns its encounter-order copy.
+		long copyBytes = direction == PathCursor.MODE_EXISTENCE ? 0 : 16L + (long) length * Long.BYTES;
+		long additional = tableBytes(replacement) + copyBytes;
+		boolean funded = false;
+		boolean retained = false;
 		try {
-			ensureInsertCapacity();
+			funded = reserve(additional);
+			if (!funded) {
+				bypasses++;
+				return false;
+			}
 			long[] copy = direction == PathCursor.MODE_EXISTENCE ? values : Arrays.copyOf(values, length);
+			if (replacement != 0) {
+				replaceTable(replacement);
+			}
 			insert(starts, directions, reachable, direction, start, copy);
 			size++;
 			storedValues += length;
 			stores++;
+			retained = true;
+			if (replacement != 0 && capacity != 0) {
+				memory.release(tableBytes(capacity));
+			}
 			return true;
-		} catch (RuntimeException | Error problem) {
-			budget.release(1, length);
-			throw problem;
+		} finally {
+			if (!retained) {
+				budget.release(1, length);
+				if (funded && additional != 0) {
+					memory.release(additional);
+					if (capacity == 0) {
+						memory = null;
+					}
+				}
+			}
 		}
+	}
+
+	private boolean reserve(long bytes) {
+		if (bytes == 0) {
+			return true;
+		}
+		if (memory == null) {
+			memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes);
+			return memory != null;
+		}
+		return memory.tryGrowIfAvailable(bytes);
+	}
+
+	// Starts, directions and references, conservatively counting an uncompressed pointer per slot.
+	private static long tableBytes(int capacity) {
+		return capacity == 0 ? 0 : 3 * 16L + (long) capacity * (Long.BYTES + Byte.BYTES + Long.BYTES);
 	}
 
 	private void checkIdentity(PathPlan candidate, int direction) {
@@ -913,22 +957,14 @@ final class PathResultMemo {
 		return -1;
 	}
 
-	private void ensureInsertCapacity() {
-		if (reachable == null) {
-			starts = new long[INITIAL_CAPACITY];
-			directions = new byte[INITIAL_CAPACITY];
-			reachable = new long[INITIAL_CAPACITY][];
-			return;
-		}
-		if ((size + 1L) * 4L <= reachable.length * 3L) {
-			return;
-		}
-		// Keep the original table intact if cancellation interrupts the rehash.
+	private void replaceTable(int capacity) {
+		// Keep the original table intact and charged if cancellation interrupts the rehash.
 		row.cancellation.check();
-		long[] newStarts = new long[Math.multiplyExact(starts.length, 2)];
+		long[] newStarts = new long[capacity];
 		byte[] newDirections = new byte[newStarts.length];
 		long[][] newReachable = new long[newStarts.length][];
-		for (int index = 0; index < reachable.length; index++) {
+		int oldCapacity = reachable == null ? 0 : reachable.length;
+		for (int index = 0; index < oldCapacity; index++) {
 			row.cancellation.poll(index);
 			if (reachable[index] != null) {
 				insert(newStarts, newDirections, newReachable, directions[index], starts[index], reachable[index]);
@@ -975,6 +1011,11 @@ final class PathResultMemo {
 		size = 0;
 		storedValues = 0L;
 		budget.release(releasedEntries, releasedValues);
+		if (memory != null) {
+			memory.close();
+			memory = null;
+		}
+		LmdbNativeExplain.addRuntimeMetric(telemetryTarget, "nativePathExistenceSearchesActual", existenceSearches);
 		LmdbNativeExplain.addRuntimeMetric(telemetryTarget, "nativePathTraversalsActual", traversals);
 		LmdbNativeExplain.addRuntimeMetric(telemetryTarget, "nativePathMemoHitsActual", hits);
 		LmdbNativeExplain.addRuntimeMetric(telemetryTarget, "nativePathMemoMissesActual", misses);
