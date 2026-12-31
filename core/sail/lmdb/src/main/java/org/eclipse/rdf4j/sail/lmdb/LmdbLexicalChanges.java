@@ -753,6 +753,20 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 		boolean ordered = index.hasCompactPostings();
 		boolean deletionsOnly = source.foldedRanks != null && source.foldedRanks.onlyDeletedCorrections();
+		if (clean && overlayRows == 0 && partialAvailable(source, deletionsOnly)) {
+			var partial = source.partialPair;
+			var tail = partial.indexes().profile(needle, lower);
+			if (tail != null && tail.maximumIds() <= BATCH_SIZE) {
+				long visits = tail.maximumIds() + partial.count();
+				long checks = membershipSteps(base.maximumIds(), previous, ordered)
+						+ membershipSteps(visits, previous, false);
+				return new LexicalPostingProfile(base.maximumIds() + Math.min(visits, previous),
+						Math.max(1L, base.minimumReads() + tail.minimumReads()),
+						base.smallListEntries() + tail.smallListEntries() + partial.count(),
+						base.sortUnits() + tail.sortUnits(), base.searchSteps() + tail.searchSteps() + visits + checks,
+						false);
+			}
+		}
 		var paired = clean ? source.pairedCorrections : null;
 		if (deletionsOnly || source.correctionIndex != null || paired != null) {
 			long residuals = deletionsOnly || paired != null ? overlayRows
@@ -1874,6 +1888,64 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 	}
 
+	private static boolean partialAvailable(Plane source, boolean deletionsOnly) {
+		return !deletionsOnly && source.partialPair != null && source.pairedCorrections == null
+				&& source.correctionIndex == null && source.changes != null && !source.changes.derived();
+	}
+
+	// Consume the bounded old pair and sorted edit keys directly. The current directory
+	// owns suppression of stale base hits and decides which keys still need corrections.
+	// A touched key must survive even if the old pair excluded its previous identity.
+	private static CorrectionHits partialCorrections(Plane source, String needle, boolean lower, Runnable checkpoint) {
+		var partial = source.partialPair;
+		var hits = partial.indexes().select(needle, lower, checkpoint);
+		if (hits == null || hits.stream() != null) {
+			return null;
+		}
+		long[] known = hits.ids();
+		long[] touched = partial.touched();
+		return new CorrectionHits(NO_EDITS, new ToIntFunction<long[]>() {
+			private int prior;
+			private int edit;
+
+			@Override
+			public int applyAsInt(long[] ids) {
+				int limit = Math.min(ids.length, BATCH_SIZE);
+				if (checkpoint instanceof LexicalPostingProbe demand) {
+					limit = Math.min(limit, Math.max(1, demand.preferredBatchSize()));
+				}
+				int a = prior;
+				int b = edit;
+				int count = 0;
+				int work = 0;
+				while (count < limit && (a < known.length || b < partial.count())) {
+					if ((work++ & 255) == 0) {
+						if (checkpoint != null) {
+							checkpoint.run();
+						} else if (Thread.currentThread().isInterrupted()) {
+							return -1;
+						}
+					}
+					long id;
+					if (b == partial.count() || a < known.length && known[a] < touched[b]) {
+						id = known[a++];
+					} else {
+						id = touched[b++];
+						if (a < known.length && known[a] == id) {
+							a++;
+						}
+					}
+					if (source.changes.contains(id)) {
+						ids[count++] = id;
+					}
+				}
+				prior = a;
+				edit = b;
+				return count;
+			}
+		});
+	}
+
 	// Never filter live keys through an older index. Even a previously indexed
 	// miss can be recycled into a match. The immutable directory bounds the
 	// union, and historical readers include only versions visible at their pin.
@@ -2008,11 +2080,17 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				&& source.liveTail.matches(rows)
 						? source.liveTail.postings.select(needle, lower, checkpoint)
 						: null;
-		var selection = live != null ? live
-				: rows == null && source.pairedCorrections != null
-						? source.pairedCorrections.select(needle, lower, checkpoint)
-						: indexedCorrections(source, separateDirectory ? null : incoming, needle, lower, checkpoint,
-								suffix, deletionsOnly);
+		CorrectionHits selection;
+		if (live != null) {
+			selection = live;
+		} else if (rows == null && source.pairedCorrections != null) {
+			selection = source.pairedCorrections.select(needle, lower, checkpoint);
+		} else if (rows == null && partialAvailable(source, deletionsOnly)) {
+			selection = partialCorrections(source, needle, lower, checkpoint);
+		} else {
+			selection = indexedCorrections(source, separateDirectory ? null : incoming, needle, lower, checkpoint,
+					suffix, deletionsOnly);
+		}
 		boolean streamedRows = range != null || latest || pair != null;
 		boolean directory = (separateDirectory || streamedRows) && selection != null;
 		long[] selected = selection == null ? null : selection.ids();

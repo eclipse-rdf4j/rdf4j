@@ -138,8 +138,7 @@ public final class LmdbLiteralPostingLookup {
 		return checked;
 	}
 
-	// Only a complete pair can disprove an exception. Bound both result arrays together,
-	// and leave a broad or unsupported request to the original residual filter.
+	// The caller fences touched and unknown IDs before testing either correction owner.
 	private static LongPredicate pairedMisses(LmdbLexicalChanges.CorrectionPair pair, String needle,
 			boolean lower, LongPredicate reserve) {
 		if (pair == null) {
@@ -148,8 +147,21 @@ public final class LmdbLiteralPostingLookup {
 		var left = pair.first().profile(needle, lower);
 		var right = pair.second().profile(needle, lower);
 		if (left == null || right == null || left.maximumIds() + right.maximumIds() > Long.SIZE
-				|| left.smallListEntries() + right.smallListEntries() > LmdbLexicalChanges.BATCH_SIZE
-				|| !reserve.test(256L + Long.BYTES * (left.maximumIds() + right.maximumIds()))) {
+				|| left.smallListEntries() + right.smallListEntries() > LmdbLexicalChanges.BATCH_SIZE) {
+			// Borrow two bounded probe states and their union instead of enumerating wide postings.
+			// Each screen can reject only IDs in its own sealed rank space. The owners are disjoint
+			// even when their ID ranges interleave, so an unavailable arm leaves its IDs uncertain.
+			if (!reserve.test(2L * 256 + 48)) {
+				return null;
+			}
+			var first = pair.first().exclusions(needle, lower, true);
+			var second = pair.second().exclusions(needle, lower, true);
+			if (first == null) {
+				return second;
+			}
+			return second == null ? first : first.or(second);
+		}
+		if (!reserve.test(256L + Long.BYTES * (left.maximumIds() + right.maximumIds()))) {
 			return null;
 		}
 		var a = pair.first().corrections(needle, lower, Long.SIZE, null);
