@@ -20,6 +20,7 @@ import java.util.BitSet;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -109,8 +110,8 @@ class LmdbRejectedPagePostingTest {
 								expected.set(i);
 							}
 						}
-						var query = (SailTupleQuery) c.prepareTupleQuery(
-								"SELECT ?s ?o WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'" + n + "')) }");
+						String text = "SELECT ?s ?o WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'" + n + "')) }";
+						var query = (SailTupleQuery) c.prepareTupleQuery(text);
 						query.setLmdbResultCacheRequested(false);
 						var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 						long ids = work(plan, "lexicalCandidateIdsActual");
@@ -123,6 +124,27 @@ class LmdbRejectedPagePostingTest {
 						assertThat(plan.getStringMetricActual("nativeDecision.ROW.0"))
 								.startsWith("winner=nestedLoop(lexical)");
 						if (n.equals("ØЖ東م2026")) {
+							// Four exceeds the number of matches. All candidates must be accounted for.
+							var bounded = (SailTupleQuery) c.prepareTupleQuery(text + " LIMIT 4");
+							bounded.setLmdbResultCacheRequested(false);
+							var limited = bounded.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+							long avoided = work(limited, "lexicalPostingRangeSkippedIdsActual");
+							long lookups = work(limited, "lexicalProbeStreamFindsActual");
+							assertThat(avoided).as("restored=%s finds=%d", restored, lookups).isGreaterThan(4000);
+							assertThat(lookups + avoided).isEqualTo(work(limited, "lexicalCandidateIdsActual"));
+							verifyRows(bounded, (BitSet) expected.clone(), c.getValueFactory());
+							System.out.printf("bounded restored=%s avoided=%d finds=%d%n", restored, avoided, lookups);
+							var sliced = (SailTupleQuery) c.prepareTupleQuery(text + " LIMIT 1 OFFSET 1");
+							sliced.setLmdbResultCacheRequested(false);
+							try (var rows = sliced.evaluate()) {
+								assertThat(rows.hasNext()).isTrue();
+								var row = rows.next();
+								int id = Integer.parseInt(row.getValue("s").stringValue().substring(5));
+								assertThat(expected.get(id)).isTrue();
+								assertThat(row.getValue("o"))
+										.isEqualTo(c.getValueFactory().createLiteral(label(id), "en"));
+								assertThat(rows.hasNext()).isFalse();
+							}
 							assertThat(skipped).isGreaterThan(4000);
 							assertThat(finds + skipped).isEqualTo(ids);
 							assertThat(verified).isLessThanOrEqualTo(finds);
@@ -130,17 +152,7 @@ class LmdbRejectedPagePostingTest {
 							assertThat(skipped).isZero();
 							assertThat(finds).isEqualTo(expected.cardinality());
 						}
-						try (var results = query.evaluate()) {
-							while (results.hasNext()) {
-								var row = results.next();
-								int id = Integer.parseInt(row.getValue("s").stringValue().substring(5));
-								assertThat(expected.get(id)).isTrue();
-								assertThat(row.getValue("o"))
-										.isEqualTo(c.getValueFactory().createLiteral(label(id), "en"));
-								expected.clear(id);
-							}
-						}
-						assertThat(expected.isEmpty()).isTrue();
+						verifyRows(query, expected, c.getValueFactory());
 						assertThat(view.lexicalCandidateBatches(n, false, null)).isNotNull();
 					}
 				}
@@ -149,5 +161,19 @@ class LmdbRejectedPagePostingTest {
 			}
 			assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
 		}
+	}
+
+	private static void verifyRows(SailTupleQuery query, BitSet expected, ValueFactory vf) {
+		try (var results = query.evaluate()) {
+			while (results.hasNext()) {
+				var row = results.next();
+				int id = Integer.parseInt(row.getValue("s").stringValue().substring(5));
+				assertThat(expected.get(id)).isTrue();
+				assertThat(row.getValue("o"))
+						.isEqualTo(vf.createLiteral(label(id), "en"));
+				expected.clear(id);
+			}
+		}
+		assertThat(expected.isEmpty()).isTrue();
 	}
 }

@@ -6478,9 +6478,10 @@ final class LmdbNativeLexicalCandidates {
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
 						excluded ? "lexicalPostingMaskRejectsActual" : "lexicalLanguageMembershipRejectsActual", 1);
 				// Reuse only a whole-page lexical proof. Never extend a learned row decision.
+				// Skipping certified negatives in this batch cannot consume LIMIT or OFFSET.
 				// Keep the next cancellation boundary and do not count physical IDs as weighted rows.
 				if (excluded && !endpointMiss && batches != null && !checkedBatch && lazyRank == null
-						&& lazyLane == null && index + 1 < size && !row.remainingDemand().bounded()) {
+						&& lazyLane == null && index + 1 < size) {
 					int from = index + 1;
 					int end = LmdbLiteralPostingLookup.rejectedPageEnd(view, position >>> 32, ids, from,
 							Math.min(size, (index | 255) + 1));
