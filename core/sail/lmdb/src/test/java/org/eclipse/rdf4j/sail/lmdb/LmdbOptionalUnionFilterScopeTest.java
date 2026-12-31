@@ -34,9 +34,9 @@ import org.junit.jupiter.params.provider.FieldSource;
 
 /**
  * A UNION that is the optional part of an OPTIONAL. A FILTER in a branch, also one with EXISTS, and a BIND in a branch
- * belong to the group of that branch and do not see the left row of the OPTIONAL. Every query is asked as it
- * stands, inside a GRAPH with a constant name and inside a GRAPH with a variable name, each time with the ordinary
- * evaluator and with the native engine. The expected rows are written down by hand.
+ * belong to the group of that branch and do not see the left row of the OPTIONAL. Every query is asked as it stands,
+ * inside a GRAPH with a constant name and inside a GRAPH with a variable name, each time with the ordinary evaluator
+ * and with the native engine. The expected rows are written down by hand.
  */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbOptionalUnionFilterScopeTest {

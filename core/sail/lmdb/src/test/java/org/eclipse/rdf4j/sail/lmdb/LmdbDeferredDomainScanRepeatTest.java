@@ -195,7 +195,9 @@ class LmdbDeferredDomainScanRepeatTest {
 		}
 	}
 
-	/** The cleanup of the dictionary removes values that no statement uses, so it changes nothing that the scan read. */
+	/**
+	 * The cleanup of the dictionary removes values that no statement uses, so it changes nothing that the scan read.
+	 */
 	@ParameterizedTest(name = "the cleanup drains a checkpoint range: {0}")
 	@ValueSource(booleans = { true, false })
 	void aCleanupOfUnusedValuesDuringTheScanDoesNotRepeatIt(boolean checkpointRange) throws Exception {

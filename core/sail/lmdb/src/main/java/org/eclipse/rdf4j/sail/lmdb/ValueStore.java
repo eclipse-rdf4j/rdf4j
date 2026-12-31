@@ -17130,10 +17130,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	/**
 	 * Whether every ID that a statement uses has the same value in both of these own transactions, provided that the
-	 * statements are the same too. It is known only where nothing but maintenance has committed after the older one: the
-	 * index worker writes the indexes of triple terms and their manifest, and no term; the cleanup removes values that
-	 * no statement uses. A caller on another thread can join the writer of the cleanup and store a term in it, also
-	 * under a removed ID. Such a commit, any commit of another writer and a foreign one are not in the run that is
+	 * statements are the same too. It is known only where nothing but maintenance has committed after the older one:
+	 * the index worker writes the indexes of triple terms and their manifest, and no term; the cleanup removes values
+	 * that no statement uses. A caller on another thread can join the writer of the cleanup and store a term in it,
+	 * also under a removed ID. Such a commit, any commit of another writer and a foreign one are not in the run that is
 	 * recorded here, see {@link #removesOnlyUnusedTerms}.
 	 *
 	 * @param current an ID that {@link #currentOwnedDomainTransaction()} has returned
@@ -17148,8 +17148,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	/**
 	 * Whether the open writer belongs to the cleanup, which removes only terms that no statement and no other term
-	 * uses, and has given no ID to a term. To be asked before the commit, which resets what it looks at. An active fresh
-	 * session counts as a given ID: it numbers predicates within a range that the allocator has reserved already.
+	 * uses, and has given no ID to a term. To be asked before the commit, which resets what it looks at. An active
+	 * fresh session counts as a given ID: it numbers predicates within a range that the allocator has reserved already.
 	 */
 	private boolean removesOnlyUnusedTerms(WriterPublication publication) {
 		return (publication.purpose == DictionaryTransactionPurpose.BOUNDED_RECLAMATION

@@ -202,7 +202,8 @@ class NativeKeyedRowsTest {
 		assertThat(NativeRowSeeder.seed(row.slots, row.layout, row.base, source)).isTrue();
 		row.slots[KEY] = LmdbNativeAggregateCompiler.NULL_CONTEXT_ID;
 		row.recomputeBoundMask();
-		SlotPlan left = SlotPlan.values(new ValuesRow[] { new ValuesRow(new int[] { OTHER }, new long[] { other(1) }) });
+		SlotPlan left = SlotPlan
+				.values(new ValuesRow[] { new ValuesRow(new int[] { OTHER }, new long[] { other(1) }) });
 		SlotPlan right = SlotPlan.values(new ValuesRow[] { new ValuesRow(new int[] { KEY }, new long[] { key(1) }) });
 		for (boolean optional : new boolean[] { false, true }) {
 			List<Long> keys = new ArrayList<>();
