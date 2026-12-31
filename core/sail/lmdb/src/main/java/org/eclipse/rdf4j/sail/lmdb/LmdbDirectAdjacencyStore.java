@@ -1961,7 +1961,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				LmdbPagedCsfConsolidator.Result result = LmdbPagedCsfConsolidator.consolidate(projection, account,
 						workspaceRegionBytes, capture);
 				try {
-					rebuildSummaries(base, result.base(), prefix);
+					rebuildSummaries(base, result.base(), prefix, overlays);
 					capture.install(result.base());
 					metrics.recordBaseFold(prefix.retainedBytes(), result);
 					lastFoldNanos = System.nanoTime() - started;
@@ -1992,7 +1992,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		}
 
 		private void rebuildSummaries(LmdbInMemoryAdjacencyIndex previous, LmdbInMemoryAdjacencyIndex updated,
-				LmdbAdjacencyOverlaySet prefix) {
+				LmdbAdjacencyOverlaySet prefix, LmdbAdjacencyOverlaySet overlays) {
 			// Without a table there is nothing to extend, unless this is the first data in an empty store.
 			if (previous.summaries() == null && (previous.incidenceCount() > 0 || !supportsLexicalJobs())) {
 				return;
@@ -2003,17 +2003,27 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				return;
 			}
 			// Confirmation follows the physical commit and wakes the applier before dataRevision advances.
-			// Check the confirmed head on both sides of dictionary admission. A lagging prefix can only
-			// retain identity-proven pages because its dictionary IDs could already have been recycled.
+			// Check the confirmed head on both sides of dictionary admission. For two adjacent
+			// commits the merger can prove continuous literal identity separately for each predicate.
+			var suffix = prefix != overlays && prefix.generationCount() == 1 && overlays.generationCount() == 2
+					? overlays.generation(1)
+					: null;
+			long cut = updated.baseRevision();
+			if (suffix != null && (suffix.firstRevision() != suffix.revision() || suffix.revision() != cut + 1
+					|| prefix.generation(0).firstRevision() != cut || previous.baseRevision() != cut - 1
+					|| !suffix.repeatsIncomingWeights(prefix.generation(0)))) {
+				suffix = null;
+			}
+			long dictionaryRevision = suffix == null ? cut : suffix.revision();
 			try (var scratch = account.tryCharge(MemoryKind.BUILD_COUNTERS, LmdbLexicalAccumulator.WORKER_BYTES + 1024);
 					var snapshot = scratch == null || valueStore == null
-							|| log.headRevision() != updated.baseRevision()
+							|| log.headRevision() != dictionaryRevision
 									? null
 									: valueStore.tryLexicalBuildSnapshot();
-					var worker = snapshot == null || log.headRevision() != updated.baseRevision()
+					var worker = snapshot == null || log.headRevision() != dictionaryRevision
 							? null
 							: snapshot.openWorker(Thread.currentThread()::isInterrupted)) {
-				summaries.fold(updated, previous, previous.summaries(), prefix, worker);
+				summaries.fold(updated, previous, previous.summaries(), prefix, worker, suffix);
 			} catch (IOException failure) {
 				throw new UncheckedIOException(failure);
 			}

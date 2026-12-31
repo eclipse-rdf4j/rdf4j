@@ -472,6 +472,10 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 		return trigrams != null;
 	}
 
+	boolean sharesTrigrams() {
+		return trigrams != null && !charge.exclusive();
+	}
+
 	void enableDigits(LmdbAdjacencyMemoryAccount account, long keys, Alphabet alphabet) {
 		if (weight == 0 && trigrams == null) {
 			trigrams = LmdbTrigramIndex.digitsOnly(account, keys, alphabet);

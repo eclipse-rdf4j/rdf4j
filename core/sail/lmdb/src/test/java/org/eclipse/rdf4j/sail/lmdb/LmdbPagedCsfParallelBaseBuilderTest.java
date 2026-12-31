@@ -1290,6 +1290,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		}
 		when(domain.pageCount()).thenReturn(2L);
 		var worker = mock(LmdbLexicalAccumulator.class);
+		when(worker.groupFeatures()).thenCallRealMethod();
 		long literal = ValueIds.createId(ValueIds.T_LITERAL, 3);
 		when(worker.accept(literal, 1L)).thenReturn(true);
 		doAnswer(call -> {
@@ -1325,8 +1326,12 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 				source.max = 2;
 				source.languages = LmdbLanguageHistogram.create(account, MemoryKind.JAVA_METADATA);
 			}
+			old.incomingFoldReads = 3;
+			old.reweightedRoots = 2;
 			try (var completed = LmdbPageSummaries.completed(base, old, worker, account)) {
 				assertThat(completed).isNotNull();
+				assertThat(completed.incomingFoldReads).isEqualTo(3);
+				assertThat(completed.reweightedRoots).isEqualTo(2);
 				assertThat(completed.missingPages).isZero();
 				var repaired = completed.plane(1);
 				assertThat(repaired.characters).isSameAs(source.characters);

@@ -269,6 +269,18 @@ final class LmdbAdjacencyDeltaGeneration {
 		return rowChanges(plane, rawPredicateId) != KEYS_MAY_CHANGE;
 	}
 
+	// Avoid opening a dictionary reader for disjoint or key-changing commits.
+	boolean repeatsIncomingWeights(LmdbAdjacencyDeltaGeneration earlier) {
+		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		for (long predicate : touchedPredicates) {
+			if (hasRows(plane, predicate) && preservesRowKeys(plane, predicate)
+					&& earlier.preservesRowKeys(plane, predicate) && !earlier.preservesRowWeights(plane, predicate)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	boolean preservesRowWeights(int plane, long rawPredicateId) {
 		int changes = rowChanges(plane, rawPredicateId);
 		return changes == 0 || changes == KEYS_AND_WEIGHTS_PRESERVED;

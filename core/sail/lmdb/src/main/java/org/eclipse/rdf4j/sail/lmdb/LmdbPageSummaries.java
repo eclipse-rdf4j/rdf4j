@@ -3154,12 +3154,17 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	void fold(LmdbInMemoryAdjacencyIndex next, LmdbInMemoryAdjacencyIndex previous, LmdbPageSummaries old,
 			LmdbAdjacencyOverlaySet prefix, LmdbLexicalAccumulator worker) {
+		fold(next, previous, old, prefix, worker, null);
+	}
+
+	void fold(LmdbInMemoryAdjacencyIndex next, LmdbInMemoryAdjacencyIndex previous, LmdbPageSummaries old,
+			LmdbAdjacencyOverlaySet prefix, LmdbLexicalAccumulator dictionary, LmdbAdjacencyDeltaGeneration suffix) {
 		long[] scratch = new long[IRI_WORDS];
-		long[] endpoints = worker == null ? null : new long[GROUP];
+		long[] endpoints = dictionary == null ? null : new long[GROUP];
 		var changes = changedPages(next, prefix);
 		// Share admission across all replacement pages in this fold. Published runs
 		// belong to their pinned planes and cannot be displaced by this budget.
-		var replacementRuns = worker != null && old != null && old.runPages > 0
+		var replacementRuns = dictionary != null && old != null && old.runPages > 0
 				? new LmdbLexicalRuns.Budget(account)
 				: null;
 		for (int slot = 0; slot < planes.length; slot++) {
@@ -3189,6 +3194,17 @@ final class LmdbPageSummaries implements AutoCloseable {
 			if (stable) {
 				retainPredicateFacts(slot, source, target);
 			}
+			// A later dictionary cannot supply arbitrary historical terms. Reweight only
+			// repeated edits to a complete literal plane with uninterrupted key membership.
+			var worker = dictionary;
+			if (suffix != null && (direction != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT || stable
+					|| source == null || source.literals != source.pages
+					|| source.changes != null || source.correctionIndex != null
+					|| !suffix.hasRows(direction, predicate) || !suffix.preservesRowKeys(direction, predicate)
+					|| !prefix.generation(0).preservesRowKeys(direction, predicate)
+					|| !changes.containsKey(slot) || !changes.get(slot).preferReweighting())) {
+				worker = null;
+			}
 			long reads = worker == null ? 0 : worker.dictionaryReads();
 			var merger = new Merger(target, domain, worker, scratch);
 			if (!LmdbAdjacencyPlane.isOutgoing(direction)) {
@@ -3209,7 +3225,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 						&& prefix.generation(0).firstRevision() == prefix.generation(0).revision()) {
 					merger.before = before;
 					merger.original = source;
-					if (source.characters != null) {
+					// A lagging fold can adjust page and language weights without cloning a shared
+					// trigram index. Keep membership through the corrections path below. Its old
+					// character totals cannot be used for the new weights.
+					if (source.characters != null && (suffix == null || !source.characters.hasTrigrams()
+							|| source.postingOrigin() < 0 && !source.characters.sharesTrigrams())) {
 						target.characters = source.characters.copyForFold(account);
 					}
 					if (source.languages != null) {
@@ -3481,7 +3501,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 			return null;
 		}
 		// Completion replaces the table for the same base revision, not the fold that built it.
-		table.incomingFoldReads = old == null ? 0 : old.incomingFoldReads;
+		if (old != null) {
+			table.incomingFoldReads = old.incomingFoldReads;
+			table.reweightedRoots = old.reweightedRoots;
+		}
 		table.replaced = old;
 		return table;
 	}
@@ -3654,6 +3677,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 	private static final class ChangedPages {
 		private final KeyDomain domain;
 		private final BitSet pages = new BitSet();
+		private long roots;
 		// The rows strictly between these two lie on a page that is already in the set.
 		private long first;
 		private long last;
@@ -3662,7 +3686,15 @@ final class LmdbPageSummaries implements AutoCloseable {
 			this.domain = domain;
 		}
 
+		// Two similar waves cost two reads per changed root. Dense edits are
+		// cheaper to leave for one reduction of the affected pages at the head.
+		boolean preferReweighting() {
+			return !pages.isEmpty()
+					&& 2.0 * roots < pages.cardinality() * (double) domain.keyCount() / domain.pageCount();
+		}
+
 		void add(long root) {
+			roots++;
 			if (Long.compareUnsigned(first, root) < 0 && Long.compareUnsigned(root, last) < 0) {
 				return;
 			}
