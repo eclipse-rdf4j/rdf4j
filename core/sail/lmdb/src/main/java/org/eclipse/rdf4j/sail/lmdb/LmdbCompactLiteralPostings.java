@@ -213,9 +213,9 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				return true;
 			};
 		}
-		int soleRank = directory == null && !singleGroup && allowWholeFeature && driver.size == 1
-				? rankAt(driver.start)
-				: -1;
+		// A single bound probe retains the complete driver, even with group cuts. A corrected
+		// owner can reuse its one global rank regardless of which shard contains it.
+		int soleRank = !singleGroup && allowWholeFeature && driver.size == 1 ? rankAt(driver.start) : -1;
 		if (soleRank >= 0 && telemetry != null) {
 			telemetry.slice(packed, driver.start, driver.start + 1, 1);
 		}

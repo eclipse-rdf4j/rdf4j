@@ -154,6 +154,39 @@ class LmdbHybridDualSliceTest {
 	}
 
 	@Test
+	void correctedSingletonRankIsReadOnceAcrossGroupedProbes() {
+		int roots = GROUP + 128;
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var telemetry = new LmdbPostingTelemetry();
+		try (var scope = new LmdbRuntimeProperties(null, telemetry).activate();
+				var base = CsfFragmentTestSupport.buildFragments(1,
+						List.of(builder -> compactRows(builder, 0, GROUP),
+								builder -> compactRows(builder, GROUP, roots)),
+						(nativeBytes, javaBytes) -> () -> {
+						});
+				var owner = LmdbCompactLiteralPostings.create(account, roots)) {
+			for (int i = 0; i < roots; i++) {
+				assertTrue(owner.add(compactId(i), (i == 511 ? "abc" : "def").toCharArray(), 3));
+			}
+			assertTrue(owner.seal());
+			owner.indexGroups(base.keyDomain(0, PLANE_INCOMING_EXPLICIT));
+			var screen = owner.exclusions("abc", false, true);
+			for (int i = 0; i < 1024; i++) {
+				assertEquals(i != 511, screen.test(compactId(i)));
+			}
+			assertTrue(screen.test(compactId(GROUP)));
+			assertFalse(screen.test(compactId(roots)));
+			var node = new SingletonSet();
+			node.setRuntimeTelemetryEnabled(true);
+			telemetry.report(node);
+			assertEquals(1L, node.getLongMetricActual("lexicalDualEmptyGroupsActual"));
+			assertEquals(0L, node.getLongMetricActual("lexicalDualBoundReadsActual"));
+			assertEquals(1L, node.getLongMetricActual("lexicalDualEnumeratedActual"));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void bufferedOverlapMapsEachDistinctMissOncePerWindow() {
 		int roots = GROUP + 128;
 		for (int stride : new int[] { 1, 2, 64 }) {
