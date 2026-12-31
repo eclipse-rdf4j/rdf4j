@@ -1571,6 +1571,9 @@ final class LmdbNativeFactorizedRows {
 		private int joinedRows;
 		private LmdbNativeLexicalCandidates.PostingFilter postingFilter;
 		private MembershipFilter coldMembership;
+		private LmdbNativeLexicalCandidates.PostingFilter graphPosting;
+		private NativeLmdbQuerySource graphSource;
+		private Locale graphLocale;
 		private MembershipFilter.Scatter scatter;
 		private LmdbNativeStructuralFilter.MaskTree membership;
 		private NativeLmdbQuerySource.NativeAdjacency incoming;
@@ -1740,7 +1743,9 @@ final class LmdbNativeFactorizedRows {
 						// Leave the learned and posting routes first choice. Only a sustained
 						// run of actual probes can justify a second, independent incoming cursor.
 						coldMembership = MembershipFilter.openJoined(pattern, filters[0], row, joinedRows);
-						if (coldMembership != null && row.remainingDemand().bounded()) {
+						if (coldMembership == null) {
+							openGraphPosting(row);
+						} else if (row.remainingDemand().bounded()) {
 							scatter = new MembershipFilter.Scatter();
 						}
 					}
@@ -1768,6 +1773,32 @@ final class LmdbNativeFactorizedRows {
 			}
 		}
 
+		private void openGraphPosting(RowState row) throws IOException {
+			var snapshot = scope(row);
+			if (snapshot == null) {
+				return;
+			}
+			var locale = Locale.getDefault();
+			var filter = LmdbNativeLexicalCandidates.PostingFilter.openGraphTail(pattern, filters[0], row, joinedRows);
+			if (filter == null) {
+				return;
+			}
+			try {
+				if (snapshot != scope(row) || locale != Locale.getDefault()) {
+					return;
+				}
+				// Private to this pinned execution. Never reuse a filtered tail result.
+				graphSource = row.source;
+				graphLocale = locale;
+				graphPosting = filter;
+			} finally {
+				if (graphPosting != filter) {
+					filter.close();
+				}
+			}
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
+		}
+
 		// A single subject may already supply a full batch of objects. Price only those observed
 		// rows, without waiting for another subject or advancing the cursor to sample demand.
 		private void checkWideProbe(RowState row, int rows) throws IOException {
@@ -1777,7 +1808,7 @@ final class LmdbNativeFactorizedRows {
 			checkedWideProbe = true;
 			// Learned membership still needs a reverse lookup per object. Let a selective posting
 			// reject misses before that lookup, leaving membership and the residual for survivors.
-			if (coldMembership != null || postingFilter != null || !freshObjectFilter()) {
+			if (coldMembership != null || postingFilter != null || graphPosting != null || !freshObjectFilter()) {
 				return;
 			}
 			long reads = filters[0].batchReadMask();
@@ -2225,7 +2256,10 @@ final class LmdbNativeFactorizedRows {
 				if (ok && probesBeforeFilter > 0 && joinedRows < Integer.MAX_VALUE) {
 					joinedRows++;
 				}
-				if (ok && postingFilter != null && postingFilter.rejects(row.slots[pattern.o.slot])) {
+				if (ok && (postingFilter != null && postingFilter.rejects(row.slots[pattern.o.slot])
+						|| graphPosting != null && graphSource == row.source
+								&& graphLocale == Locale.getDefault()
+								&& graphPosting.rejects(row.slots[pattern.o.slot]))) {
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingRejectsActual", 1);
 					filters[0].recordPageOutcome(false, 1);
 					return false;
@@ -2367,6 +2401,10 @@ final class LmdbNativeFactorizedRows {
 			needleLocale = null;
 			failure = KernelRuntime.closeResource(coldMembership, failure);
 			coldMembership = null;
+			failure = KernelRuntime.closeResource(graphPosting, failure);
+			graphPosting = null;
+			graphSource = null;
+			graphLocale = null;
 			failure = KernelRuntime.closeResource(membershipMemory, failure);
 			pairAnswers = null;
 			failure = KernelRuntime.closeResource(pairMemory, failure);

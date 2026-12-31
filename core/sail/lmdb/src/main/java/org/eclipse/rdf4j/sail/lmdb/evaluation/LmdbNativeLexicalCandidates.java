@@ -1201,6 +1201,27 @@ final class LmdbNativeLexicalCandidates {
 					|| !filter.capabilities().replaySafe() || !LmdbAdjacencyAggregatePlan.enabled()) {
 				return null;
 			}
+			return chargedWindow(pattern, filter, row, rows, boundNeedle);
+		}
+
+		// The outgoing probe checks the named graph. Only reject predicate-wide misses
+		// for a fresh object. Every survivor still needs the original FILTER.
+		static PostingFilter openGraphTail(PatternPlan pattern, NativeBooleanFilter filter, RowState row,
+				int rows) throws IOException {
+			if (!pattern.c.isConstant() || pattern.c.constant <= 0 || pattern.contexts.isFixed()
+					|| !pattern.p.isConstant() || pattern.p.hasSlot() || pattern.p.constant <= 0
+					|| pattern.range != null || pattern.hasRepeatedSlot() || !pattern.s.hasSlot()
+					|| pattern.s.isConstant() || !pattern.o.hasSlot() || pattern.o.isConstant()
+					|| row.remainingDemand().bounded() || row.hashedExpressionDomains || row.directLmdbSweep
+					|| !LmdbAdjacencyAggregatePlan.enabled() || !filter.capabilities().replaySafe()
+					|| filter.batchReadMask() != (1L << pattern.o.slot)) {
+				return null;
+			}
+			return chargedWindow(pattern, filter, row, rows, null);
+		}
+
+		private static PostingFilter chargedWindow(PatternPlan pattern, NativeBooleanFilter filter, RowState row,
+				int rows, NeedleValues.Search boundNeedle) throws IOException {
 			long bytes = Union.BYTES + 256L;
 			var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes);
 			if (memory == null) {
