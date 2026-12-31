@@ -228,6 +228,38 @@ class LmdbHybridDualSliceTest {
 		}
 	}
 
+	@Test
+	void innerGroupWithoutThirdWindowCannotContribute() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var base = CsfFragmentTestSupport.buildFragments(1,
+				List.of(b -> compactRows(b, 0, 128), b -> compactRows(b, 128, 256),
+						b -> compactRows(b, 256, 384)),
+				(nativeBytes, javaBytes) -> () -> {
+				}); var owner = LmdbCompactLiteralPostings.create(account, 384)) {
+			char[] match = "barns".toCharArray();
+			char[] commonTail = "rns".toCharArray();
+			char[] decoy = "barn".toCharArray();
+			for (int i = 0; i < 384; i++) {
+				var term = i == 0 || i == 256 ? match : i >= 128 && i < 256 ? decoy : commonTail;
+				assertTrue(owner.add(compactId(i), term, term.length));
+			}
+			assertTrue(owner.seal());
+			assertEquals(130, owner.candidates("barns", true).length);
+			owner.indexGroups(base.keyDomain(0, PLANE_INCOMING_EXPLICIT));
+			long[] expected = { compactId(0), compactId(256) };
+			assertArrayEquals(expected, owner.candidates("barns", true));
+			assertEquals(2, owner.profile("barns", true).maximumIds());
+			var batches = owner.candidateBatches("barns", true, null, true);
+			long[] one = new long[1];
+			for (long id : expected) {
+				assertEquals(1, batches.applyAsInt(one));
+				assertEquals(id, one[0]);
+			}
+			assertEquals(0, batches.applyAsInt(one));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
 	private static Slice lookup(List<Extent> shards, Scope target, int feature) {
 		int lo = 0;
 		int hi = shards.size();

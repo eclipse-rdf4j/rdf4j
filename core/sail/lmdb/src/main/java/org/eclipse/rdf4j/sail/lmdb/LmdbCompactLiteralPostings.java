@@ -82,6 +82,16 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			return offsets[first[feature] + Long.bitCount(presence[feature] & through)];
 		}
 
+		int entries(int feature, long groups) {
+			int count = 0;
+			for (long remaining = groups; remaining != 0; remaining &= remaining - 1) {
+				long bit = Long.lowestOneBit(remaining);
+				int index = first[feature] + Long.bitCount(presence[feature] & (bit - 1));
+				count += offsets[index + 1] - offsets[index];
+			}
+			return count;
+		}
+
 		int group(int rank) {
 			int low = 0;
 			int high = ranks.length - 1;
@@ -1195,9 +1205,12 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		return lo;
 	}
 
-	private record Probe(int start, int size, int peer, int peerSize, long searches, int feature, long groups) {
+	// Physical offsets include interior gaps. Only the common groups contribute to the price
+	// and output bound when both features are traversed through the directory.
+	private record Probe(int start, int size, int peer, int peerSize, long searches, int feature,
+			int peerFeature, long groups, int candidates, int peerReads) {
 		private boolean streaming() {
-			return size > LmdbLexicalChanges.BATCH_SIZE;
+			return candidates > LmdbLexicalChanges.BATCH_SIZE;
 		}
 	}
 
@@ -1266,9 +1279,9 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		// Keep the original driver coordinates for bound probes, including all preceding slices.
 		if (!single && groups == 0) {
 			return new Probe(0, 0, 0, 0, (long) probes * (Integer.SIZE - Integer.numberOfLeadingZeros(features)), -1,
-					0);
+					-1, 0, 0, 0);
 		}
-		// Keep contiguous ranges for resumable readers. Interior gaps remain conservative.
+		// Clip the outer fences first. The two-list cursor skips interior gaps.
 		if (!single && slices != null && driverFeature >= 0) {
 			start = slices.firstOffset(driverFeature, groups);
 			size = slices.endOffset(driverFeature, groups) - start;
@@ -1328,7 +1341,10 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			}
 			peerSize = 0;
 		}
-		return new Probe(start, size, peer, peerSize, searches, driverFeature, groups);
+		boolean sliced = slices != null && peerSize != 0;
+		return new Probe(start, size, peer, peerSize, searches, driverFeature, peerFeature, groups,
+				sliced ? slices.entries(driverFeature, groups) : size,
+				sliced ? slices.entries(peerFeature, groups) : peerSize);
 	}
 
 	private int rankLowerBound(int from, int to, int rank) {
@@ -1352,8 +1368,10 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		if (probe == null) {
 			return null;
 		}
-		return probe.size > available ? new LexicalPostingProfile(probe.size, probe.size, 0, 0, probe.searches, false)
-				: new LexicalPostingProfile(probe.size, 0, (long) probe.size + probe.peerSize, 0, probe.searches);
+		return probe.candidates > available
+				? new LexicalPostingProfile(probe.candidates, probe.candidates, 0, 0, probe.searches, false)
+				: new LexicalPostingProfile(probe.candidates, 0, (long) probe.candidates + probe.peerReads, 0,
+						probe.searches);
 	}
 
 	// Sorted and deduplicated at seal time. Borrow the pinned owner's ordinal range, never a copy of the list.
@@ -1375,6 +1393,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		private final Runnable checkpoint;
 		private final int[] matchedRanks;
 		private int peerPosition;
+		private long remainingGroups;
 		private int batchStart;
 		private int position;
 		private int retrySize;
@@ -1386,6 +1405,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 
 		private RankedBatches(Probe probe, Runnable checkpoint, boolean keepRanks) {
 			this.probe = probe;
+			remainingGroups = slices == null ? 0 : probe.groups;
 			matchedRanks = keepRanks && probe.peerSize != 0 ? new int[Math.min(256, probe.size)] : null;
 			this.checkpoint = checkpoint;
 		}
@@ -1408,7 +1428,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 
 		@Override
 		public long minimumPostingReads() {
-			return probe.size;
+			return probe.candidates;
 		}
 
 		@Override
@@ -1446,25 +1466,52 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			int right = peerPosition;
 			int count = 0;
 			int work = 0;
+			long groups = remainingGroups;
+			var telemetry = slices == null ? null : LmdbRuntimeProperties.active().postingTelemetry;
 			while (left < probe.size && right < probe.peerSize && count < limit) {
-				if ((work++ & 255) == 0) {
-					poll();
+				int leftEnd = probe.size;
+				int rightEnd = probe.peerSize;
+				int offset = probe.start;
+				if (slices != null) {
+					// A third mandatory feature can cut holes through both sorted lists.
+					// Slice ranks must still count *all* earlier groups in each feature.
+					long bit = Long.lowestOneBit(groups);
+					offset = slices.firstOffset(probe.feature, bit);
+					left = Math.max(left, offset - probe.start);
+					right = Math.max(right, slices.firstOffset(probe.peerFeature, bit) - probe.peer);
+					leftEnd = slices.endOffset(probe.feature, bit) - probe.start;
+					rightEnd = slices.endOffset(probe.peerFeature, bit) - probe.peer;
 				}
-				int a = rankAt(probe.start + left);
-				int b = rankAt(probe.peer + right);
-				if (a <= b) {
-					left++;
-				}
-				if (b <= a) {
-					right++;
-				}
-				if (a == b) {
-					if (matchedRanks != null) {
-						matchedRanks[count] = a;
+				int begin = left;
+				while (left < leftEnd && right < rightEnd && count < limit) {
+					if ((work++ & 255) == 0) {
+						poll();
 					}
-					output[count++] = ids[a];
+					int a = rankAt(probe.start + left);
+					int b = rankAt(probe.peer + right);
+					if (a <= b) {
+						left++;
+					}
+					if (b <= a) {
+						right++;
+					}
+					if (a == b) {
+						if (matchedRanks != null) {
+							matchedRanks[count] = a;
+						}
+						output[count++] = ids[a];
+					}
+				}
+				if (telemetry != null && left > begin) {
+					telemetry.slice(packed, offset, leftEnd + probe.start, left - begin);
+				}
+				if (left == leftEnd || right == rightEnd) {
+					left = leftEnd;
+					right = rightEnd;
+					groups &= groups - 1;
 				}
 			}
+			remainingGroups = groups;
 			position = left;
 			peerPosition = right;
 			return count;
@@ -1490,7 +1537,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		if (probe == null) {
 			return null;
 		}
-		if (probe.size <= available) {
+		if (probe.candidates <= available) {
 			return new CorrectionHits(candidates(probe), null);
 		}
 		return new CorrectionHits(CorrectionHits.EMPTY.ids(), LmdbPostingTelemetry.observe("Compact",
@@ -1498,7 +1545,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	}
 
 	private long[] candidates(Probe probe) {
-		long[] result = new long[probe.size];
+		long[] result = new long[probe.candidates];
 		if (probe.peerSize != 0) {
 			int count = new RankedBatches(probe, null, false).applyAsInt(result);
 			return count == result.length ? result : Arrays.copyOf(result, count);
