@@ -154,6 +154,14 @@ class LmdbDualPostingOverlayTest {
 					}
 					assertThat(screen.test(negative)).isTrue();
 					check(writer, reference, 6);
+					long edited = revision + (recycled ? 3 : 2);
+					long changedId = values.getId(recycled ? NEW : OTHER);
+					long decoy = values.getId(VF.createLiteral("helme-0", "en"));
+					partialFold(repo, oracle, direct, writer, reference, recycled, edited, label, changedId, positive,
+							decoy);
+					if (recycled) {
+						declineWideCorrection(direct, writer, edited + 2, label);
+					}
 				}
 			} finally {
 				repo.shutDown();
@@ -161,6 +169,78 @@ class LmdbDualPostingOverlayTest {
 			assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
 		} finally {
 			oracle.shutDown();
+		}
+	}
+
+	private static void partialFold(SailRepository repo, SailRepository oracle, LmdbDirectAdjacencyStore direct,
+			RepositoryConnection writer, RepositoryConnection reference, boolean recycled, long edited, long label,
+			long changedId, long positive, long decoy) throws Exception {
+		try (var prior = repo.getConnection(); var truth = oracle.getConnection()) {
+			prior.begin(IsolationLevels.SNAPSHOT);
+			truth.begin(IsolationLevels.SNAPSHOT);
+			try {
+				check(prior, truth, 6);
+				// Leave a weight-only suffix after the membership edit is folded.
+				for (var db : List.of(reference, writer)) {
+					db.add(ITEM, RDFS.LABEL, recycled ? NEW : OTHER, B);
+				}
+				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				direct.consolidatePrefixNowForTest(recycled ? 2 : 1);
+				var partial = direct.publishedStateForTest();
+				assertThat(partial.baseRevision()).isEqualTo(edited);
+				assertThat(partial.appliedRevision()).isEqualTo(edited + 1);
+				partial.base().awaitLexicalForTest();
+				var facts = partial.base()
+						.eager(partial.base().bindPredicate(label), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				assertThat(facts.changes).isNotNull();
+				assertThat(facts.changes.contains(changedId)).isTrue();
+				assertThat(LmdbLexicalChanges.postings(facts).hasCompactPostings()).isTrue();
+				try (var current = direct.acquire(edited + 1);
+						var view = (LmdbDirectNativeAdjacency) direct.adjacency(current, label, false, true)) {
+					assertThat(view.basePostingKeysVisible()).isTrue();
+					var probe = LmdbLiteralPostingLookup.exclusions(view, "helmet", true, bytes -> {
+						throw new AssertionError("unexpected directory reservation");
+					});
+					assertThat(probe).as("certified keys over sealed corrections").isNotNull();
+					assertThat(probe.test(changedId)).isFalse();
+					assertThat(probe.test(positive)).isFalse();
+					assertThat(probe.test(decoy)).isTrue();
+					check(prior, truth, 6);
+					check(writer, reference, 8);
+					direct.consolidateNowForTest();
+					var head = direct.publishedStateForTest().base();
+					head.awaitLexicalForTest();
+					assertThat(head.baseRevision()).isEqualTo(edited + 1);
+					assertThat(probe.test(changedId)).isFalse();
+					assertThat(probe.test(decoy)).isTrue();
+					check(prior, truth, 6);
+					check(writer, reference, 8);
+				}
+			} finally {
+				truth.rollback();
+				prior.rollback();
+			}
+		}
+	}
+
+	private static void declineWideCorrection(LmdbDirectAdjacencyStore direct, RepositoryConnection writer,
+			long revision, long label) throws Exception {
+		var filler = VF.createIRI("urn:filler");
+		writer.begin();
+		for (int i = 0; i < LmdbLexicalChanges.BATCH_SIZE; i++) {
+			writer.add(filler, RDFS.LABEL, VF.createLiteral("extra-" + i, "en"), A);
+		}
+		writer.commit();
+		assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+		direct.consolidateNowForTest();
+		var head = direct.publishedStateForTest().base();
+		head.awaitLexicalForTest();
+		assertThat(head.baseRevision()).isEqualTo(revision);
+		var facts = head.eager(head.bindPredicate(label), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+		assertThat(facts.changes.exceptionCount()).isEqualTo(LmdbLexicalChanges.BATCH_SIZE + 1);
+		assertThat(LmdbLexicalChanges.postings(facts).hasCompactPostings()).isTrue();
+		try (var pin = direct.acquire(revision); var view = direct.adjacency(pin, label, false, true)) {
+			assertThat(LmdbLiteralPostingLookup.exclusions(view, "helmet", true)).isNull();
 		}
 	}
 
@@ -214,7 +294,7 @@ class LmdbDualPostingOverlayTest {
 		var report = actual.explain(Explanation.Level.Telemetry);
 		assertThat(report.toString()).contains("strategy: nestedLoop");
 		var root = report.toGenericPlanNode();
-		if (count <= 4) {
+		if (count <= 4 || count == 8) {
 			assertThat(MappedPostingFixture.work(root, "nativeRowTermDomainEvaluationsActual")).isEqualTo(count);
 			assertThat(MappedPostingFixture.work(root, "lexicalCandidateIdsActual")).isZero();
 		}

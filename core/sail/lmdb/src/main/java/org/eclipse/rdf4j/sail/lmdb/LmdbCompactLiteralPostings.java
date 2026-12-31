@@ -1297,9 +1297,9 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				peerSize = slices.endOffset(peerFeature, groups) - peer;
 			}
 		}
-		// Preserve the small-array path. Larger drivers must rule out at least half the indexed roots
-		// before paying for individual incoming lookups and residual verification.
-		if (size == roots || size > LmdbLexicalChanges.BATCH_SIZE && size > roots / 2) {
+		// A broad physical span can hide a cheap intersection across nonadjacent groups.
+		boolean broad = size > LmdbLexicalChanges.BATCH_SIZE && size > roots / 2;
+		if (size == roots || broad && (single || slices == null || peerFeature < 0)) {
 			return null;
 		}
 		long searches = 2L * probes * (Integer.SIZE - Integer.numberOfLeadingZeros(used));
@@ -1362,6 +1362,10 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				candidates += Math.min(left, right);
 				entries += (long) left + right;
 			}
+		}
+		// A small output alone does not make a merge cheap. Bound both sorted inputs together.
+		if (broad && (candidates > LmdbLexicalChanges.BATCH_SIZE || entries > roots / 2)) {
+			return null;
 		}
 		return new Probe(start, size, peer, peerSize, searches, driverFeature, peerFeature, groups, candidates,
 				entries);

@@ -41,11 +41,24 @@ public final class LmdbLiteralPostingLookup {
 			return null;
 		}
 		var facts = local.lexicalPlane();
-		if (facts == null || facts.changes != null || facts.characters == null) {
+		if (facts == null) {
 			return null;
 		}
 		LongPredicate screen;
-		if (facts.characters.hasCompactPostings()) {
+		var changes = facts.changes;
+		if (changes != null) {
+			// A sealed correction may recycle an old ID. Only the unmodified IDs can be screened.
+			if (changes.derived() || changes.exceptionCount() > LmdbLexicalChanges.BATCH_SIZE) {
+				return null;
+			}
+			var owner = LmdbLexicalChanges.postings(facts);
+			if (!owner.hasCompactPostings()) {
+				return null;
+			}
+			screen = owner.compactPostings().exclusions(needle, lower);
+		} else if (facts.characters == null) {
+			return null;
+		} else if (facts.characters.hasCompactPostings()) {
 			screen = facts.characters.compactPostings().exclusions(needle, lower);
 		} else if (Boolean.getBoolean("rdf4j.lmdb.adjacency.dualAccess") && facts.foldedRanks == null
 				&& facts.known == facts.pages && facts.literals == facts.pages
@@ -63,7 +76,7 @@ public final class LmdbLiteralPostingLookup {
 			if (local.postingGapKeys() != keys || local.summaryPredicate() != predicate) {
 				throw new IllegalStateException("Posting screen used after predicate rebind");
 			}
-			return screen.test(id);
+			return (changes == null || !changes.contains(id)) && screen.test(id);
 		};
 	}
 

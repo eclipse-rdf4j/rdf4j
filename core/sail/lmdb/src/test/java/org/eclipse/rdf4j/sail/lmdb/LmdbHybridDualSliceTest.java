@@ -16,13 +16,17 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.HashMap;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.function.Consumer;
 import java.util.stream.IntStream;
 
@@ -314,6 +318,89 @@ class LmdbHybridDualSliceTest {
 			assertEquals(2 * 20 * 257, owner.profile("barns", true).smallListEntries());
 			assertArrayEquals(expected, owner.candidates("barns", true));
 			assertArrayEquals(expected, owner.corrections("barns", true, count, null).ids());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void broadWindowsOnlyPayForCheapCommonGroups() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		int roots = 64 * 256;
+		var fragments = new ArrayList<Consumer<Builder>>();
+		for (int i = 0; i < roots; i += 256) {
+			int first = i;
+			fragments.add(builder -> compactRows(builder, first, first + 256));
+		}
+		try (var base = CsfFragmentTestSupport.buildFragments(1, fragments, (nativeBytes, javaBytes) -> () -> {
+		});
+				var owner = LmdbCompactLiteralPostings.create(account, roots);
+				var costly = LmdbCompactLiteralPostings.create(account, roots)) {
+			var keys = base.keyDomain(0, PLANE_INCOMING_EXPLICIT);
+			assertEquals(64, LmdbLexicalShardGroups.groupCount(keys));
+			var labels = new HashMap<Long, String>();
+			long[] expected = new long[506];
+			var candidates = new long[508];
+			int hits = 0;
+			int count = 0;
+			for (int rank = 0; rank < roots; rank++) {
+				int group = rank / 256;
+				int row = rank % 256;
+				String text;
+				if (group == 0 || group == 63) {
+					text = switch (row) {
+					case 0 -> "barn";
+					case 1 -> "arns";
+					case 2 -> "bar rns";
+					default -> "barns";
+					};
+				} else {
+					text = group <= 20 ? "arns" : group <= 40 ? "bar rns" : "barn";
+				}
+				labels.put(compactId(rank), text);
+				// The selected pair is rns and bar. Interior groups each miss a mandatory window.
+				if ((group == 0 || group == 63) && text.contains("rns") && text.contains("bar")) {
+					candidates[hits++] = compactId(rank);
+				}
+				if (text.contains("barns")) {
+					expected[count++] = compactId(rank);
+				}
+				assertTrue(owner.add(compactId(rank), text.toCharArray(), text.length()));
+				// One match per group, but it takes a full walk to find the final rank each time.
+				String skew = row == 255 ? "barn" : group < 32 ? "bar" : "arn";
+				assertTrue(costly.add(compactId(rank), skew.toCharArray(), skew.length()));
+			}
+			assertEquals(expected.length, count);
+			assertTrue(owner.seal());
+			assertTrue(costly.seal());
+			assertNull(owner.profile("barns", true));
+			owner.indexGroups(keys);
+			costly.indexGroups(keys);
+			assertNull(costly.profile("barn", true));
+			assertNull(costly.candidateBatches("barn", true, null, true));
+			assertNull(owner.candidates("bar", true));
+			var price = owner.profile("barns", true);
+			assertNotNull(price);
+			assertEquals(510, price.maximumIds());
+			assertEquals(1020, price.smallListEntries());
+			assertEquals(candidates.length, hits);
+			var ids = owner.candidates("barns", true);
+			assertArrayEquals(candidates, ids);
+			assertArrayEquals(expected, Arrays.stream(ids).filter(id -> labels.get(id).contains("barns")).toArray());
+			int[] polls = { 0 };
+			var stream = owner.candidateBatches("barns", true, () -> {
+				if (++polls[0] == 2) {
+					throw new CancellationException();
+				}
+			}, true);
+			long[] buffer = new long[256];
+			assertThrows(CancellationException.class, () -> stream.applyAsInt(buffer));
+			int seen = 0;
+			for (int n; (n = stream.applyAsInt(buffer)) > 0;) {
+				assertArrayEquals(Arrays.copyOfRange(candidates, seen, seen + n), Arrays.copyOf(buffer, n));
+				seen += n;
+			}
+			assertEquals(hits, seen);
+			assertTrue(polls[0] <= 6);
 		}
 		assertEquals(0, account.totalChargedBytes());
 	}
