@@ -2445,6 +2445,16 @@ final class LmdbPageSummaries implements AutoCloseable {
 		// A fold may share candidate IDs after a weight transfer. Only this plane owns the proof.
 		boolean mixedWeightsProven;
 
+		// Runtime proof only. An empty correction set alone can also follow a deletion.
+		private boolean preservedLiteralRanks;
+
+		LmdbLiteralRanks lookupRanks() {
+			if (changes != null) {
+				return preservedLiteralRanks ? LmdbLexicalChanges.postings(this).literalRanks() : null;
+			}
+			return characters == null ? null : characters.literalRanks();
+		}
+
 		private boolean canCountMixed(int slot) {
 			return slot % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && !sharesCharacters()
 					&& changes != null && changes.onlyBlankNodeExceptions();
@@ -3360,6 +3370,18 @@ final class LmdbPageSummaries implements AutoCloseable {
 									: LmdbLexicalChanges.fold(source, prefix, predicate, account, domain);
 				}
 				if (target.changes != null) {
+					// Rank coordinates survive a change in degree, without conferring any proof
+					// about the original owner's weighted character totals or page geometry.
+					target.preservedLiteralRanks = source.lookupRanks() != null
+							&& prefix.generationCount() == 1
+							&& prefix.generation(0).firstRevision() == prefix.generation(0).revision()
+							&& source.known == source.pages && source.literals == source.pages
+							&& target.known == target.pages && target.literals == target.pages
+							&& !target.changes.derived() && target.changes.exceptionCount() == 0
+							&& source.correctionIndex == null && target.correctionIndex == null
+							&& LmdbLexicalChanges.postings(source) == LmdbLexicalChanges.postings(target)
+							&& prefix.preservesRowKeys(next.baseRevision(), direction, predicate)
+							&& domain.keyCount() == previous.keyDomain(ordinal, direction).keyCount();
 					if (source.foldedRanks != null && target.foldedRanks == null && source.changes == target.changes
 							&& prefix.preservesRowKeys(next.baseRevision(), direction, predicate)) {
 						retainFoldedRanks(target, source.foldedRanks);
@@ -3535,6 +3557,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 		if (source.changes != null) {
 			target.changes = source.changes.retain();
+			target.preservedLiteralRanks = source.preservedLiteralRanks;
 			if (source.foldedRanks != null) {
 				retainFoldedRanks(target, source.foldedRanks);
 			}

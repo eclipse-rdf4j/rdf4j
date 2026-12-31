@@ -238,10 +238,13 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 				return postingHandle(handles, ranks.rank(id));
 			};
 		}
-		if (summary == null || summary.changes != null || summary.characters == null) {
+		if (summary == null) {
 			return null;
 		}
-		var corrections = summary.characters.literalRanks();
+		var corrections = summary.lookupRanks();
+		if (corrections == null && (summary.changes != null || summary.characters == null)) {
+			return null;
+		}
 		var keys = baseKeys;
 		long count = keys.keyCount();
 		long first = corrections == null

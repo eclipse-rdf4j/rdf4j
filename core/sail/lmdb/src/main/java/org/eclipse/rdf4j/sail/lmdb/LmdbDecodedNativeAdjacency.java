@@ -222,7 +222,7 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 				return rank < 0 ? NOT_FOUND : rank + 1;
 			};
 		}
-		var ranks = literalRanks(summary);
+		var ranks = summary == null ? null : summary.lookupRanks();
 		if (ranks == null) {
 			return null;
 		}
