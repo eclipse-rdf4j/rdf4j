@@ -67,6 +67,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	private int roots;
 	private int used;
 	private boolean sealed;
+	private boolean singleGroup;
 	private Slices slices;
 
 	// The offsets point into the existing feature-major packed ranks. Bound probes use
@@ -103,10 +104,15 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	}
 
 	void indexGroups(KeyDomain keys) {
-		if (!sealed || packed == null || slices != null || keys.keyCount() != roots) {
+		if (!sealed || packed == null || slices != null || singleGroup || keys.keyCount() != roots) {
 			return;
 		}
 		int groups = LmdbLexicalShardGroups.groupCount(keys);
+		if (groups == 1) {
+			// Each complete feature is already one slice in the packed header.
+			singleGroup = true;
+			return;
+		}
 		if (groups < 1 || groups > Long.SIZE) {
 			return;
 		}
@@ -178,7 +184,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 
 	LongPredicate exclusions(String needle, boolean lower) {
 		var directory = slices;
-		if (directory == null) {
+		if (directory == null && !singleGroup) {
 			return null;
 		}
 		var driver = probe(needle, lower, true);
@@ -187,7 +193,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		}
 		var telemetry = LmdbRuntimeProperties.active().postingTelemetry;
 		// An absent feature may have an insertion point beyond the last directory entry.
-		if (driver.groups == 0) {
+		if (driver.groups == 0 || driver.size == 0) {
 			return id -> {
 				if (Arrays.binarySearch(ids, 0, roots, id) < 0) {
 					return false;
@@ -196,6 +202,21 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 					telemetry.emptyGroup();
 				}
 				return true;
+			};
+		}
+		if (singleGroup) {
+			int start = driver.start;
+			int end = start + driver.size;
+			return id -> {
+				int rank = Arrays.binarySearch(ids, 0, roots, id);
+				if (rank < 0) {
+					return false;
+				}
+				if (telemetry != null) {
+					telemetry.slice(packed, start, end, 0);
+				}
+				int at = rankLowerBound(start, end, rank);
+				return at == end || rankAt(at) != rank;
 			};
 		}
 		long bits = directory.presence[driver.feature];
@@ -946,8 +967,15 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		return (int) rank & ((1 << rankBits) - 1);
 	}
 
-	private void copyIds(int start, long[] target, int out, int count) {
+	private void copyIds(Probe probe, int start, long[] target, int out, int count) {
 		if (slices == null || count == 0) {
+			if (singleGroup && count > 0) {
+				var telemetry = LmdbRuntimeProperties.active().postingTelemetry;
+				if (telemetry != null) {
+					int f = probe.feature;
+					telemetry.slice(packed, (int) packed[f], f + 1 == features ? used : (int) packed[f + 1], count);
+				}
+			}
 			copyRange(start, target, out, count);
 			return;
 		}
@@ -1467,7 +1495,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			}
 			for (int i = 0; i < count; i += 256) {
 				poll();
-				copyIds(probe.start + position + i, output, i, Math.min(256, count - i));
+				copyIds(probe, probe.start + position + i, output, i, Math.min(256, count - i));
 			}
 			// A failed checkpoint must leave the entire unreturned prefix available.
 			batchStart = probe.start + position;
@@ -1491,7 +1519,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			int count = 0;
 			int work = 0;
 			long groups = remainingGroups;
-			var telemetry = slices == null ? null : LmdbRuntimeProperties.active().postingTelemetry;
+			var telemetry = slices == null && !singleGroup ? null : LmdbRuntimeProperties.active().postingTelemetry;
 			while (left < probe.size && right < probe.peerSize && count < limit) {
 				int leftEnd = probe.size;
 				int rightEnd = probe.peerSize;
@@ -1574,7 +1602,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			int count = new RankedBatches(probe, null, false).applyAsInt(result);
 			return count == result.length ? result : Arrays.copyOf(result, count);
 		}
-		copyIds(probe.start, result, 0, result.length);
+		copyIds(probe, probe.start, result, 0, result.length);
 		return result;
 	}
 

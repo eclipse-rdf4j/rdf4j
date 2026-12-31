@@ -95,6 +95,44 @@ class LmdbHybridDualSliceTest {
 	}
 
 	@Test
+	void singleGroupReusesPackedFeatureOffsets() {
+		int roots = 8192;
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var base = CsfFragmentTestSupport.buildFragments(1,
+				List.of(builder -> compactRows(builder, 0, roots)), (nativeBytes, javaBytes) -> () -> {
+				}); var owner = LmdbCompactLiteralPostings.create(account, roots)) {
+			var keys = base.keyDomain(0, PLANE_INCOMING_EXPLICIT);
+			assertEquals(1, LmdbLexicalShardGroups.groupCount(keys));
+			for (int i = 0; i < roots; i++) {
+				var term = (i % 32 == 0 ? "barn" : "zzz").toCharArray();
+				assertTrue(owner.add(compactId(i), term, term.length));
+			}
+			assertTrue(owner.seal());
+			long retained = account.totalChargedBytes();
+			owner.indexGroups(keys);
+			assertEquals(retained, account.totalChargedBytes());
+			var screen = owner.exclusions("barn", true);
+			assertNotNull(screen);
+			assertFalse(screen.test(compactId(roots)));
+			var absent = owner.exclusions("xyz", true);
+			assertNotNull(absent);
+			assertTrue(absent.test(compactId(0)));
+			assertFalse(absent.test(compactId(roots)));
+			var batches = owner.candidateBatches("barn", true, null, true);
+			var hit = new long[1];
+			for (int i = 0; i < roots; i++) {
+				assertEquals(i % 32 != 0, screen.test(compactId(i)));
+				if (i % 32 == 0) {
+					assertEquals(1, batches.applyAsInt(hit));
+					assertEquals(compactId(i), hit[0]);
+				}
+			}
+			assertEquals(0, batches.applyAsInt(hit));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void compactDirectoryChargesOnlyNavigationAndRefundsRefusals() {
 		int roots = GROUP + 128;
 		long limit = 128L << 20;
