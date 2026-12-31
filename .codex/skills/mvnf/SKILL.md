@@ -176,6 +176,16 @@ summarize legacy `target/` reports or another workspace's reports.
 
 ## Concurrency and cleanup limits
 
+For independent warm LMDB batches, six workspaces gave the highest throughput on the measured host.
+Two gave shorter median job times. Avoid filling slots when one result blocks the next step.
+
+Remeasure from a disposable, clean checkout with a seeded offline cache and fixed toolchain.
+Run `python3 .codex/skills/mvnf/scripts/mvnf_concurrency.py OUT LmdbNumericWindowOrderTest LmdbLatePostingChainTest`
+with a new output directory outside the checkout. Each round runs 12 identical batches per level across six private
+workspaces in waves of 2, 4 and 6, reversing order in round two. Compare total wall time per level in `waves.csv`
+and individual job times only after successful exit and matching test cases. Retain OUT and discard the disposable
+checkout after review. Remeasure for cold builds, heavier selectors or different machine load.
+
 - Raw `mvn` does not participate in the cooperative registry under `.mvnf/runs/`. Never overlap raw Maven with
   workspace commands; use `scripts/mvn-agent.py` for isolated lifecycle builds.
 - Workspace mode isolates Maven outputs, not the source checkout. Use separate Git worktrees when concurrent edits

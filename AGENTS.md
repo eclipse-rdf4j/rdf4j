@@ -2,7 +2,7 @@
 
 ## Navigation
 
-Check the root and module `pom.xml` for project structure. For Java navigation start with the module root, e.g. `java-nav --root core/sail/lmdb declarations saveJournal`. Use `--root .` for cross-module queries. Pair source and test reads with `compact-read "$impl" @method --also "$test" @testName`. Verify consequential findings against source and tests.
+Check the root and module `pom.xml` for project structure. For Java navigation start with the module root, e.g. `java-nav --root core/sail/lmdb declarations saveJournal`. Use `--root .` for cross-module queries. Group related reads with `await eval(load("cx.read"))(impl,"@method","--also",test,"@testName")`. Verify consequential findings against source and tests.
 
 ## Choose a workflow
 
@@ -29,7 +29,7 @@ Use JDK 25 or later. Run commands from the checkout root. Use [mvnf](.codex/skil
 
 - Run `python3 .codex/skills/mvnf/scripts/mvnf.py ClassName#method`. Use `--it ITClass#method` for Failsafe, `--module PATH` to disambiguate a class, or a module path alone for its suite. Append Maven arguments after `--`.
 - Use [mvnf batches](.codex/skills/mvnf/SKILL.md#quick-start) for same-module selectors. For small LMDB test edits use [--focus](.codex/skills/mvnf/SKILL.md#lmdb-iteration) in a named workspace. Before parallel cold builds, run the [dependency preflight](.codex/skills/mvnf/SKILL.md#isolated-workspace-mode) once from a verified workspace.
-- Keep the same `--workspace ID` across edits. Use separate IDs for concurrent builds. Let focused runs check installed prerequisites and compiled outputs. Check the install decision and fresh reports. A separate root install between runs invalidates reusable output. Use `--clean` for a clean integrated check and `--retain-logs` for successful runs. Reserve `--stream` for stalls.
+- Keep the same `--workspace ID` across edits. Use separate IDs for concurrent builds. Tune [build concurrency](.codex/skills/mvnf/SKILL.md#concurrency-and-cleanup-limits) independently of worker count. Let focused runs check installed prerequisites and compiled outputs. Check the install decision and fresh reports. A separate root install between runs invalidates reusable output. Use `--clean` for a clean integrated check and `--retain-logs` for successful runs. Reserve `--stream` for stalls.
 - **Never run tests with `-am` or `-q`.** Restrict `-am` to builds with tests skipped. A fast rerun must still execute the selected tests.
 - For unit and integration reports use the matching `surefire-reports` and `failsafe-reports` directories under the module build root. Legacy runs use `target/`. Use [debug-surefire](.codex/skills/debug-surefire/SKILL.md) for JDWP debugging.
 - For slow tests pass `-- -PslowTestsOnly,-skipSlowTests`. For coverage use `-- -Pjacoco` and inspect `jacoco.exec`, `site/jacoco/index.html` or `site/jacoco/jacoco.xml` under the build root. Run a single test to establish its coverage.
