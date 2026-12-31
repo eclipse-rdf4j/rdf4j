@@ -1882,7 +1882,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		return first == 0 ? null : new SmallLists(first, scratch, bound, entries, sorting);
 	}
 
-	// Borrow a single complete folded list on the pinned base. A failed offer leaves the
+	// Borrow complete folded lists on the pinned base. A failed offer leaves the
 	// caller's ordinary filter intact. Keep even the largest lookup directory bounded.
 	LongPredicate foldedExclusions(String needle, boolean lower, LongPredicate reserve) {
 		needle = postingNeedle(needle, lower);
@@ -1895,16 +1895,18 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return null;
 		}
 		var lists = new Posting[4];
-		// Each selected folded window is necessary. Borrow only the smallest by
-		// batch count, without building or intersecting a second posting directory.
-		if (sealedAnchors(needle, lists).count() == 0) {
+		int count = sealedAnchors(needle, lists).count();
+		if (count == 0) {
 			return null;
 		}
 		var driver = lists[0];
-		// A single folded trigram can borrow its sealed blocks even below the extended
-		// streaming threshold. Keep small lists and bounded multi-run setup on their usual paths.
-		if (!driver.extended() && (needle.length() != 3 || driver.older != null)) {
-			return null;
+		if (!driver.extended()) {
+			if (driver.older != null) {
+				return null;
+			}
+			if (needle.length() != 3) {
+				return count == 2 ? boundedPair(driver, lists[1], reserve) : null;
+			}
 		}
 		if (driver.older != null) {
 			return splicedExclusions(driver, reserve);
@@ -1916,6 +1918,23 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return null;
 		}
 		return segmentExclusions(driver);
+	}
+
+	// Each folded window is necessary, but neither proves a match. Avoid probing a
+	// much broader peer or two likely redundant lists. Equal fences only decline
+	// this optional screen and never certify membership.
+	private static LongPredicate boundedPair(Posting driver, Posting peer, LongPredicate reserve) {
+		if (peer.older != null || peer.extended() || peer.batches() > 4 * driver.batches()
+				|| driver.entries() == peer.entries() && driver.sealed.base == peer.sealed.base
+						&& driver.id(driver.size - 1) == peer.id(peer.size - 1)
+				|| !driver.ordered() || !peer.ordered()) {
+			return null;
+		}
+		if (!reserve.test(256L + Long.BYTES * (long) driver.sealed.count)) {
+			return null;
+		}
+		var first = segmentExclusions(driver);
+		return reserve.test(320L + Long.BYTES * (long) peer.sealed.count) ? first.or(segmentExclusions(peer)) : first;
 	}
 
 	// Worker tails break logical frame alignment. Check each physical run and its two neighbours
