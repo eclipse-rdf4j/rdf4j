@@ -23,6 +23,7 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -47,6 +48,112 @@ class LmdbPostingRefreshLifecycleTest {
 	private enum Outcome {
 		BLOCK_REFERENCE,
 		INTERRUPT
+	}
+
+	@Test
+	void replayKeepsVerifiedRegularCompanion() throws Exception {
+		System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, "false");
+		prepare();
+		var root = directory.toPath();
+		var primary = Pair.read(root, "adjacency.snapshot");
+		var companion = Pair.read(root, POSTINGS);
+		var redo = root.resolve("adjacency.snapshot.redo");
+		var reference = Files.readAllBytes(redo);
+		assertThat(reference).hasSize(48);
+		open(false);
+		assertThat(Files.readAllBytes(redo)).isEqualTo(reference);
+		assertThat(Pair.read(root, POSTINGS)).isEqualTo(companion);
+
+		verifyRegularReplay(true, true);
+		byte[] events = Files.readAllBytes(redo);
+		for (int pass = 0; pass < 2; pass++) {
+			verifyRegularReplay(false, true);
+			assertThat(Pair.read(root, "adjacency.snapshot")).isEqualTo(primary);
+			assertThat(Pair.read(root, POSTINGS)).isEqualTo(companion);
+			assertThat(Files.readAllBytes(redo)).isEqualTo(events);
+			assertReleased(root);
+		}
+	}
+
+	@Test
+	void missingRegularCompanionDoesNotDiscardTheEdits() throws Exception {
+		System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, "false");
+		prepare();
+		verifyRegularReplay(true, true);
+		var root = directory.toPath();
+		var primary = Pair.read(root, "adjacency.snapshot");
+		Files.move(root.resolve(POSTINGS), root.resolve("held-body"));
+		verifyRegularReplay(false, false);
+		assertThat(Pair.read(root, "adjacency.snapshot")).isEqualTo(primary);
+		assertReleased(root);
+	}
+
+	private void verifyRegularReplay(boolean edit, boolean available) throws Exception {
+		var store = new LmdbStore(directory, config(true));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var c = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(45, TimeUnit.SECONDS)).isTrue();
+			var backing = store.getBackingStore();
+			direct = backing.directAdjacencyStore();
+			var base = direct.publishedStateForTest().base();
+			base.awaitLexicalForTest();
+			assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS)).isTrue();
+			var vf = c.getValueFactory();
+			var subject = vf.createIRI("urn:subject");
+			var label = vf.createIRI("urn:label");
+			var oldValue = vf.createLiteral("helmet!", "fr");
+			var newValue = vf.createLiteral("visor!", "fr");
+			var predicate = backing.valueStore().getId(label);
+			var plane = base.eager(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			var owner = plane == null ? null : LmdbLexicalChanges.postings(plane);
+			boolean attached = owner != null && owner.fromCompanion();
+			var seal = backing.valueStore().verifiedAdjacencyDigest(backing.getTripleStore().trustedTransactionId());
+			assertThat(seal).hasSize(64);
+			try (var journal = new LmdbSnapshotJournal(direct.memoryAccount(), 0, 4096)) {
+				var files = new LmdbSnapshotFiles(directory.toPath(), direct.memoryAccount());
+				byte[] reference = files.loadJournal(Arrays.copyOfRange(seal, 32, 64), journal);
+				assertThat(reference).as("retain the verified regular posting reference").isNotNull();
+				assertThat(journal.size()).isEqualTo(edit ? 0 : 2 * LmdbSnapshotJournal.EVENT);
+			}
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			if (!available) {
+				assertThat(base.lexicalDiagnostics()).contains("lexical=ready");
+				assertThat(attached).isFalse();
+			} else if (!edit) {
+				assertThat(base.lexicalDiagnostics()).contains("restored+replay").doesNotContain("postingRepairReads=");
+			}
+			if (edit) {
+				assertThat(attached).isTrue();
+				assertThat(base.lexicalDiagnostics()).contains("lexical=restored")
+						.doesNotContain("postingRepairReads=");
+				try (var pinned = repo.getConnection()) {
+					pinned.begin(IsolationLevels.SNAPSHOT);
+					assertThat(pinned.hasStatement(subject, label, oldValue, false)).isTrue();
+					c.begin();
+					c.remove(subject, label, oldValue);
+					c.add(subject, label, newValue);
+					c.commit();
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					assertThat(pinned.hasStatement(subject, label, oldValue, false)).isTrue();
+					assertThat(pinned.hasStatement(subject, label, newValue, false)).isFalse();
+					pinned.rollback();
+				}
+			}
+			var query = (SailTupleQuery) c.prepareTupleQuery(
+					"SELECT ?o WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), 'helmet!') || "
+							+ "CONTAINS(STR(?o), 'visor!')) }");
+			query.setIncludeInferred(false);
+			query.setLmdbResultCacheRequested(false);
+			try (var rows = query.evaluate()) {
+				var english = vf.createLiteral("helmet!", "en");
+				assertThat(rows.stream().map(row -> row.getValue("o")))
+						.containsExactlyInAnyOrder(english, english, newValue);
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
 	}
 
 	@Test

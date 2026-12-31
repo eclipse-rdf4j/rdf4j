@@ -201,7 +201,9 @@ final class LmdbAdjacencyCheckpoint {
 						// A fresh mixed-only companion uses the typed envelope too. Only a complete read
 						// rules out compact sections, including stale or refused ones.
 						verifiedRegularOnly = !work.compactSection;
-						verifiedRepair = work.typedCompanion && !work.staleRegularStamp && !work.refusedCompact
+						// A regular-only repair has the same authenticated parent and geometry.
+						// It can be installed before replay once the complete read has succeeded.
+						verifiedRepair = !work.staleRegularStamp && !work.refusedCompact
 								&& !work.repairCompact;
 						supplement &= !work.refusedCompact;
 						logger.info("Restored LMDB adjacency posting repair for {}", account.repositoryId());
@@ -350,6 +352,9 @@ final class LmdbAdjacencyCheckpoint {
 				journal = suffix;
 				descriptorDigest = digest;
 				if (reference != null) {
+					// A stale parent forces a companion read even with a journal. Never
+					// carry the regular digest across a concurrent supplement replacement.
+					replayable |= work.stalePostings && verifiedRepair && !extend;
 					recovered = new PostingReference(digest, reference, false, replayable,
 							replayable && !verifiedRegularOnly, work.refusedRanks);
 				}
