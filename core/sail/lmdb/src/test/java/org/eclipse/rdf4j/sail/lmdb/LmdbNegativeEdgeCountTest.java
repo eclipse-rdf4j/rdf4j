@@ -36,6 +36,9 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
 @SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 @SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
+@SetSystemProperty(key = "rdf4j.lmdb.parallel.minWorkEstimate", value = "0")
+@SetSystemProperty(key = "rdf4j.lmdb.irAggregateParallel.enabled", value = "true")
 class LmdbNegativeEdgeCountTest {
 	@Test
 	void verifiesSubstringSupersetBeforeSubtractingWeights(@TempDir File directory) throws Exception {
@@ -106,9 +109,20 @@ class LmdbNegativeEdgeCountTest {
 			String function, String needle, int expected, int verified, int weight) {
 		String text = "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:label> ?o FILTER(!" + function
 				+ "(STR(?o), '" + needle + "')) }";
+		for (String tier : List.of("", "irAggregate", "irAggregateInterpreted", "irAggregateParallel",
+				"irAggregateParallelInterpreted")) {
+			checkCount(actual, ref, text, tier, expected, verified, weight);
+		}
+	}
+
+	private static void checkCount(RepositoryConnection actual, RepositoryConnection ref, String text, String tier,
+			int expected, int verified, int weight) {
 		var query = (SailTupleQuery) actual.prepareTupleQuery(text);
 		query.setIncludeInferred(false);
 		query.setLmdbResultCacheRequested(false);
+		if (!tier.isEmpty()) {
+			query.setForcedLmdbExecutionStrategy(tier);
+		}
 		try (var rows = query.evaluate(); var reference = ref.prepareTupleQuery(text).evaluate()) {
 			var values = rows.stream().toList();
 			assertThat(values).as(text).containsExactlyElementsOf(reference.stream().toList());
@@ -117,6 +131,28 @@ class LmdbNegativeEdgeCountTest {
 		}
 		var report = query.explain(Explanation.Level.Telemetry);
 		var plan = report.toGenericPlanNode();
+		if (!tier.isEmpty()) {
+			assertThat(report.toString()).contains("strategy: " + tier);
+			assertThat(work(plan, "negativeLiteralWeightActual")).as(tier).isZero();
+			if (weight > 0) {
+				boolean parallel = tier.contains("Parallel");
+				String roots = parallel ? "nativeIrParallelRootsVisitedActual" : "nativeIrRootsVisitedActual";
+				if (!parallel) {
+					String mode = tier.endsWith("Interpreted") ? "Interpreted" : "Generated";
+					assertThat(work(plan, "nativeIr" + mode + "FillEntriesActual")).as(tier).isPositive();
+				}
+				long pages = work(plan, "negativeIrPagesActual");
+				assertThat(pages).as(tier + " " + text).isPositive();
+				assertThat(work(plan, roots)).as(tier).isBetween(1L, pages);
+				assertThat(work(plan, "nativeIrValueFilterEvaluationsActual")).as(tier).isZero();
+				assertThat(work(plan, "nativeRowTermDomainEvaluationsActual")).as(tier)
+						.isLessThanOrEqualTo(verified);
+			} else {
+				assertThat(work(plan, "negativeIrPagesActual")).as(tier).isZero();
+			}
+			assertThat(work(plan, "negativeIrVerificationsActual")).as(tier + " " + text).isEqualTo(verified);
+			return;
+		}
 		assertThat(work(plan, "negativeLiteralWeightActual")).as(text).isEqualTo(weight);
 		assertThat(work(plan, "negativeLiteralVerificationsActual")).as(text).isEqualTo(verified);
 		if (weight > 0) {

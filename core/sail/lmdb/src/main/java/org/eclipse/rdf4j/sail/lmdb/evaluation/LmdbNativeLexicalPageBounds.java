@@ -404,11 +404,9 @@ final class LmdbNativeLexicalPageBounds {
 	// disjoint occurrences and wrong order. Even a singleton intersection requires exact verification.
 	// Only counts of all surviving rows on an all-literal population can use this complement. STR on
 	// a blank node is an error, so a failed positive FILTER would not imply that its negation passes.
+	// A prefix or suffix is also a substring. Both count paths recheck the original filter
+	// before subtracting any candidate weight, including hits in the middle of a term.
 	static String negativeNeedle(NativeBooleanFilter source, int slot) {
-		return negativeNeedle(source, slot, false);
-	}
-
-	private static String negativeNeedle(NativeBooleanFilter source, int slot, boolean includeEdges) {
 		var filter = LmdbNativeStructuralPlan.inspect(source);
 		if (filter instanceof FragmentTruthFilter fragment) {
 			filter = fragment.exactFilter();
@@ -420,8 +418,8 @@ final class LmdbNativeLexicalPageBounds {
 		if (plan == null || plan.effect() != EffectClass.PURE || plan.dependencyMask() != scalar.requiredMask()
 				|| !(plan.expression() instanceof Not not) || !(not.getArg() instanceof FunctionCall call)
 				|| !(FN.CONTAINS.stringValue().equals(call.getURI())
-						|| includeEdges && (FN.STARTS_WITH.stringValue().equals(call.getURI())
-								|| FN.ENDS_WITH.stringValue().equals(call.getURI())))
+						|| FN.STARTS_WITH.stringValue().equals(call.getURI())
+						|| FN.ENDS_WITH.stringValue().equals(call.getURI()))
 				|| call.getArgs().size() != 2
 				|| LmdbNativeFunctionLibrary.entry(call) == null || !(call.getArgs().getFirst() instanceof Str str)
 				|| !(str.getArg() instanceof Var var) || var.hasValue()
@@ -435,9 +433,7 @@ final class LmdbNativeLexicalPageBounds {
 
 	private static BigInteger negativeCount(FilterPlan input, int slot, PatternPlan pattern, RowState row)
 			throws IOException {
-		// Every prefix and suffix is also a substring. Only subtractMatches checks
-		// the original filter, so a hit in the middle cannot remove a row.
-		String needle = negativeNeedle(input.filter, slot, true);
+		String needle = negativeNeedle(input.filter, slot);
 		if (needle == null) {
 			return null;
 		}
