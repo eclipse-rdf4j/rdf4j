@@ -322,6 +322,8 @@ class LmdbAdjacencyBlockOverlayTest {
 		var original = generation(1, even);
 		var additions = generation(2, odd);
 		var pinned = LmdbAdjacencyBlockOverlay.EMPTY.with(original, 0);
+		var older = pinned.cursor();
+		assertThat(older.next()).isSameAs(pinned.find(even[0], 0, 130));
 		clearInvocations(original);
 		var updated = pinned.with(additions, 1);
 		verify(original, atMost(4)).rowKeyAt(anyInt());
@@ -333,6 +335,15 @@ class LmdbAdjacencyBlockOverlayTest {
 			assertThat(pinned.find(odd[i], 0, 130)).isNull();
 			assertThat(updated.find(odd[i], 0, 130).rowIndex()).isEqualTo(i);
 		}
+		var latest = updated.cursor();
+		for (int i = 0; i < even.length; i++) {
+			if (i != 0) {
+				assertThat(older.next()).isSameAs(pinned.find(even[i], 0, 130));
+			}
+			assertThat(latest.next()).isSameAs(updated.find(even[i], 0, 130));
+			assertThat(latest.next()).isSameAs(updated.find(odd[i], 0, 130));
+		}
+		assertThat(latest.next()).isSameAs(updated.find(odd[32], 0, 130));
 		assertThat(updated.metadataBytes()).isLessThan(5000);
 	}
 
@@ -457,6 +468,15 @@ class LmdbAdjacencyBlockOverlayTest {
 				visited.add(position);
 			});
 			assertThat(visited).hasSize(row).isSorted().doesNotHaveDuplicates();
+			assertThat(overlays.supportsLatestCursor()).isTrue();
+			var cursor = overlays.latestCursor();
+			var second = overlays.latestCursor();
+			for (int expected : visited) {
+				assertThat(cursor.next().rowIndex()).isEqualTo(expected);
+			}
+			for (int expected : visited) {
+				assertThat(second.next().rowIndex()).isEqualTo(expected);
+			}
 		} finally {
 			overlays.release();
 		}

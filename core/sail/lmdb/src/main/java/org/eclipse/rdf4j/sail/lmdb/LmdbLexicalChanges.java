@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingTrial;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
@@ -599,7 +600,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				if (head != null && tail != null) {
 					long steps = head.searchSteps() + tail.searchSteps() + head.maximumIds() * (2L * Integer.SIZE);
 					return new LexicalPostingProfile(head.maximumIds() + tail.maximumIds(),
-							Math.max(1L, head.minimumReads()),
+							Math.max(1L, head.minimumReads() + tail.minimumReads()),
 							head.smallListEntries() + tail.smallListEntries(), head.sortUnits() + tail.sortUnits(),
 							steps, false);
 				}
@@ -1592,6 +1593,56 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		return used == changed.length ? changed : Arrays.copyOf(changed, used);
 	}
 
+	// Owners are disjoint and ordered by physical ID, with independent local ranks.
+	// Refill before emission only. A failed checkpoint must not consume an unreturned prefix.
+	private static final class PairStream implements ToIntFunction<long[]> {
+		private final ToIntFunction<long[]> first;
+		private final ToIntFunction<long[]> second;
+		private final Runnable checkpoint;
+		private final long[] left = new long[128];
+		private final long[] right = new long[128];
+		private int leftAt;
+		private int rightAt;
+		private int leftEnd = -1;
+		private int rightEnd = -1;
+
+		PairStream(ToIntFunction<long[]> first, ToIntFunction<long[]> second, Runnable checkpoint) {
+			this.first = first;
+			this.second = second;
+			this.checkpoint = checkpoint;
+		}
+
+		@Override
+		public int applyAsInt(long[] ids) {
+			int limit = checkpoint instanceof LexicalPostingProbe demand
+					? Math.min(ids.length, Math.max(1, demand.preferredBatchSize()))
+					: ids.length;
+			if (leftEnd != 0 && leftAt >= leftEnd) {
+				leftEnd = first.applyAsInt(left);
+				leftAt = 0;
+			}
+			if (rightEnd != 0 && rightAt >= rightEnd) {
+				rightEnd = second.applyAsInt(right);
+				rightAt = 0;
+			}
+			int count = 0;
+			while (count < limit && (leftEnd != 0 || rightEnd != 0)) {
+				if (rightEnd == 0 || leftEnd != 0 && left[leftAt] < right[rightAt]) {
+					ids[count++] = left[leftAt++];
+					if (leftAt == leftEnd) {
+						break;
+					}
+				} else {
+					ids[count++] = right[rightAt++];
+					if (rightAt == rightEnd) {
+						break;
+					}
+				}
+			}
+			return count;
+		}
+	}
+
 	// Optional accelerator for the complete correction directory. The two
 	// sealed runs own disjoint IDs but need not occupy disjoint numeric ranges.
 	record CorrectionPair(LmdbCompactLiteralPostings first, LmdbCompactLiteralPostings second,
@@ -1608,26 +1659,47 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 
 		private LexicalPostingProfile profile(String needle, boolean lower) {
-			var left = first.profile(needle, lower);
-			if (left == null || left.maximumIds() > BATCH_SIZE) {
+			// Price the full sorted inputs before assigning driver reads to the stream.
+			// An already streamed owner would otherwise omit its driver from smallListEntries.
+			var left = first.profile(needle, lower, Integer.MAX_VALUE);
+			if (left == null) {
 				return null;
 			}
-			var right = second.profile(needle, lower);
-			if (right == null || right.maximumIds() > BATCH_SIZE - left.maximumIds()) {
+			var right = second.profile(needle, lower, Integer.MAX_VALUE);
+			if (right == null) {
 				return null;
 			}
 			long count = left.maximumIds() + right.maximumIds();
-			return new LexicalPostingProfile(count, 0, left.smallListEntries() + right.smallListEntries(),
+			// Move the streamed portion out of array preparation, retaining peer work.
+			long streamed = count > BATCH_SIZE ? count : 0;
+			return new LexicalPostingProfile(count, streamed,
+					left.smallListEntries() + right.smallListEntries() - streamed,
 					left.sortUnits() + right.sortUnits(), left.searchSteps() + right.searchSteps() + count, false);
 		}
 
 		private CorrectionHits select(String needle, boolean lower, Runnable checkpoint) {
-			if (profile(needle, lower) == null) {
+			var work = profile(needle, lower);
+			if (work == null) {
 				return null;
 			}
-			var left = first.corrections(needle, lower, BATCH_SIZE, checkpoint);
-			var right = second.corrections(needle, lower, BATCH_SIZE, checkpoint);
-			if (left == null || right == null || left.stream() != null || right.stream() != null) {
+			// Force every nonempty owner onto a cursor for a wide pair. A certified
+			// empty owner has neither an array payload nor a stream.
+			int available = work.maximumIds() > BATCH_SIZE ? 0 : BATCH_SIZE;
+			var left = first.corrections(needle, lower, available, checkpoint);
+			var right = second.corrections(needle, lower, available, checkpoint);
+			if (left == null || right == null) {
+				return null;
+			}
+			if (available == 0) {
+				if (left.stream() == null) {
+					return left.ids().length == 0 ? right : null;
+				}
+				if (right.stream() == null) {
+					return right.ids().length == 0 ? left : null;
+				}
+				return new CorrectionHits(NO_EDITS, new PairStream(left.stream(), right.stream(), checkpoint));
+			}
+			if (left.stream() != null || right.stream() != null) {
 				return null;
 			}
 			long[] a = left.ids();
@@ -2149,7 +2221,9 @@ final class LmdbLexicalChanges implements AutoCloseable {
 						}
 						// The suffix is disjoint from the indexed prefix. Only live edits
 						// can duplicate a hit, including at the start of another batch.
-						if (rows == null || !directory && changed.length == 0) {
+						// A matching preview already includes the live owners. Only the base
+						// still requires the latest-row check to suppress stale identities.
+						if (rows == null || live != null || !directory && changed.length == 0) {
 							return n;
 						}
 						int kept = 0;

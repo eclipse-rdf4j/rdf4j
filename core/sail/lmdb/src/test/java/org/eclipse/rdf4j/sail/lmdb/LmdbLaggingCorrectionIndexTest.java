@@ -26,6 +26,7 @@ import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
@@ -44,6 +45,7 @@ import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingProbe;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -125,6 +127,16 @@ class LmdbLaggingCorrectionIndexTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.blockOverlay", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.maxReplayBytes", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.minIntervalSeconds", value = "0")
+	void radixTailRetainsSelectivePrefixAndPair(@TempDir File directory) throws Exception {
+		churn(directory, Churn.TAIL);
+	}
+
+	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "true")
 	void laterRevisionDoesNotUseTheOldLiveTail(@TempDir File directory) throws Exception {
 		churn(directory, Churn.APPEND);
@@ -150,6 +162,11 @@ class LmdbLaggingCorrectionIndexTest {
 				writer.add(OTHER, VF.createIRI("urn:country"), VF.createIRI("urn:no"));
 			}
 			writer.begin();
+			if (mode == Churn.DISJOINT) {
+				// New to LABEL after restore, but keep its dictionary ID live. The earlier churn leaves
+				// reclaimable IDs, and recycling even one must prevent the next checkpoint.
+				writer.add(OTHER, OTHER, NEXT);
+			}
 			if (mode == Churn.EDIT || mode == Churn.DISJOINT) {
 				writer.add(ITEM, VF.createIRI("urn:country"), VF.createIRI("urn:no"));
 				if (mode == Churn.EDIT) {
@@ -203,6 +220,7 @@ class LmdbLaggingCorrectionIndexTest {
 					var folded = direct.publishedStateForTest().base();
 					var target = folded.eager(folded.bindPredicate(predicate),
 							LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+					assertThat(target.changes).as("surviving prefix correction directory").isNotNull();
 					previewPressure(backing.valueStore(), account, target, predicate, before.overlays());
 				}
 			} finally {
@@ -238,6 +256,9 @@ class LmdbLaggingCorrectionIndexTest {
 					assertThat(work(metrics, "lexicalProbeValuesVerifiedActual")).isEqualTo(3);
 					assertThat(plane.liveTail).isNotNull();
 					assertThat(plane.liveTail.matches(partial.overlays())).isTrue();
+					if (mode == Churn.TAIL) {
+						checkWidePair(writer, direct, predicate, plane.liveTail.postings(), "partial");
+					}
 				} else {
 					assertThat(base.summaries().incomingFoldReads).isEqualTo(live);
 					assertThat(candidates(direct, predicate)).isEqualTo(live + 2);
@@ -360,6 +381,9 @@ class LmdbLaggingCorrectionIndexTest {
 						}
 					}
 					assertThat(candidates(direct, predicate)).isEqualTo(promote ? 3 : retained + 1);
+					if (mode == Churn.TAIL) {
+						checkWidePair(writer, direct, predicate, merged.pairedCorrections, "full");
+					}
 					if (promote) {
 						for (String route : new String[] { "auto", "nestedLoop", "irKernelInterpreted",
 								"irKernel" }) {
@@ -484,6 +508,9 @@ class LmdbLaggingCorrectionIndexTest {
 				assertThat(merged.pairedCorrections).isNotNull();
 				assertThat(merged.pairedCorrections.first().rootCount()).isEqualTo(POSITIONS * 3 / 4);
 				assertThat(merged.pairedCorrections.second().rootCount()).isEqualTo(POSITIONS * 3 / 4);
+				if (mode == Churn.TAIL) {
+					checkWidePair(reader, direct, predicate, merged.pairedCorrections, "mapped");
+				}
 				if (mode == Churn.DISJOINT) {
 					mappedPrefix(direct, base.baseRevision(), predicate, merged,
 							backing.valueStore().getId(prior(4)));
@@ -496,6 +523,9 @@ class LmdbLaggingCorrectionIndexTest {
 				assertThat(work(metrics, "lexicalCandidateIdsActual")).isEqualTo(3);
 				assertThat(work(metrics, "lexicalProbeValuesVerifiedActual")).isEqualTo(3);
 				if (mode == Churn.DISJOINT) {
+					long nextId = backing.valueStore().getId(NEXT);
+					assertThat(reader.hasStatement(OTHER, OTHER, NEXT, false)).isTrue();
+					assertThat(backing.valueStore().allowsAdjacencyCheckpoint()).isTrue();
 					long earlier = backing.valueStore().getId(OTHER);
 					long later = backing.valueStore().getId(ITEM);
 					assertThat(Long.compareUnsigned(earlier, later)).isNegative();
@@ -513,6 +543,8 @@ class LmdbLaggingCorrectionIndexTest {
 						writer.commit();
 						assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 						results(writer, STABLE, LAST, NEXT);
+						assertThat(backing.valueStore().getId(NEXT)).isEqualTo(nextId);
+						assertThat(backing.valueStore().allowsAdjacencyCheckpoint()).isTrue();
 						late(writer, Phase.OVERLAY);
 						results(reader, STABLE, FIRST, LAST);
 						writer.begin();
@@ -524,6 +556,7 @@ class LmdbLaggingCorrectionIndexTest {
 						results(reader, STABLE, FIRST, LAST);
 						direct.consolidateNowForTest();
 						assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + 2);
+						assertThat(backing.valueStore().allowsAdjacencyCheckpoint()).isTrue();
 						checkEdited(writer, direct, predicate);
 						assertThat(pin.servesSnapshot()).isTrue();
 						results(reader, STABLE, FIRST, LAST);
@@ -670,6 +703,22 @@ class LmdbLaggingCorrectionIndexTest {
 				delta = plane.pairedCorrections.bytes();
 			} else {
 				assertThat(plane.pairedCorrections).isNull();
+			}
+			if (frame == PairFrame.PRESSURE || frame == PairFrame.COMPLETE) {
+				var price = LmdbLexicalChanges.profile(plane, 0, "new label 1", false);
+				var batches = LmdbLexicalChanges.batches(plane, null, 0L, "new label 1", false, null);
+				long[] ids = new long[LmdbLexicalChanges.BATCH_SIZE];
+				int seen = 0;
+				for (int n; (n = batches.applyAsInt(ids)) != 0;) {
+					assertThat(n).isPositive();
+					seen += n;
+				}
+				if (frame == PairFrame.PRESSURE) {
+					assertThat(price.maximumIds()).isEqualTo(plane.changes.exceptionCount());
+					assertThat(seen).isEqualTo(plane.changes.exceptionCount());
+				} else {
+					assertThat(seen).isBetween(3746, 5620);
+				}
 			}
 			assertThat(staged.bytes - prior).isEqualTo(delta);
 			assertThat(account.totalChargedBytes() - held).as(frame.name()).isEqualTo(delta);
@@ -1040,6 +1089,105 @@ class LmdbLaggingCorrectionIndexTest {
 			repo.shutDown();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void checkWidePair(RepositoryConnection db, LmdbDirectAdjacencyStore direct, long predicate,
+			LmdbLexicalChanges.CorrectionPair pair, String phase) {
+		String needle = "new label 1";
+		var expected = new HashSet<Literal>();
+		for (int i = 2; i < POSITIONS * 2; i++) {
+			if (i % 4 < 2 && replacement(i).getLabel().contains(needle)) {
+				expected.add(replacement(i));
+			}
+		}
+		assertThat(expected).hasSize(3746);
+		var left = pair.first().profile(needle, false);
+		var right = pair.second().profile(needle, false);
+		long bound = left.maximumIds() + right.maximumIds();
+		assertThat(bound).isGreaterThan(4096L).isLessThan(6144L);
+		String where = " WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), 'new label 1')) }";
+		var query = (SailTupleQuery) db.prepareTupleQuery("SELECT ?o" + where);
+		query.setIncludeInferred(false);
+		query.setLmdbResultCacheRequested(false);
+		try (var rows = query.evaluate()) {
+			assertThat(rows.stream().map(row -> (Literal) row.getValue("o")))
+					.containsExactlyInAnyOrderElementsOf(expected);
+		}
+		var metrics = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+		assertThat(work(metrics, "lexicalCandidateIdsActual")).as(phase).isBetween((long) expected.size(), bound);
+		assertThat(work(metrics, "lexicalProbeValuesVerifiedActual")).as(phase)
+				.isBetween((long) expected.size(), bound);
+		assertThat(work(metrics, "lexicalCandidateIdsActual")).as(phase).isEqualTo(expected.size());
+		assertThat(work(metrics, "lexicalProbeValuesVerifiedActual")).as(phase).isEqualTo(expected.size());
+		checkPairOrder(direct, predicate, pair, phase, needle, expected.size(), bound);
+		checkPairStop(db, where, expected, phase);
+	}
+
+	private static void checkPairOrder(LmdbDirectAdjacencyStore direct, long predicate,
+			LmdbLexicalChanges.CorrectionPair pair, String phase, String needle, int expected, long bound) {
+		try (var pin = direct.acquire(direct.publishedStateForTest().appliedRevision())) {
+			var price = direct.lexicalPostings(pin, predicate, true, needle, false);
+			assertThat(price.maximumIds()).as(phase).isEqualTo(bound);
+			assertThat(price.minimumReads()).as(phase).isEqualTo(bound);
+			try (var view = direct.adjacency(pin, predicate, false, true)) {
+				var polls = new AtomicInteger();
+				var checkpoint = new LexicalPostingProbe() {
+					@Override
+					public void skippedWindow(boolean saturated, boolean refused) {
+						throw new AssertionError("The pair is complete");
+					}
+
+					@Override
+					public int preferredBatchSize() {
+						return 7;
+					}
+
+					@Override
+					public void run() {
+						if (polls.incrementAndGet() == 3) {
+							throw new CancellationException();
+						}
+					}
+				};
+				var stream = view.lexicalCandidateBatches(needle, false, checkpoint);
+				long[] batch = new long[LmdbLexicalChanges.BATCH_SIZE];
+				assertThatThrownBy(() -> stream.applyAsInt(batch)).isInstanceOf(CancellationException.class);
+				var a = pair.first().corrections(needle, false, batch.length, null).ids();
+				var b = pair.second().corrections(needle, false, batch.length, null).ids();
+				long[] reference = Arrays.copyOf(a, a.length + b.length);
+				System.arraycopy(b, 0, reference, a.length, b.length);
+				Arrays.sort(reference);
+				int seen = 0;
+				for (int n; (n = stream.applyAsInt(batch)) != 0;) {
+					assertThat(n).as(phase).isBetween(1, 7);
+					for (int i = 0; i < n; i++) {
+						assertThat(batch[i]).isEqualTo(reference[seen++]);
+					}
+				}
+				assertThat(seen).isEqualTo(reference.length);
+				assertThat(seen).isEqualTo(expected);
+			}
+		}
+	}
+
+	private static void checkPairStop(RepositoryConnection db, String where, HashSet<Literal> expected, String phase) {
+		var first = (SailTupleQuery) db.prepareTupleQuery("SELECT ?o" + where + " LIMIT 1");
+		first.setIncludeInferred(false);
+		first.setLmdbResultCacheRequested(false);
+		try (var rows = first.evaluate()) {
+			assertThat(expected).contains((Literal) rows.next().getValue("o"));
+			assertThat(rows.hasNext()).isFalse();
+		}
+		var ask = (SailBooleanQuery) db.prepareBooleanQuery("ASK" + where);
+		ask.setIncludeInferred(false);
+		ask.setLmdbResultCacheRequested(false);
+		assertThat(ask.evaluate()).isTrue();
+		for (var explain : new Explanation[] { first.explain(Explanation.Level.Telemetry),
+				ask.explain(Explanation.Level.Telemetry) }) {
+			var root = explain.toGenericPlanNode();
+			assertThat(work(root, "lexicalCandidateIdsActual")).as(phase).isOne();
+			assertThat(work(root, "lexicalProbeValuesVerifiedActual")).as(phase).isOne();
+		}
 	}
 
 	private static int candidates(LmdbDirectAdjacencyStore direct, long predicate) {

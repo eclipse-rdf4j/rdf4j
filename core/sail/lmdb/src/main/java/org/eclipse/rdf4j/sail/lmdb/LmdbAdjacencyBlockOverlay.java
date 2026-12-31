@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyOverlaySet.LatestRowCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyOverlaySet.LatestRowNode;
 
 /**
@@ -202,6 +203,47 @@ final class LmdbAdjacencyBlockOverlay {
 				addedRows++;
 			}
 			return new LatestRowNode(generation, index, row, null, null);
+		}
+	}
+
+	LatestRowCursor cursor() {
+		return new Cursor(root);
+	}
+
+	// Children already follow unsigned key, plane and unsigned predicate order. Branch levels
+	// strictly decrease, so at most 29 frames survive across batches, even for a skewed tree.
+	private static final class Cursor extends LatestRowCursor {
+		private final Object[][] path;
+		private final byte[] nextChild;
+		private Object pending;
+		private int depth;
+
+		private Cursor(Object root) {
+			int levels = root instanceof Branch branch ? branch.level + 1 : 0;
+			path = new Object[levels][];
+			nextChild = new byte[levels];
+			pending = root;
+		}
+
+		@Override
+		LatestRowNode next() {
+			while (pending instanceof Branch branch) {
+				path[depth] = branch.children;
+				nextChild[depth++] = 1;
+				pending = branch.children[0];
+			}
+			var row = (LatestRowNode) pending;
+			while (depth > 0) {
+				int top = depth - 1;
+				Object[] children = path[top];
+				if (nextChild[top] < children.length) {
+					pending = children[nextChild[top]++];
+					return row;
+				}
+				depth--;
+			}
+			pending = null;
+			return row;
 		}
 	}
 

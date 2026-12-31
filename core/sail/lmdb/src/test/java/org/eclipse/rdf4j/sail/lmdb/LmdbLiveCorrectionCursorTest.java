@@ -64,24 +64,26 @@ class LmdbLiveCorrectionCursorTest {
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.blockOverlay", value = "true")
-	void declinesLargeWavesWithoutAnAvlDirectory() throws IOException {
+	void streamsRadixLatestRowsOnceAcrossOverlappingWaves() throws IOException {
 		check(true, true);
+		check(false, true);
 	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.blockOverlay", value = "false")
 	void usesOnlyTwoVisibleWavesBehindNewerEdits() throws IOException {
-		historical(true, true);
-		historical(false, true);
+		historical(true);
+		historical(false);
 	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.blockOverlay", value = "true")
-	void keepsRadixHistoricalRefusal() throws IOException {
-		historical(true, false);
+	void radixUsesOnlyTwoVisibleWavesBehindNewerEdits() throws IOException {
+		historical(true);
+		historical(false);
 	}
 
-	private static void historical(boolean mixed, boolean supported) throws IOException {
+	private static void historical(boolean mixed) throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
 		try (var arena = new LmdbAdjacencyArena(4096);
 				var catalog = LmdbAdjacencyArenaCatalog.of(arena);
@@ -118,11 +120,6 @@ class LmdbLiveCorrectionCursorTest {
 					var polls = new AtomicInteger();
 					var cursor = reader.lexicalCandidateBatches("helmet", true, polls::incrementAndGet);
 					var price = LmdbLexicalChanges.profile(source, measured, 2, PREDICATE, "helmet", true);
-					if (!supported) {
-						assertThat(cursor).isNull();
-						assertThat(price).isNull();
-						return;
-					}
 					assertThat(cursor).isNotNull();
 					assertThat(price).isNotNull();
 					assertThat(price.maximumIds()).isGreaterThanOrEqualTo(expected.cardinality());
@@ -194,11 +191,6 @@ class LmdbLiveCorrectionCursorTest {
 							.isNull();
 				}
 				var profile = LmdbLexicalChanges.profile(source, rows, PREDICATE, "helmet", true);
-				if (overlap && Boolean.getBoolean("rdf4j.lmdb.directAdjacency.blockOverlay")) {
-					assertThat(profile).isNull();
-					assertThat(LmdbLexicalChanges.batches(source, rows, PREDICATE, "helmet", true, null)).isNull();
-					return;
-				}
 				assertThat(profile).isNotNull();
 				assertThat(profile.maximumIds()).isGreaterThanOrEqualTo(expected.cardinality());
 				var stop = new AtomicBoolean();
