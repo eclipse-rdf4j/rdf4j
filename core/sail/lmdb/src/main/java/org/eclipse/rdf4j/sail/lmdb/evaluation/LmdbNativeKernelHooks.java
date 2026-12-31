@@ -982,8 +982,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				|| !LmdbAdjacencyAggregatePlan.enabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return;
 		}
-		if (!emit.distinct && domains == 0 && filters.length == 1 && emit.mods.limit < 0
-				&& !row.remainingDemand().bounded()
+		// A LIMIT bounds output, not how many labels may fail before it. Defer opening
+		// until the observed sample and let mandatoryRows retain its small-demand guard.
+		if (!emit.distinct && domains == 0 && filters.length == 1
 				&& sharedRows == null && sharedExclusions == null && postingSibling == null) {
 			bindChainFilter(kernel.pipeline);
 			if (postingSample > 0) {

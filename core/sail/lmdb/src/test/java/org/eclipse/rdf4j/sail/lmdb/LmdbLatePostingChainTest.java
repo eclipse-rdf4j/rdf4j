@@ -98,6 +98,12 @@ class LmdbLatePostingChainTest {
 			check(writer, reference, tags + flags + "OPTIONAL { " + labels + " }", 13, "irKernel");
 			check(writer, reference, tags + shared + labels, 4, "irKernel");
 			check(writer, reference, tags + flags + shared + labels, 8, "packedFtree(serial)");
+			String selected = labels + " FILTER(LANG(?o)='en')";
+			check(writer, reference, tags + flags + selected, 12, "irKernel", true);
+			check(writer, reference, tags + flags + "OPTIONAL { " + selected + " }", 13, "irKernel", true);
+			check(writer, reference, tags + shared + selected, 4, "irKernel", true);
+			check(writer, reference, tags + flags + selected.replace("'en'", "'fr'"), 0, "irKernel", true);
+			checkEarlyHit(writer, tags + flags + selected.replace("'ford'", "'decoy'"));
 			// A decoy edge must null-extend even if the subject is already bound by the outer row.
 			checkNullable(writer, reference, tags + flags, false);
 			checkNullable(writer, reference, tags + flags, true);
@@ -106,6 +112,34 @@ class LmdbLatePostingChainTest {
 			oracle.shutDown();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void checkEarlyHit(RepositoryConnection writer, String body) {
+		for (String strategy : List.of("auto", "irKernel", "irKernelInterpreted")) {
+			for (int limit : new int[] { 1, 100 }) {
+				long before = LmdbQueryMemoryManager.process().usedBytes();
+				String text = "SELECT ?s ?t ?f ?o WHERE { " + body + " } LIMIT " + limit;
+				var query = (SailTupleQuery) writer.prepareTupleQuery(text);
+				if (!strategy.equals("auto")) {
+					query.setForcedLmdbExecutionStrategy(strategy);
+				}
+				query.setIncludeInferred(false);
+				query.setLmdbResultCacheRequested(false);
+				try (var rows = query.evaluate()) {
+					assertThat(QueryResults.asList(rows)).hasSize(limit)
+							.allSatisfy(row -> assertThat(row.getValue("o").stringValue()).startsWith("decoy-"));
+				}
+				var report = query.explain(Explanation.Level.Telemetry);
+				var plan = report.toGenericPlanNode();
+				boolean nested = strategy.equals("auto") && limit == 1;
+				String route = nested ? "nestedLoop" : strategy.equals("auto") ? "irKernel" : strategy;
+				assertThat(report.toString()).contains("strategy: " + route);
+				assertThat(work(plan, "lexicalMembershipProbesActual")).isZero();
+				assertThat(work(plan, "nativeRowTermDomainEvaluationsActual")).isEqualTo(limit);
+				assertThat(work(plan, "nativeIrValueFilterEvaluationsActual")).isEqualTo(nested ? 0 : limit);
+				assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
+			}
+		}
 	}
 
 	private static void checkNullable(RepositoryConnection writer, RepositoryConnection reference, String outer,
@@ -159,7 +193,12 @@ class LmdbLatePostingChainTest {
 
 	private static void check(RepositoryConnection writer, RepositoryConnection reference, String body,
 			int size, String automatic) throws Exception {
-		String text = "SELECT ?s ?t ?f ?o WHERE { " + body + " }";
+		check(writer, reference, body, size, automatic, false);
+	}
+
+	private static void check(RepositoryConnection writer, RepositoryConnection reference, String body,
+			int size, String automatic, boolean bounded) throws Exception {
+		String text = "SELECT ?s ?t ?f ?o WHERE { " + body + " }" + (bounded ? " LIMIT 100" : "");
 		var expected = reference.prepareTupleQuery(text);
 		expected.setIncludeInferred(false);
 		try (var oracleRows = expected.evaluate()) {
@@ -200,6 +239,12 @@ class LmdbLatePostingChainTest {
 				long calls = work(root, "nativeIrValueFilterEvaluationsActual");
 				long probes = work(root, "lexicalMembershipProbesActual");
 				long rejected = work(root, "lexicalMembershipRowsActual");
+				if (bounded) {
+					assertThat(selected).as(name)
+							.anyMatch(s -> s.point().equals("ROW")
+									&& s.id().equals(route.equals("auto") ? automatic : route));
+					assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).as(name).isBetween(1L, 1024L);
+				}
 				assertThat(calls).as(name).isBetween(1L, 1024L);
 				assertThat(rejected).as(name).isGreaterThan(DECOYS);
 				assertThat(probes).as(name).isGreaterThanOrEqualTo(rejected);
