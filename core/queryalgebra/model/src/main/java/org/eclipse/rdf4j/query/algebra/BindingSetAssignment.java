@@ -26,6 +26,7 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.order.AvailableStatementOrder;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.TripleTerm;
+import org.eclipse.rdf4j.model.impl.SimpleIRI;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.query.impl.ListBindingSet.ColumnLookup;
@@ -54,35 +55,61 @@ public class BindingSetAssignment extends AbstractQueryModelNode implements Tupl
 	@InternalUseOnly
 	public static boolean hasScalarSnapshot(BindingSetAssignment assignment) {
 		return assignment.getClass() == BindingSetAssignment.class
-				&& assignment.bindingSets instanceof PreparedRows prepared && prepared.scalarOnly();
+				&& assignment.bindingSets instanceof PreparedRows prepared && prepared.shape().scalarOnly();
+	}
+
+	/** Returns the sole, always-bound column of an owned nonempty table of exact SimpleIRIs, or null. */
+	@InternalUseOnly
+	public static String preparedIriColumn(BindingSetAssignment assignment) {
+		return assignment.getClass() == BindingSetAssignment.class
+				&& assignment.bindingSets instanceof PreparedRows prepared
+						? prepared.shape().iriColumn()
+						: null;
+	}
+
+	private record Shape(boolean scalarOnly, String iriColumn) {
 	}
 
 	private static final class PreparedRows extends AbstractList<BindingSet>
 			implements Serializable, BindingSetAssignment.RepeatableBindingSetSource {
 		private static final long serialVersionUID = 1L;
 		private final List<BindingSet> rows;
-		private transient volatile boolean scalarOnly;
+		private transient volatile Shape shape;
 
-		private boolean scalarOnly() {
-			if (!scalarOnly) {
-				// The snapshot owns both headers and cell references. Their runtime types cannot change.
-				// Never cache an ID or inspect the internals of a potentially mutable triple or blank node.
-				var lookup = new ColumnLookup();
-				for (BindingSet row : rows) {
-					lookup.select(row);
-					for (String name : row.getBindingNames()) {
-						if (name == null) {
-							return false;
-						}
-						var value = lookup.getValue(name);
-						if (value instanceof BNode || value instanceof TripleTerm) {
-							return false;
-						}
+		private Shape shape() {
+			Shape current = shape;
+			if (current == null) {
+				shape = current = inspect();
+			}
+			return current;
+		}
+
+		private Shape inspect() {
+			// Headers and cell references belong to the snapshot. Only certify runtime types,
+			// never equality or the contents of possibly mutable terms.
+			var lookup = new ColumnLookup();
+			boolean single = true;
+			String column = null;
+			for (BindingSet row : rows) {
+				lookup.select(row);
+				Set<String> names = row.getBindingNames();
+				single = single && names.size() == 1;
+				for (String name : names) {
+					if (name == null) {
+						return new Shape(false, null);
+					}
+					var value = lookup.getValue(name);
+					if (value instanceof BNode || value instanceof TripleTerm) {
+						return new Shape(false, null);
+					}
+					if (single) {
+						single = value != null && value.getClass() == SimpleIRI.class
+								&& (column == null || column.equals(name));
+						column = name;
 					}
 				}
-				scalarOnly = true;
 			}
-			return true;
+			return new Shape(true, single ? column : null);
 		}
 
 		private PreparedRows(Iterable<BindingSet> source) {

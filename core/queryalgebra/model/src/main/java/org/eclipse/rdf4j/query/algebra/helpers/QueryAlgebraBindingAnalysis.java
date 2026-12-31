@@ -1434,6 +1434,24 @@ public final class QueryAlgebraBindingAnalysis {
 		if (!assignment.hasRepeatableBindingSets()) {
 			return OutputFacts.unknown(input);
 		}
+		String iriColumn = BindingSetAssignment.preparedIriColumn(assignment);
+		if (iriColumn != null) {
+			Set<String> names = Set.of(iriColumn);
+			if (!assignment.isRestricted()) {
+				// Recheck term equality in observation order. Only the exact built-in IRI proof
+				// lets us skip later comparisons without losing user callbacks or exceptions.
+				var rows = assignment.getBindingSets().iterator();
+				Value first = rows.next().getValue(iriColumn);
+				while (rows.hasNext()) {
+					if (!sameFixedValue(first, rows.next().getValue(iriColumn))) {
+						return OutputFacts.known(names, names, Map.of(), Map.of(), input, true);
+					}
+				}
+				return OutputFacts.known(names, names, Map.of(iriColumn, first),
+						Map.of(iriColumn, Set.of(ValueKind.IRI)), input, true);
+			}
+			return OutputFacts.known(names, names, Map.of(), Map.of(), input, true);
+		}
 		// Each column records its contiguous prefix of non-null rows. A gap can never become guaranteed later.
 		Map<String, AssignmentColumn> columns = new HashMap<>();
 		long rows = 0;
