@@ -7242,6 +7242,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			private final MDBVal key;
 			private final MDBVal value;
 
+			// Large terms do not fit the per-slot allowance. Reuse two alternating descriptions
+			// within this capture only, even when different subjects occur between them. Their
+			// lexical bytes are already charged to this pull and never enter the cross-pull table.
+			private long recentLargeId;
+			private long priorLargeId;
+			private Term recentLarge;
+			private Term priorLarge;
+
 			Reader(ValueStore store, MemoryStack stack, long cursor) {
 				this.store = store;
 				this.cursor = cursor;
@@ -7258,6 +7266,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				if (ids[slot] == id && terms[slot] != null) {
 					return terms[slot];
 				}
+				if (recentLarge != null) {
+					if (recentLargeId == id) {
+						return recentLarge;
+					}
+					if (priorLarge != null && priorLargeId == id) {
+						return priorLarge;
+					}
+				}
 				Term term = lookup(id, slot);
 				if (term == null) {
 					return null;
@@ -7267,6 +7283,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				if (bytes <= MAX_CACHED_BYTES) {
 					ids[slot] = id;
 					terms[slot] = term;
+				} else {
+					priorLargeId = recentLargeId;
+					priorLarge = recentLarge;
+					recentLargeId = id;
+					recentLarge = term;
 				}
 				return term;
 			}
