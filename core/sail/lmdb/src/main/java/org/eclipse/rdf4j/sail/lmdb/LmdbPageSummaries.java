@@ -213,25 +213,45 @@ final class LmdbPageSummaries implements AutoCloseable {
 	// the ordered domain required to restore it. Rebind unchanged borrowers to
 	// the first intact sibling, without modifying any pinned plane.
 	private int snapshotPostingOrigin(int slot, LmdbCharacterSummary owner, LmdbInMemoryAdjacencyIndex base) {
+		if (base != null && base.baseRevision() != 0 && !owner.hasCompactPostings()) {
+			return regularPostingOrigin(slot, owner);
+		}
 		int source = planes[slot].postingOrigin();
 		if (source < 0 || source >= slot) {
 			return slot;
 		}
 		var lender = planes[source];
 		boolean shared = lender != null && LmdbLexicalChanges.postings(lender) == owner;
-		// A reweighted lender has a new regular index. Only intact borrowers can elect
-		// another representative. A correction retains historical candidates, not current counts.
-		boolean compact = owner.hasCompactPostings();
 		if (base == null || base.baseRevision() == 0
-				|| !compact && (shared || !owner.hasTrigrams() || planes[slot].changes != null)
 				|| shared && (lender.changes == null || canLendCompact(base, source, lender, owner, planes[slot]))) {
 			return shared ? source : slot;
 		}
 		for (int i = source + 4; i < slot; i += 4) {
 			var sibling = planes[i];
 			if (sibling != null && LmdbLexicalChanges.postings(sibling) == owner
-					&& (sibling.changes == null || compact && canLendCompact(base, i, sibling, owner, planes[slot]))) {
+					&& (sibling.changes == null || canLendCompact(base, i, sibling, owner, planes[slot]))) {
 				return i;
+			}
+		}
+		return slot;
+	}
+
+	// A reweighted lender may have detached. Both the primary and its rank table
+	// must then name the first remaining intact owner, not its historical lender.
+	private int regularPostingOrigin(int slot, LmdbCharacterSummary owner) {
+		int source = planes[slot].postingOrigin();
+		if (source < 0 || source >= slot) {
+			return slot;
+		}
+		if (planes[source] != null && LmdbLexicalChanges.postings(planes[source]) == owner) {
+			return source;
+		}
+		if (owner.hasTrigrams() && planes[slot].changes == null) {
+			for (int i = source + 4; i < slot; i += 4) {
+				var sibling = planes[i];
+				if (sibling != null && sibling.changes == null && sibling.characters == owner) {
+					return i;
+				}
 			}
 		}
 		return slot;
@@ -313,9 +333,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	private boolean rankOwner(int slot) {
 		var plane = planes[slot];
-		return slot % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && postingOwner(slot)
+		return slot % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && plane != null
 				&& plane.changes == null && plane.known == plane.pages && plane.literals == plane.pages
-				&& plane.characters != null && plane.characters.literalRanks() != null;
+				&& plane.characters != null && plane.characters.literalRanks() != null
+				&& regularPostingOrigin(slot, plane.characters) == slot;
 	}
 
 	boolean hasRankTable() {
@@ -893,6 +914,23 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 	}
 
+	// Called only for a shared, authenticated rank owner. The correction set covers every
+	// surviving addition to that owner's original domain. Removing tombstones can leave
+	// zero corrections after deletions, so the subset must also have equal cardinality.
+	// This proves membership and ordering only, not page boundaries or current weights.
+	private boolean canBorrowRestoredRanks(LmdbInMemoryAdjacencyIndex base, int slot, int source) {
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var borrower = planes[slot];
+		var owner = planes[source].characters;
+		return source < slot && slot % 4 == incoming && borrower.characters == null
+				&& borrower.known == borrower.pages && borrower.literals == borrower.pages
+				&& borrower.changes != null && !borrower.changes.derived() && borrower.changes.exceptionCount() == 0
+				&& borrower.correctionIndex == null && borrower.foldedRanks == null
+				&& owner != null && owner == LmdbLexicalChanges.postings(borrower)
+				&& owner.hasTrigrams() && !owner.hasCompactPostings()
+				&& base.csfBase().rowCount(slot / 4, incoming) == base.csfBase().rowCount(source / 4, incoming);
+	}
+
 	// Stage each owner once. Keep the primary proofs on any failure.
 	void readRecovered(LmdbSnapshotInput in, LmdbInMemoryAdjacencyIndex base, LmdbSnapshotFiles.Work work,
 			byte[] compactStamp) throws IOException {
@@ -1052,6 +1090,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 						if (ranks != null && source % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
 								&& ranks[source / 4] != null) {
 							plane.bytes += ranks[source / 4].bytes();
+							if (pending[source] == null && corrections[i / 4] == null) {
+								plane.preservedLiteralRanks = canBorrowRestoredRanks(base, i, source);
+							}
 						}
 						if (pending[source] != null) {
 							plane.bytes += pending[source].bytes();
