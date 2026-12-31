@@ -6834,6 +6834,18 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			if (ordinal < 0 || ordinal >= count) {
 				throw new IllegalArgumentException("key ordinal out of range: " + ordinal + " of " + count);
 			}
+			// Use resident partition fences for range proofs. A leading continuation belongs
+			// to a preceding fragment, but a trailing continuation repeats the final head.
+			if (route == null && (ordinal == 0 || ordinal == count - 1)) {
+				int start = owner.partitionStart(partition);
+				if (ordinal == count - 1) {
+					return owner.shardAt(start + owner.partitionSize(partition) - 1).lastRow();
+				}
+				CsfShard first = owner.shardAt(start);
+				if (!first.pageIsContinuation(0)) {
+					return first.firstRow();
+				}
+			}
 			return keyAtUnchecked(ordinal);
 		}
 

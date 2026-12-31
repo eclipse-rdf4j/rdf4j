@@ -451,6 +451,28 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@Test
+	void partitionEndpointsIncludeContinuationOnlyTail() {
+		long hub = id(1, 10);
+		ImmutablePagedQuadCsfIndex.KeyDomain domain;
+		try (var index = buildFragments(0, 0, List.of(
+				List.of(new Row(hub - 256, new long[] { id(1, 1) }, new long[1]),
+						new Row(hub - 128, new long[] { id(1, 2) }, new long[1]),
+						new Row(hub, new long[] { id(1, 3) }, new long[1])),
+				List.of(new Row(hub, new long[] { id(1, 4) }, new long[1]))),
+				new boolean[] { false, true })) {
+			domain = index.keyDomain(0, 0);
+			assertThat(domain.keyCount()).isEqualTo(3);
+			assertThat(domain.pageUniqueRows(1)).isZero();
+			assertThat(domain.keyAt(0)).isEqualTo(hub - 256);
+			assertThat(domain.keyAt(1)).isEqualTo(hub - 128);
+			assertThat(domain.keyAt(2)).isEqualTo(hub);
+			assertThatThrownBy(() -> domain.keyAt(-1)).isInstanceOf(IllegalArgumentException.class);
+			assertThatThrownBy(() -> domain.keyAt(3)).isInstanceOf(IllegalArgumentException.class);
+		}
+		assertThatThrownBy(() -> domain.keyAt(0)).isInstanceOf(IllegalStateException.class);
+	}
+
+	@Test
 	void exposesAZeroCopyOrderedRowDomainAcrossPages() {
 		List<Row> rows = new ArrayList<>();
 		for (int i = 0; i < 5_000; i++) {

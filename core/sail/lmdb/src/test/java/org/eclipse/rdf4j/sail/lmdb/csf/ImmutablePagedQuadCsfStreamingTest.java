@@ -703,6 +703,35 @@ class ImmutablePagedQuadCsfStreamingTest {
 		assertThat(staging.peak).isLessThanOrEqualTo(staging.limit);
 	}
 
+	@Test
+	void standaloneContinuationDoesNotSupplyTheFirstHead() {
+		int stageBytes = 1 << 20;
+		TrackingBudget output = new TrackingBudget();
+		TrackingBudget staging = new TrackingBudget();
+		staging.limit = ImmutablePagedQuadCsfIndex.modeledStreamingStagingBytes(stageBytes);
+		for (int heads : new int[] { 1, 3 }) {
+			try (var builder = ImmutablePagedQuadCsfIndex.streamingBuilder(1, output, staging, stageBytes,
+					ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE)) {
+				builder.beginContinuationRow(0, 0, rowKey(1));
+				builder.pair(neighbor(1), context(1));
+				builder.endRow();
+				for (int i = 0; i < heads; i++) {
+					feedRow(builder, rowKey(2 + i), 1);
+				}
+				try (var fragment = builder.finishIndex()) {
+					var domain = fragment.keyDomain(0, 0);
+					assertThat(domain.keyCount()).isEqualTo(heads);
+					assertThat(domain.pageUniqueRows(0)).isZero();
+					assertThat(domain.pageUniqueRows(1)).isEqualTo(heads);
+					assertThat(domain.keyAt(0)).isEqualTo(rowKey(2));
+					assertThat(domain.keyAt(heads - 1)).isEqualTo(rowKey(heads + 1));
+				}
+			}
+			assertThat(output.live).isZero();
+			assertThat(staging.live).isZero();
+		}
+	}
+
 	private static ImmutablePagedQuadCsfIndex continuationFragment(TrackingBudget output, TrackingBudget staging,
 			int stageBytes, int largePairs, boolean continuation) {
 		try (ImmutablePagedQuadCsfIndex.Builder builder = ImmutablePagedQuadCsfIndex.streamingBuilder(1, output,
