@@ -1350,7 +1350,9 @@ final class LmdbNativeFactorizedRows {
 			}
 			if (delayedMembership != null) {
 				int decision = delayedMembership.decision(row);
-				if (delayedMembership.unproductive()) {
+				if (delayedMembership.unproductive()
+						&& !delayedMembership.tryPrefixDirectory(row, delayedProducer.p.constant, filter,
+								delayedRows)) {
 					var retired = delayedMembership;
 					delayedMembership = null;
 					retired.close();

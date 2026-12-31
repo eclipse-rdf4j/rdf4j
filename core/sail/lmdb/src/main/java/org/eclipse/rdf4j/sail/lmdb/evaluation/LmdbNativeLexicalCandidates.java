@@ -414,26 +414,48 @@ final class LmdbNativeLexicalCandidates {
 		// complete lists in factorized execution. The serial VALUES hook has no such alternative.
 		static boolean priceValuesDirectory(RowState row, long predicate, NativeBooleanFilter filter, int slot,
 				int probes, boolean delayedPosting) {
+			return pricedDirectory(row, predicate, filter, slot, probes, delayedPosting) != null;
+		}
+
+		// A bounded prefix already paid for the cursor. When page masks fail to reject
+		// enough rows, try a selective directory on that same view before retiring it.
+		boolean tryPrefixDirectory(RowState row, long predicate, NativeBooleanFilter filter, int joinedRows) {
+			if (!exclusionsOnly || !row.remainingDemand().bounded() || exclusions != null || postingSize >= 0
+					|| !dualAccessEnabled() || row.hashedExpressionDomains || !Start.reorderable(row)
+					|| Start.junction(filter, true) || view.hasDeferredCounts()) {
+				return false;
+			}
+			var recipe = pricedDirectory(row, predicate, filter, slot, joinedRows, false);
+			if (recipe == null) {
+				return false;
+			}
+			exclusions = LmdbLiteralPostingLookup.exclusions(view, recipe.needle(), recipe.mode() == CaseMode.LOWER,
+					memory::tryGrowIfAvailable);
+			return exclusions != null;
+		}
+
+		private static Recipe pricedDirectory(RowState row, long predicate, NativeBooleanFilter filter, int slot,
+				int probes, boolean delayedPosting) {
 			var prior = LmdbNativeStaticPrior.DEFAULT;
 			double setup = prior.coefficient(Feature.OPEN) + probes * prior.coefficient(Feature.ADJACENCY_PROBE);
 			double residual = probes * prior.coefficient(Feature.INTERPRETED_ROW);
 			if (setup >= residual) {
-				return false;
+				return null;
 			}
 			var choices = LmdbNativeLexicalCandidates.anchors(filter, slot);
 			var recipe = choices == null ? null : choices.soleRecipe();
 			var metadata = row.source.accessMetadata();
 			if (recipe == null || recipe.kind() != Kind.CONTAINS || !recipe.supportsDefaultLocale()
 					|| metadata == null || metadata.scope() == null) {
-				return false;
+				return null;
 			}
 			var profile = metadata.lexicalPostings(predicate, recipe.needle(),
 					recipe.mode() == CaseMode.LOWER);
 			if (profile == null || delayedPosting && (profile.independentDriver() || profile.minimumReads() <= 0)) {
-				return false;
+				return null;
 			}
 			long keys = row.source.adjacencyKeyDomainCardinality(predicate, false).orElse(0);
-			return keys > 0 && setup < residual * (1D - (double) profile.maximumIds() / keys);
+			return keys > 0 && setup < residual * (1D - (double) profile.maximumIds() / keys) ? recipe : null;
 		}
 
 		static boolean dualAccessEnabled() {
