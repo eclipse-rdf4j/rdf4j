@@ -12,18 +12,25 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.File;
 import java.util.List;
 
+import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
+import org.eclipse.rdf4j.query.AbstractTupleQueryResultHandler;
+import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -113,6 +120,82 @@ class LmdbLabelDescriptionJoinTest {
 			// A shared graph is an additional join key and removes one label occurrence.
 			String graph = "SELECT ?s ?label ?text WHERE { GRAPH ?g { " + LABELS + TEXT + "} " + MATCH + "}";
 			pair(writer, reference, graph, 3);
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+		assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(initial);
+	}
+
+	@Test
+	void blockedFirstCandidate(@TempDir File directory) throws Exception {
+		var store = new LmdbStore(directory,
+				LmdbPostingSectionTest.config(true).setInlineLiterals(false).setDirectAdjacencyBuildOnStart(false));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		long initial = LmdbQueryMemoryManager.process().usedBytes();
+		try (var writer = repo.getConnection(); var reference = oracle.getConnection()) {
+			for (var db : List.of(reference, writer)) {
+				// Bracket the matching description IDs with subjects that fail the label filter.
+				for (int i = 0; i < 2; i++) {
+					if (i == 1) {
+						seed(db, true, false);
+					}
+					var vf = db.getValueFactory();
+					var s = vf.createIRI("urn:blocked" + i);
+					db.begin();
+					db.add(s, vf.createIRI("urn:label"), vf.createLiteral("ordinary blocked" + i, "en"));
+					db.add(s, vf.createIRI("urn:description"), vf.createLiteral("military blocked" + i, "en"));
+					db.commit();
+				}
+			}
+			var direct = store.getBackingStore().directAdjacencyStore();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			for (String patterns : List.of(LABELS + TEXT, TEXT + LABELS)) {
+				String body = " WHERE { " + patterns + MATCH + "}";
+				var limited = pair(writer, reference, "SELECT ?s" + body + " LIMIT 1", 1);
+				assertThat(work(limited, "lexicalProbeRootsActual")).isEqualTo(2);
+				assertThat(work(limited, "nativeRowTermDomainEvaluationsActual")).isEqualTo(4);
+			}
+			String query = "SELECT ?s ?label ?text WHERE { " + LABELS + TEXT + MATCH + "}";
+			var actual = (SailTupleQuery) writer.prepareTupleQuery(query);
+			actual.setIncludeInferred(false);
+			actual.setLmdbResultCacheRequested(false);
+			var subject = writer.getValueFactory().createIRI("urn:a");
+			assertThat(work(actual.explain(Explanation.Level.Telemetry).toGenericPlanNode(), "lexicalProbeRootsActual"))
+					.isEqualTo(5);
+			try (var rows = actual.evaluate()) {
+				assertThat(rows.next().getValue("s")).isEqualTo(subject);
+				assertThat(CooperativeCancellation.forward(rows)).isTrue();
+				assertThatThrownBy(rows::next).isInstanceOf(QueryInterruptedException.class);
+			}
+			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(initial);
+			var failure = new TupleQueryResultHandlerException("deliberate consumer failure");
+			assertThatThrownBy(() -> actual.evaluate(new AbstractTupleQueryResultHandler() {
+				@Override
+				public void handleSolution(BindingSet row) throws TupleQueryResultHandlerException {
+					assertThat(row.getValue("s")).isEqualTo(subject);
+					throw failure;
+				}
+			})).isSameAs(failure);
+			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(initial);
+			assertThat(work(pair(writer, reference, query, 6), "lexicalProbeRootsActual")).isEqualTo(5);
+			var expected = reference.prepareTupleQuery(query);
+			expected.setIncludeInferred(false);
+			actual.setBinding("s", subject);
+			expected.setBinding("s", subject);
+			try (var rows = actual.evaluate(); var truth = expected.evaluate()) {
+				assertThat(QueryResults.asList(rows)).hasSize(6)
+						.containsExactlyInAnyOrderElementsOf(QueryResults.asList(truth));
+			}
+			var bound = actual.explain(Explanation.Level.Telemetry);
+			assertThat(bound.toString()).doesNotContain("nestedLoop(lexical)");
+			assertThat(work(bound.toGenericPlanNode(), "lexicalProbeRootsActual")).isZero();
+			String self = "SELECT ?s ?text WHERE { ?s <urn:label> ?s . " + TEXT + MATCH.replace("?label", "?s") + "}";
+			var diagonal = pair(writer, reference, self, 0);
+			assertThat(work(diagonal, "lexicalProbeRootsActual")).isZero();
 		} finally {
 			repo.shutDown();
 			oracle.shutDown();
