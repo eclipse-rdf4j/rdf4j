@@ -30,10 +30,11 @@ import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junitpioneer.jupiter.ClearSystemProperty;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated
-@SetSystemProperty(key = "rdf4j.lmdb.adjacency.dualAccess", value = "true")
+@ClearSystemProperty(key = "rdf4j.lmdb.adjacency.dualAccess")
 @SetSystemProperty(key = LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, value = "1")
 @SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")

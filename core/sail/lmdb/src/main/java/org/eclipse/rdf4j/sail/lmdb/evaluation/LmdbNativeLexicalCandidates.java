@@ -465,7 +465,7 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		static boolean dualAccessEnabled() {
-			return Boolean.getBoolean("rdf4j.lmdb.adjacency.dualAccess");
+			return LmdbLiteralPostingLookup.dualAccessEnabled();
 		}
 
 		boolean hasBoundDirectory() {

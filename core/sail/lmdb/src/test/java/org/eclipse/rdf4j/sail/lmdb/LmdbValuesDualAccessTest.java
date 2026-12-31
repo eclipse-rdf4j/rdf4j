@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junitpioneer.jupiter.ClearSystemProperty;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated
@@ -48,6 +49,12 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
 class LmdbValuesDualAccessTest {
 	private static final String LABEL = "http://www.w3.org/2000/01/rdf-schema#label";
+
+	@Test
+	@ClearSystemProperty(key = "rdf4j.lmdb.adjacency.dualAccess")
+	void defaultScreensBoundSubjects(@TempDir File directory) throws Exception {
+		verify(directory, true, 0);
+	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.dualAccess", value = "true")

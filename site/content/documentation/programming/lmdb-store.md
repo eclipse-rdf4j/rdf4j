@@ -499,6 +499,11 @@ Direct adjacency is disabled by default. Opt in with `LmdbStoreConfig.setDirectA
 Legacy `directAdjacencyMode`, `directAdjacencyBuildOnStart`, and tuning values alone do not activate the index; they are
 ignored for activation while the new flag is false. Setting the flag true together with `DISABLED` is rejected.
 
+When the native engine uses direct adjacency, eligible lexical postings support dual access by default. A search can
+enumerate candidate IDs or check IDs already bound by a join against the same postings. If the index lacks coverage
+or memory for the optional lookup directory, the engine falls back to evaluating the filter. To disable dual access,
+start the JVM with `-Drdf4j.lmdb.adjacency.dualAccess=false` before opening the store.
+
 When direct adjacency and startup building are enabled, repository initialization schedules adjacency and the configured
 node-predicate projection on repository-owned workers and returns. Reads use LMDB until both construction and catch-up
 finish, preserving read-your-writes. A map resize can invalidate a pinned LMDB snapshot before publication; a mapped

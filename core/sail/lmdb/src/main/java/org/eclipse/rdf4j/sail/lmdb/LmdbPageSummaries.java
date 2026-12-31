@@ -268,7 +268,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	// Private build or verified clean restore only. Reserve optional navigation after primary admissions.
 	void indexCompactGroups(LmdbInMemoryAdjacencyIndex base, BooleanSupplier current) {
-		if (!Boolean.getBoolean("rdf4j.lmdb.adjacency.dualAccess")) {
+		if (!LmdbLiteralPostingLookup.dualAccessEnabled()) {
 			return;
 		}
 		try (var scratch = account.tryChargeSearch(32L + Long.BYTES * (long) planes.length)) {
