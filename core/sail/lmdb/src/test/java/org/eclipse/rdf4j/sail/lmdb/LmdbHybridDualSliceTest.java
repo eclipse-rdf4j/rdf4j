@@ -260,6 +260,55 @@ class LmdbHybridDualSliceTest {
 		assertEquals(0, account.totalChargedBytes());
 	}
 
+	@Test
+	void oppositeSkewsBoundEachCommonGroupSeparately() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		int roots = 64 * 256;
+		var fragments = new ArrayList<Consumer<Builder>>();
+		for (int i = 0; i < roots; i += 256) {
+			int first = i;
+			fragments.add(builder -> compactRows(builder, first, first + 256));
+		}
+		try (var base = CsfFragmentTestSupport.buildFragments(1, fragments, (nativeBytes, javaBytes) -> () -> {
+		}); var owner = LmdbCompactLiteralPostings.create(account, roots)) {
+			var keys = base.keyDomain(0, PLANE_INCOMING_EXPLICIT);
+			assertEquals(64, LmdbLexicalShardGroups.groupCount(keys));
+			var expected = new long[40];
+			int count = 0;
+			for (int rank = 0; rank < roots; rank++) {
+				int group = rank / 256;
+				String text;
+				if (group >= 20 && group < 44) {
+					text = group == 20 ? "barn" : "zzz";
+				} else if (rank % 256 == 0) {
+					text = "barns";
+					expected[count++] = compactId(rank);
+				} else {
+					text = group < 20 ? "bar rns" : "arn rns";
+				}
+				assertTrue(owner.add(compactId(rank), text.toCharArray(), text.length()));
+			}
+			assertTrue(owner.seal());
+			owner.indexGroups(keys);
+			assertEquals(expected.length, count);
+			var stream = owner.candidateBatches("barns", true, null, true);
+			long[] hits = new long[1];
+			for (long id : expected) {
+				assertEquals(1, stream.applyAsInt(hits));
+				assertEquals(id, hits[0]);
+			}
+			assertEquals(0, stream.applyAsInt(hits));
+			// Each group exhausts one side on its first comparison, in opposite directions.
+			var price = owner.profile("barns", true, count - 1);
+			assertEquals(count, price.minimumReads());
+			assertEquals(count, price.maximumIds());
+			assertEquals(2 * 20 * 257, owner.profile("barns", true).smallListEntries());
+			assertArrayEquals(expected, owner.candidates("barns", true));
+			assertArrayEquals(expected, owner.corrections("barns", true, count, null).ids());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
 	private static Slice lookup(List<Extent> shards, Scope target, int feature) {
 		int lo = 0;
 		int hi = shards.size();

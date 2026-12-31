@@ -82,14 +82,9 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			return offsets[first[feature] + Long.bitCount(presence[feature] & through)];
 		}
 
-		int entries(int feature, long groups) {
-			int count = 0;
-			for (long remaining = groups; remaining != 0; remaining &= remaining - 1) {
-				long bit = Long.lowestOneBit(remaining);
-				int index = first[feature] + Long.bitCount(presence[feature] & (bit - 1));
-				count += offsets[index + 1] - offsets[index];
-			}
-			return count;
+		int sliceSize(int feature, long bit) {
+			int index = first[feature] + Long.bitCount(presence[feature] & (bit - 1));
+			return offsets[index + 1] - offsets[index];
 		}
 
 		int group(int rank) {
@@ -1208,7 +1203,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	// Physical offsets include interior gaps. Only the common groups contribute to the price
 	// and output bound when both features are traversed through the directory.
 	private record Probe(int start, int size, int peer, int peerSize, long searches, int feature,
-			int peerFeature, long groups, int candidates, int peerReads) {
+			int peerFeature, long groups, int candidates, long entries) {
 		private boolean streaming() {
 			return candidates > LmdbLexicalChanges.BATCH_SIZE;
 		}
@@ -1341,10 +1336,23 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			}
 			peerSize = 0;
 		}
-		boolean sliced = slices != null && peerSize != 0;
-		return new Probe(start, size, peer, peerSize, searches, driverFeature, peerFeature, groups,
-				sliced ? slices.entries(driverFeature, groups) : size,
-				sliced ? slices.entries(peerFeature, groups) : peerSize);
+		int candidates = size;
+		long entries = (long) size + peerSize;
+		if (slices != null && peerSize != 0) {
+			// Each group ends when either list runs out. Its shorter side bounds output from above
+			// and the number of merge steps from below, even when the two sides alternate roles.
+			candidates = 0;
+			entries = 0;
+			for (long remaining = groups; remaining != 0; remaining &= remaining - 1) {
+				long bit = Long.lowestOneBit(remaining);
+				int left = slices.sliceSize(driverFeature, bit);
+				int right = slices.sliceSize(peerFeature, bit);
+				candidates += Math.min(left, right);
+				entries += (long) left + right;
+			}
+		}
+		return new Probe(start, size, peer, peerSize, searches, driverFeature, peerFeature, groups, candidates,
+				entries);
 	}
 
 	private int rankLowerBound(int from, int to, int rank) {
@@ -1370,7 +1378,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		}
 		return probe.candidates > available
 				? new LexicalPostingProfile(probe.candidates, probe.candidates, 0, 0, probe.searches, false)
-				: new LexicalPostingProfile(probe.candidates, 0, (long) probe.candidates + probe.peerReads, 0,
+				: new LexicalPostingProfile(probe.candidates, 0, probe.entries, 0,
 						probe.searches);
 	}
 
