@@ -982,7 +982,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (!sameKeys && incoming == null) {
 			return null;
 		}
-		int capacity = sameKeys ? 0 : capacity(source, incoming, null);
+		int capacity = sameKeys ? 0 : capacity(source, incoming, LmdbLexicalIdSort::checkpoint);
 		if (capacity < 0) {
 			return null;
 		}
@@ -1166,6 +1166,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			var prefix = prior.prefix == null ? prior : prior.prefix;
 			int tail = capacity - prefix.keys.length;
 			if (tail < BATCH_SIZE && canAppend(prefix, incoming)) {
+				LmdbLexicalIdSort.checkpoint();
 				if (capacity == previous) {
 					return prior.retain();
 				}
@@ -1175,8 +1176,9 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				}
 				try {
 					long[] suffix = prior == prefix ? new long[tail] : Arrays.copyOf(prior.keys, tail);
-					appendIncoming(source, incoming, suffix, null, prefix.keys.length);
+					appendIncoming(source, incoming, suffix, LmdbLexicalIdSort::checkpoint, prefix.keys.length);
 					Arrays.sort(suffix);
+					LmdbLexicalIdSort.checkpoint();
 					return new LmdbLexicalChanges(index, suffix, reservation, null, prefix);
 				} catch (RuntimeException | Error failure) {
 					reservation.close();
@@ -1191,28 +1193,70 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 		try {
 			long[] changed = new long[capacity];
-			int count = appendIncoming(source, incoming, changed, null);
+			int count = appendIncoming(source, incoming, changed, LmdbLexicalIdSort::checkpoint);
+			if (!orderIncoming(changed, previous, count, charge)) {
+				charge.close();
+				return null;
+			}
+			// The new IDs exclude every prior key. Merge into the reserved prefix. At every
+			// step the write position is at most the first unread incoming position.
 			int used = 0;
+			int old = 0;
+			int next = previous;
 			for (int i = 0; i < count; i++) {
-				long key = i < previous ? prior.keyAt(i) : changed[i];
+				if ((i & 1023) == 0) {
+					LmdbLexicalIdSort.checkpoint();
+				}
+				long key;
+				if (old < previous && (next == count || prior.keyAt(old) < changed[next])) {
+					key = prior.keyAt(old++);
+				} else {
+					key = changed[next++];
+				}
 				if (domain.contains(key)) {
 					changed[used++] = key;
 				}
 			}
+			LmdbLexicalIdSort.checkpoint();
 			if (used == previous && capacity == previous) {
 				charge.close();
 				return prior.retain();
 			}
-			Arrays.sort(changed, 0, used);
 			if (used < capacity) {
 				changed = Arrays.copyOf(changed, used);
 			}
+			LmdbLexicalIdSort.checkpoint();
 			charge.adjustTo(retainedBytes(used) + gaps);
 			return new LmdbLexicalChanges(index, changed, charge, gaps == 0 ? null : prior.gaps.clone());
 		} catch (RuntimeException | Error failure) {
 			charge.close();
 			throw failure;
 		}
+	}
+
+	private static boolean orderIncoming(long[] changed, int previous, int count, Charge charge) {
+		for (int i = previous + 1; i < count; i++) {
+			if ((i & 1023) == 0) {
+				LmdbLexicalIdSort.checkpoint();
+			}
+			if (changed[i - 1] > changed[i]) {
+				if (count - previous <= DIRECTORY_LIMIT) {
+					Arrays.sort(changed, previous, count);
+				} else {
+					// Only the initial single-predicate wave can exceed the live directory limit.
+					// Its unsigned traversal can cross the signed boundary. The staging reservation
+					// covers two arrays. Fund radix buckets separately and pad unused capacity last.
+					long extra = LmdbLexicalIdSort.scratchBytes(changed.length) - stagingBytes(changed.length);
+					if (previous != 0 || !charge.tryGrowSearchHeap(extra)) {
+						return false;
+					}
+					Arrays.fill(changed, count, changed.length, Long.MAX_VALUE);
+					LmdbLexicalIdSort.signed(changed);
+				}
+				break;
+			}
+		}
+		return true;
 	}
 
 	// The prefix is already visibility-checked. Keep it immutable across small ordered appends.
@@ -1225,7 +1269,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	private static boolean canAppend(LmdbLexicalChanges prefix, Incoming incoming) {
 		long last = prefix.keys[prefix.keys.length - 1];
 		boolean[] ordered = { true };
-		incoming.forEach(null, (generation, generationIndex, row) -> {
+		incoming.forEach(LmdbLexicalIdSort::checkpoint, (generation, generationIndex, row) -> {
 			if (generation.tombstoneAt(row) || generation.rowKeyAt(row) <= last) {
 				ordered[0] = false;
 			}
