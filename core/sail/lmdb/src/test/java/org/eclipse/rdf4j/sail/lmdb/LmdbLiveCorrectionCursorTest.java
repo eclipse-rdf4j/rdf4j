@@ -16,8 +16,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.atMost;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -28,9 +31,12 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPublishedState.AdjacencyServingState;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPageSummaries.Plane;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.junit.jupiter.api.Test;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
@@ -60,6 +66,105 @@ class LmdbLiveCorrectionCursorTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.blockOverlay", value = "true")
 	void declinesLargeWavesWithoutAnAvlDirectory() throws IOException {
 		check(true, true);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.blockOverlay", value = "false")
+	void usesOnlyTwoVisibleWavesBehindNewerEdits() throws IOException {
+		historical(true, true);
+		historical(false, true);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.blockOverlay", value = "true")
+	void keepsRadixHistoricalRefusal() throws IOException {
+		historical(true, false);
+	}
+
+	private static void historical(boolean mixed, boolean supported) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		try (var arena = new LmdbAdjacencyArena(4096);
+				var catalog = LmdbAdjacencyArenaCatalog.of(arena);
+				var owner = LmdbCharacterSummary.create(account, MemoryKind.LEXICAL_SEARCH)) {
+			owner.enableTrigrams(account);
+			for (int rank : new int[] { REINTRODUCED, TOMBSTONE, 8194, CLEAN }) {
+				owner.add(id(rank), "helmet".toCharArray(), 6, 6, 1);
+			}
+			var expected = new BitSet();
+			expected.set(1, SEALED + 1);
+			expected.set(CLEAN);
+			var contexts = LmdbAdjacencyContextCatalog.base(arena, new long[0]);
+			var first = wave(catalog, account, expected, mixed, contexts, 1);
+			var second = wave(catalog, account, expected, mixed, contexts, 2);
+			var head = (BitSet) expected.clone();
+			var hidden = wave(catalog, account, head, mixed, contexts, 3);
+			var rows = new LmdbAdjacencyOverlaySet(new LmdbAdjacencyDeltaGeneration[] { first, second, hidden },
+					contexts, new long[0]);
+			var source = new Plane(1, account.tryCharge(MemoryKind.JAVA_METADATA, 256));
+			try {
+				source.changes = sealed(owner, account);
+				long held = account.totalChargedBytes();
+				var base = mock(LmdbInMemoryAdjacencyIndex.class);
+				var keys = mock(KeyDomain.class);
+				when(keys.pageCount()).thenReturn(1L);
+				when(base.keyDomain(0, INCOMING)).thenReturn(keys);
+				when(base.eager(0, INCOMING)).thenReturn(source);
+				var measured = spy(rows);
+				var state = new LmdbAdjacencyPublishedState(1L, base, measured, null, 4, Long.MAX_VALUE,
+						AdjacencyServingState.ROW_EXACT, 1L, LmdbAdjacencyPlaneStatistics.empty());
+				try (var view = LmdbAdjacencyReadView.exact(3, state, null);
+						var reader = new LmdbDirectNativeAdjacency(view, PREDICATE, 0, INCOMING,
+								new LmdbAdjacencyArenaCatalog[] { catalog }, null, Runnable::run)) {
+					var polls = new AtomicInteger();
+					var cursor = reader.lexicalCandidateBatches("helmet", true, polls::incrementAndGet);
+					var price = LmdbLexicalChanges.profile(source, measured, 2, PREDICATE, "helmet", true);
+					if (!supported) {
+						assertThat(cursor).isNull();
+						assertThat(price).isNull();
+						return;
+					}
+					assertThat(cursor).isNotNull();
+					assertThat(price).isNotNull();
+					assertThat(price.maximumIds()).isGreaterThanOrEqualTo(expected.cardinality());
+					var seen = new BitSet();
+					long[] ids = new long[4096];
+					int total = 0;
+					for (int n; (n = cursor.applyAsInt(ids)) != 0;) {
+						assertThat(n).isBetween(1, ids.length);
+						for (int i = 0; i < n; i++) {
+							seen.set((int) ValueIds.referenceOrdinal(ids[i]));
+						}
+						total += n;
+					}
+					assertThat(total).isEqualTo(expected.cardinality());
+					assertThat(seen).isEqualTo(expected).isNotEqualTo(head);
+					// One poll per 128 physical rows plus pulls and small base work.
+					assertThat(polls.get()).isBetween(288, 350);
+					var stop = new AtomicBoolean();
+					var cancelled = reader.lexicalCandidateBatches("helmet", true, () -> {
+						if (stop.get()) {
+							throw new CancellationException();
+						}
+					});
+					int visited = 0;
+					while (visited <= SEALED) {
+						int n = cancelled.applyAsInt(ids);
+						assertThat(n).isPositive();
+						visited += n;
+					}
+					stop.set(true);
+					assertThatThrownBy(() -> cancelled.applyAsInt(ids)).isInstanceOf(CancellationException.class);
+					verify(measured, never()).latestCursor();
+					verify(measured, never()).findLatest(anyLong(), anyInt(), anyLong());
+				}
+				assertThat(account.totalChargedBytes()).isEqualTo(held);
+			} finally {
+				rows.release();
+				source.close();
+			}
+		} finally {
+			assertThat(account.totalChargedBytes()).isZero();
+		}
 	}
 
 	private static void check(boolean mixed, boolean overlap) throws IOException {
