@@ -100,6 +100,66 @@ class LmdbNativeKeyedAccessPricingTest {
 		verify(source).exactDegree(P, K, forward);
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void boundOptimizerConstantReusesItsPinnedDegree(boolean forward) {
+		var source = source();
+		var metadata = mock(AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new SnapshotScope(42L, true));
+		Var key = Var.of("key", KEY, false);
+		var pattern = compile(source, forward ? key : Var.of("value"), forward ? Var.of("value") : key, null);
+		var driver = forward ? pattern.s : pattern.o;
+		assertThat(driver.bindConstant).isTrue();
+		var row = LmdbNativeFactorizedQuoteTest.row(source);
+		try {
+			assertThat(row.bind(driver.slot, K)).isTrue();
+			double expected = forward ? 3D : 17D;
+			assertThat(pattern.estimate(row)).isEqualTo(expected);
+			assertThat(pattern.estimate(row)).isEqualTo(expected);
+			verify(source).exactDegree(P, K, forward);
+
+			when(metadata.scope()).thenReturn(new SnapshotScope(42L, true));
+			when(source.exactDegree(P, K, forward)).thenReturn(OptionalLong.of(91L));
+			assertThat(pattern.estimate(row)).isEqualTo(91D);
+			verify(source, times(2)).exactDegree(P, K, forward);
+			when(metadata.scope()).thenReturn(null);
+			when(source.exactDegree(P, K, forward)).thenReturn(OptionalLong.empty());
+			assertThat(pattern.estimate(row)).isEqualTo(forward ? 2D : 5D);
+			verify(source, times(3)).exactDegree(P, K, forward);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void runtimeFrameUsesOnlyTheMatchingEndpoint() {
+		var source = source();
+		var metadata = mock(AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		var scope = new SnapshotScope();
+		when(metadata.scope()).thenReturn(scope);
+		when(source.exactDegree(P, 31L, true)).thenReturn(OptionalLong.of(55L));
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(P), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, null, "", null, 401D, source.indexAccessProfile(),
+				new PatternPlan.Population(401L, 3L, -1L, new PatternPlan.RunDegree(scope, P, K, true, 3L)));
+		var row = LmdbNativeFactorizedQuoteTest.row(source);
+		try {
+			assertThat(pattern.estimate(row)).isEqualTo(401D);
+			assertThat(row.bind(1, K)).isTrue();
+			assertThat(pattern.estimate(row)).isEqualTo(17D);
+			verify(source).exactDegree(P, K, false);
+			Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+			row.recomputeBoundMask();
+			assertThat(row.bind(0, 31L)).isTrue();
+			assertThat(pattern.estimate(row)).isEqualTo(55D);
+			verify(source).exactDegree(P, 31L, true);
+			verify(source, never()).exactDegree(P, K, true);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
 	@Test
 	void interleavedPositiveRunsAreReadOncePerPinnedReader() {
 		var source = source();

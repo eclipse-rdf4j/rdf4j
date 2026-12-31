@@ -926,7 +926,9 @@ final class PatternPlan implements SlotPlan {
 		}
 		boolean bySubject = subjectKnown;
 		long key = bySubject ? subject : object;
-		OptionalLong exact = row.source.exactDegree(predicate, key, bySubject);
+		RunDegree run = runDegree();
+		OptionalLong exact = RunDegree.lookup(row.source, predicate, key, bySubject,
+				run != null && boundConstantsAgree(row) ? run : null);
 		if (exact.isPresent() && exact.getAsLong() >= 0L) {
 			return OptionalDouble.of(exact.getAsLong());
 		}
