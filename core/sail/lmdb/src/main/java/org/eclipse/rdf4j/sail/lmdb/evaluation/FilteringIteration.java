@@ -1953,9 +1953,15 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			return null;
 		}
 		try {
-			var joined = new MultiJoinPlan(new SlotPlan[] { first.labels(), second.labels() }, new MaskedFilter[0]);
+			var children = pair.tail() == null ? new SlotPlan[] { first.labels(), second.labels() }
+					: new SlotPlan[] { first.labels(), second.labels(), pair.tail() };
+			var joined = new MultiJoinPlan(children, new MaskedFilter[0]);
 			cursor = new JoinCursor(cursor, second.labels(), row, first.labels().producedMask());
 			cursor = new FilterCursor(cursor, second.filter(), row);
+			if (pair.tail() != null) {
+				cursor = new JoinCursor(cursor, pair.tail(), row,
+						first.labels().producedMask() | second.labels().producedMask());
+			}
 			return acceptNested(row, cursor, joined);
 		} catch (RuntimeException | Error failure) {
 			KernelRuntime.closeResource(cursor, failure);

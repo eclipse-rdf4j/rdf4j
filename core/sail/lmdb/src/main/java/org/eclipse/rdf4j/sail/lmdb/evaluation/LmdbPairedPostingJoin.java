@@ -18,7 +18,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.Start;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 /** Price one incoming posting and a subject-bound filtered probe, preserving both object slots. */
-record LmdbPairedPostingJoin(Start first, Start second, LmdbNativeCostQuote quote, double ceiling) {
+record LmdbPairedPostingJoin(Start first, Start second, PatternPlan tail, LmdbNativeCostQuote quote, double ceiling) {
 	// Discount scans for bounded demand using the estimated filtered result size.
 	// This changes price only and cannot prove an empty result.
 	LmdbNativeStrategyProposal<NativeUnorderedInput> priceSlice(
@@ -32,23 +32,54 @@ record LmdbPairedPostingJoin(Start first, Start second, LmdbNativeCostQuote quot
 	}
 
 	static LmdbPairedPostingJoin price(MultiJoinPlan plan, RowState row) {
-		if (plan.children.length != 2 || plan.filters.length != 2 || row.boundMask() != 0
+		if ((plan.children.length != 2 && plan.children.length != 3) || plan.filters.length != 2 || row.boundMask() != 0
 				|| !Start.reorderable(row)
-				|| !(plan.children[0] instanceof PatternPlan a) || !(plan.children[1] instanceof PatternPlan b)
-				|| !a.plainPredicate() || !b.plainPredicate() || a.p.constant == b.p.constant
-				|| !a.s.hasSlot() || !b.s.hasSlot() || a.s.slot != b.s.slot
-				|| !a.o.hasSlot() || !b.o.hasSlot() || a.o.slot == b.o.slot
-				|| a.s.isConstant() || b.s.isConstant() || a.o.isConstant() || b.o.isConstant()
 				|| !SlotPlan.encounterOrderReplaySafe(plan)) {
 			return null;
+		}
+		PatternPlan a = null;
+		PatternPlan b = null;
+		PatternPlan tail = null;
+		for (var child : plan.children) {
+			if (!(child instanceof PatternPlan pattern) || !pattern.plainPredicate()) {
+				return null;
+			}
+			if (pattern.o.isConstant()) {
+				if (tail != null || pattern.o.hasSlot()) {
+					return null;
+				}
+				tail = pattern;
+			} else if (a == null) {
+				a = pattern;
+			} else if (b == null) {
+				b = pattern;
+			} else {
+				return null;
+			}
+		}
+		if (a == null || b == null || a.p.constant == b.p.constant
+				|| !a.s.hasSlot() || !b.s.hasSlot() || a.s.slot != b.s.slot
+				|| !a.o.hasSlot() || !b.o.hasSlot() || a.o.slot == b.o.slot
+				|| a.s.isConstant() || b.s.isConstant()) {
+			return null;
+		}
+		if (tail != null) {
+			// Only extend through a broad, unit-degree membership. A selective tail
+			// can itself be the best driver and should retain ordinary pricing.
+			long rows = tail.population.predicateRows();
+			if (tail.s.slot != a.s.slot || tail.s.isConstant() || tail.p.constant == a.p.constant
+					|| tail.p.constant == b.p.constant || rows <= 0 || tail.population.objectDegree() <= 0
+					|| row.source.adjacencyKeyDomainCardinality(tail.p.constant, true).orElse(0) != rows) {
+				return null;
+			}
 		}
 		var left = side(plan, a);
 		var right = side(plan, b);
 		if (left == null || right == null) {
 			return null;
 		}
-		var one = candidate(row, left.pairedOffer(row), right);
-		var two = candidate(row, right.pairedOffer(row), left);
+		var one = candidate(row, left.pairedOffer(row), right, tail);
+		var two = candidate(row, right.pairedOffer(row), left, tail);
 		if (one == null || two == null) {
 			return one == null ? two : one;
 		}
@@ -73,7 +104,7 @@ record LmdbPairedPostingJoin(Start first, Start second, LmdbNativeCostQuote quot
 		return null;
 	}
 
-	private static LmdbPairedPostingJoin candidate(RowState row, Offer offer, Start second) {
+	private static LmdbPairedPostingJoin candidate(RowState row, Offer offer, Start second, PatternPlan tail) {
 		if (offer == null) {
 			return null;
 		}
@@ -89,6 +120,9 @@ record LmdbPairedPostingJoin(Start first, Start second, LmdbNativeCostQuote quot
 		double rows = roots * ((double) inner / subjects);
 		double high = (outer - objects + (double) offer.ids()) * LmdbNativeAdjacencyOverlap
 				.subjectDegreeCeiling(row, second.labels().p.constant, inner, subjects);
+		if (tail != null && high >= tail.population.objectDegree()) {
+			return null;
+		}
 		var work = LmdbNativeCostVector.builder()
 				.add(offer.quote().streaming())
 				.add(Feature.INDEX_SEEK, roots)
@@ -96,7 +130,10 @@ record LmdbPairedPostingJoin(Start first, Start second, LmdbNativeCostQuote quot
 				.add(Feature.INTERPRETED_ROW, 0, rows, Math.max(rows, high))
 				.add(NativeScalarCosts.additionalFilter(second.filter()).scale(rows))
 				.add(Feature.OUTPUT_MATERIALIZATION, 0, rows, Math.max(rows, high));
-		return new LmdbPairedPostingJoin(first, second, new LmdbNativeCostQuote(offer.quote().startup(),
+		if (tail != null) {
+			work.add(Feature.INDEX_SEEK, rows).add(Feature.DECODED_ROW, 0, rows, Math.max(rows, high));
+		}
+		return new LmdbPairedPostingJoin(first, second, tail, new LmdbNativeCostQuote(offer.quote().startup(),
 				work.build(), rows, false, false), Math.max(1D, high));
 	}
 }
