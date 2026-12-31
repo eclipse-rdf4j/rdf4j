@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -603,7 +604,8 @@ class LmdbNativeNullableContextOptionalPruneTest {
 		}
 	}
 
-	private static List<BindingSet> nativeRows(LmdbStore store, SailRepositoryConnection connection, TupleExpr query) {
+	private static List<BindingSet> nativeRows(LmdbStore store, SailRepositoryConnection connection, TupleExpr query)
+			throws InterruptedException {
 		Execution execution = execute(store, connection, query, null, EmptyBindingSet.getInstance());
 		execution.assertNativeRoot();
 		return execution.rows;
@@ -622,17 +624,25 @@ class LmdbNativeNullableContextOptionalPruneTest {
 
 	/**
 	 * Evaluates the query once and keeps what decided its route. The plan is the tree of this very evaluation: another
-	 * explanation of the query could be planned against another state of the store's background work.
+	 * explanation of the query could be planned against another state of the store's background work. The root counters
+	 * are those of the whole process, so the queries a store with direct adjacency runs at its start must be over.
 	 */
 	private static Execution execute(LmdbStore store, SailRepositoryConnection connection, TupleExpr query,
-			Dataset dataset, BindingSet bindings) {
+			Dataset dataset, BindingSet bindings) throws InterruptedException {
+		assertThat(store.awaitQueryWarmup(Duration.ofSeconds(60))).as("the start-up queries are over").isTrue();
 		TupleExpr observed = query.clone();
 		observed.setExecutionSummaryEnabled(true); // records the physical plan, and with it the reason of a decline
 		String background = backgroundState(store);
 		Logger logger = (Logger) LoggerFactory.getLogger(SailSourceConnection.class);
 		Level level = logger.getLevel();
 		boolean additive = logger.isAdditive();
-		var plans = new ListAppender<ILoggingEvent>();
+		var plans = new ListAppender<ILoggingEvent>() {
+			@Override
+			protected void append(ILoggingEvent event) {
+				event.getThreadName(); // the event takes the name of the thread that asks for it first
+				super.append(event);
+			}
+		};
 		plans.start();
 		logger.setAdditive(false);
 		logger.addAppender(plans);

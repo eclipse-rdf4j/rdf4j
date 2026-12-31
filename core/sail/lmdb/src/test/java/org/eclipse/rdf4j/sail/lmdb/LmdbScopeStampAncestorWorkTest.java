@@ -92,7 +92,8 @@ class LmdbScopeStampAncestorWorkTest {
 			load(connection);
 			LmdbTestUtil.awaitBackgroundMaintenance(store, 60, TimeUnit.SECONDS);
 			if (mode != FrontierEstimatorMode.OFF) {
-				assertTrue(store.getBackingStore().awaitFrontierStatisticsReady(TimeUnit.SECONDS.toMillis(60)),
+				// Statistics that were built before the load is over are ready too, but do not know its rows.
+				assertTrue(LmdbFrontierTestAccess.settle(store, 60, TimeUnit.SECONDS),
 						"COVERAGE_PREREQUISITE: the plan is made from statistics");
 			}
 			Map<String, Work> whole = new TreeMap<>();

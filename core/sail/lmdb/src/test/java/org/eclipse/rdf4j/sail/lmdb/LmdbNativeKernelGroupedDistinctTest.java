@@ -87,11 +87,9 @@ class LmdbNativeKernelGroupedDistinctTest {
 			assertThat(rows(connection, query + "OFFSET 2 LIMIT 4", strategy))
 					.containsExactlyElementsOf(nativeRows.subList(2, 6));
 
-			// The kernel's DISTINCT sink (nativeDistinctPartitionWidth / nativeDistinctPeakKeys, FilteringIteration) is
-			// only built for a row step that is itself distinct. Under the projection boundary the sealed row step is
-			// not: the sealed RowProjection owns DISTINCT, so those sink metrics are not published on this route.
-			assertThat(metric(plan, "nativeDistinctPartitionWidth")).isEqualTo(-1);
-			assertThat(metric(plan, "nativeDistinctPeakKeys")).isEqualTo(-1);
+			// The nullable columns seal the projection, and the row step under it removes the duplicates itself.
+			assertThat(metric(plan, "nativeDistinctPartitionWidth")).isEqualTo(1);
+			assertThat(metric(plan, "nativeDistinctPeakKeys")).isEqualTo(4);
 		} finally {
 			repository.shutDown();
 		}
@@ -110,11 +108,9 @@ class LmdbNativeKernelGroupedDistinctTest {
 			assertThat(servedBy(plan, strategy)).as("the selected kernel ran under the boundary").isTrue();
 			assertThat(rows(connection, query, strategy)).hasSize(5)
 					.containsExactlyInAnyOrderElementsOf(genericRows(connection, query));
-			// The kernel's DISTINCT sink (nativeDistinctPartitionWidth / nativeDistinctPeakKeys, FilteringIteration) is
-			// only built for a row step that is itself distinct. Under the projection boundary the sealed row step is
-			// not: the sealed RowProjection owns DISTINCT, so those sink metrics are not published on this route.
-			assertThat(metric(plan, "nativeDistinctPartitionWidth")).isEqualTo(-1);
-			assertThat(metric(plan, "nativeDistinctPeakKeys")).isEqualTo(-1);
+			// The nullable columns seal the projection, and the row step under it removes the duplicates itself.
+			assertThat(metric(plan, "nativeDistinctPartitionWidth")).isZero();
+			assertThat(metric(plan, "nativeDistinctPeakKeys")).isEqualTo(5);
 		} finally {
 			repository.shutDown();
 		}
