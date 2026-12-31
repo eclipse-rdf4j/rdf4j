@@ -165,7 +165,7 @@ final class NativeRootPipeline {
 				topK = true;
 				i--;
 			} else if (wrapper instanceof Order order) {
-				step = new NativeOrderStep(step, compiledOrderKeys.get(order), strict,
+				step = new NativeOrderStep(step, order, compiledOrderKeys.get(order), strict,
 						strategy.getQueryExecutionPolicy());
 				description = "Order(keys=" + order.getElements().size() + ")";
 			} else if (wrapper instanceof Distinct) {
@@ -226,7 +226,8 @@ final class NativeRootPipeline {
 			return null;
 		}
 		return keys.length == 0 ? arg
-				: new NativeOrderStep(arg, keys, strategy.getQueryEvaluationMode() == QueryEvaluationMode.STRICT,
+				: new NativeOrderStep(arg, order, keys,
+						strategy.getQueryEvaluationMode() == QueryEvaluationMode.STRICT,
 						strategy.getQueryExecutionPolicy());
 	}
 
@@ -1178,12 +1179,15 @@ final class NativeRootPipeline {
 	private static final class NativeOrderStep implements QueryEvaluationStep, LmdbNativePhysicalPlan {
 		private final QueryEvaluationStep arg;
 		private final OrderKey[] keys;
+		private final Order order;
 		private final boolean strict;
 		private final QueryExecutionPolicy policy;
 
-		private NativeOrderStep(QueryEvaluationStep arg, OrderKey[] keys, boolean strict, QueryExecutionPolicy policy) {
+		private NativeOrderStep(QueryEvaluationStep arg, Order order, OrderKey[] keys, boolean strict,
+				QueryExecutionPolicy policy) {
 			this.arg = arg;
 			this.keys = keys;
+			this.order = order;
 			this.strict = strict;
 			this.policy = policy;
 		}
@@ -1193,7 +1197,7 @@ final class NativeRootPipeline {
 			LmdbNativeDispatchLoop.logDirect(null, "ORDER BY dispatch",
 					LmdbNativeAttemptMetrics.PATH_ORDERED_FULL_SORT, "Sort the complete staged input");
 			CloseableIteration<BindingSet> delegate = arg.evaluate(bindings);
-			return new OrderIteration(delegate, keys, strict, NativeExecutionContextCarrier.contextOf(delegate),
+			return new OrderIteration(delegate, order, keys, strict, NativeExecutionContextCarrier.contextOf(delegate),
 					policy);
 		}
 
@@ -1234,15 +1238,17 @@ final class NativeRootPipeline {
 
 		private CloseableIteration<BindingSet> source;
 		private final OrderKey[] keys;
+		private final Order order;
 		private final ValueComparator comparator;
 		private final NativeExecutionContext executionContext;
 		private final NativeExecutionContext.Lease lease;
 		private volatile boolean cancellationRequested;
 
-		private OrderIteration(CloseableIteration<BindingSet> source, OrderKey[] keys, boolean strict,
+		private OrderIteration(CloseableIteration<BindingSet> source, Order order, OrderKey[] keys, boolean strict,
 				NativeExecutionContext executionContext, QueryExecutionPolicy policy) {
 			this.source = source;
 			this.keys = keys;
+			this.order = order;
 			this.comparator = new ValueComparator(policy);
 			this.comparator.setStrict(strict);
 			this.executionContext = executionContext;
@@ -1279,6 +1285,9 @@ final class NativeRootPipeline {
 						? (left, right) -> compareSingleKey((OrderEntry) left, (OrderEntry) right)
 						: (left, right) -> compareMultipleKeys((Object[]) left, (Object[]) right);
 				Arrays.sort(entries, 0, size, ordering);
+				if (!cancellationRequested) {
+					LmdbNativeExplain.recordExecutionPath(order, LmdbNativeAttemptMetrics.PATH_ORDERED_FULL_SORT);
+				}
 			}
 			if (cancellationRequested || size == 0) {
 				return new EmptyIteration<>();

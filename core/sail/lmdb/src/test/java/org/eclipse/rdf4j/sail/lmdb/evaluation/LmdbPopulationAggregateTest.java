@@ -35,6 +35,8 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
+import tools.jackson.databind.json.JsonMapper;
+
 @Isolated
 @SetSystemProperty(key = "rdf4j.lmdb.nativeQueryEngine.enabled", value = "true")
 class LmdbPopulationAggregateTest {
@@ -80,6 +82,17 @@ class LmdbPopulationAggregateTest {
 			}
 			assertThat(opened).extracting(Selected::id).anyMatch(id -> id.startsWith("irAggregate"));
 			String plan = query.explain(Explanation.Level.Telemetry).toJson();
+			assertThat(plan).contains("orderedFullSort");
+			var mapper = JsonMapper.builder().build();
+			var order = mapper.readTree(plan);
+			assertThat(order.path("type").asString()).isEqualTo("Order");
+			assertThat(order.path("stringMetricsActual").path(LmdbNativeExplain.EXECUTION_PATH).asString())
+					.isEqualTo("orderedFullSort");
+			var bounded = (SailTupleQuery) actual.prepareTupleQuery(QUERY + " LIMIT 2");
+			bounded.setIncludeInferred(false);
+			bounded.setLmdbResultCacheRequested(false);
+			assertThat(QueryResults.asList(bounded.evaluate())).isEqualTo(expected.subList(0, 2));
+			assertThat(bounded.explain(Explanation.Level.Telemetry).toJson()).doesNotContain("orderedFullSort");
 			assertThat(plan).containsPattern("\"nativeExecutionPath\"\\s*:\\s*\"nestedLoop\"");
 			assertThat(plan).containsPattern("\"packedFusedValuesActual\"\\s*:\\s*1000\\b");
 			assertThat(plan).containsPattern("\"nativeGroupInputRowsActual\"\\s*:\\s*895\\b");
@@ -174,6 +187,7 @@ class LmdbPopulationAggregateTest {
 					assertThat(QueryResults.asList(query.evaluate())).as(op + " " + cut)
 							.isEqualTo(QueryResults.asList(ref.prepareTupleQuery(text).evaluate()));
 					String plan = query.explain(Explanation.Level.Telemetry).toJson();
+					assertThat(plan).contains("orderedFullSort");
 					if (cut.contains("float") || cut.contains("E0")) {
 						assertThat(plan).doesNotContainPattern("\"packedFusedValuesActual\"\\s*:\\s*[1-9]");
 					} else {
