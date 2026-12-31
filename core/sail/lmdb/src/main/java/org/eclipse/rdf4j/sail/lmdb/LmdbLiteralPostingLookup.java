@@ -55,7 +55,9 @@ public final class LmdbLiteralPostingLookup {
 			if (!owner.hasCompactPostings()) {
 				return null;
 			}
-			screen = owner.compactPostings().exclusions(needle, lower);
+			screen = owner.compactPostings()
+					.exclusions(needle, lower,
+							Boolean.getBoolean("rdf4j.lmdb.adjacency.dualAccess"));
 		} else if (facts.characters == null) {
 			return null;
 		} else if (facts.characters.hasCompactPostings()) {

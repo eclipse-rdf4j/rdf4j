@@ -183,8 +183,14 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	}
 
 	LongPredicate exclusions(String needle, boolean lower) {
+		return exclusions(needle, lower, false);
+	}
+
+	LongPredicate exclusions(String needle, boolean lower, boolean allowWholeFeature) {
 		var directory = slices;
-		if (directory == null && !singleGroup) {
+		// After a corrected snapshot is restored the live page cuts need not match these ranks.
+		// Search the original packed feature directly. The caller guards all changed identities.
+		if (directory == null && !singleGroup && (!allowWholeFeature || packed == null)) {
 			return null;
 		}
 		var driver = probe(needle, lower, true);
@@ -205,7 +211,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				return true;
 			};
 		}
-		if (singleGroup) {
+		if (directory == null) {
 			int start = driver.start;
 			int end = start + driver.size;
 			return id -> {
