@@ -250,28 +250,34 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		};
 	}
 
-	LongPredicate buffered(LongPredicate checked, LongPredicate reserve, String needle, boolean lower) {
+	LongPredicate buffered(LongPredicate checked, LongPredicate reserve, String needle, boolean lower,
+			LmdbLexicalChanges changes) {
 		int shift = strideShift();
-		return slices != null && shift >= 0 ? new Buffered(checked, reserve, needle, lower, shift) : checked;
+		return slices != null && (shift >= 0 || changes != null)
+				? new Buffered(checked, reserve, needle, lower, shift, changes)
+				: checked;
 	}
 
-	// The scalar screen guards the pinned predicate. Only the original, uncorrected
-	// owner's directory can supply ranks for the remainder of a join buffer.
+	// The scalar screen guards the pinned predicate. Use only original owner ranks.
+	// A correction is a hard stop even when an ID is still present in that owner.
 	final class Buffered implements LongPredicate {
 		private final LongPredicate checked;
 		private final LongPredicate reserve;
 		private final String needle;
 		private final boolean lower;
 		private final int shift;
+		private final LmdbLexicalChanges changes;
 		private Probe driver;
 		private boolean declined;
 
-		private Buffered(LongPredicate checked, LongPredicate reserve, String needle, boolean lower, int shift) {
+		private Buffered(LongPredicate checked, LongPredicate reserve, String needle, boolean lower, int shift,
+				LmdbLexicalChanges changes) {
 			this.checked = checked;
 			this.reserve = reserve;
 			this.needle = needle;
 			this.lower = lower;
 			this.shift = shift;
+			this.changes = changes;
 		}
 
 		@Override
@@ -323,6 +329,9 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				}
 			}
 			long stop = at < limit ? ids[rankAt(at)] : Long.MAX_VALUE;
+			if (changes != null) {
+				stop = Math.min(stop, changes.firstExceptionAtOrAfter(first));
+			}
 			long previous = first;
 			for (int i = 1; i < count; i++) {
 				long id = batch[((from + i) << 2) + TripleIndex.OBJ_IDX];
@@ -332,9 +341,16 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				if (id >= stop) {
 					return from + i;
 				}
-				int current = boundRank(id, shift, telemetry);
-				if (current < rank || current >= slices.ranks[group + 1]) {
-					return from + i;
+				if (shift < 0) {
+					// Do not repeat a whole-owner binary search for every irregular ID.
+					if (id != previous && (++rank >= slices.ranks[group + 1] || ids[rank] != id)) {
+						return from + i;
+					}
+				} else {
+					int current = boundRank(id, shift, telemetry);
+					if (current < rank || current >= slices.ranks[group + 1]) {
+						return from + i;
+					}
 				}
 				previous = id;
 			}

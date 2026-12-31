@@ -57,6 +57,134 @@ class LmdbDualPostingOverlayTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
+	void correctedBufferedPrefix(boolean recycled, @TempDir File directory) throws Exception {
+		var oracle = new SailRepository(new MemoryStore());
+		var seed = new SailRepository(new LmdbStore(directory, config(false)));
+		try (var reference = oracle.getConnection()) {
+			try (var db = seed.getConnection()) {
+				for (var connection : List.of(reference, db)) {
+					connection.begin();
+					connection.add(ITEM, VF.createIRI("urn:tag"), A);
+					connection.add(ITEM, VF.createIRI("urn:tag"), B);
+					connection.add(ITEM, RDFS.COMMENT, OTHER, B);
+					// Allocate a negative before OLD in a separate commit. Statement
+					// insertion order within one commit does not establish physical ID order.
+					connection.add(ITEM, RDFS.LABEL, VF.createLiteral("sentinel", "en"), A);
+					connection.commit();
+					connection.begin();
+					var filler = VF.createIRI("urn:filler");
+					for (int i = 0; i < 68000; i++) {
+						var value = i == 255 ? OLD
+								: i == 8000 ? HIT : VF.createLiteral((i < 66000 ? "other-" : "met-") + i, "en");
+						connection.add(i < 15000 ? ITEM : filler, RDFS.LABEL, value, A);
+					}
+					connection.commit();
+				}
+			} finally {
+				seed.shutDown();
+			}
+			var store = new LmdbStore(directory, config(true));
+			var repo = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			try (var writer = repo.getConnection()) {
+				assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+				direct = store.getBackingStore().directAdjacencyStore();
+				assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+				var base = direct.publishedStateForTest().base();
+				base.awaitLexicalForTest();
+				assertThat(store.awaitQueryWarmup(Duration.ofSeconds(30))).isTrue();
+				var values = LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
+				long label = values.getId(RDFS.LABEL);
+				long oldId = values.getId(OLD);
+				direct.eagerFoldingForTest(false);
+				if (recycled) {
+					recycle(store, direct, writer, reference, oldId);
+				} else {
+					for (var db : List.of(reference, writer)) {
+						db.begin();
+						db.remove(ITEM, RDFS.LABEL, OLD, A);
+						db.add(ITEM, RDFS.LABEL, OTHER, A);
+						db.commit();
+					}
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				}
+				direct.consolidateNowForTest();
+				var head = direct.publishedStateForTest().base();
+				head.awaitLexicalForTest();
+				var facts = head.eager(head.bindPredicate(label), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				assertThat(facts.changes).isNotNull();
+				assertThat(facts.changes.contains(values.getId(recycled ? NEW : OTHER))).isTrue();
+				assertThat(LmdbLexicalChanges.postings(facts).hasCompactPostings()).isTrue();
+				String text = "SELECT ?s ?o WHERE { ?s <urn:tag> ?tag . ?s <" + RDFS.LABEL
+						+ "> ?o FILTER(CONTAINS(LCASE(STR(?o)), 'met')) }";
+				var actual = (SailTupleQuery) writer.prepareTupleQuery(text);
+				actual.setLmdbResultCacheRequested(false);
+				actual.setForcedLmdbExecutionStrategy("nestedLoop");
+				var expected = reference.prepareTupleQuery(text);
+				actual.setIncludeInferred(false);
+				expected.setIncludeInferred(false);
+				try (var rows = actual.evaluate(); var truth = expected.evaluate()) {
+					assertThat(QueryResults.asList(rows)).hasSize(4)
+							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(truth));
+				}
+				var report = actual.explain(Explanation.Level.Telemetry);
+				var root = report.toGenericPlanNode();
+				assertThat(report.toString()).contains("strategy: nestedLoop");
+				long reads = MappedPostingFixture.work(root, "lexicalDualBoundReadsActual");
+				long visits = MappedPostingFixture.work(root, "lexicalDualEnumeratedActual");
+				System.out.println("recycled=" + recycled + " bound=" + reads + " sequential=" + visits);
+				assertThat(MappedPostingFixture.work(root, "lexicalPostingBatchSkipsActual")).isGreaterThan(29000);
+				assertThat(reads + visits).isBetween(1L, 1500L);
+				assertThat(visits).isPositive();
+				assertThat(MappedPostingFixture.work(root, "lexicalCandidateIdsActual")).isZero();
+				long changed = values.getId(recycled ? NEW : OTHER);
+				try (var pin = direct.acquire(head.baseRevision());
+						var view = (LmdbDirectNativeAdjacency) direct.adjacency(pin, label, false, true)) {
+					var screen = LmdbLiteralPostingLookup.exclusions(view, "met", true, bytes -> true);
+					assertThat(screen).isNotNull();
+					long[] batch = new long[256 * 4];
+					for (int i = 0; i < 256; i++) {
+						batch[(i << 2) + TripleIndex.OBJ_IDX] = changed;
+					}
+					assertThat(LmdbLiteralPostingLookup.skipExcluded(screen, batch, 0, 256, () -> {
+					})).isEqualTo(~0);
+					if (recycled) {
+						// The old owner still contains this ID as a negative. Rejecting it
+						// would hide the replacement even on a contiguous owner rank.
+						var owner = LmdbLexicalChanges.postings(facts).compactPostings();
+						assertThat(owner.exclusions("met", true).test(changed)).isTrue();
+						var keys = view.lexicalKeys();
+						long at = keys.lowerBoundOrdinal(changed);
+						assertThat(at).isPositive();
+						long before = keys.keyAt(at - 1);
+						assertThat(owner.rootRank(before)).isEqualTo(owner.rootRank(changed) - 1);
+						for (int i = 0; i < 128; i++) {
+							batch[(i << 2) + TripleIndex.OBJ_IDX] = before;
+						}
+						assertThat(LmdbLiteralPostingLookup.skipExcluded(screen, batch, 0, 256, () -> {
+						}))
+								.isEqualTo(128);
+						assertThat(LmdbLiteralPostingLookup.skipExcluded(screen, batch, 128, 256, () -> {
+						}))
+								.isEqualTo(~128);
+					}
+					long comment = values.getId(RDFS.COMMENT);
+					view.rebind(comment, head.bindPredicate(comment));
+					assertThatIllegalStateException().isThrownBy(
+							() -> LmdbLiteralPostingLookup.skipExcluded(screen, batch, 0, 256, () -> {
+							}));
+				}
+			} finally {
+				repo.shutDown();
+			}
+			assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+		} finally {
+			oracle.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	void weightOnlyOverlayKeepsScreenUntilKeyChange(boolean recycled, @TempDir File directory) throws Exception {
 		var oracle = new SailRepository(new MemoryStore());
 		var seed = new SailRepository(new LmdbStore(directory, config(false)));

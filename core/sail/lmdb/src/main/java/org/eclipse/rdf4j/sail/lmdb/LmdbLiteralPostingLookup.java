@@ -90,10 +90,11 @@ public final class LmdbLiteralPostingLookup {
 			}
 			return (changes == null || !changes.contains(id)) && screen.test(id);
 		};
-		if (changes == null && facts.characters.hasCompactPostings() && dualAccessEnabled()
-				&& facts.known == facts.pages && facts.literals == facts.pages && local.lexicalKeys() == keys
-				&& facts.pages == keys.pageCount()) {
-			return facts.characters.compactPostings().buffered(checked, reserve, needle, lower);
+		var owner = LmdbLexicalChanges.postings(facts);
+		if (owner.hasCompactPostings() && dualAccessEnabled() && local.lexicalKeys() == keys
+				&& facts.pages == keys.pageCount()
+				&& (changes != null || facts.known == facts.pages && facts.literals == facts.pages)) {
+			return owner.compactPostings().buffered(checked, reserve, needle, lower, changes);
 		}
 		return checked;
 	}

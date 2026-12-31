@@ -402,6 +402,12 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		return original.covers(quads);
 	}
 
+	// Bound a sorted rejection prefix by the first possible edited or recycled identity.
+	long firstExceptionAtOrAfter(long key) {
+		int at = advance(0, key);
+		return at < exceptionCount() ? keyAt(at) : Long.MAX_VALUE;
+	}
+
 	boolean contains(long key) {
 		return Arrays.binarySearch(prefix != null && key < keys[0] ? prefix.keys : keys, key) >= 0;
 	}
