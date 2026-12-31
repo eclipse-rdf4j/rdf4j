@@ -66,15 +66,113 @@ class LmdbReplayCapacityBoundaryTest {
 		checkTrace(events, directory, Trace.BOUNDARY, false);
 	}
 
-	private static void checkTrace(int events, File directory, Trace trace, boolean pinned)
-			throws Exception {
-		assertThat(CAPACITY).isEqualTo(127_100);
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds")
+	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "requireRestore")
+	void restoredJournalRetainsOnlyItsRemainingCapacity(boolean refresh, @TempDir File directory) throws Exception {
+		Path root = directory.toPath();
+		seed(directory);
+		var triples = root.resolve("triples/data.mdb");
+		var values = root.resolve("values/data.mdb");
+		var tripleFile = LmdbSnapshotFileKey.read(triples);
+		var valueFile = LmdbSnapshotFileKey.read(values);
+		var redo = root.resolve("adjacency.snapshot.redo");
+		writeSuffix(directory, CAPACITY - 1, Trace.BOUNDARY, true);
+		assertThat(redo).hasSize(Long.BYTES + (CAPACITY - 1L) * LmdbSnapshotJournal.EVENT);
+		// Both arms restore the same nearly full redo. Only the refresh arm may replace it at this open.
+		String interval = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds";
+		String strict = LmdbAdjacencyCheckpoint.PREFIX + "requireRestore";
+		try {
+			System.setProperty(strict, "true");
+			if (refresh) {
+				System.setProperty(interval, "0");
+			}
+			appendAfterReplay(directory, CAPACITY, refresh);
+			System.clearProperty(interval);
+			assertThat(redo).hasSize(Long.BYTES + (refresh ? 1L : CAPACITY) * LmdbSnapshotJournal.EVENT);
+			var priorFile = LmdbSnapshotFileKey.read(redo);
+			var prior = Files.readAllBytes(redo);
+			appendAfterReplay(directory, CAPACITY + 1, false);
+			if (refresh) {
+				assertThat(redo).hasSize(Long.BYTES + 2L * LmdbSnapshotJournal.EVENT);
+			} else {
+				// The old full redo may still exist. It must not authorize a truncated restart.
+				assertThat(LmdbSnapshotFileKey.read(redo)).isEqualTo(priorFile);
+				assertThat(Files.readAllBytes(redo)).isEqualTo(prior);
+				System.clearProperty(strict);
+			}
+			assertThat(reopen(directory, CAPACITY + 1, Trace.BOUNDARY, refresh))
+					.isEqualTo(refresh ? 0L : 2L * (CAPACITY + 2));
+			System.setProperty(strict, "true");
+			reopen(directory, CAPACITY + 1, Trace.BOUNDARY, true);
+		} finally {
+			System.clearProperty(strict);
+			System.clearProperty(interval);
+		}
+		assertThat(LmdbSnapshotFileKey.read(triples)).isEqualTo(tripleFile);
+		assertThat(LmdbSnapshotFileKey.read(values)).isEqualTo(valueFile);
+	}
+
+	private static void appendAfterReplay(File directory, int event, boolean refresh) throws Exception {
+		var image = directory.toPath().resolve("adjacency.snapshot");
+		var before = LmdbSnapshotFileKey.read(image);
+		var store = new LmdbStore(directory, config(true));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var connection = repo.getConnection()) {
+			direct = ready(store);
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			awaitImage(direct, image);
+			var restored = LmdbSnapshotFileKey.read(image);
+			assertThat(restored.equals(before)).as("retain image at restore").isEqualTo(!refresh);
+			direct.eagerFoldingForTest(false);
+			var backing = store.getBackingStore();
+			long start = backing.getTripleStore().getDataRevision();
+			try (var pin = direct.acquire(start)) {
+				assertAnswers(connection, event - 1, Trace.BOUNDARY);
+				connection.add(RDF.BAG, RDF.VALUE, connection.getValueFactory().createLiteral(event));
+				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				foldThrough(direct, start + 1);
+				awaitImage(direct, image);
+				assertThat(LmdbSnapshotFileKey.read(image)).isEqualTo(restored);
+				assertAnswers(connection, event, Trace.BOUNDARY);
+				assertThat(pin.isExact()).isTrue();
+				assertThat(pin.base().csfBase().totalQuadCount(0)).isEqualTo(event);
+				long subject = backing.valueStore().getId(RDF.BAG);
+				long predicate = backing.valueStore().getId(RDF.VALUE);
+				try (var rows = direct.tryOpen(pin, null, subject, predicate, -1, 0, true)) {
+					assertThat(rows).isNotNull();
+					int count = 0;
+					long latest = backing.valueStore().getId(connection.getValueFactory().createLiteral(event));
+					for (var row = rows.next(); row != null; row = rows.next()) {
+						if (row[TripleIndex.OBJ_IDX] == latest) {
+							throw new AssertionError("New value visible through old pin");
+						}
+						count++;
+					}
+					assertThat(count).isEqualTo(event);
+				}
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+	}
+
+	private static void seed(File directory) {
 		var seed = new SailRepository(new LmdbStore(directory, config(false)));
 		try (var connection = seed.getConnection()) {
 			connection.add(RDF.BAG, RDF.VALUE, connection.getValueFactory().createLiteral(0));
 		} finally {
 			seed.shutDown();
 		}
+	}
+
+	private static void checkTrace(int events, File directory, Trace trace, boolean pinned)
+			throws Exception {
+		assertThat(CAPACITY).isEqualTo(127_100);
+		seed(directory);
 		Path root = directory.toPath();
 		Path triples = root.resolve("triples/data.mdb");
 		Path values = root.resolve("values/data.mdb");
@@ -193,13 +291,15 @@ class LmdbReplayCapacityBoundaryTest {
 		base.awaitLexicalForTest();
 	}
 
-	private static void reopen(File directory, int events, Trace trace, boolean restore) throws Exception {
+	private static long reopen(File directory, int events, Trace trace, boolean restore) throws Exception {
 		var store = new LmdbStore(directory, config(true));
 		var repo = new SailRepository(store);
 		LmdbDirectAdjacencyStore direct;
+		long visits;
 		try (var connection = repo.getConnection()) {
 			direct = ready(store);
-			assertThat(direct.snapshotMetrics().pass3SourceVisits == 0).as("restored without a primary scan")
+			visits = direct.snapshotMetrics().pass3SourceVisits;
+			assertThat(visits == 0).as("restored without a primary scan")
 					.isEqualTo(restore);
 			assertThat(direct.applierStateForTest().base().csfBase().totalQuadCount(0)).isEqualTo(events + 1);
 			assertAnswers(connection, events, trace);
@@ -208,6 +308,7 @@ class LmdbReplayCapacityBoundaryTest {
 			repo.shutDown();
 		}
 		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+		return visits;
 	}
 
 	private static LmdbDirectAdjacencyStore ready(LmdbStore store) throws Exception {

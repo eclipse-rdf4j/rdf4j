@@ -870,20 +870,31 @@ class LmdbAdjacencySnapshotTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "requireRestore", value = "false")
 	void reclaimedLabelWithoutIdReuseStaysAbsentOnReopen(@TempDir File directory) throws Exception {
 		var config = createReclaimableSnapshot(directory);
+		var original = fileIdentity(image(directory));
+		var reference = LmdbSnapshotRedoProof.capture(directory.toPath());
+		// Require the original image on both subsequent opens, including the one-event replay.
+		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore", "true");
 		var store = new LmdbStore(directory, config);
 		var repo = new SailRepository(store);
 		long removed;
 		try (var c = repo.getConnection()) {
 			removed = reclaimFirstLabel(store, c);
+			assertThat(store.getBackingStore().valueStore().allowsAdjacencyCheckpoint()).isTrue();
 		} finally {
 			repo.shutDown();
 		}
+		assertThat(fileIdentity(image(directory))).isEqualTo(original);
+		reference.assertReplay(1);
 		store = new LmdbStore(directory, config);
 		repo = new SailRepository(store);
 		try (var c = repo.getConnection()) {
-			var base = ready(store).applierStateForTest().base();
+			var direct = ready(store);
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			var base = direct.applierStateForTest().base();
+			assertThat(base.lexicalDiagnostics()).contains("restored+replay");
 			var values = store.getBackingStore().valueStore();
 			assertThat(values.getData(removed)).isNull();
 			long ordinal = base.predicateCatalog().ordinalForRaw(values.getId(RDF.FIRST));
@@ -900,6 +911,7 @@ class LmdbAdjacencySnapshotTest {
 		} finally {
 			repo.shutDown();
 		}
+		assertThat(fileIdentity(image(directory))).isEqualTo(original);
 	}
 
 	@Test
