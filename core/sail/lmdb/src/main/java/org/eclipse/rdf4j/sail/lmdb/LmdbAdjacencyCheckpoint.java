@@ -417,11 +417,17 @@ final class LmdbAdjacencyCheckpoint {
 		} catch (LmdbAdjacencyBuildInvalidatedException | CancellationException failure) {
 			if (failure.getSuppressed().length == 0) {
 				checkRestoreActive(failure);
+			} else if (failure instanceof LmdbAdjacencyBuildInvalidatedException) {
+				throw new IOException("Checkpoint cleanup failed during invalidation", failure);
 			}
 			throw failure;
 		} catch (IOException | UncheckedIOException | LmdbAdjacencyMemoryRefusedException
 				| UnsupportedOperationException rejected) {
 			if (rejected.getSuppressed().length != 0) {
+				// The applier treats a bare memory refusal as ordinary pressure, even on a strict store.
+				if (rejected instanceof LmdbAdjacencyMemoryRefusedException) {
+					throw new IOException("Checkpoint cleanup failed during memory refusal", rejected);
+				}
 				throw rejected;
 			}
 			checkRestoreActive(rejected);

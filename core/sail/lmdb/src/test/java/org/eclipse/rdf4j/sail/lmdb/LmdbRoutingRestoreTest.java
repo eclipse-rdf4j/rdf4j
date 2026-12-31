@@ -12,9 +12,15 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
+import java.io.IOException;
 import java.lang.foreign.MemorySegment;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -305,6 +311,136 @@ class LmdbRoutingRestoreTest {
 		assertThat(requested.get()).isOne();
 		assertThat(released.get()).isOne();
 		assertThat(policy.denied().primary.usage().pending()).isZero();
+	}
+
+	private static final class FailedUnlock implements LmdbRoutingResidency.Locks {
+		final IllegalStateException cleanup = new IllegalStateException("unlock failed");
+		final boolean interrupt;
+
+		FailedUnlock(boolean interrupt) {
+			this.interrupt = interrupt;
+		}
+
+		@Override
+		public int lock(MemorySegment range) {
+			if (interrupt) {
+				Thread.currentThread().interrupt();
+				throw new LmdbAdjacencyMemoryRefusedException("interrupted lock");
+			}
+			return -1;
+		}
+
+		@Override
+		public int unlock(MemorySegment range) {
+			throw cleanup;
+		}
+	}
+
+	@Test
+	void failedUnlockPreventsBestEffortRetry() throws Exception {
+		checkFailedUnlock(false);
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.FAIL_ON_MAINTENANCE_ERROR_PROPERTY, value = "true")
+	void failedUnlockIsNotTransientPressure() throws Exception {
+		checkFailedUnlock(true);
+	}
+
+	private void checkFailedUnlock(boolean interrupt) throws Exception {
+		checkpoint(true);
+		var locks = new FailedUnlock(interrupt);
+		var policy = new LmdbSnapshotRouting(Mode.AUTOMATIC, locks);
+		var sail = store(true);
+		var repo = new SailRepository(sail);
+		LmdbDirectAdjacencyStore direct;
+		try (var connection = repo.getConnection()) {
+			direct = sail.getBackingStore().directAdjacencyStore();
+			direct.snapshotRouting(policy);
+			assertThat(direct.buildNowForTest()).isFalse();
+			assertThat(direct.applierStateForTest().phase()).isEqualTo(AdjacencyState.Phase.FAILED);
+			assertThat(policy.denied()).isNotNull().isSameAs(policy.latest());
+			assertThat(policy.denied().primary.usage().pending()).isZero();
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			if (interrupt) {
+				assertThatThrownBy(() -> direct.acquire(0)).isInstanceOf(IllegalStateException.class)
+						.cause()
+						.isInstanceOf(IOException.class)
+						.cause()
+						.isInstanceOf(LmdbAdjacencyMemoryRefusedException.class)
+						.hasSuppressedException(locks.cleanup);
+			} else {
+				oracle(connection);
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+	}
+
+	@Test
+	void compoundSnapshotInvalidationIsNotRetriedAsOrdinaryInvalidation() throws Exception {
+		checkpoint(false);
+		var sail = store(false);
+		var repo = new SailRepository(sail);
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		try (var connection = repo.getConnection()) {
+			var backing = sail.getBackingStore();
+			var checkpoint = LmdbAdjacencyCheckpoint.open(directory, backing.valueStore(), account,
+					LmdbNodePredicateOptions.ALL_PLANES);
+			var family = mock(LmdbAdjacencyBuildTxnFamily.class);
+			var scanner = mock(AdjacencySourceScanner.class);
+			when(family.primary()).thenReturn(scanner);
+			when(scanner.snapshotId()).thenReturn(backing.getTripleStore().trustedTransactionId());
+			var invalidated = new LmdbAdjacencyBuildInvalidatedException();
+			var cleanup = new IllegalStateException("close failed");
+			invalidated.addSuppressed(cleanup);
+			doThrow(invalidated).when(scanner).ensureSnapshotValid();
+			assertThatThrownBy(() -> checkpoint.restore(family, LmdbAdjacencyCoverage.full(), 1L << 20,
+					false, false, (base, delta) -> {
+						throw new AssertionError("No replay");
+					})).isExactlyInstanceOf(IOException.class)
+							.hasCause(invalidated)
+							.cause()
+							.hasSuppressedException(cleanup);
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void preferredRoutingKeepsCleanupFailureOnInterrupt() throws Exception {
+		assumeTrue(LmdbRoutingResidency.systemLocks() != null);
+		checkpoint(true);
+		var sail = store(false);
+		var repo = new SailRepository(sail);
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		try (var connection = repo.getConnection()) {
+			var backing = sail.getBackingStore();
+			var values = backing.valueStore();
+			var projection = LmdbNodePredicateOptions.ALL_PLANES;
+			var files = new LmdbSnapshotFiles(directory, account);
+			var lineage = files.bindFiles(LmdbSnapshotFiles.configuration(values.cleanupStoreIdentity(), projection));
+			var seal = values.verifiedAdjacencyDigest(backing.getTripleStore().trustedTransactionId());
+			var locks = new FailedUnlock(true);
+			var work = new LmdbSnapshotFiles.Work();
+			work.preferred = new LmdbSnapshotRouting(Mode.AUTOMATIC, locks);
+			try {
+				assertThatThrownBy(() -> {
+					try (var restored = files.load(Arrays.copyOf(seal, 32), lineage, 0,
+							LmdbAdjacencyCoverage.full(), 1L << 20, projection, work)) {
+						// Close a wrongly admitted result before failing.
+					}
+				}).isInstanceOf(LmdbAdjacencyMemoryRefusedException.class).hasSuppressedException(locks.cleanup);
+				assertThat(Thread.currentThread().isInterrupted()).isTrue();
+			} finally {
+				Thread.interrupted();
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	private void pinnedReplacement(boolean directImage, boolean locked) throws Exception {

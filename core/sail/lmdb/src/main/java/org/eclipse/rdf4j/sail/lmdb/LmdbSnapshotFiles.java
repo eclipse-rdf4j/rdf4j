@@ -476,10 +476,10 @@ final class LmdbSnapshotFiles {
 					| LmdbAdjacencyMemoryRefusedException | FileSystemException
 					| UnsupportedOperationException unavailable) {
 				attempt.refused();
-				LmdbSnapshotCodec.checkCancelled();
 				if (unavailable.getSuppressed().length != 0) {
 					throw unavailable;
 				}
+				LmdbSnapshotCodec.checkCancelled();
 				logger.info("Checkpoint routing unavailable for {}: {}", account.repositoryId(),
 						unavailable.toString());
 				// Reauthenticate the canonical image from byte zero, with the ordinary live admission rules.
@@ -495,7 +495,7 @@ final class LmdbSnapshotFiles {
 				| LmdbAdjacencyMemoryRefusedException failure) {
 			attempt.refused();
 			if (policy.mode == LmdbSnapshotRouting.Mode.MANDATORY || Thread.currentThread().isInterrupted()
-					|| !(failure instanceof LmdbRoutingResidency.Refused)) {
+					|| failure.getSuppressed().length != 0 || !(failure instanceof LmdbRoutingResidency.Refused)) {
 				throw failure;
 			}
 			var retry = policy.begin(budget, payload.getParent(), LmdbRoutingResidency.Policy.BEST_EFFORT);
