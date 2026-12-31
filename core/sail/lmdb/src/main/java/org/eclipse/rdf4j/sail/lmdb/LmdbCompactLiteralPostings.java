@@ -314,21 +314,34 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			}
 			int start = slices.firstOffset(driver.feature, bit);
 			int limit = slices.endOffset(driver.feature, bit);
-			if (limit - start > count / 8) {
-				return from + 1;
-			}
 			poll.run();
 			// Stop before the first possible survivor. A LIMIT must not cause a
 			// second mapping pass over the suffix of a partially consumed batch.
-			int at = rankLowerBound(start, limit, rank);
 			var telemetry = LmdbRuntimeProperties.active().postingTelemetry;
-			if (telemetry != null) {
-				telemetry.slice(packed, start, limit, 0);
-				if (at < limit) {
-					telemetry.slice(packed, start, limit, 1);
+			long stop;
+			if (limit - start > count / 8) {
+				// Even a dense posting can leave a whole request window outside its bounds.
+				int firstPosting = rankAt(start);
+				if (telemetry != null) {
+					telemetry.slice(packed, start, limit, rank < firstPosting ? 1 : 2);
 				}
+				if (rank < firstPosting) {
+					stop = ids[firstPosting];
+				} else if (rank > rankAt(limit - 1)) {
+					stop = Long.MAX_VALUE;
+				} else {
+					return from + 1;
+				}
+			} else {
+				int at = rankLowerBound(start, limit, rank);
+				if (telemetry != null) {
+					telemetry.slice(packed, start, limit, 0);
+					if (at < limit) {
+						telemetry.slice(packed, start, limit, 1);
+					}
+				}
+				stop = at < limit ? ids[rankAt(at)] : Long.MAX_VALUE;
 			}
-			long stop = at < limit ? ids[rankAt(at)] : Long.MAX_VALUE;
 			if (changes != null) {
 				stop = Math.min(stop, changes.firstExceptionAtOrAfter(first));
 			}

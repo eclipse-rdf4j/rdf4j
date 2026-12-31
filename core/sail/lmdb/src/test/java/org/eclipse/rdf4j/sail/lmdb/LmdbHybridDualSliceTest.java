@@ -96,6 +96,64 @@ class LmdbHybridDualSliceTest {
 	}
 
 	@Test
+	void densePostingClipsDisjointRequestWindows() {
+		int roots = GROUP + 128;
+		for (int stride : new int[] { 1, 2, 64 }) {
+			var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+			var telemetry = new LmdbPostingTelemetry();
+			try (var scope = new LmdbRuntimeProperties(null, telemetry).activate();
+					var base = CsfFragmentTestSupport.buildFragments(1,
+							List.of(builder -> {
+								for (int i = 0; i < roots; i++) {
+									builder.beginRow(0, PLANE_INCOMING_EXPLICIT, compactId(i * stride));
+									builder.pair(subject(i, 0), 0);
+									builder.endRow();
+								}
+							}), (nativeBytes, javaBytes) -> () -> {
+							});
+					var owner = LmdbCompactLiteralPostings.create(account, roots)) {
+				for (int i = 0; i < roots; i++) {
+					assertTrue(owner.add(compactId(i * stride),
+							(i >= 1000 && i < 21000 && i != 5000 ? "abc" : "def").toCharArray(), 3));
+				}
+				assertTrue(owner.seal());
+				owner.indexGroups(base.keyDomain(0, PLANE_INCOMING_EXPLICIT));
+				var screen = owner.buffered(owner.exclusions("abc", true), bytes -> true, "abc", true, null);
+
+				long[] batch = new long[256 * 4];
+				for (int first : new int[] { 0, 21000, 870, 1000 }) {
+					for (int i = 0; i < 256; i++) {
+						batch[(i << 2) + TripleIndex.OBJ_IDX] = compactId((first + i) * stride);
+					}
+					int next = LmdbLiteralPostingLookup.skipExcluded(screen, batch, 0, 256, () -> {
+					});
+					next = next < 0 ? ~next : next;
+					while (next < 256 && screen.test(batch[(next << 2) + TripleIndex.OBJ_IDX])) {
+						next++;
+					}
+					assertEquals(first == 1000 ? 0 : first == 870 ? 130 : 256, next);
+				}
+				var node = new SingletonSet();
+				node.setRuntimeTelemetryEnabled(true);
+				telemetry.report(node);
+				assertTrue(node.getLongMetricActual("lexicalDualBoundReadsActual") > 0);
+				assertEquals(6L, node.getLongMetricActual("lexicalDualBoundReadsActual"));
+				assertEquals(4L, node.getLongMetricActual("lexicalDualEnumeratedActual"));
+				for (int i = 0; i < 256; i++) {
+					batch[(i << 2) + TripleIndex.OBJ_IDX] = compactId((5000 + i) * stride);
+				}
+				assertEquals(1, LmdbLiteralPostingLookup.skipExcluded(screen, batch, 0, 256, () -> {
+				}));
+				assertFalse(screen.test(compactId(5001 * stride)));
+				telemetry.report(node);
+				assertEquals(8L, node.getLongMetricActual("lexicalDualBoundReadsActual"));
+				assertEquals(6L, node.getLongMetricActual("lexicalDualEnumeratedActual"));
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
 	void bufferedOverlapMapsEachDistinctMissOncePerWindow() {
 		int roots = GROUP + 128;
 		for (int stride : new int[] { 1, 2, 64 }) {
