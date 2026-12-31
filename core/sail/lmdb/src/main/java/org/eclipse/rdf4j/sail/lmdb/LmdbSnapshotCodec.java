@@ -120,7 +120,7 @@ final class LmdbSnapshotCodec {
 	// A negative context count rejects this representation in readers requiring one global run.
 	// The regular single-run representation is byte-for-byte unchanged.
 	private static final int APPENDED_CATALOGS_V1 = 0x43415401;
-	private static final int MAX_CATALOG_RUNS = 64;
+	private static final int LINEAR_RUN_LIMIT = 64;
 
 	// The dictionary plan makes one contiguous allocation per catalog, even for
 	// several folded runs. The implicit default context has no raw table entry.
@@ -144,7 +144,7 @@ final class LmdbSnapshotCodec {
 				check(!contexts || ids[i] != 0);
 				if (i > 0 && Long.compareUnsigned(ids[i - 1], ids[i]) >= 0) {
 					count++;
-					check(appended && count <= MAX_CATALOG_RUNS);
+					check(appended);
 				}
 			}
 			runs = count;
@@ -152,9 +152,49 @@ final class LmdbSnapshotCodec {
 			if (sorted != ids) {
 				LmdbAdjacencyPlaneStatistics.sortUnsigned(sorted);
 				for (int i = 1; i < sorted.length; i++) {
+					if ((i & 4095) == 0) {
+						checkCancelled();
+					}
 					check(sorted[i - 1] != sorted[i]);
 				}
 			}
+		}
+
+		boolean indexed() {
+			return runs > LINEAR_RUN_LIMIT;
+		}
+
+		long extraMetadataBytes(int segmentBytes) {
+			return indexed() ? permutationBytes(ids.length) : (long) segmentBytes * Math.max(0, runs - 1);
+		}
+
+		static long permutationBytes(int count) {
+			return 48L + Integer.BYTES * (long) count;
+		}
+
+		// Called only after the wrapper charge succeeds. The unique sorted array is
+		// scratch; retain just a permutation into the existing ordinal-order table.
+		int[] permutation() throws IOException {
+			checkCancelled();
+			int[] result = new int[ids.length];
+			for (int i = 0; i < ids.length; i++) {
+				if ((i & 4095) == 0) {
+					checkCancelled();
+				}
+				int low = 0;
+				int high = ids.length - 1;
+				while (low < high) {
+					int mid = (low + high) >>> 1;
+					if (Long.compareUnsigned(sorted[mid], ids[i]) < 0) {
+						low = mid + 1;
+					} else {
+						high = mid;
+					}
+				}
+				check(sorted[low] == ids[i]);
+				result[low] = i;
+			}
+			return result;
 		}
 
 		int end(int start) {
@@ -190,7 +230,6 @@ final class LmdbSnapshotCodec {
 		int graphs = Math.toIntExact(contexts.size() - 1);
 		int predicateRuns = predicates.orderedRuns();
 		int contextRuns = contexts.orderedRuns();
-		check(predicateRuns <= MAX_CATALOG_RUNS && contextRuns <= MAX_CATALOG_RUNS);
 		boolean appended = predicateRuns > 1 || contextRuns > 1;
 		out.writeInt(appended ? ~graphs : graphs);
 		if (appended) {
@@ -241,9 +280,10 @@ final class LmdbSnapshotCodec {
 			var predicateIds = new Catalog(rawPredicates, appended, false);
 			var contextIds = new Catalog(rawContexts, appended, true);
 			check(!appended || predicateIds.runs > 1 || contextIds.runs > 1);
-			// Each extra predicate run owns a segment and a long[] header. Contexts
+			// Beyond the linear limit both roles use one charged permutation. Otherwise
+			// each extra predicate run owns a segment and a long[] header. Contexts
 			// retain an additional segment and slice over the same dictionary arena.
-			long extra = 64L * Math.max(0, predicateIds.runs - 1) + 128L * Math.max(0, contextIds.runs - 1);
+			long extra = predicateIds.extraMetadataBytes(64) + contextIds.extraMetadataBytes(128);
 			var plan = LmdbPagedCsfBaseBuilder.dictionaryPlan(regionBytes, rawPredicates, rawContexts);
 			var budget = routing == null ? LmdbAdjacencyCsfMemoryBudget.incremental(account) : routing.primary;
 			try (var dictionary = charge(account, MemoryKind.BASE, plan.capacityBytes());

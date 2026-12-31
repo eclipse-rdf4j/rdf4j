@@ -94,19 +94,18 @@ final class LmdbPagedCsfConsolidator {
 			LatestRows latest = LatestRows.collect(overlays);
 			LmdbAdjacencyPredicateCatalog oldPredicates = oldBase.predicateCatalog();
 			long[] newPredicateIds = latest.newMaterializedPredicates(oldPredicates);
-			LmdbAdjacencyPredicateCatalog predicates = oldPredicates.extendAppend(newPredicateIds);
+			int predicateCount = Math.addExact(Math.toIntExact(oldPredicates.size()), newPredicateIds.length);
 			long[] foldedExtraSelected = overlays.extraSelectedSnapshot();
 			LmdbAdjacencyCoverage coverage = oldBase.coverage().withAdditionalSelected(foldedExtraSelected);
-			OverlayUpdates updates = latest.toUpdates(predicates, state.contextCatalog(), workspace);
-			updates.capture = capture;
-			LmdbNodePredicateIndex oldNodePredicates = oldBase.nodePredicateIndexOrNull();
-			LmdbNodePredicateUpdates nodePredicateUpdates = oldNodePredicates == null ? null
-					: new LmdbNodePredicateUpdates(latest, oldNodePredicates);
-
 			LmdbAdjacencyContextCatalog oldContexts = state.contextCatalog();
 			LmdbAdjacencyArenaSizingPlan contextPlan = oldContexts.hasExtensions()
 					? oldContexts.extensionCopyPlan(contextArenaRegionBytes)
 					: null;
+			int partitionCount = Math.multiplyExact(predicateCount, ImmutablePagedQuadCsfIndex.PLANE_COUNT);
+			long metadataBytes = modeledBaseMetadataBytes(oldPredicates, newPredicateIds.length, oldContexts, coverage,
+					partitionCount);
+			long reservedSummary = state.planeStatistics().summaryBytes();
+			long reservedMetadata = Math.addExact(metadataBytes, reservedSummary);
 			Charge contextCharge = null;
 			if (contextPlan != null && contextPlan.capacityBytes() > 0) {
 				contextCharge = account.tryCharge(MemoryKind.BASE, contextPlan.capacityBytes());
@@ -116,11 +115,6 @@ final class LmdbPagedCsfConsolidator {
 				}
 			}
 
-			int partitionCount = Math.multiplyExact(Math.toIntExact(predicates.size()),
-					ImmutablePagedQuadCsfIndex.PLANE_COUNT);
-			long metadataBytes = modeledBaseMetadataBytes(predicates, oldContexts, coverage, partitionCount);
-			long reservedSummary = state.planeStatistics().summaryBytes();
-			long reservedMetadata = Math.addExact(metadataBytes, reservedSummary);
 			Charge metadataCharge = account.tryCharge(MemoryKind.JAVA_METADATA, reservedMetadata);
 			if (metadataCharge == null) {
 				if (contextCharge != null) {
@@ -141,6 +135,13 @@ final class LmdbPagedCsfConsolidator {
 			LmdbAdjacencySharedCharge sharedDictionaryCharge = null;
 			boolean transferred = false;
 			try (metadataCharge) {
+				LmdbAdjacencyPredicateCatalog predicates = oldPredicates.extendAppend(newPredicateIds);
+				OverlayUpdates updates = latest.toUpdates(predicates, oldContexts, workspace);
+				updates.capture = capture;
+				LmdbNodePredicateIndex oldNodePredicates = oldBase.nodePredicateIndexOrNull();
+				LmdbNodePredicateUpdates nodePredicateUpdates = oldNodePredicates == null ? null
+						: new LmdbNodePredicateUpdates(latest, oldNodePredicates);
+
 				var budget = LmdbAdjacencyCsfMemoryBudget.incremental(account);
 				rewrite = oldBase.csfBase().rewrite(Math.toIntExact(predicates.size()), updates, budget);
 				ImmutablePagedQuadCsfIndex newCsf = rewrite.index();
@@ -273,11 +274,11 @@ final class LmdbPagedCsfConsolidator {
 				MemoryKind.NODE_PREDICATE_JAVA);
 	}
 
-	private static long modeledBaseMetadataBytes(LmdbAdjacencyPredicateCatalog predicates,
+	private static long modeledBaseMetadataBytes(LmdbAdjacencyPredicateCatalog predicates, int added,
 			LmdbAdjacencyContextCatalog contexts, LmdbAdjacencyCoverage coverage, int partitions) {
 		long bytes = BASE_OBJECT_BYTES;
-		bytes = Math.addExact(bytes, LmdbRelationshipProofs.bytes(predicates.size()));
-		bytes = Math.addExact(bytes, predicates.modeledJavaBytes());
+		bytes = Math.addExact(bytes, LmdbRelationshipProofs.bytes(predicates.size() + added));
+		bytes = Math.addExact(bytes, predicates.modeledJavaBytesAfterAppend(added));
 		bytes = Math.addExact(bytes, contexts.modeledJavaBytes());
 		bytes = Math.addExact(bytes, arrayBytes(partitions, 8));
 		bytes = Math.addExact(bytes, Math.multiplyExact((long) partitions, 64));

@@ -15,12 +15,16 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIOException;
 
 import java.io.ByteArrayInputStream;
+import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
@@ -30,6 +34,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated
@@ -56,6 +61,9 @@ class LmdbAppendedCatalogSnapshotTest {
 		reject(0, ~2, version, 1, 0);
 		long[] descending = new long[65];
 		Arrays.setAll(descending, i -> 65 - i);
+		// A 65th run is valid. A duplicate across the boundary still rejects the full dictionary.
+		reject(65, ~0, version + 1, descending);
+		descending[64] = descending[0];
 		reject(65, ~0, version, descending);
 	}
 
@@ -160,5 +168,169 @@ class LmdbAppendedCatalogSnapshotTest {
 			}
 			assertThat(account.totalChargedBytes()).isZero();
 		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 8, 64, 65, 128 })
+	void descendingCommitsRestoreBothCatalogs(int runs, @TempDir File directory) throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var seed = vf.createIRI("urn:seed");
+		var q = vf.createIRI("urn:anchor");
+		var ids = new long[runs];
+		for (int pass = 0; pass < 3; pass++) {
+			var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+					.setAsyncValueCleanup(false)
+					.setDirectAdjacencyEnabled(true)
+					.setDirectAdjacencyBuildOnStart(pass != 0)
+					.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+					.setDirectAdjacencyMaxBytes(256L << 20);
+			var store = new LmdbStore(directory, config);
+			var repo = new SailRepository(store);
+			LmdbAdjacencyMemoryAccount account;
+			try (var connection = repo.getConnection()) {
+				var backing = store.getBackingStore();
+				var direct = backing.directAdjacencyStore();
+				account = direct.memoryAccount();
+				direct.eagerFoldingForTest(false);
+				var values = backing.valueStore();
+				if (pass == 0) {
+					connection.begin();
+					for (int i = 1; i < runs; i++) {
+						connection.add(vf.createIRI("urn:prior:" + i), seed, seed);
+					}
+					connection.commit();
+					connection.begin();
+					connection.add(seed, q, vf.createLiteral(0), q);
+					connection.commit();
+					assertThat(direct.rebuildNowForTest()).isTrue();
+					direct.awaitCompactionForTest();
+					ids[0] = values.getId(q);
+					var prior = new TreeMap<Long, IRI>(Long::compareUnsigned);
+					for (int i = 1; i < runs; i++) {
+						var iri = vf.createIRI("urn:prior:" + i);
+						prior.put(values.getId(iri), iri);
+					}
+					for (int j = 1; j < runs; j++) {
+						// Avoid interleaving the final publication with the previous checkpoint writer.
+						if (j == runs - 1) {
+							assertThat(
+									ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS))
+											.isTrue();
+						}
+						var term = prior.pollLastEntry().getValue();
+						ids[j] = values.getId(term);
+						assertThat(Long.compareUnsigned(ids[j - 1], ids[j])).isPositive();
+						connection.add(seed, term, vf.createLiteral(j), term);
+						assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+						direct.consolidateNowForTest();
+					}
+				} else {
+					assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+				}
+				var base = direct.publishedStateForTest().base();
+				base.awaitLexicalForTest();
+				assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS))
+						.isTrue();
+				assertThat(connection.size()).isEqualTo(2L * runs - 1);
+				if (pass > 0) {
+					assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+					assertThat(base.lexicalDiagnostics()).contains("restored").doesNotContain("+replay");
+				}
+				assertThat(base.predicateCatalog().orderedRuns()).isEqualTo(runs);
+				assertThat(base.contextCatalog().orderedRuns()).isEqualTo(runs);
+				for (int j = 0; j < runs; j++) {
+					long ordinal = j + (runs > 1 ? 1 : 0);
+					assertThat(base.bindPredicate(ids[j])).isEqualTo(ordinal);
+					assertThat(base.predicateCatalog().rawForOrdinal(ordinal)).isEqualTo(ids[j]);
+					assertThat(base.contextCatalog().ordinalForRaw(ids[j])).isEqualTo(j + 1);
+					assertThat(base.contextCatalog().rawForOrdinal(j + 1)).isEqualTo(ids[j]);
+				}
+			} finally {
+				repo.shutDown();
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
+	void fragmentedRecoveryReservesTheWholePermutationBeforeReadingCsf() throws IOException {
+		int n = 128;
+		int region = 1 << 16;
+		long[] ids = new long[n];
+		Arrays.setAll(ids, i -> n - i);
+		var data = ByteBuffer.allocate(12 + 16 * n);
+		data.putInt(n).putInt(~n).putInt(0x43415401);
+		data.asLongBuffer().put(ids).put(ids);
+		long scratch = 192L + 40L * n;
+		long arena = LmdbPagedCsfBaseBuilder.dictionaryPlan(region, ids, ids).capacityBytes();
+		long wrapper = LmdbPagedCsfBaseBuilder.wrapperMetadataBytes(n) + 2L * (48L + 4L * n);
+		long cap = scratch + arena + wrapper;
+		for (int delta : new int[] { -1, 0 }) {
+			var account = new LmdbAdjacencyMemoryAccount(cap + delta);
+			try (var in = new LmdbSnapshotInput(new ByteArrayInputStream(data.array()), null)) {
+				assertThatIOException()
+						.isThrownBy(() -> LmdbSnapshotCodec.read(in, 0, LmdbAdjacencyCoverage.full(), account, region,
+								LmdbNodePredicateOptions.DISABLED, null, false))
+						.isInstanceOf(
+								delta < 0 ? LmdbSnapshotCodec.AdmissionRefusedException.class : EOFException.class);
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+			assertThat(account.highWaterBytes()).isEqualTo(delta < 0 ? scratch + arena : cap);
+		}
+	}
+
+	@Test
+	void indexedPrefixPreservesUnsignedOrdinalsThroughAppend() throws IOException {
+		long[] ids = new long[130];
+		Arrays.setAll(ids, i -> i < 65 ? -1L - i : 200L - i);
+		var source = new LmdbSnapshotCodec.Catalog(ids, true, true);
+		assertThat(source.runs).isEqualTo(ids.length);
+		try (var arena = new LmdbAdjacencyArena(1L << 16);
+				var g = LmdbAdjacencyContextCatalog.restore(arena, source);
+				var more = g.extend(arena, new long[] { 1, Long.MIN_VALUE })) {
+			var p = LmdbAdjacencyPredicateCatalog.restore(arena, source);
+			var appended = p.extendAppend(new long[] { 1, Long.MIN_VALUE });
+			assertThat(p.orderedRuns()).isEqualTo(ids.length);
+			assertThat(g.orderedRuns()).isEqualTo(ids.length);
+			assertThat(appended.orderedRuns()).isEqualTo(ids.length + 1);
+			assertThat(more.orderedRuns()).isEqualTo(ids.length + 1);
+			assertThat(more.ordinalForRaw(0)).isZero();
+			assertThat(g.ordinalForRaw(1)).isNegative();
+			assertThat(p.ordinalForRaw(1)).isNegative();
+			assertThat(more.ordinalForRaw(Long.MIN_VALUE)).isEqualTo(ids.length + 2);
+			assertThat(appended.ordinalForRaw(Long.MIN_VALUE)).isEqualTo(ids.length + 1);
+			for (int i = 0; i < ids.length; i++) {
+				assertThat(appended.ordinalForRaw(ids[i])).isEqualTo(i);
+				assertThat(appended.rawForOrdinal(i)).isEqualTo(ids[i]);
+				assertThat(more.ordinalForRaw(ids[i])).isEqualTo(i + 1);
+				assertThat(more.rawForOrdinal(i + 1)).isEqualTo(ids[i]);
+			}
+		}
+	}
+
+	@Test
+	void cancellationStopsPermutationAndRefundsAdmission() throws IOException {
+		int n = 128;
+		long[] ids = new long[n];
+		Arrays.setAll(ids, i -> n - i);
+		var source = new LmdbSnapshotCodec.Catalog(ids, true, false);
+		var data = ByteBuffer.allocate(12 + n * Long.BYTES);
+		data.putInt(n).putInt(~0).putInt(0x43415401);
+		data.asLongBuffer().put(ids);
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		try (var in = new LmdbSnapshotInput(new ByteArrayInputStream(data.array()), null)) {
+			Thread.currentThread().interrupt();
+			try {
+				assertThatIOException().isThrownBy(source::permutation).isInstanceOf(InterruptedIOException.class);
+				assertThatIOException()
+						.isThrownBy(() -> LmdbSnapshotCodec.read(in, 0, LmdbAdjacencyCoverage.full(), account, 1L << 16,
+								LmdbNodePredicateOptions.DISABLED, null, false))
+						.isInstanceOf(InterruptedIOException.class);
+				assertThat(Thread.currentThread().isInterrupted()).isTrue();
+			} finally {
+				Thread.interrupted();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 }

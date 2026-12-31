@@ -38,10 +38,10 @@ final class LmdbAdjacencyContextCatalog implements ContextCatalog, AutoCloseable
 	private static final long SEGMENT_OBJECT_BYTES = 48;
 
 	/**
-	 * One immutable segment: {@code count} raw-ID-sorted u64 entries mapping ordinals {@code firstOrdinal ..
+	 * One immutable segment: {@code count} unsigned-searchable u64 entries mapping ordinals {@code firstOrdinal ..
 	 * firstOrdinal + count - 1}.
 	 */
-	private static final class Segment {
+	private static class Segment {
 		final long firstOrdinal;
 		final long count;
 		final MemorySegment rawIds;
@@ -66,16 +66,29 @@ final class LmdbAdjacencyContextCatalog implements ContextCatalog, AutoCloseable
 			long high = count - 1;
 			while (low <= high) {
 				long mid = (low + high) >>> 1;
-				int cmp = Long.compareUnsigned(rawAt(mid), rawContext);
+				long local = this instanceof Indexed index ? index.permutation[(int) mid] : mid;
+				int cmp = Long.compareUnsigned(rawAt(local), rawContext);
 				if (cmp < 0) {
 					low = mid + 1;
 				} else if (cmp > 0) {
 					high = mid - 1;
 				} else {
-					return firstOrdinal + mid;
+					return firstOrdinal + local;
 				}
 			}
 			return -1;
+		}
+	}
+
+	// A restored fragmented prefix preserves the original ordinal layout.
+	private static final class Indexed extends Segment {
+		final int[] permutation;
+		final int runs;
+
+		Indexed(MemorySegment ids, int[] permutation, int runs) {
+			super(1, permutation.length, ids, true);
+			this.permutation = permutation;
+			this.runs = runs;
 		}
 	}
 
@@ -121,7 +134,7 @@ final class LmdbAdjacencyContextCatalog implements ContextCatalog, AutoCloseable
 	}
 
 	int orderedRuns() {
-		int runs = segments.length == 0 ? 0 : 1;
+		int runs = segments.length == 0 ? 0 : segments[0] instanceof Indexed first ? first.runs : 1;
 		for (int i = 1; i < segments.length; i++) {
 			var previous = segments[i - 1];
 			if (Long.compareUnsigned(previous.rawAt(previous.count - 1), segments[i].rawAt(0)) > 0) {
@@ -131,14 +144,22 @@ final class LmdbAdjacencyContextCatalog implements ContextCatalog, AutoCloseable
 		return runs;
 	}
 
-	static LmdbAdjacencyContextCatalog restore(LmdbAdjacencyArena arena, LmdbSnapshotCodec.Catalog catalog) {
+	static LmdbAdjacencyContextCatalog restore(LmdbAdjacencyArena arena, LmdbSnapshotCodec.Catalog catalog)
+			throws IOException {
 		if (catalog.runs <= 1) {
 			return base(arena, catalog.ids);
 		}
 		long bytes = (long) catalog.ids.length * Long.BYTES;
 		var table = arena.slice(arena.allocateRef(bytes, 8), bytes);
 		for (int i = 0; i < catalog.ids.length; i++) {
+			if ((i & 4095) == 0) {
+				LmdbSnapshotCodec.checkCancelled();
+			}
 			table.set(LmdbAdjacencyArena.U64_LE, (long) i * Long.BYTES, catalog.ids[i]);
+		}
+		if (catalog.indexed()) {
+			return new LmdbAdjacencyContextCatalog(
+					new Segment[] { new Indexed(table, catalog.permutation(), catalog.runs) });
 		}
 		var runs = new Segment[catalog.runs];
 		int start = 0;
@@ -344,7 +365,9 @@ final class LmdbAdjacencyContextCatalog implements ContextCatalog, AutoCloseable
 	}
 
 	long modeledJavaBytes() {
-		return modeledJavaBytes(segments.length);
+		return modeledJavaBytes(segments.length) + (segments.length > 0 && segments[0] instanceof Indexed first
+				? LmdbSnapshotCodec.Catalog.permutationBytes(first.permutation.length)
+				: 0);
 	}
 
 	private static long modeledJavaBytes(int segmentCount) {

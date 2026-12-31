@@ -28,33 +28,46 @@ final class LmdbAdjacencyPredicateCatalog {
 	private static final long SEGMENT_OBJECT_BYTES = 32;
 
 	/**
-	 * One unsigned-sorted segment whose ordinals start at {@code firstOrdinal}. Segments are append-only: extending the
-	 * catalog never changes an ordinal assigned by an older base generation.
+	 * One segment searchable by unsigned ID. Ordinals start at {@code firstOrdinal}. Segments are append-only:
+	 * extending the catalog never changes an ordinal assigned by an older base generation.
 	 */
-	private static final class Segment {
+	private static class Segment {
 		final long firstOrdinal;
-		final long[] sortedRawIds;
+		final long[] ordinalIds;
 
-		Segment(long firstOrdinal, long[] sortedRawIds) {
+		Segment(long firstOrdinal, long[] ordinalIds) {
 			this.firstOrdinal = firstOrdinal;
-			this.sortedRawIds = sortedRawIds;
+			this.ordinalIds = ordinalIds;
 		}
 
 		long ordinalForRaw(long rawPredicateId) {
 			int low = 0;
-			int high = sortedRawIds.length - 1;
+			int high = ordinalIds.length - 1;
 			while (low <= high) {
 				int mid = (low + high) >>> 1;
-				int cmp = Long.compareUnsigned(sortedRawIds[mid], rawPredicateId);
+				int local = this instanceof Indexed index ? index.permutation[mid] : mid;
+				int cmp = Long.compareUnsigned(ordinalIds[local], rawPredicateId);
 				if (cmp < 0) {
 					low = mid + 1;
 				} else if (cmp > 0) {
 					high = mid - 1;
 				} else {
-					return firstOrdinal + mid;
+					return firstOrdinal + local;
 				}
 			}
 			return -1;
+		}
+	}
+
+	// A restored fragmented prefix preserves the original ordinal layout.
+	private static final class Indexed extends Segment {
+		final int[] permutation;
+		final int runs;
+
+		Indexed(long[] ids, int[] permutation, int runs) {
+			super(0, ids);
+			this.permutation = permutation;
+			this.runs = runs;
 		}
 	}
 
@@ -65,10 +78,10 @@ final class LmdbAdjacencyPredicateCatalog {
 		this.segments = segments;
 		long nextOrdinal = 0;
 		for (Segment segment : segments) {
-			if (segment.firstOrdinal != nextOrdinal || segment.sortedRawIds.length == 0) {
+			if (segment.firstOrdinal != nextOrdinal || segment.ordinalIds.length == 0) {
 				throw new IllegalArgumentException("predicate segments are not contiguous at " + segment.firstOrdinal);
 			}
-			nextOrdinal = Math.addExact(nextOrdinal, segment.sortedRawIds.length);
+			nextOrdinal = Math.addExact(nextOrdinal, segment.ordinalIds.length);
 		}
 		this.size = nextOrdinal;
 	}
@@ -81,7 +94,7 @@ final class LmdbAdjacencyPredicateCatalog {
 	void visitSnapshotIds(SnapshotVisitor visitor) throws IOException {
 		int ordinal = 0;
 		for (var segment : segments) {
-			for (long id : segment.sortedRawIds) {
+			for (long id : segment.ordinalIds) {
 				if ((ordinal & 4095) == 0) {
 					LmdbSnapshotCodec.checkCancelled();
 				}
@@ -91,25 +104,33 @@ final class LmdbAdjacencyPredicateCatalog {
 	}
 
 	int orderedRuns() {
-		int runs = segments.length == 0 ? 0 : 1;
+		int runs = segments.length == 0 ? 0 : segments[0] instanceof Indexed first ? first.runs : 1;
 		for (int i = 1; i < segments.length; i++) {
 			var previous = segments[i - 1];
-			if (Long.compareUnsigned(previous.sortedRawIds[previous.sortedRawIds.length - 1],
-					segments[i].sortedRawIds[0]) > 0) {
+			if (Long.compareUnsigned(previous.ordinalIds[previous.ordinalIds.length - 1],
+					segments[i].ordinalIds[0]) > 0) {
 				runs++;
 			}
 		}
 		return runs;
 	}
 
-	static LmdbAdjacencyPredicateCatalog restore(LmdbAdjacencyArena arena, LmdbSnapshotCodec.Catalog catalog) {
+	static LmdbAdjacencyPredicateCatalog restore(LmdbAdjacencyArena arena, LmdbSnapshotCodec.Catalog catalog)
+			throws IOException {
 		if (catalog.runs <= 1) {
 			return base(arena, catalog.ids);
 		}
 		long bytes = (long) catalog.ids.length * Long.BYTES;
 		var table = arena.slice(arena.allocateRef(bytes, 8), bytes);
 		for (int i = 0; i < catalog.ids.length; i++) {
+			if ((i & 4095) == 0) {
+				LmdbSnapshotCodec.checkCancelled();
+			}
 			table.set(LmdbAdjacencyArena.U64_LE, (long) i * Long.BYTES, catalog.ids[i]);
+		}
+		if (catalog.indexed()) {
+			return new LmdbAdjacencyPredicateCatalog(
+					new Segment[] { new Indexed(catalog.ids.clone(), catalog.permutation(), catalog.runs) });
 		}
 		var runs = new Segment[catalog.runs];
 		int start = 0;
@@ -166,31 +187,31 @@ final class LmdbAdjacencyPredicateCatalog {
 		}
 		for (Segment segment : segments) {
 			long local = ordinal - segment.firstOrdinal;
-			if (local >= 0 && local < segment.sortedRawIds.length) {
-				return segment.sortedRawIds[(int) local];
+			if (local >= 0 && local < segment.ordinalIds.length) {
+				return segment.ordinalIds[(int) local];
 			}
 		}
 		throw new IllegalStateException("no predicate segment contains ordinal " + ordinal);
 	}
 
 	/**
-	 * Returns raw IDs in ordinal order. Every segment is internally unsigned sorted, but appended segments do not
-	 * reorder older ordinals and therefore the combined array need not be globally sorted.
+	 * Returns raw IDs in ordinal order. Appended segments do not reorder older ordinals and therefore the combined
+	 * array need not be globally sorted.
 	 */
 	long[] sortedRawIdsCopy() {
 		long[] copy = new long[Math.toIntExact(size)];
 		int offset = 0;
 		for (Segment segment : segments) {
-			System.arraycopy(segment.sortedRawIds, 0, copy, offset, segment.sortedRawIds.length);
-			offset += segment.sortedRawIds.length;
+			System.arraycopy(segment.ordinalIds, 0, copy, offset, segment.ordinalIds.length);
+			offset += segment.ordinalIds.length;
 		}
 		return copy;
 	}
 
 	/**
 	 * Appends one unsigned-sorted segment of previously unseen raw predicate IDs without renumbering existing entries.
-	 * The returned catalog owns independent Java mirrors so its modeled metadata charge is not shared with a pinned old
-	 * generation.
+	 * Existing segments are immutable heap values and outlive either catalog. Each generation reserves the full modeled
+	 * footprint independently, so releasing the old base cannot leave the new one undercharged.
 	 */
 	LmdbAdjacencyPredicateCatalog extendAppend(long[] sortedNewRawPredicateIds) {
 		if (sortedNewRawPredicateIds.length == 0) {
@@ -203,21 +224,29 @@ final class LmdbAdjacencyPredicateCatalog {
 			}
 		}
 		Math.toIntExact(Math.addExact(size, sortedNewRawPredicateIds.length));
-		Segment[] copy = new Segment[segments.length + 1];
-		for (int i = 0; i < segments.length; i++) {
-			copy[i] = new Segment(segments[i].firstOrdinal,
-					Arrays.copyOf(segments[i].sortedRawIds, segments[i].sortedRawIds.length));
-		}
+		Segment[] copy = Arrays.copyOf(segments, segments.length + 1);
 		copy[segments.length] = new Segment(size,
 				Arrays.copyOf(sortedNewRawPredicateIds, sortedNewRawPredicateIds.length));
 		return new LmdbAdjacencyPredicateCatalog(copy);
 	}
 
 	long modeledJavaBytes() {
-		long bytes = Math.addExact(CATALOG_OBJECT_BYTES, arrayBytes(segments.length, Long.BYTES));
-		for (Segment segment : segments) {
+		return modeledJavaBytesAfterAppend(0);
+	}
+
+	long modeledJavaBytesAfterAppend(int added) {
+		int count = added == 0 ? segments.length : Math.incrementExact(segments.length);
+		long bytes = Math.addExact(CATALOG_OBJECT_BYTES, arrayBytes(count, Long.BYTES));
+		if (added != 0) {
 			bytes = Math.addExact(bytes, SEGMENT_OBJECT_BYTES);
-			bytes = Math.addExact(bytes, arrayBytes(segment.sortedRawIds.length, Long.BYTES));
+			bytes = Math.addExact(bytes, arrayBytes(added, Long.BYTES));
+		}
+		for (Segment segment : segments) {
+			if (segment instanceof Indexed index) {
+				bytes = Math.addExact(bytes, LmdbSnapshotCodec.Catalog.permutationBytes(index.permutation.length));
+			}
+			bytes = Math.addExact(bytes, SEGMENT_OBJECT_BYTES);
+			bytes = Math.addExact(bytes, arrayBytes(segment.ordinalIds.length, Long.BYTES));
 		}
 		return bytes;
 	}

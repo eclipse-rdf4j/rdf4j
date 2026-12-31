@@ -13,7 +13,20 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
+import java.io.IOException;
+import java.util.Arrays;
+import java.util.concurrent.CancellationException;
+
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.junit.jupiter.api.Test;
 
 class LmdbAdjacencyPredicateCatalogTest {
@@ -47,6 +60,63 @@ class LmdbAdjacencyPredicateCatalogTest {
 			assertThatIllegalArgumentException().isThrownBy(() -> base.extendAppend(new long[] { 10 }));
 			assertThatIllegalArgumentException().isThrownBy(() -> base.extendAppend(new long[] { 50, 5 }));
 			assertThatIllegalArgumentException().isThrownBy(() -> base.extendAppend(new long[] { 50, 50 }));
+		}
+	}
+
+	@Test
+	void foldAdmitsCatalogBeforeAppendingRestoredPredicate() throws IOException {
+		try (var arena = new LmdbAdjacencyArena(4096);
+				var contexts = LmdbAdjacencyContextCatalog.base(arena, new long[0])) {
+			long[] raw = new long[128];
+			Arrays.setAll(raw, i -> raw.length + 1L - i);
+			var pinned = LmdbAdjacencyPredicateCatalog.restore(arena, new LmdbSnapshotCodec.Catalog(raw, true, false));
+			var extended = pinned.extendAppend(new long[] { 1 });
+			long partitions = 4 * extended.size();
+			long workspace = (16L << 20) + 160;
+			var stats = LmdbAdjacencyPlaneStatistics.empty();
+			long metadata = (8L << 10) + LmdbRelationshipProofs.bytes(extended.size()) + extended.modeledJavaBytes()
+					+ contexts.modeledJavaBytes() + 16 + partitions * 72 + stats.summaryBytes();
+			var state = mock(LmdbAdjacencyPublishedState.class);
+			var base = mock(LmdbInMemoryAdjacencyIndex.class);
+			var overlays = mock(LmdbAdjacencyOverlaySet.class);
+			var gen = mock(LmdbAdjacencyDeltaGeneration.class);
+			var catalog = spy(pinned);
+			when(state.base()).thenReturn(base);
+			when(state.overlays()).thenReturn(overlays);
+			when(state.contextCatalog()).thenReturn(contexts);
+			when(state.planeStatistics()).thenReturn(stats);
+			when(base.predicateCatalog()).thenReturn(catalog);
+			when(base.coverage()).thenReturn(LmdbAdjacencyCoverage.full());
+			when(overlays.extraSelectedSnapshot()).thenReturn(new long[0]);
+			when(overlays.generationCount()).thenReturn(1);
+			when(overlays.latestRowCount()).thenReturn(1);
+			when(gen.rowPredicateAt(0)).thenReturn(1L);
+			doAnswer(call -> {
+				LmdbAdjacencyOverlaySet.LatestRowConsumer consumer = call.getArgument(0);
+				consumer.accept(gen, 0, 0);
+				return null;
+			}).when(overlays).forEachLatestRow(any());
+			var tight = new LmdbAdjacencyMemoryAccount(workspace + metadata - 1);
+			assertThatThrownBy(() -> LmdbPagedCsfConsolidator.consolidate(state, tight, 4096))
+					.isInstanceOf(LmdbAdjacencyMemoryRefusedException.class)
+					.hasMessageContaining("replacement-base metadata");
+			assertThat(tight.totalChargedBytes()).isZero();
+			verify(catalog, never()).extendAppend(any());
+			var exact = new LmdbAdjacencyMemoryAccount(workspace + metadata);
+			doAnswer(call -> {
+				assertThat(exact.chargedBytes(MemoryKind.JAVA_METADATA)).isEqualTo(metadata);
+				var next = (LmdbAdjacencyPredicateCatalog) call.callRealMethod();
+				assertThat(next.ordinalForRaw(1)).isEqualTo(raw.length);
+				assertThat(next.modeledJavaBytes()).isEqualTo(extended.modeledJavaBytes());
+				throw new CancellationException();
+			}).when(catalog).extendAppend(any());
+			assertThatThrownBy(() -> LmdbPagedCsfConsolidator.consolidate(state, exact, 4096))
+					.isInstanceOf(CancellationException.class);
+			verify(catalog).extendAppend(any());
+			assertThat(exact.highWaterBytes()).isEqualTo(workspace + metadata);
+			assertThat(exact.totalChargedBytes()).isZero();
+			assertThat(pinned.ordinalForRaw(1)).isNegative();
+			assertThat(pinned.sortedRawIdsCopy()).containsExactly(raw);
 		}
 	}
 }
