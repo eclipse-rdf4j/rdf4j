@@ -392,7 +392,6 @@ final class LmdbNativeLexicalCandidates {
 									membership.exclusions = LmdbLiteralPostingLookup.exclusions(view,
 											recipe.needle(), recipe.mode() == CaseMode.LOWER,
 											memory::tryGrowIfAvailable);
-									membership.postingAttempted = membership.exclusions != null;
 								}
 							}
 						}
@@ -472,6 +471,12 @@ final class LmdbNativeLexicalCandidates {
 			return exclusions != null;
 		}
 
+		// Skipped batch entries advance the join without advancing the scalar sample.
+		// Try the tiny list when the directory alone would lose the initial rejection vote.
+		boolean needsBufferedScreen(boolean sampled) {
+			return exclusions == null ? sampled : !postingAttempted && misses > SAMPLE / 2;
+		}
+
 		int decision(RowState row) {
 			return decision(row, row.slots[slot]);
 		}
@@ -483,6 +488,8 @@ final class LmdbNativeLexicalCandidates {
 					|| join.row.hashedExpressionDomains || !Start.reorderable(join.row)) {
 				return;
 			}
+			// An open directory may only cover a common fragment. Once the join buffers enough
+			// rows, prefer a complete tiny intersection. Keep the directory on refusal.
 			if (loadTinyPosting(join.row, join.patternRight.p.constant, filter) >= 0) {
 				samples = 0;
 				misses = 0;
@@ -566,6 +573,9 @@ final class LmdbNativeLexicalCandidates {
 					return -1;
 				}
 				Arrays.sort(memo, 0, size);
+				// A negated witness can request a tiny posting before its first directory probe.
+				// Keep the directory as fallback until the replacement is complete.
+				exclusions = null;
 				postingSize = size;
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
 				return size;

@@ -61,17 +61,20 @@ final class LmdbVerifiedPostingSubjects {
 		// Evaluate the original object-only filter before negating any membership verdict.
 		if (!negated.errorFreeOperand || row.remainingDemand().bounded() || row.slots.length > Long.SIZE
 				|| !(outer.arg instanceof PatternPlan check) || !check.plainPredicate()
-				|| !check.s.hasSlot() || check.s.isConstant() || !check.o.isConstant() || check.o.hasSlot()
+				|| !check.s.hasSlot() || check.s.isConstant() || check.o.isConstant() == check.o.hasSlot()
 				|| !(LmdbNativeStructuralPlan.inspect(negated.delegate) instanceof ExistsFilter exists)
 				|| exists.retainedBindingNames != null
 						&& !exists.retainedBindingNames.contains(row.layout.slotName(check.s.slot))
 				|| !(exists.subPlan instanceof FilterPlan inner) || !(inner.arg instanceof PatternPlan labels)
 				|| !labels.plainPredicate() || labels.s.slot != check.s.slot
+				|| check.o.hasSlot() && check.o.slot == labels.o.slot
 				|| !LmdbNativePageFilterCursor.eligible(labels, inner.filter, inner.filterMask, row)
 				|| inner.filterMask != (1L << labels.o.slot)) {
 			return null;
 		}
-		long checks = check.population.objectDegree();
+		// An independent object is payload. Keep every outer quad, including its context
+		// multiplicity, and charge the check against the whole predicate in that case.
+		long checks = check.o.hasSlot() ? check.population.predicateRows() : check.population.objectDegree();
 		int slot = labels.o.slot;
 		long predicate = labels.p.constant;
 		var anchors = checks > 0 ? LmdbNativeLexicalCandidates.anchors(inner.filter, slot) : null;

@@ -100,18 +100,24 @@ class LmdbSubjectRestrictionPostingTest {
 			direct.publishedStateForTest().base().awaitLexicalForTest();
 			long predicate = store.getBackingStore().valueStore().getId(label);
 			try (var pin = direct.acquire(direct.publishedStateForTest().baseRevision())) {
-				var broad = direct.lexicalPostings(pin, predicate, true, "helmet", true);
+				// The single hel list streams once, just like the nonaligned silver and quartz
+				// intersections. The same IDs in four aligned helmet lists take the duplicate path.
+				var broad = direct.lexicalPostings(pin, predicate, true, "hel", true);
+				var aligned = direct.lexicalPostings(pin, predicate, true, "helmet", true);
 				var narrow = direct.lexicalPostings(pin, predicate, true, "quartz", true);
 				var skew = direct.lexicalPostings(pin, predicate, true, "silver", true);
+				reporter.publishEntry("prices", List.of(broad, aligned, narrow, skew).toString());
+				assertThat(aligned.maximumIds()).isEqualTo(broad.maximumIds());
+				assertThat(aligned.minimumReads()).isGreaterThan(broad.minimumReads());
 				assertThat(skew.minimumReads()).isEqualTo(broad.minimumReads());
 				assertThat(broad.maximumIds()).isGreaterThan(8193);
 				assertThat(skew.maximumIds()).isEqualTo(broad.maximumIds());
 				assertThat(narrow.maximumIds()).isEqualTo(broad.maximumIds());
 				assertThat(narrow.minimumReads()).isEqualTo(broad.minimumReads());
 			}
-			for (String needle : List.of("quartz", "helmet", "silver")) {
+			for (String needle : List.of("quartz", "helmet", "silver", "hel")) {
 				var expected = switch (needle) {
-				case "helmet" -> frequent;
+				case "helmet", "hel" -> frequent;
 				case "silver" -> skewed;
 				default -> rare;
 				};

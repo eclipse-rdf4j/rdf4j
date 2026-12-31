@@ -381,6 +381,7 @@ class LmdbNativeNestedPostingTest {
 	void pricesIntermediateSubjectListsAgainstTheDriver(@TempDir File directory, TestReporter reporter) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyBuildOnStart(false)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
 				.setDirectAdjacencyMaxBytes(256L << 20));
 		var repository = new SailRepository(store);
@@ -421,6 +422,10 @@ class LmdbNativeNestedPostingTest {
 				connection.commit();
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			var built = AdjacencyEngagementTestAccess.coldWork(store);
+			assertThat(built.builds()).as("one build after both commits").isOne();
+			assertThat(built.base()).isEqualTo(built.revision());
+			assertThat(built.applied()).isEqualTo(built.revision());
 			var budget = LmdbQueryMemoryManager.createForTesting(16L << 20, 16L << 20);
 			LmdbNativeHashJoin.queryMemoryOverride = budget;
 			String query = "SELECT ?item ?label ?tag WHERE { ?item <urn:kind> <urn:type> . "
@@ -429,7 +434,9 @@ class LmdbNativeNestedPostingTest {
 			var work = verifyLate(actual, query, reference(generic, query), "auto", reporter);
 			assertThat(work.toString()).contains("strategy: factorizedRows");
 			var plan = work.toGenericPlanNode();
-			assertThat(metric(plan, "lexicalSubjectRejectsActual")).isEqualTo(5005L);
+			assertThat(metric(plan, "lexicalSubjectRejectsActual"))
+					.as(() -> AdjacencyEngagementTestAccess.publicationDiagnostics(store) + "\n" + work.toJson())
+					.isEqualTo(5005L);
 			assertThat(metric(plan, "lexicalCandidateIdsActual")).isEqualTo(630L);
 			assertThat(budget.usedBytes()).isZero();
 			String streamed = query.replace("evangelista", "volt");
