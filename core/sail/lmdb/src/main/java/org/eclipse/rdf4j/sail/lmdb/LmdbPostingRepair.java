@@ -389,9 +389,24 @@ final class LmdbPostingRepair {
 					part.postings.close();
 					part = new Part(part.owner, part.from, part.to);
 					parts.set(i, part);
+					// A lane reservation does not fund the replacement directory. Recover before
+					// acquiring a reader and only while no evidence from this attempt exists.
+					long before = account.searchHeapRefusals();
+					if (!part.allocatePostings() && !(account.recoverPublication(before, this::current,
+							"posting-repair-directory") && part.allocatePostings())) {
+						return part.owner.decline("posting-allocation-refused");
+					}
+					if (!current()) {
+						return false;
+					}
 					part.run("retry");
 					if (!current() || part.resume >= 0) {
-						return part.owner.decline("heap-retry-interrupted");
+						if (part.owner.declineReason != null) {
+							return false;
+						}
+						return part.owner.decline(coordinator.isInterrupted() || !current.getAsBoolean()
+								? "heap-retry-interrupted"
+								: "heap-retry-reader-unavailable");
 					}
 				}
 				if (retryStart != 0) {
@@ -775,6 +790,17 @@ final class LmdbPostingRepair {
 			return from + length / stripes * stripe + Math.min(stripe, length % stripes);
 		}
 
+		private boolean allocatePostings() {
+			postings = LmdbTrigramIndex.createWorker(account, owner.offer, owner.keys, alphabet, true);
+			if (postings == null) {
+				return false;
+			}
+			if (owner.count <= MAX_STRIPES / 2 && to - from <= STRIPE_KEYS) {
+				postings.allowOverflowStripe(to - from);
+			}
+			return true;
+		}
+
 		private boolean scan(LmdbLexicalAccumulator reader) throws IOException {
 			// Feature selection depends on the size of the whole predicate, including when split.
 			if (owner.target.needsCompactRepair()) {
@@ -787,14 +813,8 @@ final class LmdbPostingRepair {
 						return owner.decline("compact-allocation-refused");
 					}
 				}
-			} else if (postings == null) {
-				postings = LmdbTrigramIndex.createWorker(account, owner.offer, owner.keys, alphabet, true);
-				if (postings == null) {
-					return owner.decline("posting-allocation-refused");
-				}
-				if (owner.count <= MAX_STRIPES / 2 && to - from <= STRIPE_KEYS) {
-					postings.allowOverflowStripe(to - from);
-				}
+			} else if (postings == null && !allocatePostings()) {
+				return owner.decline("posting-allocation-refused");
 			}
 			long position = resume < 0 ? from : resume;
 			// A busy wave can give even a large owner a single reader. Limit supplemental

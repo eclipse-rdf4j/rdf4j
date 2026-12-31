@@ -816,6 +816,10 @@ final class LmdbAdjacencyMemoryAccount {
 	// Called outside reservation locks after a failed private publication. The observed size
 	// is a probe, never a grant. A retry must charge each allocation again at its actual size.
 	boolean recoverPublication(long priorHeapRefusals, BooleanSupplier current) {
+		return recoverPublication(priorHeapRefusals, current, "compact-publication");
+	}
+
+	boolean recoverPublication(long priorHeapRefusals, BooleanSupplier current, String reason) {
 		long bytes;
 		synchronized (this) {
 			if (priorHeapRefusals == searchHeapRefusals) {
@@ -830,7 +834,7 @@ final class LmdbAdjacencyMemoryAccount {
 			return true;
 		}
 		return bytes <= availableBytes() - lexicalPublicationBytes() && recoverable(bytes)
-				&& buildHeap.retry("compact-publication", bytes, () -> fitsSearchGrowth(bytes) ? Boolean.TRUE : null,
+				&& buildHeap.retry(reason, bytes, () -> fitsSearchGrowth(bytes) ? Boolean.TRUE : null,
 						current) != null;
 	}
 
