@@ -17,7 +17,9 @@ import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.BitSet;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
@@ -31,6 +33,12 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.ClearSystemProperty;
 import org.junitpioneer.jupiter.SetSystemProperty;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.UnsynchronizedAppenderBase;
 
 @SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "enabled", value = "true")
 @ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "maxReplayBytes")
@@ -112,6 +120,154 @@ class LmdbReplayCapacityBoundaryTest {
 		}
 		assertThat(LmdbSnapshotFileKey.read(triples)).isEqualTo(tripleFile);
 		assertThat(LmdbSnapshotFileKey.read(values)).isEqualTo(valueFile);
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 2 })
+	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds")
+	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "requireRestore")
+	void replacementStillWritingMustSealOnlyACompleteSuffix(int lastCommit, @TempDir File directory)
+			throws Exception {
+		seed(directory);
+		var root = directory.toPath();
+		var triples = LmdbSnapshotFileKey.read(root.resolve("triples/data.mdb"));
+		var values = LmdbSnapshotFileKey.read(root.resolve("values/data.mdb"));
+		var redo = root.resolve("adjacency.snapshot.redo");
+		writeSuffix(directory, CAPACITY - 1, Trace.BOUNDARY, true);
+		assertThat(redo).hasSize(Long.BYTES + (CAPACITY - 1L) * LmdbSnapshotJournal.EVENT);
+		var predecessor = LmdbSnapshotFileKey.read(redo);
+		var original = Files.readAllBytes(redo);
+		String interval = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds";
+		String strict = LmdbAdjacencyCheckpoint.PREFIX + "requireRestore";
+		int events = 2 * (CAPACITY - 1) + lastCommit;
+		boolean fits = lastCommit == 1;
+		try {
+			System.setProperty(strict, "true");
+			System.setProperty(interval, "0");
+			appendWhileReplacing(directory, lastCommit);
+			System.clearProperty(interval);
+			if (fits) {
+				assertThat(redo).hasSize(Long.BYTES + (long) CAPACITY * LmdbSnapshotJournal.EVENT);
+				assertThat(LmdbSnapshotFileKey.read(redo)).isNotEqualTo(predecessor);
+			} else {
+				// Neither the old suffix nor a truncated final transaction can authorize this replacement.
+				assertThat(LmdbSnapshotFileKey.read(redo)).isEqualTo(predecessor);
+				assertThat(Files.readAllBytes(redo)).isEqualTo(original);
+				System.clearProperty(strict);
+			}
+			assertThat(reopen(directory, events, Trace.BOUNDARY, fits)).isEqualTo(fits ? 0L : 2L * (events + 1));
+			System.setProperty(strict, "true");
+			reopen(directory, events, Trace.BOUNDARY, true);
+		} finally {
+			System.clearProperty(strict);
+			System.clearProperty(interval);
+		}
+		assertThat(LmdbSnapshotFileKey.read(root.resolve("triples/data.mdb"))).isEqualTo(triples);
+		assertThat(LmdbSnapshotFileKey.read(root.resolve("values/data.mdb"))).isEqualTo(values);
+	}
+
+	private static void appendWhileReplacing(File directory, int lastCommit) throws Exception {
+		var image = directory.toPath().resolve("adjacency.snapshot");
+		var original = LmdbSnapshotFileKey.read(image);
+		var saved = new CountDownLatch(1);
+		var release = new CountDownLatch(1);
+		var expired = new AtomicBoolean();
+		// As in LmdbCheckpointShutdownTest, block only the writer, after force and before descriptor adoption.
+		var gate = new UnsynchronizedAppenderBase<ILoggingEvent>() {
+			@Override
+			protected void append(ILoggingEvent event) {
+				if (event.getMessage().startsWith("Saved LMDB adjacency checkpoint for ")
+						&& event.getFormattedMessage()
+								.contains("for " + directory.getAbsolutePath() + " at revision 0 ")) {
+					saved.countDown();
+					try {
+						if (!release.await(90, TimeUnit.SECONDS)) {
+							expired.set(true);
+						}
+					} catch (InterruptedException stopped) {
+						expired.set(true);
+						Thread.currentThread().interrupt();
+					}
+				}
+			}
+		};
+		var logger = (Logger) LoggerFactory.getLogger(LmdbAdjacencyCheckpoint.class);
+		var previous = logger.getLevel();
+		var store = new LmdbStore(directory, config(true));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try {
+			gate.start();
+			logger.addAppender(gate);
+			logger.setLevel(Level.INFO);
+			try (var connection = repo.getConnection()) {
+				direct = ready(store);
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				assertThat(saved.await(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.checkpointIdleForTest()).isFalse();
+				var replacement = LmdbSnapshotFileKey.read(image);
+				assertThat(replacement).isNotEqualTo(original);
+				direct.eagerFoldingForTest(false);
+				var backing = store.getBackingStore();
+				long start = backing.getTripleStore().getDataRevision();
+				try (var pin = direct.acquire(start)) {
+					var vf = connection.getValueFactory();
+					int added = 0;
+					int commits = 0;
+					// Leave one event of headroom. The final transaction must be accepted or refused as a unit.
+					while (added < CAPACITY) {
+						int batch = added == CAPACITY - 1 ? lastCommit : Math.min(BATCH, CAPACITY - 1 - added);
+						connection.begin();
+						for (int i = 0; i < batch; i++) {
+							connection.add(RDF.BAG, RDF.VALUE, vf.createLiteral(CAPACITY + added));
+							added++;
+						}
+						connection.commit();
+						commits++;
+						assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+						assertThat(direct.applierStateForTest().appliedRevision()).isEqualTo(start + commits);
+						assertThat(direct.applierStateForTest().gapFromRevision()).isEqualTo(Long.MAX_VALUE);
+					}
+					assertThat(commits).isEqualTo(129);
+					foldThrough(direct, start + commits);
+					assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+					assertThat(direct.checkpointIdleForTest()).isFalse();
+					release.countDown();
+					awaitImage(direct, image);
+					assertThat(expired.get()).isFalse();
+					assertThat(LmdbSnapshotFileKey.read(image)).isEqualTo(replacement);
+					assertThat(backing.valueStore().allowsAdjacencyCheckpoint()).isTrue();
+					assertAnswers(connection, CAPACITY - 1 + added, Trace.BOUNDARY);
+					assertThat(pin.isExact()).isTrue();
+					assertThat(pin.base().csfBase().totalQuadCount(0)).isEqualTo(CAPACITY);
+					long subject = backing.valueStore().getId(RDF.BAG);
+					long predicate = backing.valueStore().getId(RDF.VALUE);
+					try (var rows = direct.tryOpen(pin, null, subject, predicate, -1, 0, true)) {
+						assertThat(rows).isNotNull();
+						long firstNew = backing.valueStore().getId(vf.createLiteral(CAPACITY));
+						for (int i = 0; i < CAPACITY; i++) {
+							var row = rows.next();
+							if (row == null || row[TripleIndex.OBJ_IDX] == firstNew) {
+								throw new AssertionError("Unexpected pinned row at " + i);
+							}
+						}
+						assertThat(rows.next()).isNull();
+					}
+				}
+			}
+		} finally {
+			release.countDown();
+			logger.detachAppender(gate);
+			logger.setLevel(previous);
+			gate.stop();
+			repo.shutDown();
+		}
+		if (lastCommit == 1) {
+			assertThat(direct.closedCheckpoint()).hasSize(64);
+		} else {
+			assertThat(direct.closedCheckpoint()).isNull();
+		}
+		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
 	}
 
 	private static void appendAfterReplay(File directory, int event, boolean refresh) throws Exception {
