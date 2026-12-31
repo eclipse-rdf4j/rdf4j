@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.Closeable;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -416,7 +417,8 @@ final class LmdbSnapshotFiles {
 				replacePostings(meta, body, digest);
 			} else if (meta.previous != null && body.previous != null) {
 				// Only the first name can need undoing. Keep the old descriptor without copying its contents.
-				try (var undo = new Staged(meta, ".rollback")) {
+				var undo = new Staged(meta, ".rollback");
+				try (Closeable cleanup = undo::retireRollback) {
 					publishPair(meta, body, undo.tryLink(meta.previous) ? undo : null);
 				}
 			} else {
@@ -1046,6 +1048,21 @@ final class LmdbSnapshotFiles {
 				}
 			}
 			created = null;
+		}
+
+		private void retireRollback() throws IOException {
+			try {
+				close();
+			} catch (IOException first) {
+				// A transient denial must not invalidate an already published pair. Recheck the
+				// link identity on the single retry, since another file may now occupy the name.
+				try {
+					close();
+				} catch (IOException second) {
+					first.addSuppressed(second);
+					throw first;
+				}
+			}
 		}
 
 		@Override

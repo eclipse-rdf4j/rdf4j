@@ -18,6 +18,7 @@ import static org.mockito.Mockito.mockStatic;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -175,6 +176,87 @@ class LmdbSnapshotPublicationCancellationTest {
 				assertThat(current.csfBase().findLocalReference(0, 0, first)).isZero();
 				assertThat(pinned.csfBase().findLocalReference(0, 0, first)).isNotZero();
 				assertThat(pinned.csfBase().findLocalReference(0, 0, next)).isZero();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private enum Retirement {
+		ONCE,
+		REPLACED,
+		PERMANENT
+	}
+
+	@ParameterizedTest
+	@EnumSource(Retirement.class)
+	void retryRetiringOnlyTheOwnedDescriptorAfterBothMoves(Retirement denial, @TempDir Path root) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		var files = new LmdbSnapshotFiles(root, account);
+		var config = new byte[32];
+		var meta = root.resolve("adjacency.snapshot.meta");
+		var undo = root.resolve("triples/.adjacency.snapshot.meta.rollback");
+		var staging = undo.resolveSibling(".adjacency.snapshot.part");
+		byte[] digest;
+		try (var base = build(root, account, 1)) {
+			digest = files.save(base, config);
+		}
+		boolean links = supportsLinks(meta, undo.resolveSibling("probe"));
+		var original = LmdbSnapshotFileKey.read(meta);
+		var foreign = Files.copy(meta, root.resolve("foreign"));
+		var replacement = LmdbSnapshotFileKey.read(foreign);
+		var checks = new AtomicInteger();
+		try (var pinned = files.load(digest, config, 0, LmdbAdjacencyCoverage.full(), 1L << 20,
+				LmdbNodePredicateOptions.DISABLED);
+				var changed = build(Files.createDirectory(root.resolve("changed")), account, 4)) {
+			var charge = account.totalChargedBytes();
+			byte[] published = null;
+			// Deny the identity check immediately before unlink, only once both files have moved.
+			try (var ignored = mockStatic(LmdbSnapshotFileKey.class, invocation -> {
+				if (undo.equals(invocation.getArgument(0)) && Files.notExists(staging)) {
+					int attempt = checks.incrementAndGet();
+					if (attempt == 1 && denial == Retirement.REPLACED) {
+						Files.move(foreign, undo, StandardCopyOption.REPLACE_EXISTING);
+					}
+					if (attempt == 1 || denial == Retirement.PERMANENT) {
+						throw new AccessDeniedException("retirement " + attempt);
+					}
+				}
+				return invocation.callRealMethod();
+			})) {
+				if (links && denial == Retirement.PERMANENT) {
+					assertThatIOException().isThrownBy(() -> files.save(changed, config))
+							.isInstanceOf(AccessDeniedException.class)
+							.withMessage("retirement 1")
+							.satisfies(failure -> {
+								assertThat(failure.getSuppressed()).hasSize(1);
+								assertThat(failure.getSuppressed()[0]).hasMessage("retirement 2");
+							});
+				} else {
+					published = files.save(changed, config);
+				}
+			}
+			assertThat(checks.get()).isEqualTo(links ? 2 : 0);
+			assertThat(account.totalChargedBytes()).isEqualTo(charge);
+			if (!links || denial == Retirement.ONCE) {
+				assertThat(undo).doesNotExist();
+			} else {
+				assertThat(LmdbSnapshotFileKey.read(undo))
+						.isEqualTo(denial == Retirement.REPLACED ? replacement : original);
+			}
+			if (links && denial == Retirement.PERMANENT) {
+				// An occupied name cannot authorize deletion and must not block a later save.
+				published = files.save(changed, config);
+				assertThat(LmdbSnapshotFileKey.read(undo)).isEqualTo(original);
+			}
+			var reopened = new LmdbSnapshotFiles(root, account);
+			try (var current = reopened.load(published, config, 0, LmdbAdjacencyCoverage.full(), 1L << 20,
+					LmdbNodePredicateOptions.DISABLED)) {
+				long oldKey = ValueIds.createId(ValueIds.T_URI, 1);
+				long newKey = ValueIds.createId(ValueIds.T_URI, 4);
+				assertThat(current.csfBase().findLocalReference(0, 0, oldKey)).isZero();
+				assertThat(current.csfBase().findLocalReference(0, 0, newKey)).isNotZero();
+				assertThat(pinned.csfBase().findLocalReference(0, 0, oldKey)).isNotZero();
+				assertThat(pinned.csfBase().findLocalReference(0, 0, newKey)).isZero();
 			}
 		}
 		assertThat(account.totalChargedBytes()).isZero();
