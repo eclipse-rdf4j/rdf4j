@@ -219,14 +219,18 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 		var lender = planes[source];
 		boolean shared = lender != null && LmdbLexicalChanges.postings(lender) == owner;
-		if (base == null || base.baseRevision() == 0 || !owner.hasCompactPostings()
+		// A reweighted lender has a new regular index. Only intact borrowers can elect
+		// another representative. A correction retains historical candidates, not current counts.
+		boolean compact = owner.hasCompactPostings();
+		if (base == null || base.baseRevision() == 0
+				|| !compact && (shared || !owner.hasTrigrams() || planes[slot].changes != null)
 				|| shared && (lender.changes == null || canLendCompact(base, source, lender, owner, planes[slot]))) {
 			return shared ? source : slot;
 		}
 		for (int i = source + 4; i < slot; i += 4) {
 			var sibling = planes[i];
 			if (sibling != null && LmdbLexicalChanges.postings(sibling) == owner
-					&& (sibling.changes == null || canLendCompact(base, i, sibling, owner, planes[slot]))) {
+					&& (sibling.changes == null || compact && canLendCompact(base, i, sibling, owner, planes[slot]))) {
 				return i;
 			}
 		}
