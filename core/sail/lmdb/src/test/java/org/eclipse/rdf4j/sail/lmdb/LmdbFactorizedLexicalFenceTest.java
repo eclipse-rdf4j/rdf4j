@@ -32,6 +32,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated
+@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "4")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.unicodePostings", value = "true")
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "false")
@@ -211,6 +212,8 @@ class LmdbFactorizedLexicalFenceTest {
 				var learn = (SailTupleQuery) c.prepareTupleQuery(learnQuery);
 				learn.setIncludeInferred(false);
 				learn.setLmdbResultCacheRequested(false);
+				// Train through incoming page evaluation regardless of the machine-dependent group plan.
+				learn.setForcedLmdbExecutionStrategy("irAggregateParallelInterpreted");
 				try (var rows = learn.evaluate()) {
 					assertThat(rows.stream().map(row -> row.getValue("n").stringValue()).toList())
 							.containsExactlyInAnyOrder("77", "1");
@@ -235,6 +238,7 @@ class LmdbFactorizedLexicalFenceTest {
 				var broadLearn = (SailTupleQuery) c.prepareTupleQuery(learnQuery.replace("ford", "ord"));
 				broadLearn.setIncludeInferred(false);
 				broadLearn.setLmdbResultCacheRequested(false);
+				broadLearn.setForcedLmdbExecutionStrategy("irAggregateParallelInterpreted");
 				try (var rows = broadLearn.evaluate()) {
 					assertThat(rows.stream().map(row -> row.getValue("n").stringValue()).toList())
 							.containsExactlyInAnyOrder("6000", "1");
