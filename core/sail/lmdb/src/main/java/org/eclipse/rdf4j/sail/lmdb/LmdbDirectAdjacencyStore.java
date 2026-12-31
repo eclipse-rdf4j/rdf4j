@@ -2048,7 +2048,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				var admitted = laggingIndex && log.headRevision() != dictionaryRevision ? null : worker;
 				summaries.fold(updated, previous, previous.summaries(), prefix, admitted, suffix,
 						laggingIndex ? overlays : null, prefix == overlays && admitted != null
-								&& prefix.generationCount() > 1 && log.headRevision() == cut
+								&& log.headRevision() == cut
 								&& valueStore.allowsAdjacencyCheckpoint() && snapshot.availableWorkers() > 0);
 			} catch (IOException failure) {
 				throw new UncheckedIOException(failure);

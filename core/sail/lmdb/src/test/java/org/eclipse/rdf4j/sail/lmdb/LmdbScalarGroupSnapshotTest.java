@@ -65,7 +65,8 @@ class LmdbScalarGroupSnapshotTest {
 				when(domain.shardStartPage(127L)).thenReturn(63L);
 			}
 			// 128 pages in two aligned groups or three groups with an explicit offset directory.
-			long plane = 184L + (split ? 3 * 8 + 24 + 4 * 4 : 2 * 8);
+			// Include both the pending live tail and runtime partial pair references.
+			long plane = 192L + (split ? 3 * 8 + 24 + 4 * 4 : 2 * 8);
 			long directory = LmdbPageSummaries.directoryBytes(1);
 			long limit = directory + plane + 224; // one width-zero block
 			long[] words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];

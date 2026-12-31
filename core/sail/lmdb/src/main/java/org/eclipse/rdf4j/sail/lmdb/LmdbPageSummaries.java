@@ -2642,6 +2642,19 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 	}
 
+	record PartialPair(LmdbLexicalChanges.CorrectionPair indexes, long[] touched, int count, Charge charge)
+			implements AutoCloseable {
+		boolean unknown(long id) {
+			return Arrays.binarySearch(touched, 0, count, id) >= 0;
+		}
+
+		@Override
+		public void close() {
+			indexes.close();
+			charge.close();
+		}
+	}
+
 	static final class Plane {
 		private int firstSlot = -1;
 		private int characterSource = -1;
@@ -2686,6 +2699,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 		// An optional complete pair belongs only to this plane. Snapshots preserve the
 		// ordinary directory and never serialize a partial owner as complete.
 		LmdbLexicalChanges.CorrectionPair pairedCorrections;
+		// Runtime bound lookups only. This pair cannot enumerate or serialize the current corrections.
+		PartialPair partialPair;
 		LmdbLexicalChanges.LiveTail liveTail;
 		LmdbFoldedPostingRanks foldedRanks;
 
@@ -3072,6 +3087,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 				if (liveTail != null) {
 					liveTail.postings().close();
 				}
+				if (partialPair != null) {
+					partialPair.close();
+				}
 				if (pairedCorrections != null) {
 					pairedCorrections.close();
 				}
@@ -3257,7 +3275,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	private static long planeBytes(long count, int groups) {
 		// No auxiliary directory on globally aligned planes.
-		return 184L + (groups == 0 ? 8 * Math.ceilDiv(count, GROUP) : 8L * groups + 24 + 4L * (groups + 1));
+		return 192L + (groups == 0 ? 8 * Math.ceilDiv(count, GROUP) : 8L * groups + 24 + 4L * (groups + 1));
 	}
 
 	private Plane allocate(int slot, KeyDomain domain) {
@@ -3731,7 +3749,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 						&& target.changes == source.changes && target.correctionIndex == null) {
 					recoverCorrections(target, domain, worker);
 				}
-				if (allowPair && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+				if (allowPair && prefix.generationCount() == 1 && source != null
+						&& source.pairedCorrections != null && target.changes != null
+						&& target.correctionIndex == null && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+						&& !worker.unavailable() && !worker.stopped()) {
+					retainPartialPair(source, target, predicate, prefix.generation(0));
+				}
+				if (allowPair && prefix.generationCount() > 1 && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
 						&& source != null && source.changes != null && source.correctionIndex != null
 						&& target.correctionIndex == null && target.changes != null
 						&& target.changes != source.changes) {
@@ -3759,6 +3783,48 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 			bytes -= sharedMaskBytes(slot, target);
 			missingPages += pages - target.known;
+		}
+	}
+
+	// A single confirmed edit can invalidate any old decision, including a previously absent
+	// candidate. Keep every touched incoming ID uncertain. Never chain through a partial pair.
+	private void retainPartialPair(Plane source, Plane target, long predicate, LmdbAdjacencyDeltaGeneration edit) {
+		if (edit.firstRevision() != edit.revision() || !edit.solePredicate(predicate)
+				|| edit.rowCount() > LmdbLexicalChanges.BATCH_SIZE || target.changes.derived()
+				|| target.changes.exceptionCount() <= LmdbLexicalChanges.BATCH_SIZE) {
+			return;
+		}
+		int rows = (int) edit.rowCount();
+		var charge = account.tryChargeSearch(160L + Long.BYTES * (long) rows);
+		if (charge == null) {
+			return;
+		}
+		try {
+			long[] touched = new long[rows];
+			int count = 0;
+			for (int row = 0; row < rows; row++) {
+				if (edit.rowPlaneAt(row) != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+					continue;
+				}
+				long id = edit.rowKeyAt(row);
+				if (id <= 0 || count > 0 && touched[count - 1] >= id) {
+					return;
+				}
+				touched[count++] = id;
+			}
+			if (count == 0 || Thread.currentThread().isInterrupted()) {
+				return;
+			}
+			var partial = new PartialPair(source.pairedCorrections, touched, count, charge);
+			partial.indexes().retain();
+			target.partialPair = partial;
+			long retained = charge.bytes() + partial.indexes().bytes();
+			target.bytes += retained;
+			bytes += retained;
+		} finally {
+			if (target.partialPair == null) {
+				charge.close();
+			}
 		}
 	}
 

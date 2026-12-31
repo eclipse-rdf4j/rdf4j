@@ -113,7 +113,9 @@ public final class LmdbLiteralPostingLookup {
 		} else {
 			fenced = null;
 		}
-		LongPredicate edits = fenced == null ? null : pairedMisses(facts.pairedCorrections, needle, lower, reserve);
+		var partial = touched == null ? facts.partialPair : null;
+		var pair = partial == null ? facts.pairedCorrections : partial.indexes();
+		LongPredicate edits = fenced == null ? null : pairedMisses(pair, needle, lower, reserve);
 		long predicate = local.summaryPredicate();
 		LongPredicate checked = id -> {
 			if (local.postingGapKeys() != keys || local.summaryPredicate() != predicate) {
@@ -123,7 +125,7 @@ public final class LmdbLiteralPostingLookup {
 				return false;
 			}
 			if (changes != null && (fenced == null ? changes.contains(id) : fenced.test(id))) {
-				return edits != null && edits.test(id);
+				return edits != null && (partial == null || !partial.unknown(id)) && edits.test(id);
 			}
 			return screen.test(id);
 		};

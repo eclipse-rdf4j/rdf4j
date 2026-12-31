@@ -426,6 +426,28 @@ class LmdbLaggingCorrectionIndexTest {
 					direct.consolidateNowForTest();
 					results(writer, STABLE, LAST, VF.createLiteral("next helmet", "fr"));
 					late(writer, Phase.REFOLDED);
+					var refolded = direct.publishedStateForTest().base();
+					var scope = refolded.eager(refolded.bindPredicate(predicate),
+							LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+					assertThat(scope.pairedCorrections).isNull();
+					assertThat(scope.partialPair.count()).isEqualTo(2);
+					assertThat(scope.partialPair.unknown(backing.valueStore().getId(LAST))).isFalse();
+					var next = VF.createLiteral("next helmet", "fr");
+					assertThat(scope.partialPair.unknown(backing.valueStore().getId(next))).isTrue();
+					graphHits(writer, LAST);
+					graphHits(pinned, FIRST, LAST);
+					writer.begin();
+					writer.add(ITEM, LABEL, FIRST, OTHER);
+					writer.commit();
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					graphHits(writer, LAST, FIRST);
+					direct.consolidateNowForTest();
+					var again = direct.publishedStateForTest().base();
+					assertThat(again.eager(again.bindPredicate(predicate),
+							LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT).partialPair).isNull();
+					graphHits(writer, LAST, FIRST);
+					graphHits(pinned, FIRST, LAST);
+					results(writer, STABLE, FIRST, LAST, next);
 					results(pinned, STABLE, FIRST, LAST);
 					pinned.rollback();
 				}
@@ -783,6 +805,17 @@ class LmdbLaggingCorrectionIndexTest {
 		late(db, phase);
 	}
 
+	private static void graphHits(RepositoryConnection db, Literal... expected) {
+		var query = (SailTupleQuery) db.prepareTupleQuery("SELECT ?o WHERE { "
+				+ "VALUES ?g { <urn:item> <urn:other> } GRAPH ?g { ?s <urn:label> ?o } "
+				+ "FILTER(CONTAINS(STR(?o),'helmet')) }");
+		query.setIncludeInferred(false);
+		query.setLmdbResultCacheRequested(false);
+		try (var rows = query.evaluate()) {
+			assertThat(rows.stream().map(row -> row.getValue("o"))).containsExactlyInAnyOrder(expected);
+		}
+	}
+
 	private static void late(RepositoryConnection db, Phase phase) {
 		boolean changed = phase == Phase.OVERLAY || phase == Phase.REFOLDED;
 		var bound = (SailTupleQuery) db.prepareTupleQuery("SELECT ?o WHERE { "
@@ -806,8 +839,8 @@ class LmdbLaggingCorrectionIndexTest {
 			assertThat(evaluations).isEqualTo(4);
 			assertThat(skips).isGreaterThan(140_000);
 		} else if (phase == Phase.REFOLDED) {
-			// The replacement base drops the pair. Changed IDs need the original filter.
-			assertThat(evaluations).isBetween(3070L, 3074L);
+			// Only the changed ID needs the original filter beside the three proven hits.
+			assertThat(evaluations).isEqualTo(4);
 			assertThat(skips).isGreaterThan(140_000);
 		} else {
 			assertThat(evaluations).isEqualTo(3);
