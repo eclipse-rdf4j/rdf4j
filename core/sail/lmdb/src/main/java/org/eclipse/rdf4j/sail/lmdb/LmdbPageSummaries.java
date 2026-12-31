@@ -614,6 +614,42 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 	}
 
+	// Revisit only freshly offered mixed owners, after ordinary repairs. Bound total extra root
+	// visits by the original full-width offer. All overlap still competes for the live account.
+	void retryMixedAnchors(LmdbInMemoryAdjacencyIndex base, LmdbLexicalBuildCoordinator.MixedOffer offer,
+			LmdbPostingRepair.Supplements retry) throws IOException {
+		long left = offer.grant() / 128;
+		for (int p = offer.predicates().nextSetBit(0); p >= 0
+				&& retry.active(); p = offer.predicates().nextSetBit(p + 1)) {
+			int slot = p * 4 + LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			var plane = planes[slot];
+			if (plane == null || plane.firstSlot >= 0 || plane.known != plane.pages || plane.characters != null
+					|| plane.changes == null || !plane.changes.exclusiveFreshExceptions()) {
+				continue;
+			}
+			long count = base.keyDomain(p, slot % 4).keyCount();
+			if (count > left) {
+				continue;
+			}
+			var original = LmdbLexicalChanges.postings(plane);
+			if (original == null) {
+				continue;
+			}
+			try (var copy = original.stageMixedRetry(account)) {
+				if (copy == null || !retry.admitFresh(slot, count)) {
+					continue;
+				}
+				left -= count;
+				long before = original.bytes();
+				if (retry.build(base, slot, count, copy, plane.changes, original)) {
+					long growth = original.bytes() - before;
+					plane.bytes += growth;
+					bytes += growth;
+				}
+			}
+		}
+	}
+
 	// A seal can still fail its immediate retry while other publication scratch is live.
 	// Reuse complete worker inputs after that scratch drains, without reopening the dictionary.
 	void retryCompactOwners(LmdbInMemoryAdjacencyIndex base, LmdbLanguageHistogram.Worker workers,

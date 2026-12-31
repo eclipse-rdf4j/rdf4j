@@ -12,11 +12,18 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.SplittableRandom;
 import java.util.concurrent.TimeUnit;
@@ -57,6 +64,125 @@ class LmdbMixedPostingAdmissionTest {
 
 	private static final int KEYS = 262_144;
 	private static final int INCOMING = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void repairOnlyRefusedMixedPostingsAfterRelease(@TempDir File directory) throws Exception {
+		mixedRecovery(directory, false, 0);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void retainRefusedMixedPostingsUnderPressure(@TempDir File directory) throws Exception {
+		mixedRecovery(directory, true, 0);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void recoverOnlyAnchorsWithinLiveOverlap(@TempDir File directory) throws Exception {
+		mixedRecovery(directory, false, 64L << 20);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void declineIncompleteShadowWithinLiveOverlap(@TempDir File directory) throws Exception {
+		mixedRecovery(directory, true, 6L << 20);
+	}
+
+	private static void mixedRecovery(File directory, boolean pressure, long overlap) throws Exception {
+		seed(directory, false, false, true);
+		var store = new LmdbStore(directory, options().setDirectAdjacencyEnabled(false));
+		var repo = new SailRepository(store);
+		long max = Runtime.getRuntime().maxMemory();
+		var account = spy(new LmdbAdjacencyMemoryAccount(2 * max));
+		try (var c = repo.getConnection()) {
+			var backing = store.getBackingStore();
+			var values = backing.valueStore();
+			var offered = new AtomicInteger();
+			try (var family = new LmdbAdjacencyBuildTxnFamily(backing.getTripleStore(), 1);
+					var snapshot = values.tryLexicalBuildSnapshot();
+					var base = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), account,
+							1L << 20, 1L << 16, 1, null, LmdbNodePredicateOptions.ALL_PLANES,
+							values::literalDatatypeIds);
+					var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes() - (384L << 20))) {
+				assertThat(hold).isNotNull();
+				var child = account.guardedBudget(12L << 20, max);
+				doAnswer(call -> {
+					offered.incrementAndGet();
+					return child;
+				}).when(account).guardedBudget(anyLong(), anyLong());
+				// Keep the same initial borrowing threshold. Test both preflight refusal and
+				// a later cap imposed when the private reader opens alongside the original.
+				doAnswer(call -> pressure && overlap == 0 && offered.get() != 0 ? 0L : 124L << 20)
+						.when(account)
+						.searchForecastHeap();
+				var opens = new AtomicInteger();
+				values.beforeLexicalWorkerForTest = () -> {
+					if (opens.incrementAndGet() == 1) {
+						assertThat(hold.adjustTo(0)).isTrue();
+					} else if (overlap > 0) {
+						assertThat(hold.adjustTo(account.availableBytes() - overlap)).isTrue();
+					}
+				};
+				String status = LmdbLexicalBuildCoordinator.rebuild(base, snapshot, account);
+				if (overlap > 0) {
+					assertThat(opens.get()).as(status).isEqualTo(2);
+					assertThat(hold.adjustTo(0)).isTrue();
+				}
+				assertThat(offered.get()).isOne();
+				assertThat(child.searchHeapRefusals()).as(status + " " + child.highWaterBytes()).isPositive();
+				long ordinal = base.bindPredicate(values.getId(c.getValueFactory().createIRI("urn:mixed")));
+				var plane = base.eager(ordinal, INCOMING);
+				assertThat(plane.changes.exceptionCount()).isEqualTo(3);
+				var postings = LmdbLexicalChanges.postings(plane);
+				var layout = new LmdbLexicalAnchors.Layout();
+				postings.recordCoverage(layout);
+				try (var pin = plane.changes.retain(); var reader = postings.retain()) {
+					assertThat(pin.exclusiveFreshExceptions()).isFalse();
+					assertThat(reader.stageMixedRetry(account)).isNull();
+				}
+				assertThat(plane.changes.exclusiveFreshExceptions()).isTrue();
+				var descriptor = new ByteArrayOutputStream();
+				var path = directory.toPath().resolve("anchor-payload");
+				try (var file = Files.newOutputStream(path);
+						var out = new LmdbSnapshotOutput(descriptor, file)) {
+					postings.exclusiveWorkerPostings().writeSnapshot(out);
+				}
+				try (var payload = FileChannel.open(path);
+						var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), payload,
+								null);
+						var restored = LmdbTrigramIndex.readSnapshot(in, account)) {
+					var restoredLayout = new LmdbLexicalAnchors.Layout();
+					restored.recordCoverage(restoredLayout);
+					assertThat(restoredLayout.incompleteBuckets()).isEqualTo(layout.incompleteBuckets());
+					assertThat(restored.candidates("helmet", true)).isEqualTo(postings.candidates("helmet", true));
+					assertThat(in.read()).isEqualTo(-1);
+					assertThat(payload.position()).isEqualTo(payload.size());
+				}
+				if (pressure) {
+					assertThat(layout.incompleteBuckets()).as(status).isPositive();
+					if (overlap > 0) {
+						assertThat(account.searchBudgetRefusals()).isPositive();
+					}
+					assertThat(LmdbLexicalChanges.postings(plane)).isSameAs(postings);
+				} else {
+					assertThat(layout.incompleteBuckets()).as(status).isZero();
+					// A posting can include colliding fingerprints. Apply the original residual.
+					var matches = new ArrayList<Long>();
+					for (long id : postings.candidates("helmet", true)) {
+						if (values.getValue(id).stringValue().contains("helmet")) {
+							matches.add(id);
+						}
+					}
+					assertThat(matches)
+							.containsExactly(values.getId(c.getValueFactory().createLiteral("helmet-target")));
+				}
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
 
 	@Test
 	@RestoreSystemProperties

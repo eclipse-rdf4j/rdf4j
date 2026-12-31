@@ -627,6 +627,53 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				missing, lost, retained, account.searchHeapRefusals() - heap, account.searchBudgetRefusals() - budget);
 	}
 
+	record AnchorReplay(boolean ordinary, boolean regions) {
+	}
+
+	AnchorReplay anchorReplay() {
+		return new AnchorReplay(anchors != null && anchors.refusedFamily(),
+				mixedRegions != null && mixedRegions.refusedFamily());
+	}
+
+	boolean refusedAnchors() {
+		return anchors != null && anchors.refusedFamily() || mixedRegions != null && mixedRegions.refusedFamily();
+	}
+
+	// The replacement traversed the same pinned domain and skipped exactly the same exception IDs.
+	// Exchange only independently complete families. The temporary owner releases the old storage.
+	String replaceAnchors(LmdbTrigramIndex candidate, AnchorReplay replay) {
+		if (!compatible || !candidate.compatible || outsideLetters != candidate.outsideLetters
+				|| !Arrays.equals(extra, candidate.extra) || !replay.equals(anchorReplay())) {
+			return "incompatible";
+		}
+		boolean plain = replay.ordinary();
+		boolean regions = replay.regions();
+		if (plain) {
+			String refusal = candidate.anchors == null ? "missing" : candidate.anchors.replacementRefusal(anchors);
+			if (refusal != null) {
+				return "ordinary-" + refusal;
+			}
+		}
+		if (regions) {
+			String refusal = candidate.mixedRegions == null ? "missing"
+					: candidate.mixedRegions.replacementRefusal(mixedRegions);
+			if (refusal != null) {
+				return "regions-" + refusal;
+			}
+		}
+		if (plain) {
+			var old = anchors;
+			anchors = candidate.anchors;
+			candidate.anchors = old;
+		}
+		if (regions) {
+			var old = mixedRegions;
+			mixedRegions = candidate.mixedRegions;
+			candidate.mixedRegions = old;
+		}
+		return plain || regions ? null : "not-needed";
+	}
+
 	long anchorBytes() {
 		return anchors.bytes() + (mixedRegions == null ? 0 : mixedRegions.bytes());
 	}
@@ -980,13 +1027,20 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			mid = right;
 		}
 		// Let short postings grow before optional longer windows compete for the same bytes.
-		if (recordId && (units >= 5 || hasHanPair(text, units))) {
+		if (recordId) {
+			addAnchors(id, text, units, true, true);
+		}
+	}
+
+	// One private overlap pass must not pay for short lists or families that will never move.
+	void addAnchors(long id, char[] text, int units, boolean ordinary, boolean regions) {
+		if (ordinary && (units >= 5 || hasHanPair(text, units))) {
 			anchors = anchors.writable();
 			anchors.add(id, text, units, this);
 		}
 		// A new meaning for a reused ID needs its own entry. Old entries can only
 		// add residual checks. A multiplicity-only change does not add membership.
-		if (mixedRegions != null && recordId && units >= 3) {
+		if (regions && mixedRegions != null && units >= 3) {
 			mixedRegions.add(id, text, units, this);
 		}
 	}

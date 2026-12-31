@@ -181,7 +181,7 @@ final class LmdbPostingRepair {
 			return false;
 		}
 
-		private boolean active() {
+		boolean active() {
 			return !Thread.currentThread().isInterrupted() && current.getAsBoolean();
 		}
 
@@ -200,7 +200,15 @@ final class LmdbPostingRepair {
 
 		boolean build(LmdbInMemoryAdjacencyIndex base, int slot, long count, LmdbCharacterSummary target,
 				LmdbLexicalChanges changes) throws IOException {
+			return build(base, slot, count, target, changes, null);
+		}
+
+		boolean build(LmdbInMemoryAdjacencyIndex base, int slot, long count, LmdbCharacterSummary target,
+				LmdbLexicalChanges changes, LmdbCharacterSummary original) throws IOException {
 			int limit = Math.min(snapshot.availableWorkers(), LmdbLexicalBuildCoordinator.repairWorkerLimit());
+			if (original != null) {
+				limit = Math.min(limit, 1);
+			}
 			for (int width = (int) Math.min(limit, Math.max(1, count / MIN_SLICE_KEYS)); width > 0; width--) {
 				try (var reservation = width == 1 ? account.buildScratch(LANE_BYTES, current)
 						: account.tryReserveLexicalScratch(width * LANE_BYTES)) {
@@ -219,7 +227,24 @@ final class LmdbPostingRepair {
 					}
 					var nextRepair = new LmdbPostingRepair(snapshot, account, current, width, offer, reservation);
 					try {
-						if (!nextRepair.add(base, slot, target, changes) || !nextRepair.finish()) {
+						boolean staged;
+						LmdbTrigramIndex.AnchorReplay replay = null;
+						if (original == null) {
+							staged = nextRepair.add(base, slot, target, changes);
+						} else {
+							var owner = new Owner(base.keyDomain(slot / 4, slot % 4), target, changes, offer,
+									nextRepair.alphabet);
+							owner.slot = slot;
+							var source = original.exclusiveWorkerPostings();
+							if (source == null) {
+								decision(slot, "mixed-retry-shared");
+								return false;
+							}
+							replay = source.anchorReplay();
+							owner.replay = replay;
+							staged = nextRepair.enqueue(owner);
+						}
+						if (!staged || !nextRepair.finish()) {
 							String reason = nextRepair.current() ? "supplement-declined" : "supplement-interrupted";
 							if (!nextRepair.owners.isEmpty() && nextRepair.owners.getFirst().declineReason != null) {
 								reason = nextRepair.owners.getFirst().declineReason;
@@ -229,6 +254,13 @@ final class LmdbPostingRepair {
 									+ "dictionaryReads={} workers={} anchors={} folded={}", slot / 4, reason,
 									nextRepair.keys, nextRepair.reads, width, offer.anchors(), offer.folded());
 							return false;
+						}
+						if (original != null) {
+							String refusal = active() ? original.replaceAnchors(target, replay) : "interrupted";
+							if (refusal != null) {
+								decision(slot, "mixed-retry-" + refusal);
+								return false;
+							}
 						}
 						if (primary != null) {
 							if (nextRepair.proofs != null) {
@@ -240,7 +272,7 @@ final class LmdbPostingRepair {
 							primary.added++;
 						}
 						added++;
-						decision(slot, "supplement-built");
+						decision(slot, original == null ? "supplement-built" : "mixed-retry-built");
 						return true;
 					} finally {
 						nextRepair.closePool();
@@ -382,7 +414,7 @@ final class LmdbPostingRepair {
 				}
 				// A failed growth permanently poisons an affected block even if the heap recovers.
 				// Rebuild only the damaged private range, once, before merging any of its evidence.
-				if (part.heapLoss && current() && snapshot.availableWorkers() > 0
+				if (part.heapLoss && part.owner.replay == null && current() && snapshot.availableWorkers() > 0
 						&& account.buildLexicalHeadroom(LANE_BYTES, this::current)) {
 					logger.info("Adjacency posting repair retry slot={} from={} to={} reason=heap-coverage-loss",
 							part.owner.slot, part.from, part.to);
@@ -569,6 +601,7 @@ final class LmdbPostingRepair {
 		MixedProof proof;
 		LmdbPageSummaries.Plane foldedPlane;
 		int slot = -1;
+		LmdbTrigramIndex.AnchorReplay replay;
 
 		boolean matchesTotals() {
 			return foldedPlane == null ? target.matchesPostingTotals(weight, length)
@@ -882,8 +915,9 @@ final class LmdbPostingRepair {
 					if (!literal || compact != null && LmdbCompactLiteralPostings.inlineException(id)) {
 						return owner.decline("unverified-exception");
 					}
-					int points = compact == null ? reader.collectPostings(id, count, postings)
-							: reader.collectCompact(id, compact);
+					int points = owner.replay != null ? reader.collectAnchors(id, postings, owner.replay)
+							: compact == null ? reader.collectPostings(id, count, postings)
+									: reader.collectCompact(id, compact);
 					if (points < 0 && resume < 0 && reader.unavailable() && !reader.stopped()
 							&& snapshot.availableWorkers() == 0) {
 						progress(pending);

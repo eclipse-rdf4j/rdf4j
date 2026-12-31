@@ -93,6 +93,10 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		keys = NO_EDITS;
 	}
 
+	boolean exclusiveFreshExceptions() {
+		return prefix == null && gaps == null && charge.exclusive() && keys.length > 0;
+	}
+
 	boolean derived() {
 		return gaps != null;
 	}

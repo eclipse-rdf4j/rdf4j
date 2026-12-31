@@ -336,6 +336,20 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 		return trigrams == null ? 0 : trigrams.priceRestoredRegions();
 	}
 
+	LmdbCharacterSummary stageMixedRetry(LmdbAdjacencyMemoryAccount account) {
+		return charge.exclusive() && trigrams != null && trigrams.refusedAnchors()
+				? missingMixed(account, weight, length)
+				: null;
+	}
+
+	String replaceAnchors(LmdbCharacterSummary candidate, LmdbTrigramIndex.AnchorReplay replay) {
+		if (!charge.exclusive() || trigrams == null || candidate.trigrams == null
+				|| !matchesPostingTotals(candidate.weight, candidate.length)) {
+			return "owner-changed";
+		}
+		return trigrams.replaceAnchors(candidate.trigrams, replay);
+	}
+
 	long anchorBytes() {
 		return trigrams == null ? 0 : trigrams.anchorBytes();
 	}

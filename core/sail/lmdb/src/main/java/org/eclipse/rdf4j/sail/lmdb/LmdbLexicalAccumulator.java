@@ -300,6 +300,14 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		return points;
 	}
 
+	int collectAnchors(long id, LmdbTrigramIndex postings, LmdbTrigramIndex.AnchorReplay replay) throws IOException {
+		if (!prepare(id, false, false) || units > current.length) {
+			return -1;
+		}
+		postings.addAnchors(id, current, units, replay.ordinary(), replay.regions());
+		return points;
+	}
+
 	int collectCompact(long id, LmdbCompactLiteralPostings postings) throws IOException {
 		if (!prepare(id, false, true) || units > current.length || !postings.add(id, current, units)) {
 			return -1;

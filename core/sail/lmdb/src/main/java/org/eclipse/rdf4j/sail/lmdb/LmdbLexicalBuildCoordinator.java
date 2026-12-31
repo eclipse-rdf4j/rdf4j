@@ -2395,6 +2395,19 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				table.finishFreshCharacters(base, () -> !stop);
 				table.indexCompactGroups(base, () -> !stop);
 			}
+			if (table != null && deferred && supplement && !stop && mixedOffer != null
+					&& mixedOffer.account.searchHeapRefusals() != 0) {
+				var retry = new LmdbPostingRepair.Supplements(snapshot, account, () -> !stop, null);
+				long before = table.bytes;
+				try {
+					table.retryMixedAnchors(base, mixedOffer, retry);
+				} catch (IOException failure) {
+					logger.warn("Cannot recover incomplete mixed anchors for revision {}", base.baseRevision(),
+							failure);
+				}
+				logger.info("Adjacency mixed retries: owners={} keys={} dictionaryReads={} retainedBytes={}",
+						retry.added, retry.keys, retry.reads, table.bytes - before);
+			}
 			synchronized (this) {
 				if (stop || Thread.currentThread().isInterrupted()) {
 					result = "cancelled";

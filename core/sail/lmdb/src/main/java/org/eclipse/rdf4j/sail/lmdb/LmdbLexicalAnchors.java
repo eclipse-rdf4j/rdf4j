@@ -134,6 +134,44 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		return writer.scalars != null;
 	}
 
+	boolean refusedFamily() {
+		if (owners.get() != 1) {
+			return false;
+		}
+		var layout = new Layout();
+		recordCoverage(layout);
+		return layout.refusedBuckets != 0 || allocationRefused && missing;
+	}
+
+	// Validate the entire replacement before either family moves. A missing price is
+	// conservative for truth, but needlessly losing an existing directory can hide a route.
+	String replacementRefusal(LmdbLexicalAnchors previous) {
+		if (owners.get() != 1 || unicode() != previous.unicode() || successorBits != 0 || previous.successorBits != 0) {
+			return "incompatible";
+		}
+		if (coverage != ALL) {
+			return "sampled";
+		}
+		if (allocationRefused || missing || unknownTiles != 0) {
+			return "unavailable";
+		}
+		var layout = new Layout();
+		recordCoverage(layout);
+		if (layout.incompleteBuckets() != 0) {
+			return layout.refusedBuckets != 0 ? "refused" : "saturated";
+		}
+		// The shadow skips folded lists, so it cannot infer phrase demand from its own streams.
+		if (previous.regionBounds != null && needsPhraseBounds()) {
+			priceWithFallback();
+		}
+		if (previous.regionBounds != null && (regionBounds == null
+				|| regionBounds.entries.length < previous.regionBounds.entries.length)
+				|| previous.frequencies != null && frequencies == null && regionBounds == null) {
+			return "pricing";
+		}
+		return null;
+	}
+
 	// Only narrow the set, including when a worker collected no admitted features.
 	void restrict(int limit) {
 		coverage = Math.min(coverage, limit);
