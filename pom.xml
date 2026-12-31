@@ -77,7 +77,7 @@
 		<spring.version>7.0.10</spring.version>
 		<guava.version>33.7.2-jre</guava.version>
 		<gson.version>2.14.0</gson.version>
-		<brotli4j.version>1.23.0</brotli4j.version>
+		<brotli4j.version>1.24.0</brotli4j.version>
 		<zstd-jni.version>1.5.7-25</zstd-jni.version>
 		<commons-compress.version>1.28.0</commons-compress.version>
 		<xz.version>1.12</xz.version>
