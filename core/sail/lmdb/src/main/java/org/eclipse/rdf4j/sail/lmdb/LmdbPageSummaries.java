@@ -614,6 +614,51 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 	}
 
+	// A seal can still fail its immediate retry while other publication scratch is live.
+	// Reuse complete worker inputs after that scratch drains, without reopening the dictionary.
+	void retryCompactOwners(LmdbInMemoryAdjacencyIndex base, LmdbLanguageHistogram.Worker workers,
+			BooleanSupplier current) {
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		for (int slot = incoming; slot < planes.length && current.getAsBoolean()
+				&& !Thread.currentThread().isInterrupted(); slot += 4) {
+			var plane = planes[slot];
+			// Equivalent slots share the same plane. Grow its canonical owner only once.
+			if (plane == null || plane.firstSlot >= 0 && plane.firstSlot != slot || plane.sharesCharacters()
+					|| plane.changes != null
+					|| plane.known != plane.pages || plane.literals != plane.pages
+					|| plane.characters != null
+							&& (plane.characters.hasCompactPostings() || plane.characters.hasTrigrams())
+					|| workers.postingOffer(slot) != LmdbLexicalCoverage.COMPACT || !workers.hasPostingSource(slot)) {
+				continue;
+			}
+			var domain = base.keyDomain(slot / 4, incoming);
+			if (!LmdbCompactLiteralPostings.canOffer(account, domain.keyCount())) {
+				continue;
+			}
+			long quads = base.csfBase().quadCount(slot / 4, incoming);
+			var recovered = workers.combineCharacters(slot, quads);
+			if (recovered == null) {
+				continue;
+			}
+			if (!recovered.hasCompactPostings()) {
+				recovered.close();
+				continue;
+			}
+			long growth;
+			if (plane.characters == null) {
+				plane.characters = recovered;
+				growth = recovered.bytes();
+			} else {
+				try (recovered) {
+					plane.characters.retainReweightedPostings(recovered);
+					growth = recovered.compactPostings().bytes();
+				}
+			}
+			plane.bytes += growth;
+			bytes += growth;
+		}
+	}
+
 	// Only spend spare capacity on ranks after all ordinary, digit and supplemental posting grants.
 	// Owners precede their borrowers, so one forward pass also finalizes every local footprint.
 	void finishFreshCharacters(LmdbInMemoryAdjacencyIndex base, BooleanSupplier current) {

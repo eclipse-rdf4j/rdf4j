@@ -2357,8 +2357,10 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 		boolean attached = false;
 		try {
 			install(base, predicateCount, table);
-			if (table != null && transferred && minimumPostingKeys > MIN_POSTING_KEYS
-					&& LmdbTrigramIndex.unicodeEnabled() && !LmdbTrigramIndex.digitsEnabled() && !stop) {
+			boolean supplement = minimumPostingKeys > MIN_POSTING_KEYS && LmdbTrigramIndex.unicodeEnabled()
+					&& !LmdbTrigramIndex.digitsEnabled();
+			boolean retryCompact = languageWorkers != null && account.searchHeapRefusals() > initialSearchHeapRefusals;
+			if (table != null && transferred && (supplement || retryCompact) && !stop) {
 				// All producer threads have joined and install has retained the page facts. Release
 				// the temporary publication promises before repricing skipped incoming domains.
 				throwFailure(releaseFragments());
@@ -2366,6 +2368,8 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				if (mixedOffer != null) {
 					mixedOffer.account.finishHeadroom();
 				}
+			}
+			if (table != null && transferred && supplement && !stop) {
 				var supplements = new LmdbPostingRepair.Supplements(snapshot, account, () -> !stop, null);
 				long started = System.nanoTime();
 				long before = table.bytes;
@@ -2382,6 +2386,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 						+ "elapsedMillis={}", supplements.added, supplements.keys, supplements.reads,
 						table.bytes - before,
 						elapsed);
+			}
+			if (table != null && transferred && retryCompact && !stop) {
+				table.retryCompactOwners(base, languageWorkers, () -> !stop);
 			}
 			if (table != null) {
 				table.finishFreshCharacters(base, () -> !stop);
