@@ -416,29 +416,55 @@ final class LmdbPostingRepair {
 				// Rebuild only the damaged private range, once, before merging any of its evidence.
 				if (part.heapLoss && part.owner.replay == null && current() && snapshot.availableWorkers() > 0
 						&& account.buildLexicalHeadroom(LANE_BYTES, this::current)) {
-					logger.info("Adjacency posting repair retry slot={} from={} to={} reason=heap-coverage-loss",
-							part.owner.slot, part.from, part.to);
-					part.postings.close();
-					part = new Part(part.owner, part.from, part.to);
-					parts.set(i, part);
-					// A lane reservation does not fund the replacement directory. Recover before
-					// acquiring a reader and only while no evidence from this attempt exists.
-					long before = account.searchHeapRefusals();
-					if (!part.allocatePostings() && !(account.recoverPublication(before, this::current,
-							"posting-repair-directory") && part.allocatePostings())) {
-						return part.owner.decline("posting-allocation-refused");
-					}
-					if (!current()) {
-						return false;
-					}
-					part.run("retry");
-					if (!current() || part.resume >= 0) {
-						if (part.owner.declineReason != null) {
+					// Preserve the scanned range and its gaps until a split replacement has a
+					// directory. Otherwise a late refusal throws away every successful sibling.
+					boolean split = part.owner.count > 1;
+					if (split) {
+						// One scratch lane does not cover insertions during replay. Forecast the two
+						// 64-byte allowances per key, including the preceding serial scan's transient
+						// heap growth when larger. Cap the advisory probe at one stripe's forecast.
+						long remaining = Math.min(STRIPE_KEYS, part.to - part.from);
+						long forecast = Math.min(128L * STRIPE_KEYS,
+								Math.max(128L * remaining, part.owner.replayGrowth));
+						account.buildSearchHeadroom(forecast, this::current, "posting-repair-scan");
+						if (!current()) {
 							return false;
 						}
-						return part.owner.decline(coordinator.isInterrupted() || !current.getAsBoolean()
-								? "heap-retry-interrupted"
-								: "heap-retry-reader-unavailable");
+					} else {
+						part.postings.close();
+						part.postings = null;
+					}
+					var replacement = new Part(part.owner, part.from, part.to);
+					long before = account.searchHeapRefusals();
+					if (replacement.allocatePostings() || account.recoverPublication(before, this::current,
+							"posting-repair-directory") && replacement.allocatePostings()) {
+						parts.set(i, replacement);
+						if (split) {
+							part.postings.close();
+						}
+						part = replacement;
+						if (!current()) {
+							return false;
+						}
+						logger.info("Adjacency posting repair retry slot={} from={} to={} reason=heap-coverage-loss",
+								part.owner.slot, part.from, part.to);
+						long headroom = split ? account.searchForecastHeap() : 0;
+						part.run("retry");
+						if (split) {
+							part.owner.replayGrowth = Math.max(0, headroom - account.searchForecastHeap());
+						}
+						if (!current() || part.resume >= 0) {
+							if (part.owner.declineReason != null) {
+								return false;
+							}
+							return part.owner.decline(coordinator.isInterrupted() || !current.getAsBoolean()
+									? "heap-retry-interrupted"
+									: "heap-retry-reader-unavailable");
+						}
+					} else if (!split) {
+						return part.owner.decline("posting-allocation-refused");
+					} else if (!current()) {
+						return false;
 					}
 				}
 				if (retryStart != 0) {
@@ -601,6 +627,7 @@ final class LmdbPostingRepair {
 		MixedProof proof;
 		LmdbPageSummaries.Plane foldedPlane;
 		int slot = -1;
+		long replayGrowth;
 		LmdbTrigramIndex.AnchorReplay replay;
 
 		boolean matchesTotals() {
