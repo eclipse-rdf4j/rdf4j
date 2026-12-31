@@ -875,12 +875,58 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		if (roots == domainKeys) {
 			return seal();
 		}
-		if (slab != null && !moveToHeap(used)) {
+		if (!alignCorrections(changes, deleted)) {
+			return false;
+		}
+		roots = domainKeys;
+		return seal();
+	}
+
+	// The reducer skips unchanged pages. For a lagging directory with no prior
+	// index, retain the events it did produce and fill only missing live ranks.
+	boolean completeLagging(LmdbLexicalChanges changes, KeyDomain domain, LmdbLexicalAccumulator worker)
+			throws IOException {
+		if (sealed || domainKeys != changes.exceptionCount() || domainKeys <= LmdbLexicalChanges.BATCH_SIZE) {
+			return false;
+		}
+		while (ids.length < domainKeys) {
+			if (!growIds()) {
+				return false;
+			}
+		}
+		if (!alignCorrections(changes, null)) {
+			return false;
+		}
+		// Replay the aligned ID column in order. add() appends events at the
+		// current root ordinal, so previously captured ranks need no translation.
+		roots = 0;
+		while (roots < domainKeys) {
+			if (worker.stopped()) {
+				return false;
+			}
+			if (ids[roots] != 0) {
+				roots++;
+				continue;
+			}
+			int rank = roots;
+			long id = changes.keyAt(rank);
+			if (!domain.contains(id) || worker.collectCompact(id, this) < 0 || roots != rank + 1) {
+				return false;
+			}
+		}
+		return !worker.unavailable() && !worker.stopped();
+	}
+
+	private boolean alignCorrections(LmdbLexicalChanges changes, LongPredicate deleted) {
+		if (slab != null && !moveToHeap(Math.max(1, used))) {
 			return false;
 		}
 		int fresh = roots - 1;
 		int event = used - 1;
 		for (int rank = domainKeys - 1; rank >= 0; rank--) {
+			if ((rank & 1023) == 0) {
+				LmdbLexicalIdSort.checkpoint();
+			}
 			long id = changes.keyAt(rank);
 			if (fresh >= 0 && ids[fresh] == id) {
 				while (event >= 0 && (entries[event] & ordinalMask) == fresh) {
@@ -891,13 +937,17 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 					event--;
 				}
 				fresh--;
-			} else if (fresh >= rank || !supported(id) || !deleted.test(id)) {
+			} else if (fresh >= rank || !supported(id)) {
+				return false;
+			} else if (deleted == null) {
+				ids[rank] = 0;
+				continue;
+			} else if (!deleted.test(id)) {
 				return false;
 			}
 			ids[rank] = id;
 		}
-		roots = domainKeys;
-		return fresh < 0 && event < 0 && seal();
+		return fresh < 0 && event < 0;
 	}
 
 	static boolean offerFirstBatch(long touched, long growth) {

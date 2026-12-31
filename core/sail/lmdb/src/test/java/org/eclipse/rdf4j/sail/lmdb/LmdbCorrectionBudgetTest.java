@@ -89,6 +89,86 @@ class LmdbCorrectionBudgetTest {
 		check(524_291, 0);
 	}
 
+	@Test
+	void mergesTwoFundedWavesWithoutDoublingScratch() throws IOException {
+		int size = 272_761;
+		int count = 2 * size - 1;
+		long bytes = 224L + Long.BYTES * count;
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var arena = new LmdbAdjacencyArena(4096);
+				var catalog = LmdbAdjacencyArenaCatalog.of(arena);
+				var index = CsfFragmentTestSupport.buildFragments(1, List.of(builder -> {
+					for (int i = 2; i <= ROOTS; i++) {
+						builder.beginRow(0, SLOT, id(i));
+						builder.pair(130, 0);
+						builder.endRow();
+					}
+				}), (b, m) -> () -> {
+				})) {
+			var source = new Plane(1, account.tryCharge(MemoryKind.JAVA_METADATA, 256));
+			var pinned = new Plane(1, account.tryCharge(MemoryKind.JAVA_METADATA, 256));
+			var first = changes(arena, catalog, account, size, 0);
+			var second = changes(arena, catalog, account, size + 1, 0, size);
+			try {
+				source.characters = LmdbCharacterSummary.create(account, MemoryKind.LEXICAL_SEARCH);
+				source.characters.enableTrigrams(account);
+				source.characters.add(id(ROOTS), "helmet".toCharArray(), 6, 6, 1);
+				var before = mock(KeyDomain.class);
+				when(before.keyCount()).thenReturn((long) ROOTS);
+				pinned.changes = LmdbLexicalChanges.foldFromRewrite(source, first, PREDICATE, account, before);
+				assertThat(pinned.changes.exceptionCount()).isEqualTo(size);
+				var domain = index.keyDomain(0, SLOT);
+				long held = account.totalChargedBytes();
+				// An unchanged prior-only key still needs a membership proof.
+				assertThat(LmdbLexicalChanges.foldFromRewrite(pinned, second, PREDICATE, account, before)).isNull();
+				assertThat(account.totalChargedBytes()).isEqualTo(held);
+				var visits = new AtomicInteger();
+				when(before.contains(anyLong())).thenAnswer(invocation -> {
+					if (visits.incrementAndGet() == 1) {
+						assertThat(account.totalChargedBytes() - held).isEqualTo(bytes);
+						Thread.currentThread().interrupt();
+					}
+					return true;
+				});
+				try {
+					assertThatThrownBy(() -> LmdbLexicalChanges.foldFromRewrite(pinned, second, PREDICATE, account,
+							before)).isInstanceOf(CancellationException.class);
+				} finally {
+					Thread.interrupted();
+				}
+				assertThat(visits.get()).isBetween(1, 1024);
+				assertThat(account.totalChargedBytes()).isEqualTo(held);
+				for (long budget : new long[] { bytes - 1, bytes }) {
+					try (var pressure = account.tryCharge(MemoryKind.PENDING, account.availableBytes() - budget)) {
+						assertThat(pressure).isNotNull();
+						try (var result = LmdbLexicalChanges.foldFromRewrite(pinned, second, PREDICATE, account,
+								domain)) {
+							if (budget < bytes) {
+								assertThat(result).isNull();
+							} else {
+								assertThat(result).isNotNull();
+								assertThat(result.exceptionCount()).isEqualTo(count);
+								assertThat(result.contains(id(1))).isFalse();
+								assertThat(result.contains(id(2))).isTrue();
+								assertThat(result.contains(id(size))).isTrue();
+								assertThat(result.contains(id(2 * size))).isTrue();
+								assertThat(account.availableBytes()).isZero();
+							}
+						}
+					}
+					assertThat(pinned.changes.contains(id(1))).isTrue();
+					assertThat(account.totalChargedBytes()).isEqualTo(held);
+				}
+			} finally {
+				second.release();
+				first.release();
+				pinned.close();
+				source.close();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	private static void check(int live, int deleted) throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
 		try (var arena = new LmdbAdjacencyArena(4096);
@@ -183,12 +263,17 @@ class LmdbCorrectionBudgetTest {
 
 	private static LmdbAdjacencyOverlaySet changes(LmdbAdjacencyArena arena, LmdbAdjacencyArenaCatalog catalog,
 			LmdbAdjacencyMemoryAccount account, int live, int deleted) {
+		return changes(arena, catalog, account, live, deleted, 0);
+	}
+
+	private static LmdbAdjacencyOverlaySet changes(LmdbAdjacencyArena arena, LmdbAdjacencyArenaCatalog catalog,
+			LmdbAdjacencyMemoryAccount account, int live, int deleted, int previous) {
 		var contexts = LmdbAdjacencyContextCatalog.base(arena, new long[0]);
 		var delta = new LmdbAdjacencyArena(4096);
 		var encoder = LmdbAdjacencyRunCodec.writingEncoder(contexts, delta);
 		encoder.accept(130, 0);
 		long ref = encoder.finish().rootRef;
-		int incoming = live + deleted;
+		int incoming = live + deleted + (previous == 0 ? 0 : 1);
 		int size = deleted == 0 ? incoming : incoming * 2;
 		long[] keys = new long[size];
 		byte[] planes = new byte[size];
@@ -203,7 +288,13 @@ class LmdbCorrectionBudgetTest {
 		}
 		Arrays.fill(predicates, PREDICATE);
 		Arrays.fill(runs, 0, live, ref);
-		var generation = new LmdbAdjacencyDeltaGeneration(1, delta, catalog.appendRetained(delta),
+		if (previous != 0) {
+			// Delete the first old key, replace the last, then add disjoint keys.
+			Arrays.setAll(keys, i -> id(i == 0 ? 1 : previous + i - 1));
+			Arrays.fill(runs, 1, size, ref);
+			runs[0] = 0;
+		}
+		var generation = new LmdbAdjacencyDeltaGeneration(previous == 0 ? 1 : 2, delta, catalog.appendRetained(delta),
 				account.tryCharge(MemoryKind.DELTA, delta.capacityBytes()),
 				account.tryCharge(MemoryKind.JAVA_METADATA, LmdbAdjacencyDeltaGeneration.modeledJavaBytes(size)),
 				keys, planes, predicates, runs);

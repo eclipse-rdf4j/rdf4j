@@ -961,9 +961,17 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		var incoming = sameKeys ? null : incoming(rows, predicate);
 		// A single-predicate fold can inspect its generation without multiplying work by
 		// predicate count. Keep the smaller live-query directory limit.
-		if (!sameKeys && incoming == null && domain != null && source.changes == null
+		if (!sameKeys && incoming == null && domain != null
 				&& rows.generationCount() == 1 && rows.generation(0).solePredicate(predicate)) {
 			var generation = rows.generation(0);
+			if (source.changes != null) {
+				var prior = source.changes;
+				if (index.hasTrigrams() && !prior.derived() && LmdbTrigramIndex.unicodeEnabled()
+						&& generation.rowCount() + prior.exceptionCount() <= domain.keyCount() / 2) {
+					return prior.mergeCorrections(generation, domain, account, pairedRewrite);
+				}
+				return null;
+			}
 			if (LmdbCompactLiteralPostings.eligible(generation.rowCount())) {
 				incoming = new Incoming(rows, predicate, Math.toIntExact(generation.rowCount()), 1);
 			} else if (generation.rowCount() >= LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS
@@ -1006,6 +1014,97 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			charge.close();
 			throw failure;
 		}
+	}
+
+	// Keep each input within the existing one-wave limit. Count before reserving
+	// the complete replacement alongside the still-pinned old set. No sort or trim.
+	private LmdbLexicalChanges mergeCorrections(LmdbAdjacencyDeltaGeneration generation, KeyDomain domain,
+			LmdbAdjacencyMemoryAccount account, boolean pairedRewrite) {
+		long allowance = stagingBytes(Math.toIntExact(LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS - 1));
+		if (retainedBytes(exceptionCount()) > allowance) {
+			return null;
+		}
+		int count = mergeKeys(generation, domain, pairedRewrite, allowance, null);
+		if (count < 0) {
+			return null;
+		}
+		var reservation = account.tryChargeSearch(retainedBytes(count));
+		if (reservation == null) {
+			return null;
+		}
+		boolean retained = false;
+		try {
+			long[] merged = new long[count];
+			if (mergeKeys(generation, domain, pairedRewrite, allowance, merged) != count) {
+				return null;
+			}
+			var result = new LmdbLexicalChanges(original, merged, reservation);
+			retained = true;
+			return result;
+		} finally {
+			if (!retained) {
+				reservation.close();
+			}
+		}
+	}
+
+	private int mergeKeys(LmdbAdjacencyDeltaGeneration generation, KeyDomain domain, boolean pairedRewrite,
+			long allowance, long[] output) {
+		int previous = exceptionCount();
+		int old = 0;
+		int live = 0;
+		int used = 0;
+		long last = 0;
+		boolean seen = false;
+		for (int row = 0;; row++) {
+			if ((row & 1023) == 0) {
+				LmdbLexicalIdSort.checkpoint();
+			}
+			boolean end = row == generation.rowCount();
+			if (!end && generation.rowPlaneAt(row) != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+				continue;
+			}
+			long key = end ? 0 : generation.rowKeyAt(row);
+			// Generation order is unsigned. Decline a crossing in signed correction order.
+			if (!end && seen && last >= key) {
+				return -1;
+			}
+			// The paired rewrite proves membership for touched rows only. Check
+			// unchanged exceptions against the final domain, including the last run.
+			while (old < previous && (end || keyAt(old) < key)) {
+				if ((old & 1023) == 0) {
+					LmdbLexicalIdSort.checkpoint();
+				}
+				long prior = keyAt(old++);
+				if (output != null) {
+					if (!domain.contains(prior)) {
+						return -1;
+					}
+					output[used] = prior;
+				}
+				used++;
+			}
+			if (end) {
+				break;
+			}
+			last = key;
+			seen = true;
+			// A replacement wins even when it deletes an old exception.
+			if (old < previous && keyAt(old) == key) {
+				old++;
+			}
+			if (!generation.tombstoneAt(row)) {
+				if (retainedBytes(++live) > allowance || output != null && !pairedRewrite && !domain.contains(key)) {
+					return -1;
+				}
+				if (output != null) {
+					output[used] = key;
+				}
+				used++;
+			}
+		}
+		LmdbLexicalIdSort.checkpoint();
+		return used;
 	}
 
 	// Two directory walks cost at most one pass over the new domain in row visits.

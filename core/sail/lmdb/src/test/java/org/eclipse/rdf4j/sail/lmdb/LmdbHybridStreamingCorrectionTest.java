@@ -272,6 +272,83 @@ class LmdbHybridStreamingCorrectionTest {
 		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
 	}
 
+	@Test
+	void retainsRegularOwnerAcrossTwoLargeFolds(@TempDir File directory) throws Exception {
+		int edits = 27_610;
+		var survivor = VF.createLiteral("hel-base", "en");
+		var first = VF.createLiteral("hel-first", "en");
+		var second = VF.createLiteral("hel-second", "en");
+		seed(directory, survivor, 262_144);
+		var store = new LmdbStore(directory,
+				MappedPostingFixture.config(true).setDirectAdjacencyMaxBytes(512L << 20));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var writer = repo.getConnection(); var history = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+			var backing = store.getBackingStore();
+			direct = backing.directAdjacencyStore();
+			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+			direct.eagerFoldingForTest(false);
+			var base = direct.publishedStateForTest().base();
+			base.awaitLexicalForTest();
+			long predicate = backing.valueStore().getId(RDF.VALUE);
+			long ordinal = base.bindPredicate(predicate);
+			var owner = LmdbLexicalChanges.postings(base.eager(ordinal, PLANE_INCOMING_EXPLICIT));
+			assertThat(owner.hasTrigrams()).isTrue();
+			assertThat(owner.hasCompactPostings()).isFalse();
+			try (var original = direct.acquire(base.baseRevision())) {
+				writer.begin();
+				writer.add(RDF.LIST, RDF.VALUE, first);
+				for (int i = 1; i < edits; i++) {
+					writer.add(RDF.LIST, RDF.VALUE, VF.createLiteral("old-" + i, "fr"));
+				}
+				writer.commit();
+				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				history.begin(IsolationLevels.SNAPSHOT);
+				assertThat(history.hasStatement(RDF.LIST, RDF.VALUE, first, false)).isTrue();
+				writer.begin();
+				writer.remove(RDF.LIST, RDF.VALUE, first);
+				writer.add(RDF.LIST, RDF.VALUE, second);
+				for (int i = 1; i < edits; i++) {
+					writer.add(RDF.LIST, RDF.VALUE, VF.createLiteral("new-" + i, "fr"));
+				}
+				writer.commit();
+				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.publishedStateForTest().overlays().generationCount()).isEqualTo(2);
+				direct.consolidatePrefixNowForTest(1);
+				var partial = direct.publishedStateForTest();
+				assertThat(partial.baseRevision()).isEqualTo(base.baseRevision() + 1);
+				try (var retained = direct.acquire(partial.appliedRevision())) {
+					var earlier = partial.base().eager(ordinal, PLANE_INCOMING_EXPLICIT);
+					assertThat(earlier.changes.exceptionCount()).isEqualTo(edits);
+					assertThat(LmdbLexicalChanges.postings(earlier)).isSameAs(owner);
+					direct.consolidateNowForTest();
+					var finished = direct.publishedStateForTest().base();
+					finished.awaitLexicalForTest();
+					assertThat(finished.baseRevision()).isEqualTo(base.baseRevision() + 2);
+					var full = finished.eager(ordinal, PLANE_INCOMING_EXPLICIT);
+					assertThat(LmdbLexicalChanges.postings(full)).isSameAs(owner);
+					assertThat(full.changes.exceptionCount()).isEqualTo(2 * edits - 1);
+					assertThat(earlier.changes.exceptionCount()).isEqualTo(edits);
+					assertThat(direct.lexicalPostings(original, predicate, true, "hel", false)).isNotNull();
+					assertThat(direct.lexicalPostings(retained, predicate, true, "hel", false)).isNotNull();
+					assertThat(full.correctionIndex).as("partial known %s/%s full %s/%s reads %s", earlier.known,
+							earlier.pages, full.known, full.pages, finished.summaries().incomingFoldReads).isNotNull();
+					assertThat(full.correctionIndex.rootCount()).isEqualTo(2 * edits - 1);
+					assertThat(check(writer, "hel", Set.of(survivor, second), 0).candidates()).isEqualTo(2);
+					check(history, "hel", Set.of(survivor, first), 0);
+				}
+			} finally {
+				if (history.isActive()) {
+					history.rollback();
+				}
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+	}
+
 	private static void commitWave(RepositoryConnection writer, LmdbDirectAdjacencyStore direct, long revision) {
 		writer.commit();
 		ApplierStepping.stepUntil(direct, () -> direct.publishedStateForTest().appliedRevision() == revision,

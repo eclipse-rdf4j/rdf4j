@@ -3388,6 +3388,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				merger.rebuildRuns = source != null && source.runs != null ? replacementRuns : null;
 			}
 			boolean prepared = false;
+			boolean catchUp = false;
 			boolean firstBatch = false;
 			if (source != null) {
 				var before = previous.keyDomain(ordinal, direction);
@@ -3421,7 +3422,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				// A lagging fold can leave only a directory of exceptions. When the head
 				// changes again, capture both waves during reduction. Sealing without
 				// a prior index requires complete coverage, including all older IDs.
-				boolean catchUp = source.changes != null && source.correctionIndex == null
+				catchUp = source.changes != null && source.correctionIndex == null
 						&& source.known < source.pages && !source.changes.derived()
 						&& source.changes.exceptionCount() < LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS;
 				boolean refresh = (source.correctionIndex != null || catchUp)
@@ -3492,9 +3493,21 @@ final class LmdbPageSummaries implements AutoCloseable {
 				prepared = false;
 			}
 			// Only the capture path owns a mutable index. Repartitioned facts are already sealed.
+			long recoveryReads = 0;
 			if (prepared && target.correctionIndex != null) {
 				worker.captureCorrections(null);
-				if (!worker.unavailable() && !worker.stopped()
+				boolean complete = !worker.unavailable() && !worker.stopped();
+				if (complete && catchUp && target.changes.exceptionCount() > LmdbLexicalChanges.BATCH_SIZE
+						&& target.correctionIndex.rootCount() < target.changes.exceptionCount()) {
+					long beforeRecovery = worker.dictionaryReads();
+					try {
+						complete = target.correctionIndex.completeLagging(target.changes, domain, worker);
+					} catch (IOException failure) {
+						throw new UncheckedIOException(failure);
+					}
+					recoveryReads = worker.dictionaryReads() - beforeRecovery;
+				}
+				if (complete
 						&& (firstBatch ? target.correctionIndex.sealFirstBatch(target.changes, prefix, predicate)
 								: target.correctionIndex.sealCorrections(source.correctionIndex, target.changes,
 										account, prefix, predicate))) {
@@ -3600,8 +3613,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 					// Count each dictionary attempt once, even when the page reducer also builds postings.
 					logger.debug("Incoming lexical fold slot={} dictionaryReads={} pageReduction={} adjustment={}"
 							+ " extrema={} correctionRecovery={}", slot, endReads - reads, merger.reductionReads,
-							beforeExtrema - reads - merger.reductionReads, beforeCorrections - beforeExtrema,
-							endReads - beforeCorrections);
+							beforeExtrema - reads - merger.reductionReads - recoveryReads,
+							beforeCorrections - beforeExtrema,
+							endReads - beforeCorrections + recoveryReads);
 				}
 			}
 			bytes -= sharedMaskBytes(slot, target);
