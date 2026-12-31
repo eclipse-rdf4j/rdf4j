@@ -74,8 +74,10 @@ class LmdbLivePeerAccessTest {
 						var hits = check(db, reference, lower, "hit", false);
 						var misses = check(db, reference, lower, "miss", false);
 						var transition = check(db, reference, lower, "both", false);
+						var late = check(db, reference, lower, "late", false);
 						assertThat(misses.evaluations).as("same-group misses").isBetween(4L, 12L);
 						assertThat(transition.evaluations).as("recover after hits").isBetween(10L, 32L);
+						assertThat(late.evaluations).as("recover after sparse sampling").isBetween(66L, 450L);
 						assertThat(hits.reads).as("avoid redundant peer on scattered hits").isBetween(64L, 76L);
 						assertThat(limit.reads).as("first result").isLessThanOrEqualTo(1L);
 					}
@@ -98,9 +100,10 @@ class LmdbLivePeerAccessTest {
 		var hit = vf.createIRI("urn:hit");
 		var miss = vf.createIRI("urn:miss");
 		var both = vf.createIRI("urn:both");
+		var late = vf.createIRI("urn:late");
 		var filler = vf.createIRI("urn:filler");
 		db.begin();
-		for (var subject : List.of(a, hit, miss, both)) {
+		for (var subject : List.of(a, hit, miss, both, late)) {
 			db.add(subject, vf.createIRI("urn:country"), vf.createIRI("urn:no"));
 		}
 		db.add(a, label, vf.createLiteral("helmet", "en"));
@@ -110,12 +113,16 @@ class LmdbLivePeerAccessTest {
 			if (i < 1024 && i % 2 == 0) {
 				var value = vf.createLiteral("helmet-" + i, "en");
 				db.add(hit, label, value);
+				if (i < 128) {
+					db.add(late, label, value);
+				}
 				if (i < 16) {
 					db.add(both, label, value);
 				}
 			} else if (i >= 1024 && i < 1536) {
 				var value = vf.createLiteral("helme-" + i, "en");
 				db.add(miss, label, value);
+				db.add(late, label, value);
 				db.add(both, label, value);
 			} else {
 				db.add(filler, label, vf.createLiteral((i < 2304 ? "met-" : "other-") + i, "en"));
@@ -141,7 +148,7 @@ class LmdbLivePeerAccessTest {
 		try (var rows = actual.evaluate(); var oracleRows = expected.evaluate()) {
 			var truth = QueryResults.asList(oracleRows);
 			assertThat(truth)
-					.hasSize(shape.equals("hit") ? 514 : shape.equals("miss") ? 3 : 10);
+					.hasSize(shape.equals("hit") ? 514 : shape.equals("miss") ? 3 : shape.equals("both") ? 10 : 66);
 			var result = QueryResults.asList(rows);
 			if (first) {
 				assertThat(result).hasSize(1);
@@ -153,6 +160,9 @@ class LmdbLivePeerAccessTest {
 		var report = actual.explain(Explanation.Level.Telemetry);
 		assertThat(report.toString()).contains("strategy: nestedLoop");
 		var root = report.toGenericPlanNode();
+		if (shape.equals("late")) {
+			assertThat(work(root, "lexicalPostingBatchSkipsActual")).isGreaterThan(64L);
+		}
 		var cost = new Cost(work(root, "lexicalDualBoundReadsActual"),
 				work(root, "nativeRowTermDomainEvaluationsActual"));
 		return cost;

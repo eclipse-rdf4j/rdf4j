@@ -181,6 +181,7 @@ final class LmdbNativeLexicalCandidates {
 		private static final int SAMPLE = 64;
 		// Spend a quarter of the sample on consecutive IDs and spread the rest over one window.
 		private static final int DIRECTORY_PREFIX = SAMPLE / 4;
+		private static final int JOIN_PREFIX = -2;
 		private static final int DIRECTORY_STRIDE = (PostingFilter.WINDOW - DIRECTORY_PREFIX)
 				/ (SAMPLE - DIRECTORY_PREFIX);
 		static final int EXCLUSION_SAMPLE = 2 * PostingFilter.WINDOW;
@@ -392,6 +393,9 @@ final class LmdbNativeLexicalCandidates {
 									membership.exclusions = LmdbLiteralPostingLookup.exclusions(view,
 											recipe.needle(), recipe.mode() == CaseMode.LOWER,
 											memory::tryGrowIfAvailable);
+									if (scope == Scope.ANY && membership.exclusions != null) {
+										membership.directoryCountdown = JOIN_PREFIX;
+									}
 								}
 							}
 						}
@@ -751,9 +755,18 @@ final class LmdbNativeLexicalCandidates {
 				return sparseRejections();
 			}
 			if (samples < SAMPLE) {
+				// A long run of possible hits can end at the next subject. Spend the
+				// last quarter of the same directory budget at wider intervals. As
+				// with VALUES, two rejections restart dense sampling on this view.
+				if (directoryCountdown == JOIN_PREFIX && samples == SAMPLE - DIRECTORY_PREFIX && misses == samples
+						&& exclusions != null) {
+					directoryCountdown = 0;
+				}
 				return false;
 			}
-			boolean retire = misses > SAMPLE / 2;
+			// A buffered rejection run can carry samples beyond SAMPLE before this vote.
+			// Use its actual size so those rejections receive the same weight as scalar ones.
+			boolean retire = misses > samples / 2;
 			productiveExclusions = exclusionsOnly && !retire;
 			samples = 0;
 			misses = 0;
