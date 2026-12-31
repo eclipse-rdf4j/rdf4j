@@ -456,7 +456,20 @@ class LmdbLaggingCorrectionIndexTest {
 					pin.begin(IsolationLevels.SNAPSHOT);
 					results(pin, visible);
 					var added = VF.createLiteral("future helmet", "nb");
+					var removed = new HashSet<Literal>();
+					try (var priorPin = direct.acquire(start + 6);
+							var view = direct.adjacency(priorPin, predicate, false, true)) {
+						var stream = view.lexicalCandidateBatches("new label 1", false, null);
+						long[] ids = new long[LmdbLexicalChanges.BATCH_SIZE];
+						assertThat(stream.applyAsInt(ids)).isGreaterThanOrEqualTo(2);
+						removed.add((Literal) backing.valueStore().getValue(ids[0]));
+						removed.add((Literal) backing.valueStore().getValue(ids[1]));
+						assertThat(removed).hasSize(2);
+					}
 					writer.begin();
+					for (var value : removed) {
+						writer.remove(null, LABEL, value, ITEM);
+					}
 					writer.remove(VF.createIRI("urn:owner:1"), LABEL, LAST, ITEM);
 					writer.add(ITEM, LABEL, added, OTHER);
 					writer.commit();
@@ -465,6 +478,8 @@ class LmdbLaggingCorrectionIndexTest {
 					assertThat(plane.liveTail.matches(direct.publishedStateForTest().overlays())).isFalse();
 					assertThat(candidates(direct, predicate)).isEqualTo(3);
 					results(pin, visible);
+					checkEditedStream(writer, direct, predicate, plane.liveTail.postings(), backing.valueStore(),
+							removed, added, direct.publishedStateForTest().overlays().generation(3).rowCount());
 					direct.consolidateNowForTest();
 					results(writer, STABLE, FIRST, added);
 					results(pin, visible);
@@ -696,8 +711,8 @@ class LmdbLaggingCorrectionIndexTest {
 						}
 					}
 					if (checkEarlyRefold) {
-						checkRefoldedStream(writer, direct, predicate, scope.partialPair.indexes(), valuesBeforeEdit,
-								removed);
+						checkEditedStream(writer, direct, predicate, scope.partialPair.indexes(), valuesBeforeEdit,
+								removed, NEXT, dropFirst ? 4 : 2);
 					}
 					graphHits(writer, LAST);
 					graphHits(pinned, FIRST, LAST);
@@ -1397,9 +1412,9 @@ class LmdbLaggingCorrectionIndexTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
-	private static void checkRefoldedStream(RepositoryConnection writer, LmdbDirectAdjacencyStore direct,
-			long predicate, LmdbLexicalChanges.CorrectionPair pair, ValueStore values, HashSet<Literal> removed)
-			throws IOException {
+	private static void checkEditedStream(RepositoryConnection writer, LmdbDirectAdjacencyStore direct,
+			long predicate, LmdbLexicalChanges.CorrectionPair pair, ValueStore values, HashSet<Literal> removed,
+			Literal added, long edits) throws IOException {
 		String needle = "new label 1";
 		var expected = new HashSet<Literal>();
 		for (int i = 2; i < POSITIONS * 2; i++) {
@@ -1433,20 +1448,20 @@ class LmdbLaggingCorrectionIndexTest {
 		long bound = pair.first().profile(needle, false).maximumIds()
 				+ pair.second().profile(needle, false).maximumIds();
 		assertThat(bound).isGreaterThan(4096L).isLessThan(6144L);
-		// NEXT still requires verification. Removed IDs must never reach the residual.
+		// The new label still requires verification. Removed IDs must never reach the residual.
 		long[] reference = new long[expected.size() + 1];
 		int at = 0;
 		for (var value : expected) {
 			reference[at++] = values.getId(value);
 		}
-		reference[at] = values.getId(NEXT);
+		reference[at] = values.getId(added);
 		Arrays.sort(reference);
 		try (var pin = direct.acquire(direct.publishedStateForTest().appliedRevision());
 				var view = direct.adjacency(pin, predicate, false, true)) {
 			var price = direct.lexicalPostings(pin, predicate, true, needle, false);
 			assertThat(price).isNotNull();
 			assertThat(price.maximumIds()).as("emitted=%s verified=%s", emitted, verified)
-					.isEqualTo(bound + (dropFirst ? 4 : 2));
+					.isEqualTo(bound + edits);
 			assertThat(price.minimumReads()).isEqualTo(bound);
 			var polls = new AtomicInteger();
 			var checkpoint = new LexicalPostingProbe() {

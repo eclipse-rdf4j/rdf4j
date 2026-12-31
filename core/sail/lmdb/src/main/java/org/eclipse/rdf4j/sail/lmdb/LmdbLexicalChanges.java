@@ -1782,6 +1782,11 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					&& edit.solePredicate(key) && edit.rowCount() <= BATCH_SIZE ? edit : null;
 		}
 
+		private long limit(LmdbAdjacencyDeltaGeneration edit) {
+			long roots = (long) postings.first.rootCount() + postings.second.rootCount();
+			return Math.max(BATCH_SIZE, roots / 2) - edit.rowCount();
+		}
+
 		private LexicalPostingProfile profile(LmdbAdjacencyOverlaySet rows, String needle, boolean lower) {
 			if (matches(rows)) {
 				return postings.profile(needle, lower);
@@ -1791,7 +1796,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				return null;
 			}
 			var tail = postings.profile(needle, lower);
-			if (tail == null || tail.maximumIds() > BATCH_SIZE - edit.rowCount()) {
+			if (tail == null || tail.maximumIds() > limit(edit)) {
 				return null;
 			}
 			// Bound all edit rows before inspecting any keys, including outgoing rows and tombstones.
@@ -1808,44 +1813,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			if (edit == null) {
 				return null;
 			}
-			var hits = postings.select(needle, lower, checkpoint, BATCH_SIZE - edit.rowCount());
-			if (hits == null) {
-				return null;
-			}
-			// The old pair has positive IDs. A single generation supplies unique incoming rows in unsigned
-			// key order. Each such row replaces any old decision, including a miss on a recycled identity.
-			long[] known = hits.ids();
-			int size = (int) edit.rowCount();
-			long[] result = new long[known.length + size];
-			int used = 0;
-			int at = 0;
-			int row = 0;
-			int work = 0;
-			while (at < known.length || row < size) {
-				if ((work++ & 255) == 0) {
-					if (checkpoint != null) {
-						checkpoint.run();
-					} else {
-						LmdbLexicalIdSort.checkpoint();
-					}
-				}
-				if (row < size && edit.rowPlaneAt(row) != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
-					row++;
-				} else if (row == size
-						|| at < known.length && Long.compareUnsigned(known[at], edit.rowKeyAt(row)) < 0) {
-					result[used++] = known[at++];
-				} else {
-					long id = edit.rowKeyAt(row);
-					if (at < known.length && known[at] == id) {
-						at++;
-					}
-					if (!edit.tombstoneAt(row)) {
-						result[used++] = id;
-					}
-					row++;
-				}
-			}
-			return new CorrectionHits(used == result.length ? result : Arrays.copyOf(result, used), null);
+			var hits = postings.select(needle, lower, checkpoint, limit(edit));
+			return hits == null ? null : mergeEdits(hits, null, edit, checkpoint);
 		}
 
 		LmdbLexicalChanges extendedDirectory(Plane source, LmdbAdjacencyOverlaySet rows,
@@ -2015,12 +1984,16 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	private static CorrectionHits partialCorrections(Plane source, String needle, boolean lower, Runnable checkpoint) {
 		var partial = source.partialPair;
 		var hits = partial.indexes().select(needle, lower, checkpoint, partialLimit(source));
-		if (hits == null) {
-			return null;
-		}
+		return hits == null ? null : mergeEdits(hits, source, null, checkpoint);
+	}
+
+	// A folded directory resolves visibility. Before the fold, the preview already proves
+	// the old hits, and the one following generation supplies live replacements and tombstones.
+	private static CorrectionHits mergeEdits(CorrectionHits hits, Plane folded, LmdbAdjacencyDeltaGeneration live,
+			Runnable checkpoint) {
 		var stream = hits.stream();
 		long[] known = stream == null ? hits.ids() : new long[128];
-		long[] touched = partial.touched();
+		int edits = live == null ? folded.partialPair.count() : (int) live.rowCount();
 		return new CorrectionHits(NO_EDITS, new ToIntFunction<long[]>() {
 			private int end = stream == null ? known.length : -1;
 			private int directory;
@@ -2055,7 +2028,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				int b = edit;
 				int count = 0;
 				int work = 0;
-				while (count < limit && (a < end || b < partial.count())) {
+				while (count < limit && (a < end || b < edits)) {
 					if ((work++ & 255) == 0) {
 						if (checkpoint != null) {
 							checkpoint.run();
@@ -2063,17 +2036,29 @@ final class LmdbLexicalChanges implements AutoCloseable {
 							return -1;
 						}
 					}
+					if (live != null && b < edits && live.rowPlaneAt(b) != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+						b++;
+						continue;
+					}
 					long id;
-					if (b == partial.count() || a < end && known[a] < touched[b]) {
+					boolean visible = true;
+					// The pair has positive IDs. Incoming edit rows are unique in unsigned order.
+					long key = b == edits ? 0 : live == null ? folded.partialPair.touched()[b] : live.rowKeyAt(b);
+					if (b == edits || a < end && Long.compareUnsigned(known[a], key) < 0) {
 						id = known[a++];
 					} else {
-						id = touched[b++];
+						id = key;
+						visible = live == null || !live.tombstoneAt(b);
+						b++;
 						if (a < end && known[a] == id) {
 							a++;
 						}
 					}
-					position = source.changes.advance(position, id);
-					if (position < source.changes.exceptionCount() && source.changes.keyAt(position) == id) {
+					if (folded != null) {
+						position = folded.changes.advance(position, id);
+						visible = position < folded.changes.exceptionCount() && folded.changes.keyAt(position) == id;
+					}
+					if (visible) {
 						ids[count++] = id;
 					}
 					// The next frame may precede the next edit. Return any output before
