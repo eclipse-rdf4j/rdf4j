@@ -2402,6 +2402,12 @@ final class LmdbNativePackedFtree {
 				Map<Long, List<EdgePlan>> edgesByPair, NativeLmdbQuerySource source, long rootSlots) {
 			int[] slots = graph.keySet().stream().mapToInt(Integer::intValue).sorted().toArray();
 			int n = slots.length;
+			if (n == 1) {
+				// Only competing orders need a score. Seed selection and downstream estimates still
+				// price the actual root independently, including multiple unary restrictions.
+				return (rootSlots & (1L << slots[0])) == 0L ? null
+						: new TreeChoice(slots, new int[] { -1 }, Double.NaN, 0);
+			}
 			Map<Integer, Integer> localBySlot = new HashMap<>();
 			for (int i = 0; i < n; i++) {
 				localBySlot.put(slots[i], i);
