@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -198,6 +199,75 @@ class LmdbLexicalCoverageTest {
 							"peakBytes=", "retainedBytes=");
 		} finally {
 			repo.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = DETAIL, value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	void independentMergeAndSortReservationsPreserveTheSelectiveStream() {
+		checkPublication(true);
+	}
+
+	@Test
+	@SetSystemProperty(key = DETAIL, value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	void oneByteShortKeepsWorkerInputsAndDeclinesTheStream() {
+		checkPublication(false);
+	}
+
+	private void checkPublication(boolean funded) {
+		int roots = 8192;
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		var sampling = new LmdbTrigramIndex.Sampling(0);
+		var first = new LmdbLanguageHistogram.Worker(account, 4, null, i -> roots, sampling, i -> false, 262144,
+				262144);
+		try (var last = new LmdbLanguageHistogram.Worker(account, 4, first, i -> roots, sampling, i -> false, 262144,
+				262144)) {
+			var hit = "helmet".toCharArray();
+			var miss = "abcdefghijklmnopqrstuv".toCharArray();
+			for (int i = 0; i < roots; i++) {
+				char[] text = i == 0 || i == roots - 1 ? hit : miss;
+				(i % 2 == 0 ? first : last).characters(1)
+						.add(ValueIds.createId(ValueIds.T_LITERAL, i + 1),
+								text, text.length, text.length, 1);
+			}
+			var a = first.characters(1).compactPostings();
+			var b = last.characters(1).compactPostings();
+			long raw = a.eventCount() + b.eventCount();
+			assertThat(raw).isEqualTo(163808);
+			long parts = a.bytes() + b.bytes();
+			long metadata;
+			try (var empty = LmdbCharacterSummary.create(account, MemoryKind.JAVA_METADATA)) {
+				metadata = empty.bytes();
+			}
+			long remap = LmdbCompactLiteralPostings.mergeScratchBytes(roots, roots / 2);
+			long sort = LmdbCompactLiteralPostings.sortScratchBytes(raw);
+			long merged = 256 + 8L * roots + 4L * raw;
+			long room = metadata + LmdbCompactLiteralPostings.inputBytes(2) + merged + Math.max(remap, sort);
+			try (var hold = account.tryCharge(MemoryKind.BASE,
+					account.availableBytes() - account.lexicalPublicationBytes() - room + (funded ? 0 : 1))) {
+				assertThat(hold).isNotNull();
+				long before = account.totalChargedBytes();
+				try (var published = last.combineCharacters(1, roots)) {
+					assertThat(published).isNotNull();
+					if (!funded) {
+						assertThat(published.hasCompactPostings()).isFalse();
+						assertThat(last.postingFailure(1)).isEqualTo("compact-sort-scratch-refused");
+						assertThat(last.hasPostingSource(1)).isTrue();
+					} else {
+						assertThat(published.hasCompactPostings()).as("reason=%s", last.postingFailure(1)).isTrue();
+						assertThat(published.candidates("helmet", false)).containsExactly(
+								ValueIds.createId(ValueIds.T_LITERAL, 1), ValueIds.createId(ValueIds.T_LITERAL, roots));
+						assertThat(account.highWaterBytes() - before).isEqualTo(room);
+						assertThat(messages("Adjacency lexical compact: ")).singleElement()
+								.asString()
+								.contains("peakBytes=" + (room - metadata + parts) + " ");
+					}
+				}
+				assertThat(account.totalChargedBytes()).isEqualTo(funded ? before - parts : before);
+			}
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}

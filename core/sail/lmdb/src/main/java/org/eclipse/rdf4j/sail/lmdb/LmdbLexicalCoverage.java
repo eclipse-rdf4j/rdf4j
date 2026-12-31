@@ -90,10 +90,15 @@ final class LmdbLexicalCoverage {
 			long retained = sealed == null ? 0 : sealed.bytes();
 			long peak = -1;
 			if (sealed != null) {
-				peak = retained + LmdbCompactLiteralPostings.sortScratchBytes(events);
+				long sort = LmdbCompactLiteralPostings.sortScratchBytes(events);
 				if (parts > 1) {
-					peak += bytes + LmdbCompactLiteralPostings.inputBytes(parts)
-							+ LmdbCompactLiteralPostings.mergeScratchBytes(roots, largest);
+					// The merged array still contains the raw events before deduplication and packing.
+					long output = LmdbCompactLiteralPostings.allocationBytes(sealed.rootCount(),
+							Math.toIntExact(events));
+					peak = bytes + LmdbCompactLiteralPostings.inputBytes(parts) + output
+							+ Math.max(sort, LmdbCompactLiteralPostings.mergeScratchBytes(roots, largest));
+				} else {
+					peak = retained + sort;
 				}
 			}
 			logger.info("Adjacency lexical compact: ordinal={} plane={} parts={} workerRoots={} rawEvents={} "

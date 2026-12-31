@@ -511,7 +511,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		return (int) Math.min(keys, LmdbLexicalChanges.BATCH_SIZE);
 	}
 
-	private static long allocationBytes(int keys, int events) {
+	static long allocationBytes(int keys, int events) {
 		return 256L + (long) keys * Long.BYTES + (long) events * Integer.BYTES;
 	}
 
@@ -845,12 +845,30 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 					: expected < 2 ? "compact-too-few-roots"
 							: count < expected ? "compact-root-coverage-failed" : "compact-merge-limit");
 		}
+		// The publisher owns the remapped events. No worker-ID copy or ordinal map
+		// survives into the sort, so the two temporary reservations need not overlap.
+		var merged = remap(account, parts, result, expected, mask, (int) count, (int) events, maxRoots);
+		if (merged == null) {
+			return null;
+		}
+		try {
+			return merged.seal() ? merged : rejected(result, merged.failure);
+		} finally {
+			if (!merged.sealed) {
+				merged.close();
+			}
+		}
+	}
+
+	private static LmdbCompactLiteralPostings remap(LmdbAdjacencyMemoryAccount account,
+			LmdbCompactLiteralPostings[] parts, LmdbCharacterSummary result, int expected, int mask, int count,
+			int events, int maxRoots) {
 		// Domains may interleave. A continued root can occur in more than one worker.
 		try (var scratch = account.tryChargeSearch(mergeScratchBytes(count, maxRoots))) {
 			if (scratch == null) {
 				return rejected(result, "compact-merge-scratch-refused");
 			}
-			long[] sorted = new long[(int) count];
+			long[] sorted = new long[count];
 			int at = 0;
 			for (var part : parts) {
 				System.arraycopy(part.ids, 0, sorted, at, part.roots);
@@ -866,7 +884,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			if (unique != expected) {
 				return rejected(result, "compact-distinct-root-coverage-failed");
 			}
-			var merged = allocate(account, expected, (int) events, mask);
+			var merged = allocate(account, expected, events, mask);
 			if (merged == null) {
 				return rejected(result, "compact-merge-allocation-refused");
 			}
@@ -891,11 +909,10 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 						merged.entries[merged.used++] = (entry & ~mask) | remap[entry & mask];
 					}
 				}
-				return merged.seal() ? merged : rejected(result, merged.failure);
-			} finally {
-				if (!merged.sealed) {
-					merged.close();
-				}
+				return merged;
+			} catch (RuntimeException | Error failure) {
+				merged.close();
+				throw failure;
 			}
 		}
 	}
