@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -51,6 +52,124 @@ class LmdbReplayCapacityBoundaryTest {
 		BOUNDARY,
 		FOLD_DURING_COOLDOWN,
 		FOLD_AFTER_COOLDOWN
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds")
+	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "requireRestore")
+	void onlyNeutralAuthenticatedReplayRecoversCapacity(boolean neutral, @TempDir File directory) throws Exception {
+		String limit = LmdbAdjacencyCheckpoint.PREFIX + "maxReplayBytes";
+		System.setProperty(limit, Integer.toString(4 * LmdbSnapshotJournal.EVENT));
+		try {
+			checkNeutralReplay(directory, 1, neutral);
+		} finally {
+			System.clearProperty(limit);
+		}
+	}
+
+	@Test
+	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds")
+	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "requireRestore")
+	void neutralReplayRestoresDefaultHeadroomWithoutRefreshing(@TempDir File directory) throws Exception {
+		checkNeutralReplay(directory, (CAPACITY - 2) / 2, true);
+	}
+
+	private static void checkNeutralReplay(File directory, int pairs, boolean neutral) throws Exception {
+		String strict = LmdbAdjacencyCheckpoint.PREFIX + "requireRestore";
+		int rows = Math.min(BATCH, pairs);
+		try {
+			seed(directory, rows);
+			var root = directory.toPath();
+			var redo = root.resolve("adjacency.snapshot.redo");
+			var image = root.resolve("adjacency.snapshot");
+			var store = new LmdbStore(directory, config(true));
+			var repo = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			try (var connection = repo.getConnection()) {
+				direct = ready(store);
+				awaitImage(direct, image);
+				// Both endpoints and the literal IDs remain live in the seed graph throughout churn.
+				var vf = connection.getValueFactory();
+				for (int remaining = pairs; remaining > 0; remaining -= rows) {
+					int n = Math.min(remaining, rows);
+					connection.begin();
+					for (int i = 0; i < n; i++) {
+						connection.add(RDF.VALUE, RDF.VALUE, vf.createLiteral(i));
+					}
+					connection.commit();
+					connection.begin();
+					for (int i = 0; i < n; i++) {
+						connection.remove(neutral ? RDF.VALUE : RDF.BAG, RDF.VALUE, vf.createLiteral(i));
+					}
+					connection.commit();
+				}
+				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			} finally {
+				repo.shutDown();
+			}
+			assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+			assertThat(redo).hasSize(Long.BYTES + 2L * pairs * LmdbSnapshotJournal.EVENT);
+			var primary = LmdbSnapshotFileKey.read(image);
+			var oldRedo = LmdbSnapshotFileKey.read(redo);
+			var tripleFile = LmdbSnapshotFileKey.read(root.resolve("triples/data.mdb"));
+			var valueFile = LmdbSnapshotFileKey.read(root.resolve("values/data.mdb"));
+			System.setProperty(strict, "true");
+			var restored = new LmdbStore(directory, config(true));
+			var live = new SailRepository(restored);
+			try (var c = live.getConnection()) {
+				direct = ready(restored);
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				assertThat(direct.applierStateForTest().base().lexicalDiagnostics()).contains("restored+replay");
+				long start = restored.getBackingStore().getTripleStore().getDataRevision();
+				try (var pin = direct.acquire(start)) {
+					var vf = c.getValueFactory();
+					assertThat(c.hasStatement(neutral ? RDF.BAG : RDF.VALUE, RDF.VALUE, vf.createLiteral(0), false))
+							.isTrue();
+					c.begin();
+					c.remove(neutral ? RDF.BAG : RDF.VALUE, RDF.VALUE, vf.createLiteral(0));
+					c.rollback();
+					c.begin();
+					for (int i = rows; i < rows + 3; i++) {
+						c.add(RDF.BAG, RDF.VALUE, vf.createLiteral(i));
+					}
+					c.commit();
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					assertThat(c.size()).isEqualTo(rows + 3);
+					assertThat(pin.isExact()).isTrue();
+					assertThat(pin.base().csfBase().totalQuadCount(0)).isEqualTo(rows);
+				}
+			} finally {
+				live.shutDown();
+			}
+			assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+			assertThat(LmdbSnapshotFileKey.read(image)).isEqualTo(primary);
+			if (neutral) {
+				assertThat(redo).hasSize(Long.BYTES + 3L * LmdbSnapshotJournal.EVENT);
+				assertThat(reopen(directory, rows + 2, Trace.BOUNDARY, true)).isZero();
+				assertThat(reopen(directory, rows + 2, Trace.BOUNDARY, true)).isZero();
+				assertThat(LmdbSnapshotFileKey.read(image)).isEqualTo(primary);
+			} else {
+				assertThat(LmdbSnapshotFileKey.read(redo)).isEqualTo(oldRedo);
+				System.clearProperty(strict);
+				var fallback = new LmdbStore(directory, config(true));
+				var rebuilt = new SailRepository(fallback);
+				try (var c = rebuilt.getConnection()) {
+					direct = ready(fallback);
+					assertThat(direct.snapshotMetrics().pass3SourceVisits).isEqualTo(8);
+					assertThat(c.size()).isEqualTo(rows + 3);
+					assertThat(c.hasStatement(RDF.VALUE, RDF.VALUE, c.getValueFactory().createLiteral(0), false))
+							.isTrue();
+				} finally {
+					rebuilt.shutDown();
+				}
+				assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+			}
+			assertThat(LmdbSnapshotFileKey.read(root.resolve("triples/data.mdb"))).isEqualTo(tripleFile);
+			assertThat(LmdbSnapshotFileKey.read(root.resolve("values/data.mdb"))).isEqualTo(valueFile);
+		} finally {
+			System.clearProperty(strict);
+		}
 	}
 
 	@ParameterizedTest
@@ -317,9 +436,17 @@ class LmdbReplayCapacityBoundaryTest {
 	}
 
 	private static void seed(File directory) {
+		seed(directory, 1);
+	}
+
+	private static void seed(File directory, int rows) {
 		var seed = new SailRepository(new LmdbStore(directory, config(false)));
 		try (var connection = seed.getConnection()) {
-			connection.add(RDF.BAG, RDF.VALUE, connection.getValueFactory().createLiteral(0));
+			connection.begin();
+			for (int i = 0; i < rows; i++) {
+				connection.add(RDF.BAG, RDF.VALUE, connection.getValueFactory().createLiteral(i));
+			}
+			connection.commit();
 		} finally {
 			seed.shutDown();
 		}

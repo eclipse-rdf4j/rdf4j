@@ -193,6 +193,8 @@ final class LmdbAdjacencyCheckpoint {
 			var suffixDigest = Arrays.copyOfRange(seal, 32, 64);
 			var reference = files.loadJournal(suffixDigest, suffix);
 			int replayBytes = suffix.size();
+			// Capture the original envelope before a refused optional companion can clear its reference.
+			boolean standalone = reference == null;
 			work.hasReplay = replayBytes > 0;
 			// Only startup can serve fewer optional owners. A live mapping must retain the serving coverage.
 			work.allowPostingRefusal = !requireExistingPostings;
@@ -283,6 +285,7 @@ final class LmdbAdjacencyCheckpoint {
 			String restoredProjection = index.nodePredicateIndexOrNull() == null ? "absent" : "restored";
 			String restoredLexical = index.lexicalDiagnostics();
 			long replayNanos = 0;
+			boolean unchanged = false;
 			if (replayBytes > 0) {
 				work.phase = "replay";
 				long replayStart = System.nanoTime();
@@ -294,6 +297,9 @@ final class LmdbAdjacencyCheckpoint {
 						var old = index;
 						index = replacement;
 						old.close();
+					} else {
+						// Replay proved both directions unchanged. Equal counts alone cannot prove this.
+						unchanged = true;
 					}
 					index.lexicalFinished("restored+replay");
 				}
@@ -379,7 +385,16 @@ final class LmdbAdjacencyCheckpoint {
 				// first fold must not trigger an immediate rewrite of the complete mapping.
 				started = true;
 				lastStart = System.nanoTime();
-				journal = suffix;
+				if (unchanged && standalone && replayBytes >= maxBytes / 2 && !work.stalePostings
+						&& !work.repairCompact && !extend && startupSeal == StartupSeal.ATTEMPTED && journal == null
+						&& values.allowsAdjacencyCheckpoint()) {
+					// The authenticated primary already represents revision zero. Keep it and the cooldown;
+					// only subsequent confirmed commits must be carried through the next clean close.
+					suffix.close();
+					journal = new LmdbSnapshotJournal(account, 0, maxBytes);
+				} else {
+					journal = suffix;
+				}
 				descriptorDigest = digest;
 				if (reference != null) {
 					// A stale parent forces a companion read even with a journal. Never
