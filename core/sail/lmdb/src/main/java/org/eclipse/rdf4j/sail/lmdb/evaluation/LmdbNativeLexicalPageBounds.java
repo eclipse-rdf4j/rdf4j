@@ -27,6 +27,8 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy.LangTagCase;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Lang;
+import org.eclipse.rdf4j.query.algebra.Not;
+import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
@@ -34,6 +36,7 @@ import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 /**
  * Learn only while reducing plain strings. The five words encode winner IDs, UTF-16 prefixes and code point lengths.
@@ -399,6 +402,82 @@ final class LmdbNativeLexicalPageBounds {
 
 	// Every matching label must contain every consecutive triple. Lists can include deleted IDs,
 	// disjoint occurrences and wrong order. Even a singleton intersection requires exact verification.
+	// Only ordinary COUNT(*) on an all-literal population can use this complement. In particular, STR on
+	// a blank node is an error, so a failed positive FILTER would not imply that its negation passes.
+	private static BigInteger negativeCount(FilterPlan input, int slot, PatternPlan pattern, RowState row)
+			throws IOException {
+		var filter = LmdbNativeStructuralPlan.inspect(input.filter);
+		if (filter instanceof FragmentTruthFilter fragment) {
+			filter = fragment.exactFilter();
+		}
+		if (!(filter instanceof LmdbNativeCompiledBoolean scalar) || scalar.requiredMask() != 1L << slot) {
+			return null;
+		}
+		var plan = scalar.scalarPlan();
+		if (plan == null || plan.effect() != EffectClass.PURE || plan.dependencyMask() != scalar.requiredMask()
+				|| !(plan.expression() instanceof Not not) || !(not.getArg() instanceof FunctionCall call)
+				|| !FN.CONTAINS.stringValue().equals(call.getURI()) || call.getArgs().size() != 2
+				|| LmdbNativeFunctionLibrary.entry(call) == null || !(call.getArgs().getFirst() instanceof Str str)
+				|| !(str.getArg() instanceof Var var) || var.hasValue()
+				|| plan.frozenSlotResolver().slot(var.getName()) != slot) {
+			return null;
+		}
+		String needle = LmdbNativeScalarExpressionCompiler.simpleStringConstant(call.getArgs().get(1));
+		var operation = needle == null ? null : NativeLexicalOps.contains(needle);
+		if (operation == null || !operation.hasMandatoryTriples()) {
+			return null;
+		}
+		long bytes = 65536L + 4096L + LmdbNativeLexicalCandidates.WORKSPACE_BYTES;
+		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes)) {
+			if (memory == null) {
+				return null;
+			}
+			try (var probe = row.source.newProbe(row.cursorCancellation());
+					var view = probe.adjacency(pattern.p.constant, false)) {
+				if (view == null) {
+					return null;
+				}
+				long weight = view.quadCount();
+				if (weight <= 0 || view.objectKindCount(1 << ValueIds.TERM_KIND_LITERAL, false) != weight) {
+					return null;
+				}
+				long[] candidates = view.lexicalCandidates(needle, false);
+				if (candidates == null) {
+					return null;
+				}
+				// Only a complete necessary-feature list can narrow the search. Verify the original expression
+				// once per remaining ID and remove the full visible weight of rejected objects.
+				long total = weight;
+				for (long id : candidates) {
+					row.cancellation.check();
+					long handle = view.find(id);
+					if (handle <= 0) {
+						return null;
+					}
+					int mark = row.mark();
+					try {
+						if (!row.bind(slot, id)) {
+							return null;
+						}
+						if (!input.filter.accept(row)) {
+							long amount = view.size(handle);
+							if (amount <= 0 || amount > total) {
+								return null;
+							}
+							total -= amount;
+						}
+					} finally {
+						row.rollback(mark);
+					}
+				}
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "negativeLiteralWeightActual", weight);
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "negativeLiteralVerificationsActual",
+						candidates.length);
+				return BigInteger.valueOf(total);
+			}
+		}
+	}
+
 	private static long countCandidates(RowState row, NativeAdjacency view, LmdbNativeStructuralFilter filter,
 			NativeLexicalOps operation) {
 		long[] candidates = new long[4];
@@ -774,6 +853,12 @@ final class LmdbNativeLexicalPageBounds {
 		boolean distinct = aggregates[0].distinct;
 		boolean bySubject = pattern.s.hasSlot() && input.filterMask == (1L << pattern.s.slot);
 		int slot = bySubject ? pattern.s.slot : pattern.o.slot;
+		if (!distinct && !bySubject && aggregates[0].isWildcardCount() && input.filterMask == 1L << slot) {
+			var negative = negativeCount(input, slot, pattern, row);
+			if (negative != null) {
+				return negative;
+			}
+		}
 		var predicate = LmdbNativePagePredicate.compile(input.filter, slot);
 		var compound = predicate == null || predicate.iriPrefix() == null
 				? LmdbNativePagePredicate.resources(input.filter, slot)
