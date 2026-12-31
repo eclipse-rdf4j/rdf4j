@@ -3908,7 +3908,7 @@ final class LmdbNativeKernelLowering {
 					if (!lowerPatternAsScan(physicalPattern, true)) {
 						return false;
 					}
-					scanSites.set(slot, scanSites.get(slot).forOccurrence(selected.occurrence()));
+					scanSites.set(slot, scanSites.get(slot).forOccurrence(selected));
 					return appendPhysicalBindings(physical, true);
 				}
 			}

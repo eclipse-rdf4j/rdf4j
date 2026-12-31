@@ -63,6 +63,58 @@ class LmdbHybridCorrectionStrategyTest {
 			""";
 
 	@Test
+	void preparedKeysRebindAcrossSubjectsPredicatesAndGraphs(@TempDir File directory) throws Exception {
+		var oracle = new SailRepository(new MemoryStore());
+		var store = new LmdbStore(directory, MappedPostingFixture.config(true).setDirectAdjacencyBuildOnStart(false));
+		var nativeRepo = new SailRepository(store);
+		try (var reference = oracle.getConnection(); var writer = nativeRepo.getConnection()) {
+			for (var db : List.of(reference, writer)) {
+				db.begin();
+				db.add(ITEM, LABEL, VF.createLiteral("first"), A, B);
+				db.add(OTHER, LABEL, VF.createLiteral("second"), A);
+				db.add(OTHER, TAG, VF.createLiteral("third"), B);
+				db.add(ITEM, VF.createIRI("urn:member"), A, A, B);
+				db.add(OTHER, VF.createIRI("urn:member"), A, A, B);
+				db.commit();
+			}
+			var direct = store.getBackingStore().directAdjacencyStore();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			String query = "SELECT ?o WHERE { GRAPH ?g { ?s ?p ?o . ?s <urn:member> ?member } }";
+			for (String route : List.of("irKernel", "irKernelInterpreted")) {
+				var actual = prepare(writer, route, query);
+				var expected = reference.prepareTupleQuery(query);
+				expected.setIncludeInferred(false);
+				record Input(IRI subject, IRI predicate, IRI graph, int rows) {
+				}
+				for (var input : List.of(new Input(ITEM, LABEL, null, 2), new Input(OTHER, LABEL, A, 1),
+						new Input(OTHER, LABEL, B, 0), new Input(OTHER, TAG, B, 1), new Input(ITEM, LABEL, null, 2))) {
+					for (var prepared : List.of(actual, expected)) {
+						prepared.clearBindings();
+						prepared.setBinding("s", input.subject());
+						prepared.setBinding("p", input.predicate());
+						if (input.graph() != null) {
+							prepared.setBinding("g", input.graph());
+						}
+					}
+					try (var rows = actual.evaluate(); var truth = expected.evaluate()) {
+						assertThat(QueryResults.asList(rows)).as(route + input)
+								.hasSize(input.rows())
+								.containsExactlyInAnyOrderElementsOf(QueryResults.asList(truth));
+					}
+					String tier = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
+					assertThat(work(actual.explain(Explanation.Level.Telemetry).toGenericPlanNode(),
+							"nativeIr" + tier + "FillEntriesActual")).as(route + input).isPositive();
+				}
+			}
+		} finally {
+			nativeRepo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	@Test
 	void reboundNeedlesKeepGraphAndWeightAcrossPartialAndFullFolds(@TempDir File directory) throws Exception {
 		var oracle = new SailRepository(new MemoryStore());
 		var store = new LmdbStore(directory, MappedPostingFixture.config(true).setDirectAdjacencyBuildOnStart(false));

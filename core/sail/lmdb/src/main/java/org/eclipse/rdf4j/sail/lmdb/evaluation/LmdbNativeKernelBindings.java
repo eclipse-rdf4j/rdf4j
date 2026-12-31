@@ -490,13 +490,17 @@ final class LmdbNativeKernelBindings {
 	 * forced LMDB access is reserved for a matched benchmark shape that clearly beats the otherwise preferred adjacency
 	 * source and therefore cannot carry a competing order or range contract.
 	 */
-	record ScanSite(StatementOrder order, LmdbKeyRange range, boolean forceLmdb, int occurrence) {
+	record ScanSite(StatementOrder order, LmdbKeyRange range, boolean forceLmdb, PhysicalAccessPlan selected) {
 		ScanSite(StatementOrder order, LmdbKeyRange range, boolean forceLmdb) {
-			this(order, range, forceLmdb, -1);
+			this(order, range, forceLmdb, null);
 		}
 
-		ScanSite forOccurrence(int occurrence) {
-			return new ScanSite(order, range, forceLmdb, occurrence);
+		int occurrence() {
+			return selected == null ? -1 : selected.occurrence();
+		}
+
+		ScanSite forOccurrence(PhysicalAccessPlan plan) {
+			return new ScanSite(order, range, forceLmdb, plan);
 		}
 
 		ScanSite(StatementOrder order, LmdbKeyRange range) {
@@ -1036,9 +1040,12 @@ final class LmdbNativeKernelBindings {
 		}
 		for (var domain : keyDomains) {
 			var selected = domain.requirement;
+			var pattern = plans.getFirst().pattern();
+			var key = domain.bySubject ? pattern.s : pattern.o;
 			if (domain.literal != null || selected == null || selected.occurrence() != 0 || covered[0]
 					|| selected.capability() != NativeAccessRequirement.Capability.DOMAIN
 					|| selected.predicate() != domain.predicate || selected.bySubject() != domain.bySubject
+					|| !key.isConstant() || key.constant != domain.key
 					|| !selected.equals(plans.getFirst().requirement())) {
 				return false;
 			}
@@ -1047,7 +1054,8 @@ final class LmdbNativeKernelBindings {
 		for (var scan : scanSites) {
 			int index = scan.occurrence();
 			if (!scan.forceLmdb() || index < 0 || index >= covered.length || covered[index]
-					|| plans.get(index).kind() != PhysicalAccessPlan.Kind.LMDB_AUTO) {
+					|| plans.get(index).kind() != PhysicalAccessPlan.Kind.LMDB_AUTO
+					|| !plans.get(index).equals(scan.selected())) {
 				return false;
 			}
 			covered[index] = true;

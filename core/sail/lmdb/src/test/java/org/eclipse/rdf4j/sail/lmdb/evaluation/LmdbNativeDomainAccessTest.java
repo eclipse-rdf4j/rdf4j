@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -110,6 +111,47 @@ class LmdbNativeDomainAccessTest {
 		} finally {
 			row.memoryScope.close();
 		}
+	}
+
+	@Test
+	void preflightRejectsAReboundConstantOrDifferentForcedPredicate() throws IOException {
+		var row = LmdbNativeFactorizedQuoteTest.row(source());
+		try {
+			for (boolean forward : List.of(true, false)) {
+				var first = keyed(KEY, PREDICATE, forward);
+				var rebound = keyed(KEY + 128L, PREDICATE, forward);
+				var otherPredicate = keyed(KEY, PREDICATE + 128L, forward);
+				var selected = AccessAssignment.certifiedSerial(first, row, Set.of());
+				var next = AccessAssignment.certifiedSerial(rebound, row, Set.of());
+				var bindings = lower(first, row, selected).bindings;
+				var replacement = lower(rebound, row, next).bindings;
+				var forced = AccessAssignment.certifiedSerial(first, row, selected.requirements());
+				var nextForced = AccessAssignment.certifiedSerial(rebound, row, next.requirements());
+				var other = AccessAssignment.certifiedSerial(otherPredicate, row, Set.of());
+				var otherForced = AccessAssignment.certifiedSerial(otherPredicate, row, other.requirements());
+				var scans = lower(first, row, forced).bindings;
+				assertEquals(PhysicalAccessPlan.Kind.ADJACENCY_DOMAIN, selected.plans().getFirst().kind());
+				assertEquals(PhysicalAccessPlan.Kind.LMDB_AUTO, forced.plans().getFirst().kind());
+				assertEquals(KEY, bindings.keyDomains[0].key);
+				assertEquals(KEY + 128L, replacement.keyDomains[0].key);
+				assertTrue(bindings.canPreflight(selected));
+				assertTrue(replacement.canPreflight(next));
+				assertTrue(scans.canPreflight(forced));
+				assertAll(
+						() -> assertFalse(bindings.canPreflight(next), "domain key changed"),
+						() -> assertFalse(replacement.canPreflight(selected), "old domain key"),
+						() -> assertFalse(scans.canPreflight(nextForced), "forced scan key changed"),
+						() -> assertFalse(scans.canPreflight(otherForced), "forced scan predicate changed"));
+			}
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	private static PatternPlan keyed(long key, long predicate, boolean forward) {
+		return new PatternPlan(forward ? Term.constant(key) : Term.slot(1), Term.constant(predicate),
+				forward ? Term.slot(1) : Term.constant(key), Term.unbound(), ContextConstraint.UNRESTRICTED, false,
+				null, "", null, 10_000D, LmdbNativeFactorizedQuoteTest.coveringProfile(100_000L));
 	}
 
 	@Test
