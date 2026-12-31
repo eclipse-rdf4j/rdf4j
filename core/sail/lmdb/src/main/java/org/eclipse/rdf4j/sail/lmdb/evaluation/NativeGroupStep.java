@@ -93,6 +93,19 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 	final LmdbNativeExistsIntersection existsIntersection;
 	LmdbAdjacencyAggregatePlan adjacencyAggregate;
 	LmdbNativeTypeMatrix typeMatrix;
+	ValuesPrefix valuesPrefix;
+
+	/** Advisory only. Filter leases can replace the join wrappers, but never the keys or the priced edge. */
+	record ValuesPrefix(NativeLmdbQuerySource.SnapshotScope scope, ValuesPlan keys, PatternPlan run, double rows) {
+		boolean matches(JoinPlan root, JoinPlan body, RowState row) {
+			if (root.left != keys || !(body.left instanceof FilterPlan filter) || filter.arg != run) {
+				return false;
+			}
+			var metadata = row.source.accessMetadata();
+			return metadata != null && metadata.scope() == scope;
+		}
+	}
+
 	/** Complete structural algorithms remain alternatives to the general compiler, rather than early returns. */
 	List<Alternative> alternatives = List.of();
 
@@ -266,6 +279,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 				havingCondition, originalExpr, forcedExecutionStrategyName(), evaluationContext(evaluation));
 		iteration.terminalResultHandoff = ownsTerminalResult(evaluation);
 		iteration.typeMatrix = typeMatrix;
+		iteration.valuesPrefix = valuesPrefix;
 		iteration.alternatives = alternatives;
 		boolean closeContext = evaluation != source && !SyntheticValueSource.inheritedEvaluation(evaluation);
 		if (fixedPlan != null) {
@@ -565,6 +579,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 				originalExpr, forcedExecutionStrategyName(), evaluationContext);
 		nativeIteration.terminalResultHandoff = ownsTerminalResult(evalSource);
 		nativeIteration.typeMatrix = typeMatrix;
+		nativeIteration.valuesPrefix = valuesPrefix;
 		nativeIteration.alternatives = alternatives;
 		CloseableIteration<BindingSet> iteration = withContextLifetime(nativeIteration, evalSource);
 		if (ranked != null) {
@@ -710,6 +725,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 				prefixDistinctRuns, prefixRunFilter, prefixRootKindFilter, prefixMinRunCount, existsIntersection,
 				adjacencyAggregate, havingCondition, originalExpr, forcedExecutionStrategyName());
 		iteration.typeMatrix = typeMatrix;
+		iteration.valuesPrefix = valuesPrefix;
 		iteration.alternatives = alternatives;
 		RowState row = new RowState(source, layout, QueryExplanationContext.bindings(), originalExpr);
 		if (iteration.initialize(row)) {
@@ -968,6 +984,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 	final long prefixMinRunCount;
 	final LmdbNativeExistsIntersection existsIntersection;
 	final LmdbAdjacencyAggregatePlan adjacencyAggregate;
+	NativeGroupStep.ValuesPrefix valuesPrefix;
 	LmdbNativeTypeMatrix typeMatrix;
 	List<NativeGroupStep.Alternative> alternatives = List.of();
 	/** The externally enforced HAVING condition, offered to the aggregate kernel as a sinkable pre-filter. */
@@ -1555,6 +1572,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				cancellation, forcedExecutionStrategy, evaluationContext);
 		iteration.typeMatrix = typeMatrix;
 		iteration.alternatives = alternatives;
+		iteration.valuesPrefix = valuesPrefix;
 		iteration.resultOwner = resultOwner == null ? this : resultOwner;
 		iteration.terminalResultHandoff = terminalResultHandoff;
 		iteration.rankedOutput = rankedOutput;
@@ -2690,6 +2708,21 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 	/** The sequential group path: the input evaluated as a left-deep pipeline plus one group update per row. */
 	private LmdbNativeCostQuote sequentialQuote(SlotPlan input, RowState row) {
 		long boundMask = row.boundMask();
+		// The filtered first edge is opened once per VALUES row, but the correlated suffix runs
+		// only for the selected keys. Keep the existing prefix quote and price the suffix using
+		// the degrees already observed during planning, without revisiting the mapped keys.
+		if (valuesPrefix != null && input == arg && boundMask == 0L && input instanceof JoinPlan root
+				&& root.right instanceof JoinPlan body && valuesPrefix.matches(root, body, row)) {
+			var prefix = new JoinPlan(root.left, body.left);
+			long mask = prefix.producedMask();
+			var mode = LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL;
+			var work = LmdbNativePlanExecutionProfile.profile(prefix, row, 0L, mode);
+			var tail = LmdbNativePlanExecutionProfile.profile(body.right, row, mask, mode)
+					.plus(LmdbNativeCostVectors.perRow(Feature.GROUP_UPDATE,
+							LmdbNativeWork.rowsOut(body.right, row, mask), row));
+			return LmdbNativeCostQuote.streaming(work.plus(LmdbNativeCostVectors.repeated(tail, valuesPrefix.rows(),
+					LmdbNativeCostVectors.rowBounds(prefix, row, 0L))), Double.NaN);
+		}
 		return LmdbNativeCostQuote.streaming(
 				LmdbNativePlanExecutionProfile.profile(input, row, boundMask,
 						LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL)

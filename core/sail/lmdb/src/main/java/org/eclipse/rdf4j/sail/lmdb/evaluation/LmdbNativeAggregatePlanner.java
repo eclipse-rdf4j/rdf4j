@@ -588,13 +588,17 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if (arg == null) {
 			return alternatives.isEmpty() ? null : alternatives.getFirst().step();
 		}
+		ValuesObservation observation = null;
 		if ((arg instanceof MultiJoinPlan || arg instanceof JoinPlan)
 				&& havingCondition == null && aggregates.length == 1 && pendingAggregateExpressions.isEmpty()
 				&& QueryEvaluationUtility.isRepeatableWithinPreparation(group)
 				&& (aggregates[0].kind == AggKind.COUNT || aggregates[0].kind == AggKind.MAX
 						|| aggregates[0].kind == AggKind.MIN)) {
+			if (arg instanceof JoinPlan join && join.left instanceof ValuesPlan) {
+				observation = new ValuesObservation();
+			}
 			arg = selectiveValuesStart(arg,
-					aggregates[0].kind == AggKind.COUNT ? -1L : NativeSlotOrder.mask(groupSlots));
+					aggregates[0].kind == AggKind.COUNT ? -1L : NativeSlotOrder.mask(groupSlots), observation);
 		}
 		if (havingCondition == null && inheritedFrameInputNames.isEmpty() && inheritedLateralFrameInputNames.isEmpty()
 				&& lateralFrameInputNames.isEmpty()) {
@@ -643,6 +647,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				prefixRun != null && prefixRun.distinctRuns, prefixRun == null ? null : prefixRun.runFilter,
 				prefixRun == null ? null : prefixRun.rootKindFilter,
 				prefixRun == null ? 0L : prefixRun.minRunCount, existsIntersection, havingCondition);
+		groupStep.valuesPrefix = observation == null ? null : observation.prefix;
 		groupStep.adjacencyAggregate = adjacencyAggregate;
 		groupStep.typeMatrix = typeMatrix;
 		groupStep.alternatives = List.copyOf(alternatives);
@@ -901,7 +906,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 		if (duplicateInsensitive && !orderElems.isEmpty() && pendingAggregateExpressions.isEmpty()
 				&& Arrays.equals(orderSlots, sourceSlots)) {
-			arg = selectiveValuesStart(arg, -1L);
+			arg = selectiveValuesStart(arg, -1L, null);
 		}
 		if (distinct && !reduced && projection != null && orderSlots.length == 0
 				&& SlotPlan.encounterOrderReplaySafe(arg) && QueryEvaluationUtility.isRepeatableWithinPreparation(node)
@@ -2183,7 +2188,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	 * Preserve the VALUES binding and row order. Compare visiting each incoming run with enumerating a smaller
 	 * fixed-object run per VALUES row and probing the original pattern fully bound. Degrees only price work.
 	 */
-	private SlotPlan selectiveValuesStart(SlotPlan plan, long preservedGroups) {
+	private SlotPlan selectiveValuesStart(SlotPlan plan, long preservedGroups, ValuesObservation observation) {
 		// A nonflattenable suffix (e.g., UNION) still receives exactly the same bindings. Do not cross it.
 		if (preservedGroups == -1L && plan instanceof JoinPlan root && root.left instanceof ValuesPlan values
 				&& root.right instanceof JoinPlan body && body.right instanceof JoinPlan rest
@@ -2194,7 +2199,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				&& filter.filter.capabilities().replaySafe()
 				&& !filter.filter.capabilities().requiresCompleteReads()
 				&& (filter.groupedReadMask() & ~run.producedMask()) == 0
-				&& rest.left instanceof PatternPlan anchor && prefersSubjectStart(values, run, anchor)) {
+				&& rest.left instanceof PatternPlan anchor && prefersSubjectStart(values, run, anchor, observation)) {
 			return new JoinPlan(root.left, new JoinPlan(anchor, new JoinPlan(filter, rest.right)));
 		}
 		if (!(plan instanceof MultiJoinPlan join) || join.children.length < 3
@@ -2219,7 +2224,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			// An extremum may keep the first representative of a tie. Swapping adjacent fully grouped
 			// patterns preserves the entire input sequence within each group, including context copies.
 			if (preservedGroups != -1L && (index != 2 || (run.producedMask() & ~preservedGroups) != 0)
-					|| !prefersSubjectStart(values, run, anchor)) {
+					|| !prefersSubjectStart(values, run, anchor, null)) {
 				return plan;
 			}
 			SlotPlan[] order = join.children.clone();
@@ -2230,7 +2235,13 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		return plan;
 	}
 
-	private boolean prefersSubjectStart(ValuesPlan values, PatternPlan run, PatternPlan anchor) {
+	/** One planning call only. A partial read or an inverted join never publishes a prefix estimate. */
+	private static final class ValuesObservation {
+		NativeGroupStep.ValuesPrefix prefix;
+	}
+
+	private boolean prefersSubjectStart(ValuesPlan values, PatternPlan run, PatternPlan anchor,
+			ValuesObservation observation) {
 		if (values.exactFilterRewrite || !values.bindsAllSlotsEveryRow || values.rows.length > 16
 				|| values.rows.length < 2 || !run.plainPredicate() || !run.s.hasSlot() || !run.o.hasSlot()
 				|| values.producedMask() != 1L << run.o.slot || !anchor.plainPredicate()
@@ -2270,6 +2281,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if (!budget.inspectDegreeRun(values.rows.length)) {
 			return false;
 		}
+		double total = 0D;
 		for (ValuesRow entry : values.rows) {
 			if (budget.expired() || metadata.scope() != scope) {
 				return false;
@@ -2278,10 +2290,14 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			if (degree < 0) {
 				return false;
 			}
+			total += degree;
 			threshold -= degree;
 			if (threshold < 0) {
 				return true;
 			}
+		}
+		if (observation != null) {
+			observation.prefix = new NativeGroupStep.ValuesPrefix(scope, values, run, total);
 		}
 		return false;
 	}
