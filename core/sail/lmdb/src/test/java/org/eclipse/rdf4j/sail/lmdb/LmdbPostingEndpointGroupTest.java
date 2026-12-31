@@ -209,6 +209,67 @@ class LmdbPostingEndpointGroupTest {
 		}
 	}
 
+	@Test
+	void skipInteriorEndpointMissesInUnresolvedBatches(@TempDir File dir) throws Exception {
+		var seed = new SailRepository(new LmdbStore(dir, MappedPostingFixture.config(false)));
+		var expected = new ArrayList<String>();
+		try (var c = seed.getConnection()) {
+			var vf = c.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var other = vf.createIRI("urn:other");
+			for (int block = 0; block < 256; block++) {
+				c.begin();
+				for (int i = 0; i < 1024; i++) {
+					int id = block * 1024 + i;
+					boolean hit = block % 32 == 0 && i == 1;
+					String text = hit ? "Dros-" + id + "-tion"
+							: "Later-" + id + (i % 32 == 0 ? "-Dros-tion-x" : "-else-x");
+					var subject = vf.createIRI("urn:s:" + id);
+					c.add(subject, label, vf.createLiteral(text, "en"));
+					// Interleave two unrelated values so ordinal handles cannot bypass stream lookups.
+					c.add(subject, other, vf.createLiteral("filler" + id, "en"));
+					c.add(subject, other, vf.createLiteral("extra" + id, "en"));
+					if (hit) {
+						expected.add(subject + " " + text);
+					}
+				}
+				c.commit();
+			}
+		} finally {
+			seed.shutDown();
+		}
+		for (boolean restored : List.of(false, true)) {
+			var store = new LmdbStore(dir, MappedPostingFixture.config(true));
+			var repo = new SailRepository(store);
+			try (var c = repo.getConnection()) {
+				awaitBase(store, dir, restored);
+				for (String function : List.of("STRSTARTS(STR(?o), 'Dros')", "STRENDS(STR(?o), 'tion')")) {
+					var query = (SailTupleQuery) c.prepareTupleQuery(
+							"SELECT ?s ?o WHERE { ?s <urn:label> ?o FILTER(" + function + ") }");
+					query.setLmdbResultCacheRequested(false);
+					try (var rows = query.evaluate()) {
+						assertThat(rows.stream().map(r -> r.getValue("s") + " " + r.getValue("o").stringValue()))
+								.containsExactlyInAnyOrderElementsOf(expected);
+					}
+					var report = query.explain(Explanation.Level.Telemetry);
+					var metrics = report.toGenericPlanNode();
+					long ids = MappedPostingFixture.work(metrics, "lexicalCandidateIdsActual");
+					long finds = MappedPostingFixture.work(metrics, "lexicalProbeStreamFindsActual");
+					long skips = MappedPostingFixture.work(metrics, "lexicalPostingRangeSkippedIdsActual");
+					long verified = MappedPostingFixture.work(metrics, "lexicalProbeValuesVerifiedActual");
+					System.out.printf("edge=%s restored=%s ids=%d finds=%d skipped=%d verified=%d%n",
+							function, restored, ids, finds, skips, verified);
+					assertThat(report.toString()).contains("LEXICAL_CANDIDATES[direction=object-to-subject]");
+					assertThat(ids).isGreaterThan(4096);
+					assertThat(finds + skips).isEqualTo(ids);
+					assertThat(skips).isGreaterThan(4096);
+				}
+			} finally {
+				repo.shutDown();
+			}
+		}
+	}
+
 	private static LmdbInMemoryAdjacencyIndex awaitBase(LmdbStore store, File dir, boolean restored) throws Exception {
 		assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
 		var direct = store.getBackingStore().directAdjacencyStore();

@@ -6487,8 +6487,8 @@ final class LmdbNativeLexicalCandidates {
 					continue;
 				}
 			}
-			boolean endpointMiss = endpoint != null && position >= 0 && endpoint.excludes(view, position >>> 32);
-			boolean excluded = endpointMiss || excludesPosition(view, position);
+			boolean excluded = endpoint != null && position >= 0 && endpoint.excludes(view, position >>> 32)
+					|| excludesPosition(view, position);
 			if (!excluded && datatypeGroup != null && position >= 0 && datatypeGroup.gap(position >>> 32, 1) > 0) {
 				excluded = true;
 				if (probes != null) {
@@ -6520,10 +6520,10 @@ final class LmdbNativeLexicalCandidates {
 				filter.recordPageOutcome(false, feedbackRows(copies));
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
 						excluded ? "lexicalPostingMaskRejectsActual" : "lexicalLanguageMembershipRejectsActual", 1);
-				// Reuse only a whole-page lexical proof. Never extend a learned row decision.
+				// Endpoint, mask and datatype exclusions cover the page. Never extend a learned row decision.
 				// Skipping certified negatives in this batch cannot consume LIMIT or OFFSET.
 				// Keep the next cancellation boundary and do not count physical IDs as weighted rows.
-				if (excluded && !endpointMiss && batches != null && !checkedBatch && lazyRank == null
+				if (excluded && batches != null && !checkedBatch && lazyRank == null
 						&& lazyLane == null && index + 1 < size) {
 					int from = index + 1;
 					int end = LmdbLiteralPostingLookup.rejectedPageEnd(view, position >>> 32, ids, from,
