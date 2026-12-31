@@ -336,7 +336,7 @@ final class LmdbNativeLexicalCandidates {
 							return membership;
 						}
 					} else {
-						if (exclusionsOnly && capacity == 0 && !row.remainingDemand().bounded()
+						if (exclusionsOnly && capacity == 0 && dualAccessEnabled() && !row.remainingDemand().bounded()
 								&& !row.hashedExpressionDomains && Start.reorderable(row)) {
 							var choices = anchors(filter, slot);
 							if (choices != null && choices.size == 1 && !Start.junction(filter, true)) {
@@ -363,6 +363,14 @@ final class LmdbNativeLexicalCandidates {
 			}
 			KernelRuntime.rethrowCloseFailure(release(view, probe, memory, null));
 			return null;
+		}
+
+		static boolean dualAccessEnabled() {
+			return Boolean.getBoolean("rdf4j.lmdb.adjacency.dualAccess");
+		}
+
+		boolean hasBoundDirectory() {
+			return exclusions != null;
 		}
 
 		int decision(RowState row) {

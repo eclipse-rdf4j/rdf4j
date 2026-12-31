@@ -1742,6 +1742,20 @@ final class LmdbNativeFactorizedRows {
 				}
 				probesBeforeFilter = 0;
 				postingOpened(row);
+			} else if (membership == null && reads == (1L << pattern.o.slot) && MembershipFilter.dualAccessEnabled()
+					&& LmdbNativeValueRunExtrema.unrestrictedObjects(pattern)
+					&& LmdbNativeLexicalCandidates.anchors(filters[0], pattern.o.slot) != null) {
+				// A full batch can justify bound lookups even when the global posting
+				// is too broad to copy. Keep the ordinary scalar path without a directory.
+				var screen = MembershipFilter.openExclusions(pattern.p.constant, pattern.o.slot, filters[0], row);
+				if (screen != null) {
+					if (screen.hasBoundDirectory()) {
+						coldMembership = screen;
+						probesBeforeFilter = 0;
+					} else {
+						screen.close();
+					}
+				}
 			}
 		}
 
@@ -1789,7 +1803,8 @@ final class LmdbNativeFactorizedRows {
 				if (result == TailResult.REFUSED) {
 					rememberEnumRefusal(enumKeyHash);
 				} else if (keySlots.length == 1 && result.values == enumScratch
-						&& (postingFilter != null || incoming != null && filters[0].capabilities().replaySafe())) {
+						&& (postingFilter != null || coldMembership != null && coldMembership.hasBoundDirectory()
+								|| incoming != null && filters[0].capabilities().replaySafe())) {
 					previousFilteredResult = result;
 				}
 				return result;
