@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
@@ -184,6 +185,73 @@ class NativeBoundedReducerTest {
 			context.close();
 			iteration.close();
 		}
+	}
+
+	@Test
+	void residentCheckpointRetainsFirstLanguageSpellingAcrossOrderedSpill() {
+		var source = source();
+		var factory = SimpleValueFactory.getInstance();
+		var firstKey = factory.createLiteral("label", "EN");
+		var laterKey = factory.createLiteral("label", "en");
+		assertEquals(firstKey, laterKey);
+		when(source.lazyValue(20L)).thenReturn(firstKey);
+		when(source.lazyValue(eq(20L), anyInt())).thenReturn(firstKey);
+		when(source.lazyValue(30L)).thenReturn(laterKey);
+		when(source.lazyValue(eq(30L), anyInt())).thenReturn(laterKey);
+		var context = new AggContext(source, true);
+		AggregateSpec[] specs = { AggregateSpec.slot("max", 1, false, AggKind.MAX) };
+		int[] groups = { 0 };
+		var iteration = new NativeGroupIteration(source, SlotPlan.empty(), layout(), groups, specs, true,
+				EmptyBindingSet.getInstance(), null, null, false, null);
+		var prior = LmdbNativeHashJoin.queryMemoryOverride;
+		var manager = LmdbQueryMemoryManager.createForTesting(2L << 20, 2L << 20);
+		String previous = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
+		long created = NativeSpillSort.SPILL_RUNS.get(), deleted = NativeSpillSort.DELETED_RUNS.get();
+		long merged = NativeSpillSort.MERGED_RUNS.get(), reclaimed = NativeSpillSort.DELETED_MERGED_RUNS.get();
+		long packed = NativeSortBuffer.PACKED_ROWS.get();
+		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "16384");
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		try {
+			RowState row = row(source);
+			try (var table = new NativeTypedGroupStore(groups, specs, context, row, null, true, true)) {
+				int mark = row.mark();
+				assertTrue(row.bind(0, 20L));
+				assertTrue(row.bind(1, 5L));
+				table.add(row, 7L);
+				row.rollback(mark);
+				assertEquals(packed, NativeSortBuffer.PACKED_ROWS.get(), "first update remains resident");
+				assertTrue(row.bind(0, 10L));
+				table.add(row, 3L);
+				row.rollback(mark);
+
+				// Ordered worker input seals the prefix. Only later spellings supply the winning value.
+				for (int root = 1025; root >= 2; root--) {
+					assertTrue(row.bind(0, 30L));
+					assertTrue(row.bind(1, 9L));
+					table.addOrdered(row, 2L, root, 0L);
+					row.rollback(mark);
+				}
+				assertTrue(NativeSpillSort.SPILL_RUNS.get() > created);
+				try (var cursor = table.cursor(iteration)) {
+					var first = cursor.next().toBindingSet();
+					assertEquals(firstKey, first.getValue("group"));
+					assertEquals("EN", ((Literal) first.getValue("group")).getLanguage().orElseThrow());
+					assertEquals(9L, ((Literal) first.getValue("max")).longValue());
+					var second = cursor.next().toBindingSet();
+					assertEquals(10L, ((Literal) second.getValue("group")).longValue());
+					assertFalse(second.hasBinding("max"));
+					assertNull(cursor.next());
+				}
+			}
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = prior;
+			restore(NativeCountGroupStore.MAX_BYTES_PROPERTY, previous);
+			context.close();
+			iteration.close();
+		}
+		assertEquals(0L, manager.usedBytes());
+		assertEquals(NativeSpillSort.SPILL_RUNS.get() - created, NativeSpillSort.DELETED_RUNS.get() - deleted);
+		assertEquals(NativeSpillSort.MERGED_RUNS.get() - merged, NativeSpillSort.DELETED_MERGED_RUNS.get() - reclaimed);
 	}
 
 	@Test
