@@ -415,7 +415,7 @@ final class LmdbSnapshotFiles {
 			if (metadata == Role.POSTING_META && predecessor != null && predecessor.parent == configuration) {
 				replacePostings(meta, body, digest);
 			} else {
-				meta.publish();
+				meta.beginPublication();
 				body.publish();
 			}
 			return digest;
@@ -608,7 +608,7 @@ final class LmdbSnapshotFiles {
 				write(channel, journal);
 				channel.force(true);
 			}
-			file.publish();
+			file.beginPublication();
 		}
 		return hash.digest();
 	}
@@ -696,7 +696,7 @@ final class LmdbSnapshotFiles {
 		try {
 			keep.meta.link(predecessor.meta);
 			keep.body.link(predecessor.body);
-			meta.publish();
+			meta.beginPublication();
 			try {
 				body.publish();
 			} catch (IOException | UnsupportedOperationException failure) {
@@ -989,8 +989,20 @@ final class LmdbSnapshotFiles {
 					&& Objects.equals(previous, existingKey(target, false)));
 		}
 
+		private void beginPublication() throws IOException {
+			checkOwnership();
+			// Cancellation during the final ownership reads must still veto the first rename.
+			LmdbSnapshotCodec.checkCancelled();
+			move();
+		}
+
+		// Do not introduce a cancellation point while completing or rolling back a pair.
 		private void publish() throws IOException {
 			checkOwnership();
+			move();
+		}
+
+		private void move() throws IOException {
 			try {
 				Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
 			} catch (AccessDeniedException denied) {
