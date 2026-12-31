@@ -8887,7 +8887,7 @@ class LmdbSailStore implements SailStore {
 				int maximum = asyncValueCleanupCoordinator.batchSize();
 				boolean checkpoint = ids == null && valueStore.hasCheckpointRanges();
 				if (ids == null) {
-					if (valueStore.hasCleanupValueProtection()) {
+					if (!valueStore.admitBackgroundCleanup()) {
 						// One escaped lazy value can retain every later dictionary epoch. Do not create an
 						// unbounded epoch history by repeatedly doing forward GC behind that protection.
 						return false;
@@ -8903,6 +8903,9 @@ class LmdbSailStore implements SailStore {
 						int visited = valueStore.reclaimPersistedUnusedIdsBatch(maximum);
 						if (visited > 0) {
 							valueCleanupMaintenanceCommits.incrementAndGet();
+						} else if (autoGrow && valueStore.lastBoundedUnusedReclamationRequiresGrowth()) {
+							// The next bounded retry observes the new capacity.
+							requestMaintenanceGrowth(owner, MapResizeKind.VALUE_STORE);
 						}
 						return valueStore.lastBoundedUnusedReclamationMadeProgress();
 					}

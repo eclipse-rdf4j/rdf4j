@@ -31,9 +31,10 @@ import org.eclipse.rdf4j.sail.lmdb.model.LmdbTripleTerm;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 
 /**
- * A {@link ValueStore ValueStore} revision for {@link LmdbValue LmdbValue} objects. For a cached value ID of a
- * LmdbValue to be valid, the revision object needs to be equal to the concerning ValueStore's revision object. The
- * ValueStore's revision object is changed whenever values are removed from it or IDs are changed.
+ * A {@link ValueStore ValueStore} revision for {@link LmdbValue LmdbValue} objects. Revision identity is used to
+ * validate a cached value ID against the relevant dictionary association. An older association can remain valid while
+ * its owning snapshot or value epoch is protected. A revision reference or equality check is not, by itself, a
+ * reservation of that protection. See {@link ValueStore} for the lifetime requirements of dictionary-backed IDs.
  */
 public interface ValueStoreRevision {
 	abstract class Base implements ValueStoreRevision {
