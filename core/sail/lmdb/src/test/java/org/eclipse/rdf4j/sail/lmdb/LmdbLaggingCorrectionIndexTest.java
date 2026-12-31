@@ -17,6 +17,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
@@ -49,6 +50,158 @@ class LmdbLaggingCorrectionIndexTest {
 	private static final Literal FIRST = VF.createLiteral("first helmet", "nb");
 	private static final Literal LAST = VF.createLiteral("last helmet", "fr");
 	private static final int WAVE = LmdbLexicalChanges.BATCH_SIZE + 1;
+
+	private static final int POSITIONS = 8192;
+
+	private enum Churn {
+		DISJOINT,
+		TRANSIENT,
+		LATER
+	}
+
+	@Test
+	void mixedSixCommitPrefixRemainsSelective(@TempDir File directory) throws Exception {
+		churn(directory, Churn.DISJOINT);
+	}
+
+	@Test
+	void doNotIgnoreIntermediateDeletionBeforeReinsertion(@TempDir File directory) throws Exception {
+		churn(directory, Churn.TRANSIENT);
+	}
+
+	@Test
+	void postAdmissionCommitPreservesOnlyTheUnfilteredDirectory(@TempDir File directory) throws Exception {
+		churn(directory, Churn.LATER);
+	}
+
+	private static void churn(File directory, Churn mode) throws Exception {
+		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setAsyncValueCleanup(false)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(512L << 20);
+		var store = new LmdbStore(directory, config);
+		var repo = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account;
+		try (var writer = repo.getConnection(); var old = repo.getConnection(); var middle = repo.getConnection()) {
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			direct.eagerFoldingForTest(false);
+			account = direct.memoryAccount();
+			writer.begin();
+			writer.add(OTHER, LABEL, STABLE);
+			for (int i = 0; i < 165000; i++) {
+				writer.add(i < POSITIONS * 2 ? VF.createIRI("urn:source:" + i) : OTHER, LABEL, prior(i));
+				if (i < POSITIONS * 2 && (i / 2) % 2 == 0) {
+					writer.add(OTHER, OTHER, replacement(i));
+				}
+			}
+			writer.commit();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			long start = direct.publishedStateForTest().baseRevision();
+			long predicate = backing.valueStore().getId(LABEL);
+			old.begin(IsolationLevels.SNAPSHOT);
+			results(old, STABLE);
+			mixedWave(writer, direct, 0, false);
+			middle.begin(IsolationLevels.SNAPSHOT);
+			results(middle, STABLE, FIRST);
+			mixedWave(writer, direct, 1, mode == Churn.TRANSIENT);
+			assertThat(direct.publishedStateForTest().overlays().generationCount()).isEqualTo(6);
+			results(writer, STABLE, FIRST, LAST);
+			var committed = new AtomicBoolean();
+			if (mode == Churn.LATER) {
+				backing.valueStore().beforeLexicalWorkerForTest = () -> {
+					if (committed.compareAndSet(false, true)) {
+						try (var extra = repo.getConnection()) {
+							extra.begin();
+							extra.remove(VF.createIRI("urn:owner:0"), LABEL, FIRST, ITEM);
+							extra.commit();
+						}
+					}
+				};
+			}
+			try {
+				direct.consolidatePrefixNowForTest(3);
+			} finally {
+				backing.valueStore().beforeLexicalWorkerForTest = null;
+			}
+			boolean later = mode == Churn.LATER;
+			assertThat(committed.get()).isEqualTo(later);
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			int revisions = later ? 7 : 6;
+			var visible = later ? new Literal[] { STABLE, LAST } : new Literal[] { STABLE, FIRST, LAST };
+			var partial = direct.publishedStateForTest();
+			assertThat(partial.baseRevision()).isEqualTo(start + 3);
+			assertThat(partial.appliedRevision()).isEqualTo(start + revisions);
+			assertThat(partial.overlays().generationCount()).isEqualTo(revisions - 3);
+			var base = partial.base();
+			var plane = base.eager(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			results(old, STABLE);
+			results(middle, STABLE, FIRST);
+			results(writer, visible);
+			assertThat(plane.changes).as("directory of live prefix IDs").isNotNull();
+			int live = POSITIONS * 3 / 4;
+			assertThat(plane.changes.exceptionCount()).isEqualTo(live);
+			if (mode == Churn.DISJOINT) {
+				assertThat(plane.correctionIndex).as("index of live prefix IDs").isNotNull();
+				assertThat(plane.correctionIndex.rootCount()).isEqualTo(live);
+				assertThat(base.summaries().incomingFoldReads).isEqualTo(live);
+				assertThat(candidates(direct, predicate)).isEqualTo(live + 2);
+			} else {
+				assertThat(plane.correctionIndex).isNull();
+				assertThat(base.summaries().incomingFoldReads).isZero();
+				assertThat(candidates(direct, predicate)).isBetween(2 * live, 2 * live + 1);
+			}
+			direct.consolidateNowForTest();
+			assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + revisions);
+			results(writer, visible);
+			results(middle, STABLE, FIRST);
+			results(old, STABLE);
+			middle.rollback();
+			old.rollback();
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static Literal prior(int i) {
+		return VF.createLiteral("prior label " + i, "en");
+	}
+
+	private static Literal replacement(int i) {
+		return i == 0 ? FIRST : i == 1 ? LAST : VF.createLiteral("new label " + i, "nb");
+	}
+
+	private static void mixedWave(RepositoryConnection writer, LmdbDirectAdjacencyStore direct, int parity,
+			boolean overlap)
+			throws Exception {
+		int first = 0;
+		for (int cut : new int[] { 45, 55, 100 }) {
+			int end = POSITIONS * cut / 100;
+			writer.begin();
+			for (int row = first; row < end; row++) {
+				int i = row * 2 + parity;
+				int kind = row % 4;
+				if (kind <= 1) {
+					writer.remove(VF.createIRI("urn:source:" + i), LABEL, prior(i));
+				}
+				if (kind != 1) {
+					writer.add(VF.createIRI("urn:owner:" + i), LABEL, kind == 3 ? prior(i) : replacement(i), ITEM);
+				}
+			}
+			if (overlap && cut == 55) {
+				writer.remove(VF.createIRI("urn:owner:0"), LABEL, FIRST, ITEM);
+			} else if (overlap && cut == 100) {
+				writer.add(VF.createIRI("urn:owner:0"), LABEL, FIRST, OTHER);
+			}
+			writer.commit();
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			first = end;
+		}
+	}
 
 	private enum Scenario {
 		DISJOINT,

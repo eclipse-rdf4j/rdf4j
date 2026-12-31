@@ -943,29 +943,117 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 	}
 
-	// Only open a head reader for two substantial adjacent waves of the same predicate.
-	// A lagging fold may not use that reader for the rest of its historical pages.
-	static boolean mayIndexLagging(LmdbAdjacencyDeltaGeneration earlier, LmdbAdjacencyDeltaGeneration later) {
-		if (earlier.rowCount() <= BATCH_SIZE || later.rowCount() <= BATCH_SIZE
-				|| earlier.firstRevision() != earlier.revision() || later.firstRevision() != later.revision()
-				|| later.revision() != earlier.revision() + 1) {
+	// A short sequence of uncompacted commits on either side of a fold can prove continuous
+	// dictionary identity without comparing complete pages. Never bridge a missing revision.
+	static boolean mayIndexLagging(LmdbAdjacencyOverlaySet prefix, LmdbAdjacencyOverlaySet overlays,
+			long base, long cut) {
+		int count = prefix.generationCount();
+		int total = overlays.generationCount();
+		if (count < 1 || count > 3 || total <= count || total - count > 3 || cut != base + count
+				|| prefix.latestRowCount() <= BATCH_SIZE || prefix.generation(0).rowCount() == 0) {
 			return false;
 		}
-		long predicate = earlier.rowPredicateAt(0);
+		long predicate = prefix.generation(0).rowPredicateAt(0);
 		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
-		return earlier.solePredicate(predicate) && later.solePredicate(predicate)
-				&& !earlier.preservesRowKeys(plane, predicate) && !later.preservesRowKeys(plane, predicate);
+		long later = 0;
+		for (int i = 0; i < total; i++) {
+			var generation = overlays.generation(i);
+			if (generation.firstRevision() != generation.revision() || generation.revision() != base + i + 1
+					|| !generation.solePredicate(predicate) || generation.preservesRowKeys(plane, predicate)
+					|| i < count && generation != prefix.generation(i)) {
+				return false;
+			}
+			if (i >= count) {
+				later += generation.rowCount();
+			}
+		}
+		return later > BATCH_SIZE;
 	}
 
-	// The first fold supplies live roots, checked again in recoverCorrections. Reject the
-	// entire offer before decoding if any of them occurs in the next revision, including
-	// tombstones and graph-only changes. Positive literal IDs have the same order in both
-	// directories. Bound the additional merge by the correction population.
-	boolean untouchedBy(LmdbAdjacencyDeltaGeneration later) {
-		if (prefix != null || derived() || keys.length <= BATCH_SIZE || later.rowCount() > 4L * keys.length
+	// The paired rewrite installs exactly the non-tombstoned latest rows. For an initial
+	// multi-commit wave, count and copy only its live ordered incoming IDs. The query-time
+	// directory cap is unchanged. Admission precedes allocation, and recovery checks membership.
+	static LmdbLexicalChanges laggingDirectory(Plane source, LmdbAdjacencyOverlaySet prefix,
+			LmdbAdjacencyMemoryAccount account, KeyDomain domain) {
+		var index = postings(source);
+		int rows = prefix.latestRowCount();
+		if (source.changes != null || index == null || !index.hasCompactPostings() && !index.hasTrigrams()
+				|| !largeDirectory(prefix, prefix.generationCount()) || rows > domain.keyCount() / 2
+				|| !LmdbCompactLiteralPostings.supportsCorrections((rows + 3L) / 4)) {
+			return null;
+		}
+		// Use the same retention ceiling as orderedCorrections. The owner and directory
+		// remain useful even if no optional index or dictionary reader can be admitted.
+		long allowance = stagingBytes(Math.toIntExact(LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS - 1));
+		int count = liveIncoming(prefix, null);
+		if (count <= BATCH_SIZE || rows > 4L * count || retainedBytes(count) > allowance) {
+			return null;
+		}
+		var charge = account.tryChargeSearch(retainedBytes(count));
+		if (charge == null) {
+			return null;
+		}
+		boolean retained = false;
+		try {
+			long[] keys = new long[count];
+			if (liveIncoming(prefix, keys) != count) {
+				return null;
+			}
+			var changes = new LmdbLexicalChanges(index, keys, charge);
+			retained = true;
+			return changes;
+		} finally {
+			if (!retained) {
+				charge.close();
+			}
+		}
+	}
+
+	private static int liveIncoming(LmdbAdjacencyOverlaySet prefix, long[] keys) {
+		var cursor = prefix.latestCursor();
+		int count = 0;
+		for (int i = 0; i < prefix.latestRowCount(); i++) {
+			if ((i & 1023) == 0) {
+				LmdbLexicalIdSort.checkpoint();
+			}
+			var node = cursor.next();
+			var generation = node.generation();
+			int row = node.rowIndex();
+			if (generation.rowPlaneAt(row) == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+					&& !generation.tombstoneAt(row)) {
+				long id = generation.rowKeyAt(row);
+				if (id <= 0 || !ValueIds.isLiteralReference(id)) {
+					return -1;
+				}
+				if (keys != null) {
+					keys[count] = id;
+				}
+				count++;
+			}
+		}
+		return count;
+	}
+
+	// Reject the entire offer before decoding if any live correction occurs in any later
+	// generation, including tombstones and graph-only changes. Never mask intermediate edits
+	// with a newer row. Positive literal IDs have the same order in both directories.
+	boolean untouchedBy(LmdbAdjacencyOverlaySet overlays, int from) {
+		if (prefix != null || derived() || keys.length <= BATCH_SIZE
 				|| !LmdbCompactLiteralPostings.supportsCorrections(keys.length)) {
 			return false;
 		}
+		long remaining = 4L * keys.length;
+		for (int i = from; i < overlays.generationCount(); i++) {
+			var later = overlays.generation(i);
+			remaining -= later.rowCount();
+			if (remaining < 0 || !untouchedBy(later)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private boolean untouchedBy(LmdbAdjacencyDeltaGeneration later) {
 		int row = 0;
 		for (int i = 0; i < keys.length; i++) {
 			if ((i & 1023) == 0) {

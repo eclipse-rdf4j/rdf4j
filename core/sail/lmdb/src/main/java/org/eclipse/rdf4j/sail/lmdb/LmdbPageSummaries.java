@@ -3352,11 +3352,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	void fold(LmdbInMemoryAdjacencyIndex next, LmdbInMemoryAdjacencyIndex previous, LmdbPageSummaries old,
 			LmdbAdjacencyOverlaySet prefix, LmdbLexicalAccumulator worker) {
-		fold(next, previous, old, prefix, worker, null);
+		fold(next, previous, old, prefix, worker, null, null);
 	}
 
 	void fold(LmdbInMemoryAdjacencyIndex next, LmdbInMemoryAdjacencyIndex previous, LmdbPageSummaries old,
-			LmdbAdjacencyOverlaySet prefix, LmdbLexicalAccumulator dictionary, LmdbAdjacencyDeltaGeneration suffix) {
+			LmdbAdjacencyOverlaySet prefix, LmdbLexicalAccumulator dictionary, LmdbAdjacencyDeltaGeneration suffix,
+			LmdbAdjacencyOverlaySet lagging) {
 		long[] scratch = new long[IRI_WORDS];
 		long[] endpoints = dictionary == null ? null : new long[GROUP];
 		var changes = changedPages(next, prefix);
@@ -3394,7 +3395,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 			// A later dictionary cannot supply arbitrary historical terms. Reweight only
 			// repeated edits to a complete literal plane with uninterrupted key membership.
-			var worker = dictionary;
+			var worker = lagging == null ? dictionary : null;
 			if (suffix != null && (direction != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT || stable
 					|| source == null || source.literals != source.pages
 					|| source.changes != null || source.correctionIndex != null
@@ -3581,6 +3582,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 									? source.changes.retain()
 									: LmdbLexicalChanges.foldFromRewrite(source, prefix, predicate, account, domain);
 				}
+				if (target.changes == null && lagging != null) {
+					target.changes = LmdbLexicalChanges.laggingDirectory(source, prefix, account, domain);
+				}
 				if (target.changes != null) {
 					// Rank coordinates survive a change in degree, without conferring any proof
 					// about the original owner's weighted character totals or page geometry.
@@ -3614,12 +3618,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 					bytes += target.changes.bytes() - sharedCharacterBytes(slot, target);
 				}
 			}
-			if (worker == null && dictionary != null && suffix != null
-					&& direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+			if (lagging != null && dictionary != null && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
 					&& source != null && source.changes == null && target.changes != null
-					&& target.correctionIndex == null && prefix.generationCount() == 1
-					&& LmdbLexicalChanges.mayIndexLagging(prefix.generation(0), suffix)
-					&& target.changes.untouchedBy(suffix)) {
+					&& target.correctionIndex == null
+					&& target.changes.untouchedBy(lagging, prefix.generationCount())) {
 				// Only the surviving correction IDs are certified, never historical page contents.
 				long before = dictionary.dictionaryReads();
 				recoverCorrections(target, domain, dictionary);
