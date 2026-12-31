@@ -1652,13 +1652,17 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		 * Reconstruct the opening snapshot privately at local revision zero. No reader can observe the saved base
 		 * without its suffix. Later local revisions follow the very same post-pin path as an ordinary base build.
 		 */
-		private LmdbInMemoryAdjacencyIndex replayCheckpoint(LmdbInMemoryAdjacencyIndex saved, SealedDirectDelta delta) {
+		private LmdbInMemoryAdjacencyIndex replayCheckpoint(LmdbInMemoryAdjacencyIndex saved, SealedDirectDelta delta,
+				LmdbSnapshotJournal prefix) {
 			var prepared = prepareApply(delta, saved, null, new long[0]);
 			var overlay = append(null, prepared);
 			if (overlay == null) {
 				return null;
 			}
 			try {
+				if (prefix != null && saved.coverage().isFull()) {
+					prefix.proveNeutralPrefix(delta, overlay.generation(0));
+				}
 				// The outer build classifies replay failures after checkpoint cleanup. Recording
 				// a private cancellation as a serving fold failure would poison strict commits.
 				return foldBase(saved, overlay, 1).base();

@@ -397,7 +397,7 @@ class LmdbRoutingRestoreTest {
 			invalidated.addSuppressed(cleanup);
 			doThrow(invalidated).when(scanner).ensureSnapshotValid();
 			assertThatThrownBy(() -> checkpoint.restore(family, LmdbAdjacencyCoverage.full(), 1L << 20,
-					false, false, (base, delta) -> {
+					false, false, (base, delta, prefix) -> {
 						throw new AssertionError("No replay");
 					})).isExactlyInstanceOf(IOException.class)
 							.hasCause(invalidated)

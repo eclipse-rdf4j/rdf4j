@@ -12,13 +12,17 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -138,6 +142,434 @@ class LmdbReplayCapacityBoundaryTest {
 				assertThat(LmdbSnapshotFileKey.read(image)).isEqualTo(primary);
 				assertThat(LmdbSnapshotFileKey.read(redo)).isEqualTo(journal);
 				assertThat(Files.readAllBytes(redo)).isEqualTo(original);
+			}
+		} finally {
+			System.clearProperty(strict);
+			System.clearProperty(limit);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds")
+	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "requireRestore")
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "maxReplayBytes", value = "528")
+	void neutralPrefixRequiresUnrecycledDictionary(boolean recycle, @TempDir File directory) throws Exception {
+		String strict = LmdbAdjacencyCheckpoint.PREFIX + "requireRestore";
+		var config = config(true).setValueOverlayEnabled(false).setInlineLiterals(false).setAsyncValueCleanup(false);
+		var seed = new SailRepository(new LmdbStore(directory,
+				config(false).setValueOverlayEnabled(false).setInlineLiterals(false).setAsyncValueCleanup(false)));
+		try (var c = seed.getConnection()) {
+			var vf = c.getValueFactory();
+			c.begin();
+			c.add(RDF.BAG, RDF.VALUE, vf.createLiteral("old", "en"));
+			c.add(RDF.BAG, RDF.VALUE, vf.createLiteral("keeper", "en"));
+			// Hold the original label live in the permitted arm only.
+			c.add(RDF.FIRST, RDF.VALUE, vf.createLiteral(recycle ? "keeper" : "old", "en"));
+			c.commit();
+		} finally {
+			seed.shutDown();
+		}
+		var image = directory.toPath().resolve("adjacency.snapshot");
+		var redo = directory.toPath().resolve("adjacency.snapshot.redo");
+		// Start both edit arms from a sealed, authenticated base. A failed close must
+		// not leave its previous seal authoritative for the new dictionary contents.
+		var clean = new LmdbStore(directory, config);
+		var builder = new SailRepository(clean);
+		LmdbDirectAdjacencyStore originalOwner;
+		try (var c = builder.getConnection()) {
+			originalOwner = ready(clean);
+			awaitImage(originalOwner, image);
+			assertThat(originalOwner.snapshotMetrics().pass3SourceVisits).isEqualTo(6);
+		} finally {
+			builder.shutDown();
+		}
+		assertThat(originalOwner.closedCheckpoint()).isNotNull();
+		assertThat(originalOwner.snapshotMetrics().totalChargedBytes).isZero();
+		var imageKey = LmdbSnapshotFileKey.read(image);
+		System.setProperty(strict, "true");
+		var store = new LmdbStore(directory, config);
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		long original;
+		byte[] identity;
+		String label = recycle ? "replacement" : "old";
+		try (var c = repo.getConnection()) {
+			direct = ready(store);
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			awaitImage(direct, image);
+			assertThat(store.awaitQueryWarmup(Duration.ofSeconds(30))).isTrue();
+			var values = LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
+			identity = values.cleanupStoreIdentity();
+			var vf = c.getValueFactory();
+			var old = vf.createLiteral("old", "en");
+			var keeper = vf.createLiteral("keeper", "en");
+			original = values.getId(old);
+			assertThat(original).isPositive();
+			direct.eagerFoldingForTest(false);
+			try (var pin = direct.acquire(store.getBackingStore().getTripleStore().getDataRevision())) {
+				try (var scope = values.openValueResolutionScope(); var activation = scope.activate()) {
+					for (int i = 0; i < 5; i++) {
+						c.add(RDF.VALUE, RDF.VALUE, keeper);
+						c.remove(RDF.VALUE, RDF.VALUE, keeper);
+					}
+					c.remove(RDF.BAG, RDF.VALUE, old);
+				}
+				// The only net structural edit sits between the removal and raw-ID re-addition.
+				c.add(RDF.SEQ, RDF.VALUE, keeper);
+				direct.awaitCommitCleanupForTest();
+				if (recycle) {
+					LmdbGcTestMaintenance.awaitNoPinnedTripleSnapshot(store);
+					LmdbGcTestMaintenance.drainRetirements(store.getBackingStore());
+					assertThat(LmdbGcTestMaintenance.reclaimUnusedValues(store, 64)).isPositive();
+					assertThat(values.getData(original)).isNull();
+				}
+				var replacement = vf.createLiteral(label, "en");
+				c.add(RDF.BAG, RDF.VALUE, replacement);
+				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(values.getId(replacement)).isEqualTo(original);
+				assertThat(values.allowsAdjacencyCheckpoint()).isEqualTo(!recycle);
+				assertThat(pin.base().csfBase().totalQuadCount(0)).isEqualTo(3);
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+		assertThat(direct.closedCheckpoint() == null).isEqualTo(recycle);
+		assertThat(LmdbSnapshotFileKey.read(image)).isEqualTo(imageKey);
+		byte[] retained = null;
+		if (!recycle) {
+			byte[] raw = Files.readAllBytes(redo);
+			assertThat(raw).hasSize(Long.BYTES + 13 * LmdbSnapshotJournal.EVENT);
+			retained = Arrays.copyOfRange(raw, Long.BYTES + 11 * LmdbSnapshotJournal.EVENT, raw.length);
+			assertDictionaryBinding(directory.toPath(), direct.closedCheckpoint(), identity);
+		}
+		for (int open = 0; open < 2; open++) {
+			boolean rebuild = recycle && open == 0;
+			System.setProperty(strict, Boolean.toString(!rebuild));
+			var next = new LmdbStore(directory, config);
+			var reader = new SailRepository(next);
+			try (var c = reader.getConnection()) {
+				direct = ready(next);
+				awaitImage(direct, image);
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isEqualTo(rebuild ? 8 : 0);
+				assertThat(LmdbSnapshotFileKey.read(image).equals(imageKey)).isEqualTo(!recycle);
+				var backing = next.getBackingStore();
+				var values = backing.valueStore();
+				assertThat(values.cleanupStoreIdentity()).isEqualTo(identity);
+				var vf = c.getValueFactory();
+				assertThat(values.getId(vf.createLiteral(label, "en"))).isEqualTo(original);
+				assertThat(c.hasStatement(RDF.BAG, RDF.VALUE, vf.createLiteral("old", "en"), false))
+						.isEqualTo(!recycle);
+				try (var pin = direct.acquire(backing.getTripleStore().getDataRevision())) {
+					assertThat(pin.base().csfBase().totalQuadCount(0)).isEqualTo(4);
+					assertLink(direct, pin, values.getId(RDF.BAG), values.getId(RDF.VALUE), original, 0, true);
+					assertLink(direct, pin, values.getId(RDF.SEQ), values.getId(RDF.VALUE),
+							values.getId(vf.createLiteral("keeper", "en")), 0, true);
+				}
+			} finally {
+				reader.shutDown();
+			}
+			assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+			if (!recycle) {
+				var actual = Files.readAllBytes(redo);
+				assertThat(Arrays.copyOfRange(actual, Long.BYTES, actual.length)).isEqualTo(retained);
+			}
+		}
+	}
+
+	private static void assertDictionaryBinding(Path directory, byte[] seal, byte[] identity) throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(512L << 20);
+		var files = new LmdbSnapshotFiles(directory, account);
+		var projection = LmdbNodePredicateOptions.ALL_PLANES;
+		var changed = identity.clone();
+		changed[0] ^= 1;
+		var wrong = files.bindFiles(LmdbSnapshotFiles.configuration(changed, projection));
+		var work = new LmdbSnapshotFiles.Work();
+		assertThatThrownBy(() -> {
+			try (var unexpected = files.load(Arrays.copyOf(seal, 32), wrong, 0,
+					LmdbAdjacencyCoverage.full(), 1L << 20, projection, work)) {
+				// Close an incorrectly admitted mapping before reporting failure.
+			}
+		}).isInstanceOf(IOException.class);
+		assertThat(work.phase).isEqualTo("configuration");
+		assertThat(account.totalChargedBytes()).isZero();
+		var right = files.bindFiles(LmdbSnapshotFiles.configuration(identity, projection));
+		try (var restored = files.load(Arrays.copyOf(seal, 32), right, 0,
+				LmdbAdjacencyCoverage.full(), 1L << 20, projection, new LmdbSnapshotFiles.Work())) {
+			assertThat(restored.csfBase().totalQuadCount(0)).isEqualTo(3);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 4096, 4480, 6144, 12416, 1536, 1, 256, 2048 })
+	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds")
+	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "requireRestore")
+	void randomizedReplayPreservesTombstonesAcrossCut(int seed, @TempDir File directory) throws Exception {
+		String strict = LmdbAdjacencyCheckpoint.PREFIX + "requireRestore";
+		String limit = LmdbAdjacencyCheckpoint.PREFIX + "maxReplayBytes";
+		int event = LmdbSnapshotJournal.EVENT;
+		var random = new Random(seed);
+		// An odd number of toggles guarantees at least one removal straddles the cut.
+		int cut = 33 + 2 * random.nextInt(8);
+		var removed = new BitSet(8);
+		var image = directory.toPath().resolve("adjacency.snapshot");
+		var redo = directory.toPath().resolve("adjacency.snapshot.redo");
+		System.setProperty(limit, Integer.toString(64 * event));
+		try {
+			var initial = new SailRepository(new LmdbStore(directory, config(false)));
+			try (var c = initial.getConnection()) {
+				for (int i = 0; i < 8; i++) {
+					c.add(RDF.BAG, RDF.VALUE, c.getValueFactory().createLiteral(i), RDF.ALT);
+				}
+			} finally {
+				initial.shutDown();
+			}
+			var store = new LmdbStore(directory, config(true));
+			var writer = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			int restored = 0;
+			try (var c = writer.getConnection()) {
+				direct = ready(store);
+				awaitImage(direct, image);
+				direct.eagerFoldingForTest(false);
+				var vf = c.getValueFactory();
+				try (var pin = direct.acquire(store.getBackingStore().getTripleStore().getDataRevision())) {
+					for (int i = 0; i < cut; i++) {
+						int value = random.nextInt(7) + 1;
+						if (removed.get(value)) {
+							c.add(RDF.BAG, RDF.VALUE, vf.createLiteral(value), RDF.ALT);
+						} else {
+							c.remove(RDF.BAG, RDF.VALUE, vf.createLiteral(value), RDF.ALT);
+						}
+						removed.flip(value);
+					}
+					// Only object zero ends with a changed incoming row. Keep this tombstone
+					// and every later event, even the stale re-additions to unchanged base rows.
+					c.remove(RDF.BAG, RDF.VALUE, vf.createLiteral(0), RDF.ALT);
+					restored = removed.cardinality();
+					assertThat(restored).isPositive();
+					while (!removed.isEmpty()) {
+						int value = removed.stream()
+								.skip(random.nextInt(removed.cardinality()))
+								.findFirst()
+								.orElseThrow();
+						c.add(RDF.BAG, RDF.VALUE, vf.createLiteral(value), RDF.ALT);
+						removed.clear(value);
+					}
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					assertThat(pin.isExact()).isTrue();
+					assertThat(pin.base().csfBase().totalQuadCount(0)).isEqualTo(8);
+				}
+			} finally {
+				writer.shutDown();
+			}
+			assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+			var primary = LmdbSnapshotFileKey.read(image);
+			byte[] raw = Files.readAllBytes(redo);
+			assertThat(raw).hasSize(Long.BYTES + (cut + 1 + restored) * event);
+			int offset = Long.BYTES + cut * event;
+			byte[] expected = Arrays.copyOfRange(raw, offset, raw.length);
+			System.setProperty(strict, "true");
+			for (int open = 0; open < 3; open++) {
+				var next = new LmdbStore(directory, config(true));
+				var repo = new SailRepository(next);
+				try (var c = repo.getConnection()) {
+					direct = ready(next);
+					awaitImage(direct, image);
+					assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+					var backing = next.getBackingStore();
+					var vf = c.getValueFactory();
+					try (var pin = direct.acquire(backing.getTripleStore().getDataRevision())) {
+						assertThat(pin.isExact()).isTrue();
+						long subject = backing.valueStore().getId(RDF.BAG);
+						long predicate = backing.valueStore().getId(RDF.VALUE);
+						int absent = open < 2 ? 0 : 7;
+						for (int i = 0; i < 8; i++) {
+							long object = backing.valueStore().getId(vf.createLiteral(i));
+							assertLink(direct, pin, subject, predicate, object, backing.valueStore().getId(RDF.ALT),
+									i != absent);
+						}
+						if (open == 1) {
+							c.add(RDF.BAG, RDF.VALUE, vf.createLiteral(0), RDF.ALT);
+							c.remove(RDF.BAG, RDF.VALUE, vf.createLiteral(7), RDF.ALT);
+							assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+						}
+						assertThat(pin.base().csfBase().totalQuadCount(0)).isEqualTo(7);
+					}
+				} finally {
+					repo.shutDown();
+				}
+				assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+				assertThat(LmdbSnapshotFileKey.read(image)).isEqualTo(primary);
+				byte[] current = Files.readAllBytes(redo);
+				assertThat(current).hasSize(Long.BYTES + expected.length + (open == 1 ? 2 * event : 0));
+				assertThat(Arrays.copyOfRange(current, Long.BYTES, Long.BYTES + expected.length))
+						.as("seed %s offset %s open %s", seed, offset, open)
+						.isEqualTo(expected);
+				expected = Arrays.copyOfRange(current, Long.BYTES, current.length);
+			}
+		} finally {
+			System.clearProperty(strict);
+			System.clearProperty(limit);
+		}
+	}
+
+	private static void assertLink(LmdbDirectAdjacencyStore direct, LmdbAdjacencyReadView pin, long subject,
+			long predicate, long object, long graph, boolean present) throws Exception {
+		assertThat(subject).isNotEqualTo(-1);
+		assertThat(object).isNotEqualTo(-1);
+		for (int direction = 0; direction < 2; direction++) {
+			boolean outgoing = direction == 0;
+			try (var rows = direct.tryOpen(pin, null, outgoing ? subject : -1, predicate,
+					outgoing ? -1 : object, graph, true)) {
+				assertThat(rows).isNotNull();
+				int matches = 0;
+				for (var row = rows.next(); row != null; row = rows.next()) {
+					if (row[TripleIndex.SUBJ_IDX] == subject && row[TripleIndex.OBJ_IDX] == object) {
+						matches++;
+					}
+				}
+				assertThat(matches).as("outgoing %s subject %s object %s", outgoing, subject, object)
+						.isEqualTo(present ? 1 : 0);
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 0, 1, 2, 3, 4, 5 })
+	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds")
+	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "requireRestore")
+	void replayDropsOnlyTheProvenNeutralPrefix(int shape, @TempDir File directory) throws Exception {
+		String strict = LmdbAdjacencyCheckpoint.PREFIX + "requireRestore";
+		String limit = LmdbAdjacencyCheckpoint.PREFIX + "maxReplayBytes";
+		int event = LmdbSnapshotJournal.EVENT;
+		int capacity = 16;
+		// Neutral, disjoint append, shared subject, equal-count substitution, both endpoints changed.
+		System.setProperty(limit, Integer.toString(capacity * event));
+		try {
+			seed(directory);
+			var image = directory.toPath().resolve("adjacency.snapshot");
+			var redo = directory.toPath().resolve("adjacency.snapshot.redo");
+			var initial = new LmdbStore(directory, config(true));
+			var writer = new SailRepository(initial);
+			LmdbDirectAdjacencyStore direct;
+			// In the last case a canceled addition straddles the cut. Its final removal must remain.
+			long originalSubject;
+			boolean split = shape == 5;
+			boolean swap = shape == 3 || shape == 4;
+			int changes = shape == 0 ? 0 : swap ? 2 : 1;
+			var subject = shape == 1 ? RDF.BAG : shape == 3 ? RDF.SEQ : RDF.VALUE;
+			try (var c = writer.getConnection()) {
+				direct = ready(initial);
+				awaitImage(direct, image);
+				var backing = initial.getBackingStore();
+				// Deleting the last occurrence can remove BAG from the dictionary.
+				// Check the physical tombstone against its original ID on reopen.
+				originalSubject = backing.valueStore().getId(RDF.BAG);
+				var zero = c.getValueFactory().createLiteral(0);
+				var one = c.getValueFactory().createLiteral(1);
+				long start = backing.getTripleStore().getDataRevision();
+				direct.eagerFoldingForTest(false);
+				try (var pin = direct.acquire(start)) {
+					for (int i = 0; i < 6; i++) {
+						c.add(RDF.VALUE, RDF.VALUE, zero);
+						if (!split || i < 5) {
+							c.remove(RDF.VALUE, RDF.VALUE, zero);
+						}
+					}
+					if (changes != 0) {
+						c.add(subject, RDF.VALUE, swap ? zero : one);
+						if (split) {
+							c.remove(RDF.VALUE, RDF.VALUE, zero);
+						}
+						if (swap) {
+							c.remove(RDF.BAG, RDF.VALUE, zero);
+						}
+					}
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					assertThat(pin.isExact()).isTrue();
+					assertThat(pin.base().csfBase().totalQuadCount(0)).isOne();
+				}
+			} finally {
+				writer.shutDown();
+			}
+			assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+			byte[] actual = Files.readAllBytes(redo);
+			assertThat(actual).hasSize(Long.BYTES + (12 + changes) * event);
+			var primary = LmdbSnapshotFileKey.read(image);
+			int skipped = shape == 4 ? 0 : split ? 11 : 12;
+			byte[] retained = Arrays.copyOfRange(actual, Long.BYTES + skipped * event, actual.length);
+			int pending = 12 + changes;
+			int rows = 1 + (swap ? 0 : changes);
+			int last = 1;
+			for (int open = 0; open < 4; open++) {
+				boolean cold = pending > capacity;
+				System.setProperty(strict, Boolean.toString(!cold));
+				var store = new LmdbStore(directory, config(true));
+				var repo = new SailRepository(store);
+				try (var c = repo.getConnection()) {
+					direct = ready(store);
+					awaitImage(direct, image);
+					var metrics = direct.snapshotMetrics();
+					assertThat(metrics.pass3SourceVisits).isEqualTo(cold ? 2L * rows : 0L);
+					if (cold) {
+						pending = 0;
+						retained = new byte[0];
+					} else if (open == 0 && shape != 4) {
+						pending -= skipped;
+					}
+					var backing = store.getBackingStore();
+					var vf = c.getValueFactory();
+					assertThat(c.size()).isEqualTo(rows);
+					assertThat(c.hasStatement(swap ? subject : RDF.BAG, RDF.VALUE, vf.createLiteral(0), false))
+							.isTrue();
+					assertThat(c.hasStatement(RDF.BAG, RDF.VALUE, vf.createLiteral(0), false)).isEqualTo(!swap);
+					if (changes == 1) {
+						assertThat(c.hasStatement(subject, RDF.VALUE, vf.createLiteral(1), false)).isTrue();
+					}
+					for (int n = 2; n <= last; n++) {
+						assertThat(c.hasStatement(RDF.VALUE, RDF.VALUE, vf.createLiteral(n), false)).isTrue();
+					}
+					try (var pin = direct.acquire(backing.getTripleStore().getDataRevision())) {
+						var values = backing.valueStore();
+						long predicate = values.getId(RDF.VALUE);
+						long zero = values.getId(vf.createLiteral(0));
+						assertLink(direct, pin, originalSubject, predicate, zero, 0, !swap);
+						assertLink(direct, pin, predicate, predicate, zero, 0, shape == 4);
+						if (changes != 0) {
+							assertLink(direct, pin, values.getId(subject), predicate,
+									swap ? zero : values.getId(vf.createLiteral(1)), 0, true);
+						}
+						// Keep follow-up writes on a live ID. Reallocating retired BAG can
+						// legitimately invalidate the checkpoint before measuring exhaustion.
+						c.begin();
+						c.add(RDF.VALUE, RDF.VALUE, vf.createLiteral(++last));
+						c.add(RDF.VALUE, RDF.VALUE, vf.createLiteral(++last));
+						c.commit();
+						assertThat(values.allowsAdjacencyCheckpoint()).isTrue();
+						assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+						assertThat(pin.isExact()).isTrue();
+						assertThat(pin.base().csfBase().totalQuadCount(0)).isEqualTo(rows);
+						rows += 2;
+						assertThat(c.size()).isEqualTo(rows);
+					}
+					pending += 2;
+				} finally {
+					repo.shutDown();
+				}
+				assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+				if (pending <= capacity) {
+					assertThat(redo).hasSize(Long.BYTES + (long) pending * event);
+					byte[] current = Files.readAllBytes(redo);
+					assertThat(Arrays.copyOfRange(current, Long.BYTES, Long.BYTES + retained.length))
+							.isEqualTo(retained);
+					retained = Arrays.copyOfRange(current, Long.BYTES, current.length);
+				}
+				if (shape != 4) {
+					assertThat(LmdbSnapshotFileKey.read(image)).isEqualTo(primary);
+				}
 			}
 		} finally {
 			System.clearProperty(strict);

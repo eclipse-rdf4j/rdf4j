@@ -81,7 +81,7 @@ class LmdbInterruptedRestoreTest {
 			checkpoint.stopWriter();
 			try (var family = new LmdbAdjacencyBuildTxnFamily(backing.getTripleStore(), 1)) {
 				assertThatThrownBy(() -> checkpoint.restore(family, LmdbAdjacencyCoverage.full(), 1L << 20,
-						false, false, (base, delta) -> {
+						false, false, (base, delta, prefix) -> {
 							throw new AssertionError("Shutdown must preclude replay");
 						})).isInstanceOf(LmdbAdjacencyBuildUnavailableException.class);
 			}
@@ -109,7 +109,7 @@ class LmdbInterruptedRestoreTest {
 			try (var family = new LmdbAdjacencyBuildTxnFamily(backing.getTripleStore(), 1)) {
 				try {
 					assertThatThrownBy(() -> checkpoint.restore(family, LmdbAdjacencyCoverage.full(), 1L << 20,
-							false, false, (base, delta) -> {
+							false, false, (base, delta, prefix) -> {
 								if (discard) {
 									checkpoint.discard();
 								}
@@ -161,7 +161,7 @@ class LmdbInterruptedRestoreTest {
 			try (var family = new LmdbAdjacencyBuildTxnFamily(backing.getTripleStore(), 1)) {
 				try {
 					var failure = assertThatThrownBy(() -> checkpoint.restore(family, LmdbAdjacencyCoverage.full(),
-							1L << 20, false, false, (base, delta) -> {
+							1L << 20, false, false, (base, delta, prefix) -> {
 								if (interrupt) {
 									Thread.currentThread().interrupt();
 								}

@@ -665,7 +665,7 @@ class LmdbPostingSectionTest {
 			var attempted = new CountDownLatch(1);
 			try (var family = new LmdbAdjacencyBuildTxnFamily(backing.getTripleStore(), 1)) {
 				assertNull(checkpoint.restore(family, LmdbAdjacencyCoverage.full(), 1L << 20, false, false,
-						(base, delta) -> {
+						(base, delta, prefix) -> {
 							assertTrue(base.summaries().hasCompactPostings());
 							assertEquals(LmdbSnapshotJournal.EVENT, delta.bytes());
 							attempted.countDown();

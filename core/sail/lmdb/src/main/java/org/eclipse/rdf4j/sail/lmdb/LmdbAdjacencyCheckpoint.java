@@ -136,7 +136,8 @@ final class LmdbAdjacencyCheckpoint {
 	@FunctionalInterface
 	interface Replay {
 		/** Borrows the base and the verified suffix. Returns a replacement base, or null for no effective change. */
-		LmdbInMemoryAdjacencyIndex apply(LmdbInMemoryAdjacencyIndex base, SealedDirectDelta delta);
+		LmdbInMemoryAdjacencyIndex apply(LmdbInMemoryAdjacencyIndex base, SealedDirectDelta delta,
+				LmdbSnapshotJournal prefix);
 	}
 
 	// A null restore starts a primary scan, and a generic I/O failure schedules one on retry.
@@ -292,7 +293,8 @@ final class LmdbAdjacencyCheckpoint {
 				try (var scratch = LmdbSnapshotCodec.restoreCharge(account, MemoryKind.BUILD_COUNTERS,
 						suffix.size() + 512L);
 						var delta = SealedDirectDelta.fromCheckpoint(suffix.contents(), 0)) {
-					var replacement = replay.apply(index, delta);
+					var replacement = replay.apply(index, delta,
+							standalone && replayBytes >= maxBytes / 2 ? suffix : null);
 					if (replacement != null) {
 						var old = index;
 						index = replacement;
@@ -385,14 +387,18 @@ final class LmdbAdjacencyCheckpoint {
 				// first fold must not trigger an immediate rewrite of the complete mapping.
 				started = true;
 				lastStart = System.nanoTime();
-				if (unchanged && standalone && replayBytes >= maxBytes / 2 && !work.stalePostings
+				boolean reusable = standalone && replayBytes >= maxBytes / 2 && !work.stalePostings
 						&& !work.repairCompact && !extend && startupSeal == StartupSeal.ATTEMPTED && journal == null
-						&& values.allowsAdjacencyCheckpoint()) {
+						&& values.allowsAdjacencyCheckpoint();
+				if (unchanged && reusable) {
 					// The authenticated primary already represents revision zero. Keep it and the cooldown;
 					// only subsequent confirmed commits must be carried through the next clean close.
 					suffix.close();
 					journal = new LmdbSnapshotJournal(account, 0, maxBytes);
 				} else {
+					if (reusable) {
+						suffix.discardNeutralPrefix();
+					}
 					journal = suffix;
 				}
 				descriptorDigest = digest;

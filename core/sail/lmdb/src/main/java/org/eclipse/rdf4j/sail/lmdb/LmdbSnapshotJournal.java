@@ -30,6 +30,7 @@ final class LmdbSnapshotJournal implements AutoCloseable {
 	private ByteBuffer bytes = ByteBuffer.allocate(0);
 	private Charge charge;
 	private long through;
+	private int neutralPrefix;
 
 	LmdbSnapshotJournal(LmdbAdjacencyMemoryAccount account, long revision, int limit) {
 		this.account = account;
@@ -62,6 +63,39 @@ final class LmdbSnapshotJournal implements AutoCloseable {
 			charge.close();
 		}
 		charge = reservation;
+	}
+
+	// Only during private revision-zero replay. A changed quad must have a changed row in
+	// both directions, including tombstones. For a quad omitted here, either the final
+	// operation remains in the suffix or the persisted base already has the final state.
+	void proveNeutralPrefix(SealedDirectDelta delta, LmdbAdjacencyDeltaGeneration generation) {
+		if (through != 0 || delta.revision() != 0 || generation.revision() != 0
+				|| delta.eventCount * (long) EVENT != bytes.position()) {
+			return;
+		}
+		for (int i = 0; i < delta.eventCount; i++) {
+			if ((i & 1023) == 0 && Thread.currentThread().isInterrupted()) {
+				return;
+			}
+			boolean explicit = delta.explicitOf(i);
+			long predicate = delta.predicates[i];
+			if (generation.find(delta.subjects[i], LmdbAdjacencyPlane.of(true, explicit),
+					predicate) != LmdbAdjacencyDeltaGeneration.NO_VERSION
+					&& generation.find(delta.objects[i], LmdbAdjacencyPlane.of(false, explicit),
+							predicate) != LmdbAdjacencyDeltaGeneration.NO_VERSION) {
+				if (i * EVENT >= limit / 2) {
+					neutralPrefix = i * EVENT;
+				}
+				return;
+			}
+		}
+	}
+
+	void discardNeutralPrefix() {
+		if (neutralPrefix > 0) {
+			bytes.flip().position(neutralPrefix).compact();
+			neutralPrefix = 0;
+		}
 	}
 
 	void append(long first, SealedDirectDelta delta) throws IOException {
