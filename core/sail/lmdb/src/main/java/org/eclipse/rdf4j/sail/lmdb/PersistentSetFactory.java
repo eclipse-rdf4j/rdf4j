@@ -135,10 +135,9 @@ class PersistentSetFactory<T extends Serializable> {
 
 			MDBStat stat = MDBStat.malloc(stack);
 			long environmentForRead = createdEnv;
-			createdPageSize = readTransaction(environmentForRead, (stack2, txn) -> {
-				E(mdb_stat(txn, defaultDbi, stat));
-				return stat.ms_psize();
-			});
+
+			readTransaction(environmentForRead, (stack2, txn) -> E(mdb_stat(txn, defaultDbi, stat)));
+			createdPageSize = stat.ms_psize();
 		} catch (IOException | RuntimeException | Error failure) {
 			cleanupAfterInitializationFailure(failure, createdTxnManager, createdEnv, createdDbDir);
 			throw failure;
