@@ -193,19 +193,13 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 					checkpoint);
 		}
 		// Borrow only a complete immutable proof. The ordinary decoded mapper already handles affine keys.
-		var corrections = literalRanks(summary);
+		var corrections = summary == null ? null : summary.lookupRanks();
 		if (corrections == null) {
 			return batches;
 		}
 		return batches instanceof LexicalPostingBatches postings
 				? new DecodedPostingRuns(postings, null, corrections)
 				: new ResolvedPostingRuns(batches, null, corrections);
-	}
-
-	private static LmdbLiteralRanks literalRanks(LmdbPageSummaries.Plane summary) {
-		return summary == null || summary.changes != null || summary.characters == null
-				? null
-				: summary.characters.literalRanks();
 	}
 
 	LongUnaryOperator literalPostingLookup() {

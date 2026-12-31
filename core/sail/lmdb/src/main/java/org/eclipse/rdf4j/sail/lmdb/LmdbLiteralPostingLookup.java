@@ -55,10 +55,11 @@ public final class LmdbLiteralPostingLookup {
 			boolean dual = Boolean.getBoolean("rdf4j.lmdb.adjacency.dualAccess");
 			if (owner.hasCompactPostings()) {
 				screen = owner.compactPostings().exclusions(needle, lower, dual);
-			} else if (dual && facts.mixedWeightsProven && facts.foldedRanks == null
+			} else if (dual && (facts.mixedWeightsProven || facts.lookupRanks() != null) && facts.foldedRanks == null
 					&& facts.known == facts.pages && local.lexicalKeys() == keys && facts.pages == keys.pageCount()) {
-				// The mixed proof covers every literal. The wrapper below bypasses every blank node exception.
-				screen = owner.foldedExclusions(needle, lower, reserve, true);
+				// A preserved rank domain proves unchanged membership only. Mixed owners still
+				// need their own coverage proof and must bypass every exceptional ID below.
+				screen = owner.foldedExclusions(needle, lower, reserve, facts.mixedWeightsProven);
 			} else {
 				return null;
 			}

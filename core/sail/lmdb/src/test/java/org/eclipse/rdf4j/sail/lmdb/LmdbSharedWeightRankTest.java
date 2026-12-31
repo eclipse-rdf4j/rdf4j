@@ -12,7 +12,9 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -20,10 +22,15 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
+import java.util.HashSet;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.ResolvedLexicalBatches;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.io.TempDir;
@@ -34,6 +41,7 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "false")
 @SetSystemProperty(key = "rdf4j.lmdb.csf.adaptiveAccelerators.maxObjectBytes", value = "4194304")
+@SetSystemProperty(key = "rdf4j.lmdb.adjacency.dualAccess", value = "true")
 class LmdbSharedWeightRankTest {
 	private static final int ROOTS = 262_145;
 
@@ -58,13 +66,13 @@ class LmdbSharedWeightRankTest {
 			var a = vf.createIRI("urn:a");
 			var b = vf.createIRI("urn:b");
 			var gap = vf.createLiteral("gap", "en");
-			var hit = vf.createLiteral("term 2048", "en");
+			var hit = vf.createLiteral(text(2048), "en");
 			writer.begin();
 			for (int i = 0; i < ROOTS; i++) {
 				if (i == 1024) {
 					writer.add(a, vf.createIRI("urn:gap"), gap);
 				}
-				var term = vf.createLiteral("term " + i, "en");
+				var term = vf.createLiteral(text(i), "en");
 				writer.add(a, p, term);
 				writer.add(b, q, term);
 			}
@@ -85,6 +93,8 @@ class LmdbSharedWeightRankTest {
 					var pinned = direct.adjacency(old, predicate, false, true)) {
 				var previous = LmdbLiteralPostingLookup.borrow(pinned);
 				assertNotNull(previous);
+				long company = values.getId(vf.createLiteral("Com 21000", "en"));
+				assertNotNull(LmdbLiteralPostingLookup.exclusions(pinned, "com", true, bytes -> true));
 				for (int i = 0; i < 2; i++) {
 					writer.add(vf.createIRI("urn:extra" + i), q, hit);
 					assertTrue(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS));
@@ -106,8 +116,19 @@ class LmdbSharedWeightRankTest {
 					var lookup = LmdbLiteralPostingLookup.borrow(view);
 					assertNotNull(lookup, "two weight-only folds preserve the shared literal rank domain");
 					assertEquals(view.find(hitId), lookup.applyAsLong(hitId));
+					assertNull(LmdbLiteralPostingLookup.exclusions(view, "com", true, bytes -> false));
+					var screen = LmdbLiteralPostingLookup.exclusions(view, "com", true, bytes -> true);
+					assertNotNull(screen, "retained trigram should still screen bound IDs");
+					assertFalse(screen.test(company));
+					assertTrue(screen.test(hitId));
 					assertEquals(NativeAdjacency.NOT_FOUND, lookup.applyAsLong(gapId));
+					checkAnchor(view);
 				}
+				var query = (SailTupleQuery) writer.prepareTupleQuery(
+						"SELECT ?s ?o WHERE { ?s <urn:q> ?o FILTER(CONTAINS(STR(?o),'qzx')) }");
+				query.setIncludeInferred(false);
+				query.setLmdbResultCacheRequested(false);
+				checkWork(query, false);
 				var domain = next.keyDomain(next.bindPredicate(predicate), PLANE_INCOMING_EXPLICIT);
 				long[] ids = new long[ROOTS];
 				for (int i = 0; i < ROOTS; i++) {
@@ -132,12 +153,14 @@ class LmdbSharedWeightRankTest {
 					for (long id : ids) {
 						assertEquals(decoded.find(id), lookup.applyAsLong(id));
 					}
-					long removedId = values.getId(vf.createLiteral("term 10000", "en"));
+					checkWork(query, true);
+					checkAnchor(decoded);
+					long removedId = values.getId(vf.createLiteral(text(10000), "en"));
 					writer.begin();
-					writer.remove(a, p, vf.createLiteral("term 10000", "en"));
+					writer.remove(a, p, vf.createLiteral(text(10000), "en"));
 					writer.add(a, p, gap);
 					for (int i = 10000; i < 14097; i++) {
-						writer.remove(b, q, vf.createLiteral("term " + i, "en"));
+						writer.remove(b, q, vf.createLiteral(text(i), "en"));
 					}
 					writer.commit();
 					assertTrue(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS));
@@ -152,6 +175,7 @@ class LmdbSharedWeightRankTest {
 							var deleted = direct.adjacency(fresh, predicate, false, true)) {
 						assertEquals(NativeAdjacency.NOT_FOUND, deleted.find(removedId));
 						assertNull(LmdbLiteralPostingLookup.borrow(deleted));
+						assertNull(LmdbLiteralPostingLookup.exclusions(deleted, "com", true, bytes -> true));
 					}
 					try (var fresh = direct.acquire(reduced.baseRevision());
 							var replaced = direct.adjacency(fresh, sibling, false, true)) {
@@ -161,6 +185,7 @@ class LmdbSharedWeightRankTest {
 						assertEquals(1, replaced.size(replaced.find(gapId)));
 						assertNull(LmdbLiteralPostingLookup.borrow(replaced));
 					}
+					checkBag(query, true);
 					assertEquals(1, decoded.size(lookup.applyAsLong(removedId)));
 					assertEquals(1, pinned.size(previous.applyAsLong(removedId)));
 				}
@@ -169,5 +194,59 @@ class LmdbSharedWeightRankTest {
 			repo.shutDown();
 		}
 		assertEquals(0, account.totalChargedBytes());
+	}
+
+	private static String text(int i) {
+		if (i <= 16384 && i % 4 == 0) {
+			return "qzx-HELMET-" + i;
+		}
+		return (i >= 20000 && i < 28192 ? "Com " : "hel-elm-lme-met-") + i;
+	}
+
+	private static void checkWork(SailTupleQuery query, boolean decoded) {
+		long before = LmdbDirectAdjacencyStore.DECODED_KERNEL_VIEWS_SERVED.get();
+		var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+		assertEquals(decoded, LmdbDirectAdjacencyStore.DECODED_KERNEL_VIEWS_SERVED.get() > before);
+		assertEquals(1, work(plan, "lexicalCandidateScansActual"));
+		assertEquals(4097, work(plan, "lexicalCandidateIdsActual"));
+		assertEquals(4097, work(plan, "lexicalResolvedHandlesActual"));
+		assertEquals(0, work(plan, "lexicalMergedHandlesActual"));
+		checkBag(query, false);
+	}
+
+	private static void checkBag(SailTupleQuery query, boolean deleted) {
+		var expected = new HashSet<String>();
+		for (int i = 0; i <= 16384; i += 4) {
+			if (!deleted || i < 10000 || i >= 14097) {
+				expected.add("urn:b " + text(i));
+			}
+		}
+		expected.add("urn:extra0 " + text(2048));
+		expected.add("urn:extra1 " + text(2048));
+		try (var result = query.evaluate()) {
+			while (result.hasNext()) {
+				var row = result.next();
+				assertTrue(expected.remove(row.getValue("s").stringValue() + " " + row.getValue("o").stringValue()));
+			}
+		}
+		assertTrue(expected.isEmpty());
+	}
+
+	private static void checkAnchor(NativeAdjacency view) {
+		var source = view.lexicalCandidateBatches("helmet", true, null);
+		assertFalse(source instanceof LexicalPostingBatches);
+		var stream = assertInstanceOf(ResolvedLexicalBatches.class, source);
+		long[] ids = new long[4096];
+		long[] handles = new long[4096];
+		int seen = 0;
+		for (int n; (n = stream.readResolved(ids, handles)) > 0;) {
+			assertTrue(stream.hasResolvedHandles());
+			assertEquals(0, stream.mergedHandles());
+			for (int i = 0; i < n; i++) {
+				assertEquals(view.find(ids[i]), handles[i]);
+			}
+			seen += n;
+		}
+		assertTrue(seen >= 4097);
 	}
 }

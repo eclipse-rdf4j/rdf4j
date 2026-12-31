@@ -304,9 +304,10 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 				return summary.foldedRanks.resolve(batches, () -> checkPostingBinding(domain, bound),
 						rank -> postingHandle(handles, rank), checkpoint);
 			}
-			if (summary != null && summary.changes == null && summary.characters != null
-					&& (summary.characters.literalRanks() != null || summary.characters.contiguousLiteralBase(
-							baseKeys.keyCount(), baseCsf.quadCount(basePredicateOrdinal, plane)) != 0)) {
+			if (summary != null && (summary.lookupRanks() != null
+					|| summary.changes == null && summary.characters != null
+							&& summary.characters.contiguousLiteralBase(
+									baseKeys.keyCount(), baseCsf.quadCount(basePredicateOrdinal, plane)) != 0)) {
 				return new ResolvedPostingRuns(batches, checkpoint, null);
 			}
 			return batches;
@@ -406,10 +407,12 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 				var summary = lexicalPlane();
 				if (ranks != null && ranks.covers(summary, keys.keyCount())) {
 					references = keys.ordinalReferences();
-				} else if (ranks == null && summary != null && summary.changes == null && summary.characters != null) {
-					firstLiteral = summary.characters.contiguousLiteralBase(keys.keyCount(),
-							baseCsf.quadCount(basePredicateOrdinal, plane));
-					corrections = summary.characters.literalRanks();
+				} else if (ranks == null && summary != null) {
+					corrections = summary.lookupRanks();
+					if (corrections == null && summary.changes == null && summary.characters != null) {
+						firstLiteral = summary.characters.contiguousLiteralBase(keys.keyCount(),
+								baseCsf.quadCount(basePredicateOrdinal, plane));
+					}
 					if (firstLiteral != 0 || corrections != null) {
 						references = keys.ordinalReferences();
 					}
