@@ -7125,6 +7125,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private static final int MAX_CACHED_BYTES = BYTE_BUDGET / SLOTS;
 		private final long[] ids = new long[SLOTS];
 		private final Term[] terms = new Term[SLOTS];
+		// A recurring class may share a slot with one-use subjects. Let a hit survive one conflict.
+		private final long[] reused = new long[SLOTS / Long.SIZE];
 		private ReadSnapshot owner;
 		private Utf8Entry[] shared;
 		private int sharedCredits;
@@ -7202,6 +7204,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private int read(ReadSnapshot snapshot, ToIntFunction<Reader> capture) {
 			if (owner != snapshot) {
 				Arrays.fill(terms, null);
+				Arrays.fill(reused, 0);
 				Arrays.fill(namespaces, null);
 				nextNamespace = 0;
 				namespaceMisses = 0;
@@ -7264,6 +7267,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				}
 				int slot = (int) ((id * 0x9e3779b97f4a7c15L) >>> (64 - Integer.numberOfTrailingZeros(SLOTS)));
 				if (ids[slot] == id && terms[slot] != null) {
+					reused[slot >>> 6] |= 1L << slot;
 					return terms[slot];
 				}
 				if (recentLarge != null) {
@@ -7281,6 +7285,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				int bytes = Utf8Entry.size(term.lexical(), term.language());
 				remaining -= bytes;
 				if (bytes <= MAX_CACHED_BYTES) {
+					int word = slot >>> 6;
+					long bit = 1L << slot;
+					if ((reused[word] & bit) != 0) {
+						reused[word] &= ~bit;
+						return term;
+					}
 					ids[slot] = id;
 					terms[slot] = term;
 				} else {
