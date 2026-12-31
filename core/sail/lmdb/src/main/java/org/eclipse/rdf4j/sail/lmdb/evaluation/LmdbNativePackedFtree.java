@@ -331,6 +331,12 @@ final class LmdbNativePackedFtree {
 				? aggregateQuote(multi, row, groups, aggregates, capacity.rootPlan())
 				// Price the plan the workers run, which may be re-rooted away from the serial plan.
 				: LmdbNativeFactorAlgebra.aggregateQuote(input, row, groups, aggregates, capacity.leafPlan());
+		var ordered = LmdbNativePackedFtreeQuote.extremaSort(input, row, groups, aggregates);
+		if (ordered != null) {
+			// The typed coordinator sorts after workers finish. Never divide this work by the worker speedup.
+			serial = new LmdbNativeCostQuote(serial.startup().plus(ordered), serial.streaming(), serial.outputRows(),
+					serial.ordered(), serial.distinct(), serial.chunked());
+		}
 		LmdbNativeCostQuote quote = parallelQuote(serial, input, row, capacity, groups,
 				LmdbNativePackedMorsels.usesSharedAggregateStore(row, groups, aggregates));
 		return new LmdbNativeStrategyProposal<>(
