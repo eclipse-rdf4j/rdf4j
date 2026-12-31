@@ -3796,6 +3796,33 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			return used;
 		}
 
+		// One padding byte precedes the first 24-bit offset. Keep the checked segment and loop
+		// bounds invariant within each run, stopping just before the original cancellation poll.
+		private int readPositions(long[] ids, int used, int limit) {
+			var data = block.nativeOffsets.data;
+			int end = at[0] + Math.min(limit - used, ends[0] - at[0]);
+			while (at[0] < end) {
+				int from = at[0];
+				int length = Math.min(end - from, 511 - (work & 511));
+				for (int i = 0; i < length; i++) {
+					int position = data.get(Segment.ENTRY, 3L * (from + i)) & 0xffffff;
+					ids[used + i] = block.restoreId(position);
+				}
+				at[0] += length;
+				work += length;
+				used += length;
+				if (at[0] < end) {
+					int position = block.read(at[0]++);
+					work++;
+					if (!proceed()) {
+						return -1;
+					}
+					ids[used++] = block.restoreId(position);
+				}
+			}
+			return used;
+		}
+
 		@Override
 		int readBatch(long[] ids) {
 			// Resuming inside the current block bypasses the opening checkpoint.
@@ -3818,6 +3845,12 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				}
 				// Without successor tags transpose already deduplicated each bucket by position.
 				if (keys.length == 1 && block.successors == null) {
+					if (range == null && block.nativeOffsets != null && limit - used > 1) {
+						used = readPositions(ids, used, limit);
+						if (used < 0) {
+							return -1;
+						}
+					}
 					while (at[0] < ends[0] && used < limit) {
 						int position = block.read(at[0]++);
 						if ((++work & 511) == 0 && !proceed()) {
