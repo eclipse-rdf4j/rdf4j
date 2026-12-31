@@ -340,6 +340,135 @@ class LmdbAdjacencyDeltaApplierTest {
 	}
 
 	@Test
+	void namedGraphTailRemovalUsesTheRepairSearch() throws IOException {
+		TailWork control = tailRemovalWork(0L, false);
+		TailWork named = tailRemovalWork(uri(300_000), false);
+		assertThat(named.pages()).as("only adjacent neighbors beyond the default-graph repair")
+				.isLessThanOrEqualTo(control.pages() + 2);
+		assertThat(control.copies()).isZero();
+		assertThat(named.copies()).as("no old pair windows for one slice-only removal").isZero();
+	}
+
+	@Test
+	void countsEachMaterializedWindowOfTheMultiEditFallback() throws IOException {
+		TailWork control = tailRemovalWork(0L, true);
+		TailWork named = tailRemovalWork(uri(300_000), true);
+		// The leaf repair is common. The old-row iterator additionally copies [0,4096)
+		// and the last two pairs, reusing that clipped window for the second edit.
+		assertThat(control.copies()).isPositive();
+		assertThat(named.copies()).isEqualTo(control.copies() + 4096L + 2);
+	}
+
+	private record TailWork(long pages, long copies) {
+	}
+
+	private static TailWork tailRemovalWork(long graph, boolean removeLastToo) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		long predicate = uri(10);
+		long object = uri(200_000);
+		int members = 16_384;
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var delta = new LmdbDirectAdjacencyCommitDelta(account, BASE_REGION_BYTES);
+		delta.begin(7);
+		delta.recordRemove(uri(2L * members - 2), predicate, object, graph, true);
+		if (removeLastToo) {
+			delta.recordRemove(uri(2L * members), predicate, object, graph, true);
+		}
+		TailWork work;
+		try (var base = LmdbPagedCsfBaseBuilder.build(
+				new IncomingRowScanner(predicate, object, members, graph),
+				LmdbAdjacencyCoverage.full(), account, BASE_REGION_BYTES, BASE_BUILD_WORKSPACE_REGION_BYTES);
+				var sealed = delta.seal(8)) {
+			long handle = base.findRun(object, incoming, predicate);
+			var old = new OldRun(base.arenaCatalog(), base.contextCatalog(), handle, members);
+			long before = CsfPageTestAccess.decodes();
+			var result = LmdbAdjacencyDeltaApplier.apply(sealed, base, base.contextCatalog(),
+					(key, plane, p) -> plane == incoming ? old : null, ignored -> true,
+					new long[0], account, BASE_REGION_BYTES);
+			work = new TailWork(CsfPageTestAccess.decodes() - before, result.structuralStats.decodedPairs());
+			try {
+				assertThat(result.generation.distinctNeighborCount(object, incoming, predicate))
+						.isEqualTo(members - (removeLastToo ? 2 : 1));
+				if (!removeLastToo) {
+					assertThat(result.structuralStats.encodedPairs()).isZero();
+				}
+			} finally {
+				result.generation.release();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		return work;
+	}
+
+	@Test
+	void namedGraphEditsCountAcrossSplitContextsAndRetainedGenerations() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		long predicate = uri(10);
+		long object = uri(200_000);
+		long left = uri(300_000), middle = uri(300_001), right = uri(300_002);
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		int outgoing = LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT;
+		int members = 4096;
+		long subject = uri(2L * members - 2);
+		try (var base = LmdbPagedCsfBaseBuilder.build(
+				new IncomingRowScanner(predicate, object, members, left, middle, right),
+				LmdbAdjacencyCoverage.full(), account, BASE_REGION_BYTES, BASE_BUILD_WORKSPACE_REGION_BYTES)) {
+			List<LmdbAdjacencyDeltaGeneration> pinned = new ArrayList<>();
+			try {
+				// Cut the middle graph out, leaving the same neighbor on both sides of a slice seam.
+				// Delete each survivor, then restore the pairs starting at a different context.
+				long[] edits = { middle, right, left, right, left, middle };
+				for (int i = 0; i < edits.length; i++) {
+					var delta = new LmdbDirectAdjacencyCommitDelta(account, BASE_REGION_BYTES);
+					delta.begin(7 + i);
+					if (i < 3) {
+						delta.recordRemove(subject, predicate, object, edits[i], true);
+					} else {
+						delta.recordAdd(subject, predicate, object, edits[i], true);
+					}
+					try (var sealed = delta.seal(8 + i)) {
+						var previous = pinned.isEmpty() ? null : pinned.getLast();
+						var result = LmdbAdjacencyDeltaApplier.apply(sealed, base, base.contextCatalog(),
+								(key, plane, p) -> {
+									if (previous == null) {
+										return oldRun(base, key, plane, p);
+									}
+									long handle = previous.find(key, plane, p);
+									return handle == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE ? null
+											: new OldRun(previous.catalog(), base.contextCatalog(), handle,
+													previous.distinctNeighborCount(key, plane, p));
+								}, ignored -> true, new long[0], account, BASE_REGION_BYTES);
+						pinned.add(result.generation);
+					}
+				}
+				for (int i = 0; i < edits.length; i++) {
+					var retained = pinned.get(i);
+					int remaining = Math.abs(2 - i);
+					long handle = retained.find(object, incoming, predicate);
+					assertThat(LmdbAdjacencyRunCodec.edgeCount(retained.catalog(), handle))
+							.isEqualTo(3L * (members - 1) + remaining);
+					assertThat(retained.distinctNeighborCount(object, incoming, predicate))
+							.isEqualTo(members - (remaining == 0 ? 1 : 0));
+					assertThat(retained.distinctNeighborCount(subject, outgoing, predicate))
+							.isEqualTo(remaining == 0 ? 0 : 1);
+					if (i == 0) {
+						long start = 3L * (members - 2);
+						assertThat(LmdbAdjacencyRunCodec.contextAt(retained.catalog(), base.contextCatalog(), handle,
+								start)).isEqualTo(left);
+						assertThat(LmdbAdjacencyRunCodec.contextAt(retained.catalog(), base.contextCatalog(), handle,
+								start + 1)).isEqualTo(right);
+					}
+				}
+			} finally {
+				for (var generation : pinned) {
+					generation.release();
+				}
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void distinctCountsTrackPartialAndCompleteContextRemovalsAcrossPersistentUpdates() throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
 		long predicate = uri(10);

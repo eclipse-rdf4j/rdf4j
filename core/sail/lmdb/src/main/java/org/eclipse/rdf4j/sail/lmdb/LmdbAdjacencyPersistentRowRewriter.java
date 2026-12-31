@@ -26,6 +26,7 @@ final class LmdbAdjacencyPersistentRowRewriter {
 		private final long encodedPairs;
 		private final long visitedNodes;
 		private final long rewrittenLeaves;
+		final long singleEditOrdinal;
 
 		private Plan(boolean changed, LmdbAdjacencySourceRegistry registry, TreeChild root, Counters counters) {
 			this.changed = changed;
@@ -35,6 +36,7 @@ final class LmdbAdjacencyPersistentRowRewriter {
 			this.encodedPairs = counters.encodedPairs;
 			this.visitedNodes = counters.visitedNodes;
 			this.rewrittenLeaves = counters.rewrittenLeaves;
+			this.singleEditOrdinal = counters.singleEditOrdinal;
 		}
 
 		boolean changed() {
@@ -181,11 +183,14 @@ final class LmdbAdjacencyPersistentRowRewriter {
 		ArrayList<TreeChild> output = new ArrayList<>(childCount + Math.min(to - from, childCount));
 		boolean changed = false;
 		int mutation = from;
+		long prefix = 0;
 		for (int childIndex = 0; childIndex < childCount; childIndex++) {
 			LmdbAdjacencyRunCodec.PersistentChild encoded = node.child(childIndex);
 			TreeChild child = TreeChild.reused(encoded.firstNeighbor, encoded.firstContext, encoded.count,
 					encoded.sourceOrdinal, encoded.sourceId, encoded.sourceRef, encoded.kind,
 					encoded.kind == LmdbAdjacencyRunCodec.PERSISTENT_CHILD_NODE ? old.level - 1 : -1);
+			long start = prefix;
+			prefix += child.count;
 			int childMutationFrom = mutation;
 			while (mutation < to && mutationChildren[mutation - from] == childIndex) {
 				mutation++;
@@ -197,6 +202,10 @@ final class LmdbAdjacencyPersistentRowRewriter {
 			}
 			Rewrite childRewrite = rewriteChild(registry, child, mutations, childMutationFrom, mutation, contexts,
 					maxLeafEdges, maxLeafBytes, counters, relocate);
+			if (childRewrite.changed && counters.singleEditOrdinal >= 0) {
+				// Translate the old child position through the old tree, never the replacement layout.
+				counters.singleEditOrdinal += start;
+			}
 			changed |= childRewrite.changed;
 			output.addAll(childRewrite.children);
 		}
@@ -264,6 +273,11 @@ final class LmdbAdjacencyPersistentRowRewriter {
 				} else {
 					high = middle;
 				}
+			}
+			if (mutations.size() == 1) {
+				// Upper bound is the insertion point or one past the removed pair. A no-op plan
+				// never consumes this position. Use the slice origin, not the backing run origin.
+				counters.singleEditOrdinal = low - old.sourceOrdinal - (mutations.addAt(from) ? 0 : 1);
 			}
 			if (old.kind == LmdbAdjacencyRunCodec.LEAF_CSF_SLICE && to - from == 1 && start == old.sourceOrdinal) {
 				// low is the first strictly greater pair. A deletion needs no new payload.
@@ -383,6 +397,10 @@ final class LmdbAdjacencyPersistentRowRewriter {
 			int cmp = oldAt >= capacity ? 1
 					: LmdbAdjacencyRunCodec.comparePairsUnsigned(neighbors[oldAt], rawContexts[oldAt],
 							mutationNeighbor, mutationContext);
+			if (cmp >= 0 && mutations.size() == 1 && counters.singleEditOrdinal < 0) {
+				// Direct leaf merge without a preceding range search. One leading slot was reserved.
+				counters.singleEditOrdinal = oldAt - 1;
+			}
 			if (cmp < 0) {
 				neighbors[output] = neighbors[oldAt];
 				rawContexts[output++] = rawContexts[oldAt++];
@@ -638,6 +656,7 @@ final class LmdbAdjacencyPersistentRowRewriter {
 	}
 
 	private static final class Counters {
+		long singleEditOrdinal = -1;
 		long decodedPairs;
 		long encodedPairs;
 		long visitedNodes;

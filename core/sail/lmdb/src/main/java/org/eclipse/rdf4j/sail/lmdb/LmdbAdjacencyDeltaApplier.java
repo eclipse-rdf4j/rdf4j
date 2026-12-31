@@ -80,6 +80,8 @@ final class LmdbAdjacencyDeltaApplier {
 		}
 	}
 
+	// decodedPairs counts pairs copied into repair and distinct-count windows, including rereads.
+	// Scalar fence checks and reused slices do not materialize a window.
 	record StructuralStats(long rows, long reusedLeaves, long rewrittenLeaves, long fenceProbes, long decodedPairs,
 			long encodedPairs, long directoryBytes, long sharedLogicalBytes) {
 		static final StructuralStats EMPTY = new StructuralStats(0, 0, 0, 0, 0, 0, 0, 0);
@@ -835,12 +837,13 @@ final class LmdbAdjacencyDeltaApplier {
 		// The sizing catalog already includes newly introduced graphs. In a default-only store every
 		// (neighbor, context) pair is a distinct neighbor, including across shared slice boundaries.
 		long distinct = contexts.size() == 1 ? rewrite.edgeCount()
-				: updatedDistinctCount(old, mutations, key, plane, predicate);
+				: updatedDistinctCount(old, mutations, plan, key, plane, predicate, rewrite.singleEditOrdinal());
 		plan.recordChanged(old, null, rewrite, distinct);
 	}
 
 	// Each touched neighbor contributes once even if its contexts span several shared leaves.
-	private long updatedDistinctCount(OldRun old, RowMutations mutations, long key, int plane, long predicate) {
+	private long updatedDistinctCount(OldRun old, RowMutations mutations, RowPlan plan, long key, int plane,
+			long predicate, long editOrdinal) {
 		long count = old.distinctCount;
 		if (count < 0 && old.catalog == base.arenaCatalog() && old.catalog.isCsfHandle(old.handle)) {
 			var domain = base.keyDomain(base.bindPredicate(predicate), plane);
@@ -854,7 +857,21 @@ final class LmdbAdjacencyDeltaApplier {
 		if (count < 0) {
 			count = LmdbAdjacencyDeltaGeneration.countNeighbors(old.catalog, old.handle);
 		}
-		var run = new OldPairs(old);
+		if (mutations.size() == 1 && editOrdinal >= 0) {
+			// Equal neighbors are contiguous, even across reused leaf boundaries. For a changed
+			// pair, only the predecessor and successor in the old logical row can retain it.
+			var cursor = new LmdbAdjacencyRunCodec.RunCursor();
+			LmdbAdjacencyRunCodec.resolve(old.catalog, old.handle, cursor);
+			boolean add = mutations.addAt(0);
+			long next = add ? editOrdinal : editOrdinal + 1;
+			long neighbor = mutations.neighborAt(0);
+			if (editOrdinal > 0 && LmdbAdjacencyRunCodec.neighborAt(cursor, editOrdinal - 1) == neighbor
+					|| next < cursor.edgeCount() && LmdbAdjacencyRunCodec.neighborAt(cursor, next) == neighbor) {
+				return count;
+			}
+			return count + (add ? 1 : -1);
+		}
+		var run = new OldPairs(old, plan);
 		long position = 0;
 		for (int i = 0; i < mutations.size();) {
 			long neighbor = mutations.neighborAt(i);
@@ -883,6 +900,7 @@ final class LmdbAdjacencyDeltaApplier {
 	 */
 	private static final class OldPairs {
 		private static final int WINDOW = 4_096;
+		private final RowPlan plan;
 		private final LmdbAdjacencyRunCodec.RunCursor run = new LmdbAdjacencyRunCodec.RunCursor();
 		private final ContextCatalog catalog;
 		private final long[] neighbors;
@@ -890,7 +908,8 @@ final class LmdbAdjacencyDeltaApplier {
 		private long from;
 		private int size;
 
-		OldPairs(OldRun old) {
+		OldPairs(OldRun old, RowPlan plan) {
+			this.plan = plan;
 			LmdbAdjacencyRunCodec.resolve(old.catalog, old.handle, run);
 			catalog = old.contexts;
 			int window = (int) Math.min(WINDOW, run.edgeCount());
@@ -914,6 +933,7 @@ final class LmdbAdjacencyDeltaApplier {
 			if (ordinal < from || ordinal >= from + size) {
 				from = ordinal;
 				size = LmdbAdjacencyRunCodec.copy(catalog, run, ordinal, neighbors.length, neighbors, 0, contexts, 0);
+				plan.decodedPairs = Math.addExact(plan.decodedPairs, size);
 			}
 			return (int) (ordinal - from);
 		}
