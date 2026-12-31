@@ -61,6 +61,15 @@ class LmdbMappedUpdateOracleTest {
 
 	@Test
 	void exchangeWeightedTermsAgainAfterMappedRestore(@TempDir File directory) throws Exception {
+		exercise(directory, false);
+	}
+
+	@Test
+	void repeatedMappedPartialFoldsRetireOnlyConsumedDeltaOwners(@TempDir File directory) throws Exception {
+		exercise(directory, true);
+	}
+
+	private static void exercise(File directory, boolean repeat) throws Exception {
 		LmdbSnapshotTestHeap.requireHeadroom();
 		var model = new HashSet<Edge>();
 		var seed = new SailRepository(store(directory, false));
@@ -111,7 +120,7 @@ class LmdbMappedUpdateOracleTest {
 					coverage(direct, original, predicate, ids, model, step);
 					if (epoch < 2) {
 						var before = Set.copyOf(model);
-						exchange(repo, writer, direct, model, epoch, step);
+						exchange(repo, writer, direct, model, epoch, step, repeat, predicate, ids);
 						coverage(direct, original, predicate, ids, before, step + " retained");
 						try (var fresh = direct.acquire(direct.publishedStateForTest().appliedRevision())) {
 							coverage(direct, fresh, predicate, ids, model, step + " fresh");
@@ -131,7 +140,7 @@ class LmdbMappedUpdateOracleTest {
 	}
 
 	private static void exchange(SailRepository repo, RepositoryConnection writer, LmdbDirectAdjacencyStore direct,
-			Set<Edge> model, int epoch, String step) throws Exception {
+			Set<Edge> model, int epoch, String step, boolean repeat, long predicate, long[] ids) throws Exception {
 		var random = new Random(SEED + epoch);
 		var terms = new ArrayList<Integer>();
 		for (int i = 0; i < SLOTS; i++) {
@@ -172,6 +181,28 @@ class LmdbMappedUpdateOracleTest {
 					.isEqualTo(prior.overlays().generationCount() - 1);
 			check(writer, model, step + " prefix");
 			check(oldest, before, step + " retained prefix");
+			var consumed = partial.overlays().generation(0);
+			if (repeat && epoch == 1) {
+				var retainedModel = Set.copyOf(model);
+				try (var retained = direct.acquire(partial.appliedRevision())) {
+					assertThat(retained.state().overlays().generation(0)).isSameAs(consumed);
+					long bytes = consumed.metadataBytes();
+					assertThat(bytes).isPositive();
+					writer.begin();
+					add(writer, model, new Edge(0, terms.get(0), 4));
+					writer.commit();
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					direct.consolidatePrefixNowForTest(1);
+					var next = direct.publishedStateForTest();
+					assertThat(next.baseRevision()).isEqualTo(partial.baseRevision() + 1);
+					assertThat(next.overlays().generationCount()).isOne();
+					assertThat(consumed.metadataBytes()).isEqualTo(bytes);
+					coverage(direct, retained, predicate, ids, retainedModel, step + " pinned partial");
+					check(writer, model, step + " second prefix");
+					check(middle, snapshot, step + " retained middle during second prefix");
+					check(oldest, before, step + " retained oldest during second prefix");
+				}
+			}
 			direct.consolidateNowForTest();
 			assertThat(direct.publishedStateForTest().overlays()).isNull();
 			direct.publishedStateForTest().base().awaitLexicalForTest();
@@ -180,6 +211,10 @@ class LmdbMappedUpdateOracleTest {
 			check(oldest, before, step + " retained oldest");
 			middle.rollback();
 			oldest.rollback();
+			if (repeat && epoch == 1) {
+				assertThat(consumed.metadataBytes()).as("last partial reader released delta")
+						.isZero();
+			}
 		}
 	}
 

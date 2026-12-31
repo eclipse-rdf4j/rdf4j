@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -44,6 +45,15 @@ class LmdbCorrectionBudgetTest {
 
 	@Test
 	void interruptAfterReservationReleasesOnlyTheUnpublishedCorrections() {
+		interruptCorrectionValidation(1);
+	}
+
+	@Test
+	void interruptOnLastDomainLookupCannotPublishTheReplacement() {
+		interruptCorrectionValidation(262_144);
+	}
+
+	private static void interruptCorrectionValidation(int stop) {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
 		try (var arena = new LmdbAdjacencyArena(4096);
 				var catalog = LmdbAdjacencyArenaCatalog.of(arena)) {
@@ -54,23 +64,26 @@ class LmdbCorrectionBudgetTest {
 				source.characters.enableTrigrams(account);
 				source.characters.add(id(1), "helmet".toCharArray(), 6, 6, 1);
 				long held = account.totalChargedBytes();
-				var domain = mock(KeyDomain.class);
+				var domain = mock(KeyDomain.class, withSettings().stubOnly());
 				when(domain.keyCount()).thenReturn((long) ROOTS);
 				var visits = new AtomicInteger();
 				when(domain.contains(anyLong())).thenAnswer(invocation -> {
-					if (visits.incrementAndGet() == 1) {
+					if (visits.incrementAndGet() == stop) {
 						assertThat(account.totalChargedBytes()).isGreaterThan(held);
 						Thread.currentThread().interrupt();
 					}
 					return true;
 				});
 				try {
-					assertThatThrownBy(() -> LmdbLexicalChanges.fold(source, rows, PREDICATE, account, domain))
-							.isInstanceOf(CancellationException.class);
+					assertThatThrownBy(() -> {
+						try (var unexpected = LmdbLexicalChanges.fold(source, rows, PREDICATE, account, domain)) {
+							// Release even an incorrectly published result.
+						}
+					}).isInstanceOf(CancellationException.class);
 				} finally {
 					Thread.interrupted();
 				}
-				assertThat(visits.get()).isBetween(1, 1024);
+				assertThat(visits.get()).isBetween(stop, Math.min(262_144, stop + 1023));
 				assertThat(account.totalChargedBytes()).isEqualTo(held);
 				assertThat(source.characters.candidates("helmet", true)).containsExactly(id(1));
 			} finally {

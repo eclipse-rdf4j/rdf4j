@@ -294,11 +294,22 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	}
 
 	void writeSnapshot(DataOutput out) throws IOException {
+		LmdbSnapshotCodec.checkCancelled();
 		out.writeInt(exceptionCount());
 		if (prefix != null) {
-			LmdbSnapshotCodec.write(out, prefix.keys);
+			writeKeys(out, prefix.keys);
 		}
-		LmdbSnapshotCodec.write(out, keys);
+		writeKeys(out, keys);
+		LmdbSnapshotCodec.checkCancelled();
+	}
+
+	private static void writeKeys(DataOutput out, long[] values) throws IOException {
+		for (int i = 0; i < values.length; i++) {
+			if ((i & 4095) == 0) {
+				LmdbSnapshotCodec.checkCancelled();
+			}
+			out.writeLong(values[i]);
+		}
 	}
 
 	static LmdbLexicalChanges readSnapshot(DataInput in, LmdbAdjacencyMemoryAccount account,
@@ -308,6 +319,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 
 	static LmdbLexicalChanges readSnapshot(DataInput in, LmdbAdjacencyMemoryAccount account,
 			LmdbCharacterSummary original, long quads) throws IOException {
+		LmdbSnapshotCodec.checkCancelled();
 		int count = in.readInt();
 		// Legacy small sets can contain tombstones. Larger sets were checked against a folded domain.
 		LmdbSnapshotCodec.check(count >= 0 && count <= Integer.MAX_VALUE - 8
@@ -318,11 +330,15 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				? LmdbSnapshotCodec.reserveLexicalHeap(account, keyArrayBytes(count))
 				: null) {
 			long[] keys = new long[count];
-			LmdbSnapshotCodec.read(in, keys);
-			// Correction lookup uses signed binary search even for unsigned CSF domains.
-			for (int i = 1; i < count; i++) {
-				LmdbSnapshotCodec.check(keys[i - 1] < keys[i]);
+			for (int i = 0; i < count; i++) {
+				if ((i & 4095) == 0) {
+					LmdbSnapshotCodec.checkCancelled();
+				}
+				keys[i] = in.readLong();
+				// Correction lookup uses signed binary search even for unsigned CSF domains.
+				LmdbSnapshotCodec.check(i == 0 || keys[i - 1] < keys[i]);
 			}
+			LmdbSnapshotCodec.checkCancelled();
 			return new LmdbLexicalChanges(original, keys, charge);
 		} catch (IOException | RuntimeException | Error failure) {
 			charge.close();
@@ -1142,6 +1158,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					changed[at++] = key;
 				}
 			}
+			LmdbLexicalIdSort.checkpoint();
 			var result = new LmdbLexicalChanges(index, changed, charge);
 			retained = true;
 			return result;
