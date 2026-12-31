@@ -1085,6 +1085,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	}
 
 	@Override
+	public LexicalPostingProfile residentSmallPosting(long predicate, String needle, boolean lower) {
+		return synthetic(predicate) ? null : backingAccessMetadata().residentSmallPosting(predicate, needle, lower);
+	}
+
+	@Override
 	public LexicalPostingProfile lexicalPostings(long predicate, String needle, boolean lower) {
 		return synthetic(predicate) ? null : backingAccessMetadata().lexicalPostings(predicate, needle, lower);
 	}

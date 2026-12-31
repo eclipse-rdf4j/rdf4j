@@ -1445,6 +1445,15 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		return from;
 	}
 
+	LexicalPostingProfile residentSmallPosting(String needle, boolean lower) {
+		// Only the packed directory can locate a driver without searching the payload.
+		// The single-list path also avoids clipping against peer ranks.
+		var driver = packed == null ? null : probe(needle, lower, true);
+		return driver == null ? null
+				: new LexicalPostingProfile(driver.candidates, 0, driver.entries, 0,
+						driver.searches);
+	}
+
 	LexicalPostingProfile profile(String needle, boolean lower) {
 		return profile(needle, lower, LmdbLexicalChanges.BATCH_SIZE);
 	}

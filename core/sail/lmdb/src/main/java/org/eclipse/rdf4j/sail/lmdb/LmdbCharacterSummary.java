@@ -581,6 +581,10 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 		return compact != null || trigrams == null || weight < 0 ? null : trigrams.groupedTrial(needle, lower);
 	}
 
+	LexicalPostingProfile residentSmallPosting(String needle, boolean lower) {
+		return compact == null || weight < 0 ? null : compact.residentSmallPosting(needle, lower);
+	}
+
 	LexicalPostingProfile profile(String needle, boolean lower) {
 		return profile(needle, lower, false);
 	}

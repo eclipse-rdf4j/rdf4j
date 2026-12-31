@@ -167,7 +167,7 @@ final class LmdbWildcardPredicateBatch {
 			LmdbNativeWork.RowBounds edgeBounds = LmdbNativeCostVectors.rowBounds(shape.wildcard, row, boundMask);
 			return priceContinuation(shape, row, null, LmdbNativePlanExecutionProfile
 					.profile(shape.wildcard, row, boundMask, LmdbNativePlanExecutionProfile.Mode.BATCH)
-					.plus(estimateFilterWork(shape, row, edges, edgeBounds)), edges, edgeBounds);
+					.plus(estimateFilterWork(shape, row, edges, edgeBounds, 0D)), edges, edgeBounds);
 		}
 		ShapeCost batchedPrefix = shapeCost(matchPrefix(shape.prefix, row), row);
 		double prefixRows = batchedPrefix == null ? LmdbNativeWork.rowsOut(shape.prefix, row, boundMask)
@@ -220,7 +220,7 @@ final class LmdbWildcardPredicateBatch {
 								LmdbNativeCostVector.upperMultiply(inputBounds.high(), planes))))
 				.plus(LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.BATCH_ROW, delivered,
 						deliveredBounds))
-				.plus(estimateFilterWork(shape, row, delivered, deliveredBounds));
+				.plus(estimateFilterWork(shape, row, delivered, deliveredBounds, prefixRows));
 		if (shape.demand == Demand.PAYLOAD && shape.adaptiveDirection) {
 			double candidates = prefixRows * candidateFanOut(shape, row, predicateBound, perNode);
 			streaming = streaming.plus(LmdbNativeCostVectors.boundedRows(
@@ -268,7 +268,7 @@ final class LmdbWildcardPredicateBatch {
 	}
 
 	private static LmdbNativeCostVector estimateFilterWork(Shape shape, RowState row, double rows,
-			LmdbNativeWork.RowBounds bounds) {
+			LmdbNativeWork.RowBounds bounds, double prefixRows) {
 		// A joined prefix can replay the same payload for several bindings. Charge the actual
 		// residual expression on each delivery, just as the expanding and factorized routes do.
 		if (shape.demand == Demand.PAYLOAD && shape.prefix instanceof MultiJoinPlan && shape.bySubject
@@ -276,8 +276,19 @@ final class LmdbWildcardPredicateBatch {
 				&& shape.filters[0].mask == 1L << shape.wildcard.o.slot
 				&& ((row.boundMask() | shape.prefix.producedMask())
 						& ((1L << shape.predicateSlot) | shape.filters[0].mask)) == 0) {
-			return LmdbNativePlanExecutionProfile.nativeFilter(shape.filters[0].filter, row,
-					row.boundMask() | shape.edgeMask(), rows, bounds);
+			var filter = shape.filters[0].filter;
+			double share = shape.canScreenWildcard(row)
+					? LmdbNativeLexicalCandidates.MembershipFilter.wildcardRejectShare(row, filter,
+							shape.wildcard.o.slot, rows)
+					: 0D;
+			// A joined prefix may be skewed. Credit at most one avoided residual per
+			// input binding, charge the probes and preserve the full fallback bounds.
+			double saved = share > 0D ? Math.min(prefixRows, rows * share) : 0D;
+			var residual = LmdbNativePlanExecutionProfile.nativeFilter(filter, row,
+					row.boundMask() | shape.edgeMask(), rows - saved, bounds);
+			return saved == 0D ? residual
+					: residual.plus(LmdbNativeCostVectors.boundedRows(
+							LmdbNativeCostVector.Feature.MEMBERSHIP_TEST, rows, bounds));
 		}
 		return shape.filters.length == 0 ? LmdbNativeCostVector.zero()
 				: LmdbNativeCostVectors
@@ -2023,16 +2034,20 @@ final class LmdbWildcardPredicateBatch {
 			}
 			// Keep the original unary filter at the terminal payload consumer. Its input must
 			// contain both a fresh predicate and a fresh object from this exact occurrence.
-			if (physical.demand == Demand.PAYLOAD && physical.bySubject && !scanAll && suffix == null
-					&& filters.length == 1 && wildcard.o.hasSlot() && patternPrefix()
-					&& !wildcard.o.isConstant() && !wildcard.hasRepeatedSlot() && !wildcard.namedContextScope
-					&& !wildcard.contexts.isFixed() && !wildcard.c.hasSlot() && !wildcard.c.isConstant()
-					&& (prefix.producedMask() & ((1L << predicateSlot) | (1L << wildcard.o.slot))) == 0
-					&& filters[0].mask == 1L << wildcard.o.slot && LmdbNativeStructuralPlan.cleanInput(row)) {
+			if (physical.canScreenWildcard(row)) {
 				return FilterBatchCursor.wildcard(cursor, filters[0].filter, row, wildcard);
 			}
 			BatchCursor filtered = FilterBatchCursor.wrapAll(cursor, filters, row);
 			return suffix == null ? filtered : openSuffix(filtered, row, capacity);
+		}
+
+		private boolean canScreenWildcard(RowState row) {
+			return demand == Demand.PAYLOAD && bySubject && !scanAll && suffix == null
+					&& filters.length == 1 && wildcard.o.hasSlot() && patternPrefix()
+					&& !wildcard.o.isConstant() && !wildcard.hasRepeatedSlot() && !wildcard.namedContextScope
+					&& !wildcard.contexts.isFixed() && !wildcard.c.hasSlot() && !wildcard.c.isConstant()
+					&& (prefix.producedMask() & ((1L << predicateSlot) | (1L << wildcard.o.slot))) == 0
+					&& filters[0].mask == 1L << wildcard.o.slot && LmdbNativeStructuralPlan.cleanInput(row);
 		}
 
 		private boolean patternPrefix() {

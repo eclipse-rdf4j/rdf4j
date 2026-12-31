@@ -4730,6 +4730,17 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 
 	LexicalSegmentEstimate foldedSegmentEstimate(LmdbAdjacencyReadView view, long predicate, boolean explicit,
 			String needle) {
+		var characters = unchangedCharacters(view, predicate, explicit);
+		return characters == null ? null : characters.foldedSegmentEstimate(needle);
+	}
+
+	LexicalPostingProfile residentSmallPosting(LmdbAdjacencyReadView view, long predicate, boolean explicit,
+			String needle, boolean lower) {
+		var characters = unchangedCharacters(view, predicate, explicit);
+		return characters == null ? null : characters.residentSmallPosting(needle, lower);
+	}
+
+	private LmdbCharacterSummary unchangedCharacters(LmdbAdjacencyReadView view, long predicate, boolean explicit) {
 		long ordinal = completeBasePredicateOrdinal(view, predicate, false);
 		if (ordinal < 0) {
 			return null;
@@ -4741,7 +4752,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				|| overlays != null && !overlays.preservesRowKeys(view.snapshotRevision(), incoming, predicate)) {
 			return null;
 		}
-		return domain.characters.foldedSegmentEstimate(needle);
+		return domain.characters;
 	}
 
 	LexicalPostingTrial lexicalTrialPrice(LmdbAdjacencyReadView view, long predicate, boolean explicit,

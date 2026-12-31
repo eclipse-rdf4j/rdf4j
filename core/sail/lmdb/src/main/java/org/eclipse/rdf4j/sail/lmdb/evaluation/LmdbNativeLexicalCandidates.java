@@ -320,14 +320,18 @@ final class LmdbNativeLexicalCandidates {
 		private static MembershipFilter openJoinedExclusions(long predicate, int slot, NativeBooleanFilter filter,
 				RowState row, Scope scope) throws IOException {
 			// A generated arm can fill a whole output batch even when the caller only needs one row.
-			var demand = row.remainingDemand();
-			if ((demand.bounded() && demand.rows() <= SAMPLE) || !Start.reorderable(row)
-					|| row.hashedExpressionDomains || !filter.capabilities().replaySafe()
-					|| !LmdbAdjacencyAggregatePlan.enabled()
-					|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
+			if (!canOpenJoinedExclusions(filter, row)) {
 				return null;
 			}
 			return borrow(predicate, slot, row, null, 0, filter, scope);
+		}
+
+		private static boolean canOpenJoinedExclusions(NativeBooleanFilter filter, RowState row) {
+			var demand = row.remainingDemand();
+			return (!demand.bounded() || demand.rows() > SAMPLE) && Start.reorderable(row)
+					&& !row.hashedExpressionDomains && filter.capabilities().replaySafe()
+					&& LmdbAdjacencyAggregatePlan.enabled()
+					&& LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source);
 		}
 
 		private enum Scope {
@@ -494,6 +498,42 @@ final class LmdbNativeLexicalCandidates {
 			return loadTinyPosting(row, predicate, filter);
 		}
 
+		private static boolean tiny(LexicalPostingProfile profile) {
+			return Union.valid(profile) && profile.minimumReads() <= SAMPLE
+					&& profile.smallListEntries() <= 4 * SAMPLE && profile.maximumIds() <= 2 * SAMPLE;
+		}
+
+		// The wildcard batch requires a winning predicate vote and a useful posting. Use the
+		// largest incoming plane as an advisory prior only, never as a coverage or output bound.
+		static double wildcardRejectShare(RowState row, NativeBooleanFilter filter, int slot, double rows) {
+			if (!row.remainingDemand().bounded() || !Double.isFinite(rows) || rows <= SAMPLE
+					|| !canOpenJoinedExclusions(filter, row)) {
+				return 0;
+			}
+			var choices = anchors(filter, slot);
+			var metadata = choices == null ? null : row.source.accessMetadata();
+			if (metadata == null || metadata.scope() == null) {
+				return 0;
+			}
+			var largest = metadata.largestIncomingPredicate();
+			if (largest.isEmpty()) {
+				return 0;
+			}
+			long predicate = largest.getAsLong();
+			long objects = row.source.adjacencyKeyDomainCardinality(predicate, false).orElse(0);
+			double population = LmdbNativeCostVectors.statementCount(row);
+			// FilterCursor.Wildcard requires a quarter-sample lead over opposing votes.
+			// Count each object once and conservatively charge all other edges as opposition.
+			if (objects <= 0 || !(population >= objects) || objects - (population - objects) < population / 4) {
+				return 0;
+			}
+			var recipe = choices.soleRecipe();
+			var profile = recipe == null ? null
+					: metadata.residentSmallPosting(predicate, recipe.needle(), recipe.mode() == CaseMode.LOWER);
+			return profile == null || !tiny(profile) ? 0D
+					: Math.max(0D, (objects - profile.maximumIds()) / population);
+		}
+
 		private int loadTinyPosting(RowState row, long predicate, NativeBooleanFilter filter) {
 			postingAttempted = true;
 			var choices = anchors(filter, slot);
@@ -503,10 +543,7 @@ final class LmdbNativeLexicalCandidates {
 			}
 			// A sorted list needs no empty buckets. Allow two small input lists to intersect
 			// into one memo, bounding the work separately from the number of surviving IDs.
-			int limit = 2 * SAMPLE;
-			var posting = choices.choose(metadata, predicate,
-					profile -> Union.valid(profile) && profile.minimumReads() <= SAMPLE
-							&& profile.smallListEntries() <= 2 * limit && profile.maximumIds() <= limit);
+			var posting = choices.choose(metadata, predicate, MembershipFilter::tiny);
 			if (posting == null) {
 				return -1;
 			}

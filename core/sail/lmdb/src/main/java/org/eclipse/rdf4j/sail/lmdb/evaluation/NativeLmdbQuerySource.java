@@ -3868,6 +3868,12 @@ public interface NativeLmdbQuerySource {
 			return null;
 		}
 
+		/** Optional small-list price from resident counters only. Never open or probe mapped payloads. */
+		@InternalUseOnly
+		default LexicalPostingProfile residentSmallPosting(long predicate, String needle, boolean lower) {
+			return null;
+		}
+
 		/** Optional grouped-only offer for an uncorrected mapped posting. */
 		@InternalUseOnly
 		default LexicalPostingTrial lexicalTrialPrice(long predicate, String needle, boolean lower) {
