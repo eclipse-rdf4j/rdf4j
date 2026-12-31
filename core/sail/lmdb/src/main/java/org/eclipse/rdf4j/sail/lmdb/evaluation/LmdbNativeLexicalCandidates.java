@@ -291,6 +291,17 @@ final class LmdbNativeLexicalCandidates {
 							freshObject && dualAccessEnabled() ? Scope.GROUPS_OR_DIRECTORY : Scope.GROUPS);
 		}
 
+		// Fresh object producers can screen IDs even if the whole plane fits in a single group.
+		static MembershipFilter openBoundDirectory(long predicate, int slot, NativeBooleanFilter filter, RowState row)
+				throws IOException {
+			var screen = openBatchExclusions(predicate, slot, filter, row, true);
+			if (screen != null && !screen.hasBoundDirectory()) {
+				screen.close();
+				return null;
+			}
+			return screen;
+		}
+
 		// Unlike a whole batch, this view is also useful after a sustained run of OPTIONAL probes.
 		static MembershipFilter openJoinedExclusions(long predicate, int slot, NativeBooleanFilter filter, RowState row)
 				throws IOException {

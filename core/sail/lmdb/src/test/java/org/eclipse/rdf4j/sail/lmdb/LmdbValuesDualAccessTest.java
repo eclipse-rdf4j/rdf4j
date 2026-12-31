@@ -52,16 +52,23 @@ class LmdbValuesDualAccessTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.dualAccess", value = "true")
 	void repeatedSubjectsUseBoundDirectory(@TempDir File directory) throws Exception {
-		verify(directory, true);
+		verify(directory, true, 0);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.dualAccess", value = "true")
+	void directoryBelowOnePageGroup(@TempDir File directory) throws Exception {
+		// Keep all referenced subjects while dropping the first 10,000 unrelated labels.
+		verify(directory, true, 10_000);
 	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.dualAccess", value = "false")
 	void disabledScreenAvoidsMembershipWork(@TempDir File directory) throws Exception {
-		verify(directory, false);
+		verify(directory, false, 0);
 	}
 
-	private static void verify(File directory, boolean dual) throws Exception {
+	private static void verify(File directory, boolean dual, int firstSubject) throws Exception {
 		var oracle = new SailRepository(new MemoryStore());
 		var store = new LmdbStore(directory,
 				MappedPostingFixture.config(true).setInlineLiterals(false).setDirectAdjacencyBuildOnStart(false));
@@ -71,7 +78,7 @@ class LmdbValuesDualAccessTest {
 			var direct = store.getBackingStore().directAdjacencyStore();
 			account = direct.memoryAccount();
 			for (var db : List.of(reference, writer)) {
-				seed(db);
+				seed(db, firstSubject);
 			}
 			assertThat(direct.rebuildNowForTest()).isTrue();
 			direct.awaitCompactionForTest();
@@ -170,6 +177,10 @@ class LmdbValuesDualAccessTest {
 	}
 
 	static void seed(RepositoryConnection db) {
+		seed(db, 0);
+	}
+
+	static void seed(RepositoryConnection db, int firstSubject) {
 		var vf = SimpleValueFactory.getInstance();
 		var label = vf.createIRI(LABEL);
 		var a = vf.createIRI("urn:a");
@@ -181,7 +192,7 @@ class LmdbValuesDualAccessTest {
 		db.add(a, label, decoy, vf.createIRI("urn:g"));
 		db.add(a, label, vf.createLiteral("helme ... met", "en"));
 		db.add(a, type, item);
-		for (int i = 0; i < 65_536; i++) {
+		for (int i = firstSubject; i < 65_536; i++) {
 			var subject = vf.createIRI("urn:miss" + i);
 			db.add(subject, label, vf.createLiteral("helme-" + i + (i >= 60000 ? "-474" : ""), "en"));
 			db.add(subject, type, item);

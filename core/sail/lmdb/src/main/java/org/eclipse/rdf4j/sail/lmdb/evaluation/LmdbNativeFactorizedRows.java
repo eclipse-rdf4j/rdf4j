@@ -1775,14 +1775,10 @@ final class LmdbNativeFactorizedRows {
 
 		private void openDirectory(RowState row) throws IOException {
 			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalFactorizedDirectoryAttemptsActual", 1);
-			var screen = MembershipFilter.openExclusions(pattern.p.constant, pattern.o.slot, filters[0], row);
+			var screen = MembershipFilter.openBoundDirectory(pattern.p.constant, pattern.o.slot, filters[0], row);
 			if (screen != null) {
-				if (screen.hasBoundDirectory()) {
-					coldMembership = screen;
-					probesBeforeFilter = 0;
-				} else {
-					screen.close();
-				}
+				coldMembership = screen;
+				probesBeforeFilter = 0;
 			}
 		}
 

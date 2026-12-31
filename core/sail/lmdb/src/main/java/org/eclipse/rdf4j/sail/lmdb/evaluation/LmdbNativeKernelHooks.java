@@ -624,15 +624,12 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			return;
 		}
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIrDirectoryAttemptsActual", 1);
-		var screen = MembershipFilter.openExclusions(request.predicate, hook.argSlots[0], hook.source.filter, scratch);
+		var screen = MembershipFilter.openBoundDirectory(request.predicate, hook.argSlots[0], hook.source.filter,
+				scratch);
 		if (screen != null) {
-			if (screen.hasBoundDirectory()) {
-				sharedFilterId = filter.filterId;
-				sharedExclusions = screen;
-				valuesDirectory = true;
-			} else {
-				screen.close();
-			}
+			sharedFilterId = filter.filterId;
+			sharedExclusions = screen;
+			valuesDirectory = true;
 		}
 	}
 

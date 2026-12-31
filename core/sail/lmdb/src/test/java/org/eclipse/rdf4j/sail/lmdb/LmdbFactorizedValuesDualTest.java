@@ -46,16 +46,23 @@ class LmdbFactorizedValuesDualTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.dualAccess", value = "true")
 	void repeatedSubjectsUseBoundDirectory(@TempDir File directory) throws Exception {
-		verify(directory, true);
+		verify(directory, true, 0);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.dualAccess", value = "true")
+	void directoryBelowOnePageGroup(@TempDir File directory) throws Exception {
+		// Keep all referenced subjects while dropping the first 10,000 unrelated labels.
+		verify(directory, true, 10_000);
 	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.dualAccess", value = "false")
 	void disabledDirectoryKeepsExistingProbeDelay(@TempDir File directory) throws Exception {
-		verify(directory, false);
+		verify(directory, false, 0);
 	}
 
-	private static void verify(File directory, boolean dual) throws Exception {
+	private static void verify(File directory, boolean dual, int firstSubject) throws Exception {
 		var oracle = new SailRepository(new MemoryStore());
 		var store = new LmdbStore(directory,
 				MappedPostingFixture.config(true).setInlineLiterals(false).setDirectAdjacencyBuildOnStart(false));
@@ -65,7 +72,7 @@ class LmdbFactorizedValuesDualTest {
 			var direct = store.getBackingStore().directAdjacencyStore();
 			account = direct.memoryAccount();
 			for (var db : List.of(reference, writer)) {
-				LmdbValuesDualAccessTest.seed(db);
+				LmdbValuesDualAccessTest.seed(db, firstSubject);
 			}
 			assertThat(direct.rebuildNowForTest()).isTrue();
 			direct.awaitCompactionForTest();
