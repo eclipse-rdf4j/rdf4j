@@ -341,9 +341,12 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				if (id >= stop) {
 					return from + i;
 				}
+				if (id == previous) {
+					continue;
+				}
 				if (shift < 0) {
 					// Do not repeat a whole-owner binary search for every irregular ID.
-					if (id != previous && (++rank >= slices.ranks[group + 1] || ids[rank] != id)) {
+					if (++rank >= slices.ranks[group + 1] || ids[rank] != id) {
 						return from + i;
 					}
 				} else {

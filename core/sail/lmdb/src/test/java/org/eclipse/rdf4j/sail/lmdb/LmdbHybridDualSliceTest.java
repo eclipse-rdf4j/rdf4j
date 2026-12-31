@@ -96,6 +96,55 @@ class LmdbHybridDualSliceTest {
 	}
 
 	@Test
+	void bufferedOverlapMapsEachDistinctMissOncePerWindow() {
+		int roots = GROUP + 128;
+		for (int stride : new int[] { 1, 2, 64 }) {
+			var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+			var telemetry = new LmdbPostingTelemetry();
+			try (var scope = new LmdbRuntimeProperties(null, telemetry).activate();
+					var base = CsfFragmentTestSupport.buildFragments(1,
+							List.of(builder -> {
+								for (int i = 0; i < roots; i++) {
+									builder.beginRow(0, PLANE_INCOMING_EXPLICIT, compactId(i * stride));
+									builder.pair(subject(i, 0), 0);
+									builder.endRow();
+								}
+							}), (nativeBytes, javaBytes) -> () -> {
+							});
+					var owner = LmdbCompactLiteralPostings.create(account, roots)) {
+				for (int i = 0; i < roots; i++) {
+					assertTrue(owner.add(compactId(i * stride), (i == 511 ? "abc" : "def").toCharArray(), 3));
+				}
+				assertTrue(owner.seal());
+				owner.indexGroups(base.keyDomain(0, PLANE_INCOMING_EXPLICIT));
+				var screen = owner.buffered(owner.exclusions("abc", true), bytes -> true, "abc", true, null);
+
+				long[] batch = new long[384 * 4];
+				for (int i = 0; i < 384; i++) {
+					batch[(i << 2) + TripleIndex.OBJ_IDX] = compactId((i / 32) * stride);
+				}
+				for (int from : new int[] { 0, 128 }) {
+					assertEquals(from + 256, LmdbLiteralPostingLookup.skipExcluded(screen, batch, from,
+							from + 256, () -> {
+							}));
+				}
+				var node = new SingletonSet();
+				node.setRuntimeTelemetryEnabled(true);
+				telemetry.report(node);
+				assertEquals(16L, node.getLongMetricActual("lexicalDualDirectRanksActual"));
+
+				for (int i = 0; i < 256; i++) {
+					batch[(i << 2) + TripleIndex.OBJ_IDX] = compactId((i < 173 ? i : 511) * stride);
+				}
+				assertEquals(173, LmdbLiteralPostingLookup.skipExcluded(screen, batch, 0, 256, () -> {
+				}));
+				assertFalse(screen.test(compactId(511 * stride)));
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
 	void affineRankPredictionsMustMatchTheCompleteId() {
 		int roots = 8192;
 		for (int stride : new int[] { 1, 2, 64 }) {
