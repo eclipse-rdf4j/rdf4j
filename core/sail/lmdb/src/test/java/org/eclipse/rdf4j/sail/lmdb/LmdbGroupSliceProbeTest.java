@@ -180,30 +180,81 @@ class LmdbGroupSliceProbeTest {
 
 	@Test
 	void partialFoldExcludesOnlyUnchangedSlicesAcrossParentCuts(@TempDir File directory) throws Exception {
-		checkPartialFold(directory, false);
+		checkPartialFold(directory, false, false, 0);
 	}
 
 	@Test
 	void partialFoldLeavesSameIdReplacementUnproven(@TempDir File directory) throws Exception {
-		checkPartialFold(directory, true);
+		checkPartialFold(directory, true, false, 0);
 	}
 
-	private static void checkPartialFold(File directory, boolean sameId) throws Exception {
+	@Test
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "256")
+	void partialFoldSpansAdjacentMaskGroups(@TempDir File directory) throws Exception {
+		checkPartialFold(directory, false, false, 63 * 1024);
+	}
+
+	@Test
+	void partialFoldRetainsInteriorSlicesBetweenSameIdChanges(@TempDir File directory) throws Exception {
+		checkPartialFold(directory, true, true, 0);
+	}
+
+	@Test
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "256")
+	void partialFoldCombinesInteriorAndAdjacentGroupProofs(@TempDir File directory) throws Exception {
+		checkPartialFold(directory, true, true, 63 * 1024);
+	}
+
+	@Test
+	void spanNeedsCoverageForEveryContributingPage() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		int language = LmdbGroupFeatures.LANGUAGE;
+		int bit = LmdbGroupFeatures.languageBit("fr");
+		try (var masks = LmdbGroupMasks.create(account, 2)) {
+			var facts = new LmdbGroupFeatures();
+			masks.add(0, 62, facts);
+			masks.add(1, 0, facts);
+			assertThat(masks.excludesSpan(0, 62, 2, language, bit)).isFalse();
+			assertThat(masks.excludesSpan(1, 0, 1, language, bit)).isTrue();
+			assertThat(masks.excludesSpan(1, 0, 2, language, bit)).isFalse();
+			masks.add(0, 63, facts);
+			assertThat(masks.excludesSpan(0, 62, 2, language, bit)).isTrue();
+			assertThat(masks.excludesSpan(0, 62, 3, language, bit)).isFalse();
+			facts.language(null, -1);
+			masks.add(1, 1, facts);
+			assertThat(masks.excludesSpan(1, 0, 1, language, bit)).isFalse();
+			assertThat(masks.excludesSpan(1, 0, 2, LmdbGroupFeatures.DATATYPE, 0)).isTrue();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void checkPartialFold(File directory, boolean sameId, boolean scatter, int offset)
+			throws Exception {
+		// Usually edits flank an interior slice in page two. For the joint case
+		// move them to the page that also borrows the next group's first row.
+		boolean joint = offset != 0 && scatter;
+		int origin = joint ? offset - 1024 : offset;
 		var seed = new SailRepository(new LmdbStore(directory, MappedPostingFixture.config(false)));
-		var inserted = sameId ? value(1440, "en") : value(3000, "fr");
+		var inserted = sameId ? value(origin + 1440, "en") : value(3000, "fr");
 		try (var writer = seed.getConnection()) {
 			writer.begin();
-			for (int i = 0; i < 2048; i++) {
-				if (i == 1024 || i == 1200 || i == 1440 || i == 1800) {
+			for (int i = 0; i < offset + 2048; i++) {
+				if (i == offset + 1024 || i == origin + 1200 || i == origin + 1440 || i == origin + 1800
+						|| scatter && (i == origin + 1520 || i == origin + 1980)) {
 					writer.commit();
 					writer.begin();
-					if (i == 1440) {
+					if (i == origin + 1440) {
 						writer.add(RDF.LIST, RDF.FIRST, inserted);
 					}
 					writer.commit();
 					writer.begin();
 				}
-				writer.add(RDF.BAG, RDF.VALUE, value(i, "en"));
+				var subject = i < offset ? VF.createIRI("urn:group:" + (i / 1024)) : RDF.BAG;
+				String language = "en";
+				if (offset != 0 && (i == offset + 200 || i == offset + 1024)) {
+					language = i == offset + 200 ? "de" : "it";
+				}
+				writer.add(subject, RDF.VALUE, value(i, language));
 			}
 			writer.commit();
 		} finally {
@@ -223,33 +274,58 @@ class LmdbGroupSliceProbeTest {
 			long predicate = backing.valueStore().getId(RDF.VALUE);
 			long ordinal = base.bindPredicate(predicate);
 			long added = backing.valueStore().getId(inserted);
+			long last = backing.valueStore().getId(value(origin + 1980, "en"));
 			var before = base.keyDomain(ordinal, PLANE_INCOMING_EXPLICIT);
-			assertThat(before.pageCount()).isEqualTo(2);
+			int start = offset / 1024;
+			assertThat(before.pageCount()).isEqualTo(start + 2L);
+			if (offset != 0) {
+				var source = base.eager(ordinal, PLANE_INCOMING_EXPLICIT);
+				assertThat(source.groupSize(0)).isEqualTo(64);
+				assertThat(source.groupSize(1)).isOne();
+			}
 			try (var original = direct.acquire(base.baseRevision());
 					var prior = direct.adjacency(original, predicate, false, true)) {
 				writer.begin();
-				writer.remove(RDF.BAG, RDF.VALUE, value(100, "en"));
+				writer.remove(RDF.BAG, RDF.VALUE, value(offset + 100, "en"));
+				if (joint) {
+					// Touch the short group too, so the fold repacks both pages.
+					writer.remove(RDF.BAG, RDF.VALUE, value(offset + 1900, "en"));
+				}
 				if (sameId) {
 					writer.remove(RDF.BAG, RDF.VALUE, inserted);
 				}
 				writer.add(RDF.SEQ, RDF.VALUE, inserted);
+				if (scatter) {
+					writer.remove(RDF.BAG, RDF.VALUE, value(origin + 1980, "en"));
+					writer.add(RDF.SEQ, RDF.VALUE, value(origin + 1980, "en"));
+				}
 				writer.commit();
 				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 				writer.begin();
-				writer.remove(RDF.BAG, RDF.VALUE, value(1200, "en"));
-				writer.remove(RDF.BAG, RDF.VALUE, value(1800, "en"));
-				writer.add(RDF.SEQ, RDF.VALUE, value(1200, "en"));
+				writer.remove(RDF.BAG, RDF.VALUE, value(origin + 1200, "en"));
+				writer.remove(RDF.BAG, RDF.VALUE, value(origin + 1800, "en"));
+				if (scatter) {
+					writer.remove(RDF.BAG, RDF.VALUE, value(origin + 1520, "en"));
+				}
+				writer.add(RDF.SEQ, RDF.VALUE, value(origin + 1200, "en"));
 				writer.commit();
 				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.publishedStateForTest().overlays().generationCount()).isEqualTo(2);
 				direct.consolidatePrefixNowForTest(1);
 				var state = direct.publishedStateForTest();
 				assertThat(state.baseRevision()).isEqualTo(base.baseRevision() + 1);
 				assertThat(state.overlays().generationCount()).isOne();
 				assertThat(state.base().summaries().incomingFoldReads).isZero();
 				var plane = state.base().eager(ordinal, PLANE_INCOMING_EXPLICIT);
-				assertThat(plane.known).isZero();
+				assertThat(plane.known).isEqualTo(start);
+				if (joint) {
+					var folded = state.base().keyDomain(ordinal, PLANE_INCOMING_EXPLICIT);
+					assertThat(folded.keyAt(offset + 1023)).isEqualTo(before.keyAt(offset + 1024));
+					assertThat(folded.firstPageStartingAfter(before.keyAt(offset + 1024))).isEqualTo(start + 1L);
+				}
 				assertThat(before.contains(added)).isEqualTo(sameId);
-				assertThat(plane.featureGap(0, 2, LmdbGroupFeatures.LANGUAGE,
+				assertThat(plane.featureGap(start, 2, LmdbGroupFeatures.LANGUAGE,
 						LmdbGroupFeatures.languageBit("fr"))).isZero();
 				try (var pin = direct.acquire(state.appliedRevision());
 						var view = (LmdbDirectNativeAdjacency) direct.adjacency(pin, predicate, false, true);
@@ -260,13 +336,14 @@ class LmdbGroupSliceProbeTest {
 					int mixed = 0;
 					int replacements = 0;
 					int visible = 0;
+					int interior = 0;
 					for (int page = 0; cursor.advance(); page++) {
 						boolean originalRows = view.physicalPage(page, 1) >= 0 || view.groupMaskSlice(page) >= 0;
 						boolean hit = false;
 						for (int row = 0; row < cursor.rowCount(); row++) {
 							long id = cursor.rowAt(row);
 							visible++;
-							hit |= id == added;
+							hit |= id == added || scatter && id == last;
 							assertThat(id == added || before.contains(id)).isTrue();
 						}
 						if (!originalRows) {
@@ -276,17 +353,42 @@ class LmdbGroupSliceProbeTest {
 						} else {
 							clean++;
 						}
+						if (offset != 0 && page == start && !scatter) {
+							// The deletion moved a row across the boundary. Both parents matter.
+							assertThat(cursor.rowAt(cursor.rowCount() - 1)).isEqualTo(before.keyAt(offset + 1024));
+							assertThat(view.groupProbe(GroupField.LANGUAGE, "de").excludesPage(cursor)).isFalse();
+							assertThat(view.groupProbe(GroupField.LANGUAGE, "it").excludesPage(cursor)).isFalse();
+						}
 						boolean skip = originalRows && !hit;
+						if (scatter && skip && Long.compareUnsigned(cursor.rowAt(0), added) > 0
+								&& Long.compareUnsigned(cursor.rowAt(cursor.rowCount() - 1), last) < 0) {
+							interior += cursor.rowCount();
+							if (offset != 0) {
+								assertThat(view.groupMaskSlice(page)).isEqualTo(start);
+								assertThat(view.groupProbe(GroupField.LANGUAGE, "de").excludesPage(cursor)).isFalse();
+								assertThat(view.groupProbe(GroupField.LANGUAGE, "it").excludesPage(cursor)).isFalse();
+							}
+						}
 						assertThat(fr.gap(page, 1)).as("page %s", page).isEqualTo(skip ? 1 : 0);
 						assertThat(fr.excludesPage(cursor)).isEqualTo(skip);
 						assertThat(view.groupProbe(GroupField.LANGUAGE, "en").excludesPage(cursor)).isFalse();
 					}
-					assertThat(visible).isEqualTo(sameId ? 2046 : 2047);
+					assertThat(visible)
+							.isEqualTo(offset + (sameId ? 2046 : 2047) - (scatter ? 1 : 0) - (joint ? 1 : 0));
+					if (scatter) {
+						assertThat(interior).isPositive();
+					}
 					assertThat(clean).isGreaterThanOrEqualTo(3);
-					assertThat(mixed).isOne();
+					assertThat(mixed).isEqualTo(scatter ? 2 : 1);
 					assertThat(replacements).isOne();
 				}
-				assertThat(prior.groupProbe(GroupField.LANGUAGE, "fr").gap(0, 2)).isEqualTo(2);
+				var oldProbe = prior.groupProbe(GroupField.LANGUAGE, "fr");
+				if (offset == 0) {
+					assertThat(oldProbe.gap(0, 2)).isEqualTo(2);
+				} else {
+					assertThat(oldProbe.gap(start, 1)).isOne();
+					assertThat(oldProbe.gap(start + 1, 1)).isOne();
+				}
 			}
 		} finally {
 			repository.shutDown();

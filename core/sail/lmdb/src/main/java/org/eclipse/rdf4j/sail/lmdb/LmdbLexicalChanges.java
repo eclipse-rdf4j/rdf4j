@@ -883,6 +883,19 @@ final class LmdbLexicalChanges implements AutoCloseable {
 
 	static LmdbLexicalChanges fold(Plane source, LmdbAdjacencyOverlaySet rows, long predicate,
 			LmdbAdjacencyMemoryAccount account, KeyDomain domain) {
+		return fold(source, rows, predicate, account, domain, false);
+	}
+
+	// The domain must be the incoming partition of the successful CSF rewrite of this exact prefix.
+	// A sole generation supplies unique complete rows. The rewrite emits each live replacement and
+	// drops tombstones. This proves final membership only, not dictionary identity or old exceptions.
+	static LmdbLexicalChanges foldFromRewrite(Plane source, LmdbAdjacencyOverlaySet rows, long predicate,
+			LmdbAdjacencyMemoryAccount account, KeyDomain domain) {
+		return fold(source, rows, predicate, account, domain, true);
+	}
+
+	private static LmdbLexicalChanges fold(Plane source, LmdbAdjacencyOverlaySet rows, long predicate,
+			LmdbAdjacencyMemoryAccount account, KeyDomain domain, boolean pairedRewrite) {
 		var index = postings(source);
 		if (index == null || !index.hasTrigrams() && !index.hasCompactPostings()) {
 			return null;
@@ -904,7 +917,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				incoming = new Incoming(rows, predicate, Math.toIntExact(generation.rowCount()), 1);
 			} else if (generation.rowCount() >= LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS
 					&& generation.rowCount() <= domain.keyCount() / 2 && LmdbTrigramIndex.unicodeEnabled()) {
-				return orderedCorrections(index, generation, domain, account);
+				return orderedCorrections(index, generation, pairedRewrite ? null : domain, account);
 			}
 		}
 		if (!sameKeys && incoming == null) {
@@ -949,7 +962,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	// avoid both a sort and a trimming copy. Stay within the existing peak allowance
 	// for a compact fold even when the live set itself is too large to re-index.
 	private static LmdbLexicalChanges orderedCorrections(LmdbCharacterSummary index,
-			LmdbAdjacencyDeltaGeneration generation, KeyDomain domain, LmdbAdjacencyMemoryAccount account) {
+			LmdbAdjacencyDeltaGeneration generation, KeyDomain checkDomain, LmdbAdjacencyMemoryAccount account) {
 		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 		long allowance = stagingBytes(Math.toIntExact(LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS - 1));
 		int count = 0;
@@ -976,7 +989,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 				}
 				if (generation.rowPlaneAt(row) == plane && !generation.tombstoneAt(row)) {
 					long key = generation.rowKeyAt(row);
-					if (at > 0 && changed[at - 1] >= key || !domain.contains(key)) {
+					if (at > 0 && changed[at - 1] >= key || checkDomain != null && !checkDomain.contains(key)) {
 						return null;
 					}
 					changed[at++] = key;

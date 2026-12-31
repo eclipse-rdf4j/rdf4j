@@ -3438,7 +3438,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 								Math.min(prefix.latestRowCount(), LmdbLexicalChanges.BATCH_SIZE), growth);
 				if (incoming && (initial || refresh || small)) {
 					prepared = true;
-					target.changes = LmdbLexicalChanges.fold(source, prefix, predicate, account, domain);
+					target.changes = LmdbLexicalChanges.foldFromRewrite(source, prefix, predicate, account, domain);
 					firstBatch = small && target.changes != null && LmdbCompactLiteralPostings
 							.offerFirstBatch(target.changes.exceptionCount(), growth);
 					if (target.changes != null
@@ -3534,7 +3534,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 					target.changes = source.changes != null && merger.before != null
 							&& !worker.unavailable() && !worker.stopped()
 									? source.changes.retain()
-									: LmdbLexicalChanges.fold(source, prefix, predicate, account, domain);
+									: LmdbLexicalChanges.foldFromRewrite(source, prefix, predicate, account, domain);
 				}
 				if (target.changes != null) {
 					// Rank coordinates survive a change in degree, without conferring any proof
@@ -3911,13 +3911,42 @@ final class LmdbPageSummaries implements AutoCloseable {
 				return false;
 			}
 			long range = ranges[page];
+			long proof = required[page];
+			int spans = (int) proof;
+			if (spans == 0) {
+				return false;
+			}
 			int edits = (int) range;
 			if (edits != 0 && (bounds == 0 || (int) bounds > (edits >>> 16)
 					&& (int) (bounds >>> 32) < (edits & 0xffff))) {
-				return false;
+				int gap = (int) (proof >>> 32);
+				if (bounds == 0 || (int) (bounds >>> 32) < (gap >>> 16) || (int) bounds > (gap & 0xffff)) {
+					return false;
+				}
 			}
-			long all = required[page];
-			return all != 0 && (masks.excludedPages((int) (range >>> 32), field, bit) & all) == all;
+			int group = (int) (range >>> 32);
+			int start = spans >>> 16;
+			int length = (spans >>> 8) & 0xff;
+			int next = spans & 0xff;
+			return masks.excludesSpan(group, start, length, field, bit)
+					&& (next == 0 || masks.excludesSpan(group + 1, 0, next, field, bit));
+		}
+
+		// While collecting edits the high word holds the longest interior gap, or -1 if
+		// visits were not monotone. Never infer a gap from the hull alone after disorder.
+		private static long mark(long range, int local) {
+			if (range == 0) {
+				return (long) local << 16 | (local + 1);
+			}
+			int first = (int) range >>> 16;
+			int end = (int) range & 0xffff;
+			int gap = (int) (range >>> 32);
+			if (local < end - 1) {
+				gap = -1;
+			} else if (gap != -1 && local - end > (gap & 0xffff) - (gap >>> 16)) {
+				gap = end << 16 | local;
+			}
+			return (long) gap << 32 | (long) Math.min(first, local) << 16 | Math.max(end, local + 1);
 		}
 
 		void close() {
@@ -3945,12 +3974,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 			return;
 		}
 		try {
-			// High word: prior mask group. Low word: two unsigned 16-bit row offsets
+			// High word: temporary gap, then prior mask group. Low word: two unsigned 16-bit row offsets
 			// delimiting the unproven interval, or zero for a deletion-only page.
 			long[] ranges = new long[target.pages];
 			long[] required = new long[target.pages];
 			// Mark every live replacement, even if its numeric ID and weight are unchanged.
-			// Clip only outside the hull of edited rows. Tombstones cannot survive in after.
+			// Tombstones cannot survive in after.
 			try (var lookup = new LookupCursor()) {
 				for (int i = 0; i < visits; i++) {
 					if ((i & 255) == 0 && Thread.currentThread().isInterrupted()) {
@@ -3968,9 +3997,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 					if (address < 0 || local < 0 || local >= 0xffff || after.firstPageStartingAfter(key) != page + 1L) {
 						return;
 					}
-					int old = (int) ranges[page];
-					int first = old == 0 ? local : Math.min(local, old >>> 16);
-					ranges[page] = (long) first << 16 | Math.max(local + 1, old & 0xffff);
+					ranges[page] = SliceProof.mark(ranges[page], local);
 				}
 			}
 			boolean any = false;
@@ -3988,13 +4015,23 @@ final class LmdbPageSummaries implements AutoCloseable {
 				}
 				int first = (int) before.firstPageEndingAtOrAfter(cursor.firstRoot());
 				int end = (int) before.firstPageStartingAfter(cursor.lastRoot());
-				if (first >= end || source.group(first) != source.group(end - 1)) {
+				if (first >= end) {
+					continue;
+				}
+				int group = source.group(first);
+				if (source.group(end - 1) > group + 1) {
 					continue;
 				}
 				// Every surviving unedited key lies in this closed interval of old pages.
 				// All contributing pages must certify the field, independently of other fields.
-				ranges[page] |= (long) source.group(first) << 32;
-				required[page] = (-1L >>> (Long.SIZE - (end - first))) << source.local(first);
+				// Pack the first local start and both lengths in three bytes. Groups
+				// can end before page 64 and the second span always starts at zero.
+				int split = Math.min(end, source.groupStart(group + 1));
+				// Move the certified interior gap into the unused high word of the proof.
+				long gap = ranges[page] & 0xffffffff00000000L;
+				ranges[page] = (long) group << 32 | (ranges[page] & 0xffffffffL);
+				required[page] = (gap == 0xffffffff00000000L ? 0 : gap)
+						| (long) source.local(first) << 16 | (long) (split - first) << 8 | (end - split);
 				any = true;
 			}
 			if (any) {
