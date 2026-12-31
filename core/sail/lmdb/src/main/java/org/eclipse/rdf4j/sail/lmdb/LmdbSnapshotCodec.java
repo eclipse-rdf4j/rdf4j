@@ -117,6 +117,55 @@ final class LmdbSnapshotCodec {
 		return result;
 	}
 
+	// A negative context count rejects this representation in readers requiring one global run.
+	// The regular single-run representation is byte-for-byte unchanged.
+	private static final int APPENDED_CATALOGS_V1 = 0x43415401;
+	private static final int MAX_CATALOG_RUNS = 64;
+
+	// The dictionary plan makes one contiguous allocation per catalog, even for
+	// several folded runs. The implicit default context has no raw table entry.
+	private static void checkCatalogLengths(long predicates, long contexts, long regionBytes) throws IOException {
+		long capacity = regionBytes / Long.BYTES;
+		check(predicates >= 0 && predicates <= capacity && contexts >= 0 && contexts <= capacity);
+	}
+
+	static final class Catalog {
+		final long[] ids;
+		final long[] sorted;
+		final int runs;
+
+		Catalog(long[] ids, boolean appended, boolean contexts) throws IOException {
+			this.ids = ids;
+			int count = ids.length == 0 ? 0 : 1;
+			for (int i = 0; i < ids.length; i++) {
+				if ((i & 4095) == 0) {
+					checkCancelled();
+				}
+				check(!contexts || ids[i] != 0);
+				if (i > 0 && Long.compareUnsigned(ids[i - 1], ids[i]) >= 0) {
+					count++;
+					check(appended && count <= MAX_CATALOG_RUNS);
+				}
+			}
+			runs = count;
+			sorted = count <= 1 ? ids : ids.clone();
+			if (sorted != ids) {
+				LmdbAdjacencyPlaneStatistics.sortUnsigned(sorted);
+				for (int i = 1; i < sorted.length; i++) {
+					check(sorted[i - 1] != sorted[i]);
+				}
+			}
+		}
+
+		int end(int start) {
+			int end = start + 1;
+			while (end < ids.length && Long.compareUnsigned(ids[end - 1], ids[end]) < 0) {
+				end++;
+			}
+			return end;
+		}
+	}
+
 	static void write(LmdbInMemoryAdjacencyIndex base, LmdbSnapshotOutput out) throws IOException {
 		write(base, out, null);
 	}
@@ -130,37 +179,34 @@ final class LmdbSnapshotCodec {
 			ImmutablePagedQuadCsfIndex.Handover handover, boolean direct) throws IOException {
 		check(!direct || handover == null);
 		check(base.coverage().isFull() && !base.lexicalPending());
+		// A present projection requires a section writer. Decline before copying any CSF extent.
+		var projection = base.nodePredicateIndexOrNull();
+		check(projection == null || out.postings != null);
 		var predicates = base.predicateCatalog();
 		var contexts = base.contextCatalog();
+		checkCatalogLengths(predicates.size(), contexts.size() - 1, base.arenaCatalog().arena(0).regionBytes());
 		int count = Math.toIntExact(predicates.size());
 		out.writeInt(direct ? ~count : count);
-		out.writeInt(Math.toIntExact(contexts.size() - 1));
-		// A fold appends sorted segments. The restored catalog is one segment and must preserve ordinals.
-		long previous = 0;
-		for (long i = 0; i < predicates.size(); i++) {
-			long raw = predicates.rawForOrdinal(i);
-			check(i == 0 || Long.compareUnsigned(previous, raw) < 0);
-			out.writeLong(raw);
-			previous = raw;
+		int graphs = Math.toIntExact(contexts.size() - 1);
+		int predicateRuns = predicates.orderedRuns();
+		int contextRuns = contexts.orderedRuns();
+		check(predicateRuns <= MAX_CATALOG_RUNS && contextRuns <= MAX_CATALOG_RUNS);
+		boolean appended = predicateRuns > 1 || contextRuns > 1;
+		out.writeInt(appended ? ~graphs : graphs);
+		if (appended) {
+			out.writeInt(APPENDED_CATALOGS_V1);
 		}
-		previous = 0;
-		for (long i = 1; i < contexts.size(); i++) {
-			long raw = contexts.rawForOrdinal(i);
-			check(Long.compareUnsigned(previous, raw) < 0);
-			out.writeLong(raw);
-			previous = raw;
-		}
+		predicates.visitSnapshotIds((ordinal, id) -> out.writeLong(id));
+		contexts.writeSnapshotIds(out);
 		if (direct) {
 			base.csfBase().writeRoutingSnapshot(out, out.payload());
 		} else {
 			base.csfBase().writeSnapshot(out, out.payload(), handover);
 		}
 		base.planeStatistics().writeSnapshot(out, predicates);
-		var projection = base.nodePredicateIndexOrNull();
 		if (projection == null) {
 			out.writeByte(0);
 		} else {
-			check(out.postings != null);
 			out.writeByte(2);
 			out.postings.write(section -> projection.writeSnapshot(section, section.projectionPayload(), direct));
 		}
@@ -179,31 +225,44 @@ final class LmdbSnapshotCodec {
 		boolean direct = encoded < 0;
 		check(split == direct);
 		int np = direct ? ~encoded : encoded;
-		int nc = in.readInt();
-		check(coverage.isFull() && np >= 0 && nc >= 0);
-		try (var scratch = restoreCharge(account, MemoryKind.BUILD_COUNTERS, 64L + 8L * (np + (long) nc))) {
+		int graphs = in.readInt();
+		boolean appended = graphs < 0;
+		int nc = appended ? ~graphs : graphs;
+		check(coverage.isFull() && np >= 0 && np <= (Integer.MAX_VALUE - 8) / 4 && nc <= Integer.MAX_VALUE - 8);
+		checkCatalogLengths(np, nc, regionBytes);
+		check(!appended || in.readInt() == APPENDED_CATALOGS_V1);
+		long scratchBytes = appended ? 192L + 16L * (np + (long) nc) + 8L * Math.max(np, nc)
+				: 64L + 8L * (np + (long) nc);
+		try (var scratch = restoreCharge(account, MemoryKind.BUILD_COUNTERS, scratchBytes)) {
 			long[] rawPredicates = new long[np];
 			long[] rawContexts = new long[nc];
 			read(in, rawPredicates);
 			read(in, rawContexts);
+			var predicateIds = new Catalog(rawPredicates, appended, false);
+			var contextIds = new Catalog(rawContexts, appended, true);
+			check(!appended || predicateIds.runs > 1 || contextIds.runs > 1);
+			// Each extra predicate run owns a segment and a long[] header. Contexts
+			// retain an additional segment and slice over the same dictionary arena.
+			long extra = 64L * Math.max(0, predicateIds.runs - 1) + 128L * Math.max(0, contextIds.runs - 1);
 			var plan = LmdbPagedCsfBaseBuilder.dictionaryPlan(regionBytes, rawPredicates, rawContexts);
 			var budget = routing == null ? LmdbAdjacencyCsfMemoryBudget.incremental(account) : routing.primary;
 			try (var dictionary = charge(account, MemoryKind.BASE, plan.capacityBytes());
 					var wrapper = restoreCharge(account, MemoryKind.JAVA_METADATA,
-							LmdbPagedCsfBaseBuilder.wrapperMetadataBytes(np));
+							LmdbPagedCsfBaseBuilder.wrapperMetadataBytes(np) + extra);
 					var csf = direct ? ImmutablePagedQuadCsfIndex.readRoutingSnapshot(in, budget)
 							: ImmutablePagedQuadCsfIndex.readSnapshot(in, budget)) {
 				check(csf.predicateCount() == np && csf.totalQuadCount(0) == csf.totalQuadCount(1)
 						&& csf.totalQuadCount(2) == csf.totalQuadCount(3));
-				var stats = LmdbAdjacencyPlaneStatistics.readSnapshot(in, rawPredicates, csf, wrapper);
+				var stats = LmdbAdjacencyPlaneStatistics.readSnapshot(in, predicateIds.sorted, csf, wrapper,
+						rawPredicates);
 				LmdbAdjacencyArena arena = new LmdbAdjacencyArena(plan);
 				LmdbAdjacencySharedCharge owner = null;
 				LmdbAdjacencyArenaCatalog catalog = null;
 				LmdbNodePredicateIndex nodes = null;
 				Charge metadata = null;
 				try {
-					var predicates = LmdbAdjacencyPredicateCatalog.base(arena, rawPredicates);
-					var contexts = LmdbAdjacencyContextCatalog.base(arena, rawContexts);
+					var predicates = LmdbAdjacencyPredicateCatalog.restore(arena, predicateIds);
+					var contexts = LmdbAdjacencyContextCatalog.restore(arena, contextIds);
 					catalog = LmdbAdjacencyArenaCatalog.of(arena, csf);
 					owner = new LmdbAdjacencySharedCharge(dictionary, arena);
 					arena = null;

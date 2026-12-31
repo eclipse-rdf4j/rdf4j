@@ -92,14 +92,21 @@ final class LmdbAdjacencyPlaneStatistics {
 
 	static LmdbAdjacencyPlaneStatistics fromCsf(long[] sortedRawPredicates, ImmutablePagedQuadCsfIndex csf,
 			long[] squares, long[][] integers) {
+		return fromCsf(sortedRawPredicates, csf, squares, integers, sortedRawPredicates);
+	}
+
+	private static LmdbAdjacencyPlaneStatistics fromCsf(long[] sortedRawPredicates, ImmutablePagedQuadCsfIndex csf,
+			long[] squares, long[][] integers, long[] ordinalIds) {
 		if (sortedRawPredicates.length != csf.predicateCount()) {
 			throw new IllegalArgumentException("predicate catalog and CSF partition counts differ");
 		}
 		long[] quadCounts = new long[Math.multiplyExact(sortedRawPredicates.length, PLANE_COUNT)];
 		long[] keyCounts = new long[quadCounts.length];
 		for (int predicate = 0; predicate < sortedRawPredicates.length; predicate++) {
+			int rank = ordinalIds == sortedRawPredicates ? predicate
+					: unsignedIndexOf(sortedRawPredicates, ordinalIds[predicate]);
 			for (int plane = 0; plane < PLANE_COUNT; plane++) {
-				int index = predicate * PLANE_COUNT + plane;
+				int index = rank * PLANE_COUNT + plane;
 				quadCounts[index] = csf.quadCount(predicate, plane);
 				keyCounts[index] = csf.rowCount(predicate, plane);
 			}
@@ -109,14 +116,13 @@ final class LmdbAdjacencyPlaneStatistics {
 				Column.rows(integers), NO_UPDATES);
 	}
 
-	// Ordinals in a checkpoint are the base's ordinals. Do not zip a re-sorted predicate catalog onto a
-	// differently ordered CSF after a fold. Such an image can be regenerated on the next full build.
+	// Statistics columns always use unsigned raw-ID order. A folded CSF may instead use
+	// appended ordinals. Validate the same key set and map CSF counts back on restore.
 	void writeSnapshot(DataOutput out, LmdbAdjacencyPredicateCatalog predicates) throws IOException {
 		var flat = flattened();
 		LmdbSnapshotCodec.check(flat.basePredicates.length == predicates.size());
-		for (int i = 0; i < flat.basePredicates.length; i++) {
-			LmdbSnapshotCodec.check(flat.basePredicates[i] == predicates.rawForOrdinal(i));
-		}
+		predicates.visitSnapshotIds((ordinal, id) -> LmdbSnapshotCodec.check(
+				flat.basePredicates[ordinal] == id || unsignedIndexOf(flat.basePredicates, id) >= 0));
 		out.writeLong(flat.summaryBytes());
 		out.writeBoolean(flat.baseSquares != null);
 		if (flat.baseSquares != null) {
@@ -133,6 +139,11 @@ final class LmdbAdjacencyPlaneStatistics {
 
 	static LmdbAdjacencyPlaneStatistics readSnapshot(DataInput in, long[] predicates, ImmutablePagedQuadCsfIndex csf,
 			Charge metadata) throws IOException {
+		return readSnapshot(in, predicates, csf, metadata, predicates);
+	}
+
+	static LmdbAdjacencyPlaneStatistics readSnapshot(DataInput in, long[] predicates, ImmutablePagedQuadCsfIndex csf,
+			Charge metadata, long[] ordinalIds) throws IOException {
 		// Refusal can drop either proof, never the corresponding validation or descriptor bytes.
 		long remaining = in.readLong();
 		long initialCharge = metadata.bytes();
@@ -170,7 +181,7 @@ final class LmdbAdjacencyPlaneStatistics {
 			}
 		}
 		LmdbSnapshotCodec.check(remaining == 0);
-		var result = fromCsf(predicates, csf, squares, integers);
+		var result = fromCsf(predicates, csf, squares, integers, ordinalIds);
 		LmdbSnapshotCodec.check(result.summaryBytes() == metadata.bytes() - initialCharge);
 		return result;
 	}
@@ -1304,7 +1315,7 @@ final class LmdbAdjacencyPlaneStatistics {
 		}
 	}
 
-	private static void sortUnsigned(long[] values) {
+	static void sortUnsigned(long[] values) {
 		for (int i = 0; i < values.length; i++) {
 			values[i] ^= Long.MIN_VALUE;
 		}
