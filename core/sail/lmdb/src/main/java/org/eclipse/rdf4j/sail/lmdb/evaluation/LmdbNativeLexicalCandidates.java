@@ -3904,7 +3904,7 @@ final class LmdbNativeLexicalCandidates {
 					|| mask != (1L << labels.o.slot)) {
 				return null;
 			}
-			var choices = anchors(filter, labels.o.slot);
+			var choices = rowAnchors(filter, labels.o.slot, !row.remainingDemand().bounded());
 			var profile = profile(row, choices);
 			if (profile == null) {
 				return null;
@@ -4023,7 +4023,7 @@ final class LmdbNativeLexicalCandidates {
 			if (!LmdbNativePageFilterCursor.eligible(labels, filter, mask, row) || mask != (1L << labels.o.slot)) {
 				return null;
 			}
-			var choices = anchors(filter, labels.o.slot);
+			var choices = rowAnchors(filter, labels.o.slot, !row.remainingDemand().bounded());
 			var profile = profile(row, choices);
 			if (choices == null && profile == null) {
 				return null;
@@ -4647,7 +4647,7 @@ final class LmdbNativeLexicalCandidates {
 	}
 
 	static Recipe recipe(NativeBooleanFilter filter, int slot, RowState row, long predicate, boolean rowDriver) {
-		var choices = anchors(filter, slot);
+		var choices = rowAnchors(filter, slot, rowDriver && !row.remainingDemand().bounded());
 		if (choices == null) {
 			return null;
 		}
@@ -4658,10 +4658,14 @@ final class LmdbNativeLexicalCandidates {
 	}
 
 	static Anchors anchors(NativeBooleanFilter filter, int slot) {
-		return collect(filter, slot, null);
+		return rowAnchors(filter, slot, false);
 	}
 
-	private static Anchors collect(NativeBooleanFilter filter, int slot, Anchors choices) {
+	private static Anchors rowAnchors(NativeBooleanFilter filter, int slot, boolean compareRuns) {
+		return collect(filter, slot, null, compareRuns);
+	}
+
+	private static Anchors collect(NativeBooleanFilter filter, int slot, Anchors choices, boolean compareRuns) {
 		if (choices != null && choices.stopCollecting()) {
 			return choices;
 		}
@@ -4675,9 +4679,32 @@ final class LmdbNativeLexicalCandidates {
 			if (proof.effects() != EffectClass.PURE || proof.correlationReads() != (1L << slot)) {
 				return choices;
 			}
-			return collect(both.right, slot, collect(both.left, slot, choices));
+			return collect(both.right, slot, collect(both.left, slot, choices, false), false);
 		}
 		var plan = scalarPlan(filter, slot);
+		// Only independent, unbounded row drivers compare runs. Keep single-recipe
+		// consumers and Boolean alternatives on their original contract.
+		if (compareRuns && plan != null && plan.expression() instanceof Regex regex) {
+			String pattern = LmdbNativeScalarExpressionCompiler.simpleStringConstant(regex.getPatternArg());
+			String flags = regex.getFlagsArg() == null ? ""
+					: LmdbNativeScalarExpressionCompiler.simpleStringConstant(regex.getFlagsArg());
+			var runs = NativeRegexAnchor.fragments(pattern, flags);
+			if (runs == null) {
+				return null;
+			}
+			var first = regexRecipe(regex, runs.longest(), flags, plan, slot);
+			if (first == null) {
+				return null;
+			}
+			var options = new Anchors(first);
+			if (runs.alternative().length() >= 3 && !runs.longest().contains(runs.alternative())) {
+				var other = regexRecipe(regex, runs.alternative(), flags, plan, slot);
+				if (other != null) {
+					options.add(other);
+				}
+			}
+			return options;
+		}
 		return plan == null ? choices : collect(plan.expression(), plan, slot, choices);
 	}
 
@@ -4772,13 +4799,7 @@ final class LmdbNativeLexicalCandidates {
 			String pattern = LmdbNativeScalarExpressionCompiler.simpleStringConstant(regex.getPatternArg());
 			String flags = regex.getFlagsArg() == null ? ""
 					: LmdbNativeScalarExpressionCompiler.simpleStringConstant(regex.getFlagsArg());
-			String needle = NativeRegexAnchor.required(pattern, flags);
-			var recipe = postingRecipe(regex.getArg(), needle, plan, slot);
-			if (recipe == null || flags.indexOf('i') < 0 || recipe.mode() == CaseMode.LOWER) {
-				return recipe;
-			}
-			var folded = LmdbNativeStringMatcher.compile(needle, Kind.CONTAINS, CaseMode.LOWER);
-			return folded != null && folded.supportsDefaultLocale() ? folded : null;
+			return regexRecipe(regex, NativeRegexAnchor.required(pattern, flags), flags, plan, slot);
 		}
 		if (expr instanceof FunctionCall call && call.getArgs().size() == 2
 				&& LmdbNativeFunctionLibrary.entry(call) != null
@@ -4788,6 +4809,15 @@ final class LmdbNativeLexicalCandidates {
 					LmdbNativeScalarExpressionCompiler.simpleStringConstant(call.getArgs().get(1)), plan, slot);
 		}
 		return containsRecipe(expr, plan, slot);
+	}
+
+	private static Recipe regexRecipe(Regex regex, String needle, String flags, NativeScalarPlan plan, int slot) {
+		var recipe = postingRecipe(regex.getArg(), needle, plan, slot);
+		if (recipe == null || flags.indexOf('i') < 0 || recipe.mode() == CaseMode.LOWER) {
+			return recipe;
+		}
+		var folded = LmdbNativeStringMatcher.compile(needle, Kind.CONTAINS, CaseMode.LOWER);
+		return folded != null && folded.supportsDefaultLocale() ? folded : null;
 	}
 
 	// Keep the entire disjunction as residual. A conjunction can supply a single

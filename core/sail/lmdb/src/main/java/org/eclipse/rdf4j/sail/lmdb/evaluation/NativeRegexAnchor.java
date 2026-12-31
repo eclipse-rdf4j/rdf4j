@@ -25,7 +25,15 @@ final class NativeRegexAnchor {
 		return "isβεθικμπρσφвдостъѣṡꙋ".indexOf(key) >= 0 ? -1 : key;
 	}
 
+	record Fragments(String longest, String alternative) {
+	}
+
 	static String required(String pattern, String flags) {
+		var result = fragments(pattern, flags);
+		return result == null ? null : result.longest;
+	}
+
+	static Fragments fragments(String pattern, String flags) {
 		if (pattern == null || flags == null || pattern.length() > 256 || flags.length() > 16) {
 			return null;
 		}
@@ -38,6 +46,7 @@ final class NativeRegexAnchor {
 		boolean insensitive = flags.indexOf('i') >= 0;
 		var run = new StringBuilder(Math.min(pattern.length(), 64));
 		String best = "";
+		String next = "";
 		int groups = 0;
 		for (int i = 0; i < pattern.length();) {
 			int point = pattern.codePointAt(i);
@@ -115,7 +124,10 @@ final class NativeRegexAnchor {
 			}
 			if (point < 0 || run.length() + Character.charCount(point) > 64) {
 				if (run.length() > best.length()) {
+					next = best;
 					best = run.toString();
+				} else if (run.length() > next.length() && !best.contentEquals(run)) {
+					next = run.toString();
 				}
 				run.setLength(0);
 			}
@@ -126,7 +138,10 @@ final class NativeRegexAnchor {
 		if (groups != 0) {
 			return null;
 		}
-		return run.length() > best.length() ? run.toString() : best;
+		if (run.length() > best.length()) {
+			return new Fragments(run.toString(), best);
+		}
+		return new Fragments(best, run.length() > next.length() && !best.contentEquals(run) ? run.toString() : next);
 	}
 
 	// Only parse small ASCII bounds. The regex engine still owns every width and match decision.
