@@ -1821,6 +1821,10 @@ class LmdbPostingSectionTest {
 			if (scratch == null) {
 				var replacement = verifyExtension(2, interrupted, true, null, false, 2L * (N + 2));
 				assertEquals(replacement, verifyExtension(2, null));
+				// The unsealed pair was repaired. Its detached links must not block the next refresh.
+				verifyLaterRefreshes(root, replacement);
+				assertEquals(first, LmdbSnapshotFileKey.read(savedBody));
+				assertEquals(firstMeta, LmdbSnapshotFileKey.read(savedMeta));
 				assertEquals(parent, LmdbSnapshotFileKey.read(primary));
 				assertEquals(parentMeta, LmdbSnapshotFileKey.read(descriptor));
 			} else {
@@ -1832,6 +1836,36 @@ class LmdbPostingSectionTest {
 			}
 			assertEquals(old, pinned.get(ValueLayout.JAVA_BYTE, last));
 		}
+	}
+
+	private void verifyLaterRefreshes(Path root, Object current) throws Exception {
+		var body = root.resolve("adjacency.snapshot.postings");
+		var meta = root.resolve("adjacency.snapshot.postings.meta");
+		var alternateBody = root.resolve("triples/.adjacency.snapshot.postings.previous.1");
+		var alternateMeta = root.resolve("triples/.adjacency.snapshot.postings.meta.previous.1");
+		for (var outcome : List.of(Refresh.INTERRUPT, Refresh.PUBLISH, Refresh.INTERRUPT, Refresh.PUBLISH,
+				Refresh.PUBLISH)) {
+			replaceVerifiedCompanion(current, outcome);
+			var next = LmdbSnapshotFileKey.read(body);
+			assertEquals(outcome == Refresh.INTERRUPT, current.equals(next));
+			assertTrue(Files.notExists(alternateBody));
+			assertTrue(Files.notExists(alternateMeta));
+			assertEquals(next, verifyExtension(2, null));
+			current = next;
+		}
+
+		// Even byte-identical copies in the last slot are not owned. No third slot or in-place fallback.
+		var foreignBody = LmdbSnapshotFileKey.read(Files.copy(body, alternateBody));
+		var foreignMeta = LmdbSnapshotFileKey.read(Files.copy(meta, alternateMeta));
+		var liveMeta = LmdbSnapshotFileKey.read(meta);
+		var reference = Files.readAllBytes(root.resolve("adjacency.snapshot.redo"));
+		replaceVerifiedCompanion(current, Refresh.REFUSE);
+		assertEquals(current, LmdbSnapshotFileKey.read(body));
+		assertEquals(current, verifyExtension(2, null));
+		assertEquals(liveMeta, LmdbSnapshotFileKey.read(meta));
+		assertArrayEquals(reference, Files.readAllBytes(root.resolve("adjacency.snapshot.redo")));
+		assertEquals(foreignBody, LmdbSnapshotFileKey.read(alternateBody));
+		assertEquals(foreignMeta, LmdbSnapshotFileKey.read(alternateMeta));
 	}
 
 	@Test
@@ -1912,7 +1946,16 @@ class LmdbPostingSectionTest {
 
 	@Test
 	void interruptedReplacementRetainsPriorCleanReference() throws Exception {
-		var first = singleFundedOwner();
+		replaceVerifiedCompanion(singleFundedOwner(), Refresh.INTERRUPT);
+	}
+
+	private enum Refresh {
+		PUBLISH,
+		INTERRUPT,
+		REFUSE
+	}
+
+	private void replaceVerifiedCompanion(Object first, Refresh outcome) throws Exception {
 		var root = dir.toPath();
 		var account = new LmdbAdjacencyMemoryAccount(512L << 20);
 		var files = new LmdbSnapshotFiles(root, account);
@@ -1932,15 +1975,28 @@ class LmdbPostingSectionTest {
 			work.allowPostingRefusal = true;
 			try (var base = files.load(parent, config, 0, LmdbAdjacencyCoverage.full(), 1L << 20, projection, work)) {
 				assertTrue(files.restoreRecovered(parent, reference, base, work, suffix));
-				byte[] replacement = files.saveRecovered(base, parent);
-				try {
-					Thread.currentThread().interrupt();
-					assertArrayEquals(suffix, files.finishReference(parent, replacement));
-					assertTrue(Thread.currentThread().isInterrupted());
-				} finally {
-					Thread.interrupted();
+				if (outcome == Refresh.REFUSE) {
+					assertThrows(IOException.class, () -> files.saveRecovered(base, parent));
+					values.prepareAdjacencyCheckpoint(seal);
+				} else {
+					byte[] replacement = files.saveRecovered(base, parent);
+					byte[] next;
+					if (outcome == Refresh.INTERRUPT) {
+						try {
+							Thread.currentThread().interrupt();
+							next = files.finishReference(parent, replacement);
+							assertArrayEquals(suffix, next);
+							assertTrue(Thread.currentThread().isInterrupted());
+						} finally {
+							Thread.interrupted();
+						}
+						assertEquals(first, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.postings")));
+					} else {
+						next = files.finishReference(parent, replacement);
+						assertFalse(Arrays.equals(next, new byte[32]));
+					}
+					values.prepareAdjacencyCheckpoint(ByteBuffer.allocate(64).put(parent).put(next).array());
 				}
-				assertEquals(first, LmdbSnapshotFileKey.read(root.resolve("adjacency.snapshot.postings")));
 			}
 		} finally {
 			files.releasePredecessor();

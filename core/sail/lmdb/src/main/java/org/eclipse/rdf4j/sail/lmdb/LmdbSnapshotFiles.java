@@ -685,7 +685,13 @@ final class LmdbSnapshotFiles {
 		LmdbSnapshotCodec.check(retained == null && pendingRelease == null
 				&& predecessor.redo.equals(LmdbSnapshotFileKey.read(changes)));
 		// Both streams have been forced. Keep the previous inodes without copying or remapping either one.
-		var keep = new Retained(new Staged(meta), new Staged(body), digest);
+		var keep = new Retained(new Staged(meta, ".previous"), new Staged(body, ".previous"), digest);
+		// Repair after an interrupted publication can leave both rollback names detached from the
+		// verified generation. Their contents cannot grant deletion authority. Leave them untouched
+		// and try exactly one other pair, subject to the same identity checks as the first.
+		if (keep.meta.detached(predecessor.meta) && keep.body.detached(predecessor.body)) {
+			keep = new Retained(new Staged(meta, ".previous.1"), new Staged(body, ".previous.1"), digest);
+		}
 		try {
 			keep.meta.link(predecessor.meta);
 			keep.body.link(predecessor.body);
@@ -930,11 +936,16 @@ final class LmdbSnapshotFiles {
 		}
 
 		// The reverse move may only replace this exact staged successor.
-		private Staged(Staged successor) {
+		private Staged(Staged successor, String suffix) {
 			target = successor.target;
 			role = successor.role;
-			temporary = successor.temporary.resolveSibling("." + target.getFileName() + ".previous");
+			temporary = successor.temporary.resolveSibling("." + target.getFileName() + suffix);
 			previous = successor.created;
+		}
+
+		private boolean detached(Object expected) throws IOException {
+			Object key = existingKey(temporary, false);
+			return key != null && !expected.equals(key);
 		}
 
 		private void link(Object expected) throws IOException {
