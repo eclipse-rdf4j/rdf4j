@@ -468,6 +468,10 @@ final class LmdbNativePredicateProof {
 			if (!scalar.numeric() || !view.hasOrderedIntegerDomain()) {
 				return null;
 			}
+			return bindOrderedInteger();
+		}
+
+		private PackedTest bindOrderedInteger() {
 			var range = LmdbNativeIntegerSummary.integerInterval(scalar, op);
 			if (range == null) {
 				return null;
@@ -568,6 +572,33 @@ final class LmdbNativePredicateProof {
 		if (test == null) {
 			return null;
 		}
+		return inlineFilter(original, slot, row, test, true);
+	}
+
+	// On a mixed predicate an isNumeric guard and a comparison can still be proved
+	// together for stored ordered integers. Leave every other representation to the
+	// original filter, including its error behavior for invalid numeric lexicals.
+	static NativeBooleanFilter integerRangeFilter(NativeBooleanFilter original, int slot, RowState row) {
+		if (!(LmdbNativeStructuralPlan.inspect(original) instanceof BooleanCombinationFilter pair)
+				|| !pair.conjunction || pair.capabilities().effects() != EffectClass.PURE
+				|| pair.batchReadMask() != (1L << slot) || !LmdbNativeStructuralPlan.cleanInput(row)) {
+			return null;
+		}
+		var guard = singleInput(pair.left, slot);
+		if (guard == null || !KernelTermKindProof.forNumeric(0).equals(guard.kinds)
+				|| !(LmdbNativeStructuralPlan.inspect(pair.right) instanceof CachedCompareFilter)) {
+			return null;
+		}
+		var comparison = singleInput(pair.right, slot);
+		if (comparison == null || comparison.scalar == null || !comparison.scalar.numeric()) {
+			return null;
+		}
+		var test = comparison.bindOrderedInteger();
+		return test == null ? null : inlineFilter(original, slot, row, test::matches, false);
+	}
+
+	private static NativeBooleanFilter inlineFilter(NativeBooleanFilter original, int slot, RowState row,
+			LongPredicate test, boolean calendar) {
 		var codec = row.source.nativeValueCodec();
 		var store = codec == null ? null : codec.storeForSource(row.source);
 		if (store == null || !(row.termAuthority() instanceof LmdbNativeTermAuthority authority)
@@ -584,16 +615,54 @@ final class LmdbNativePredicateProof {
 			@Override
 			public boolean acceptRun(RowState current, long rows) {
 				long id = current.slots[slot];
-				if (ValueIds.getIdType(id) != ValueIds.T_DATETIME
+				if ((calendar ? ValueIds.getIdType(id) != ValueIds.T_DATETIME : !ValueIds.isOrderedInteger(id))
 						|| current.termAuthority() != authority || authority.kind(id) != NativeIdKind.STORE
 						|| !KernelTermKindProof.validatedInline(id, format)
-						|| !LmdbNativePackedCalendar.valid(ValueIds.T_DATETIME, ValueIds.getValue(id))) {
+						|| calendar && !LmdbNativePackedCalendar.valid(ValueIds.T_DATETIME, ValueIds.getValue(id))) {
 					return original.acceptRun(current, rows);
 				}
 				boolean result = test.test(id);
 				original.recordPageOutcome(result, rows);
-				LmdbNativeExplain.addRuntimeMetric(current.telemetryTarget, "calendarFusedValuesActual", 1);
+				LmdbNativeExplain.addRuntimeMetric(current.telemetryTarget,
+						calendar ? "calendarFusedValuesActual" : "packedFusedValuesActual", 1);
 				return result;
+			}
+
+			@Override
+			public KernelScalar.Binding scalarBinding() {
+				return original.scalarBinding();
+			}
+
+			@Override
+			public NativeScalarCosts.ScalarWork scalarWork() {
+				return original.scalarWork();
+			}
+
+			@Override
+			public KernelTermKindProof pageProof(int[] argSlots) {
+				return original.pageProof(argSlots);
+			}
+
+			@Override
+			public void recordPageOutcome(boolean accepted, long rows) {
+				original.recordPageOutcome(accepted, rows);
+			}
+
+			@Override
+			public boolean parallelWorkerForkable() {
+				return original.parallelWorkerForkable();
+			}
+
+			// The packed test belongs to this row's authority. Let each worker use
+			// its own original evaluator rather than sharing a coordinator binding.
+			@Override
+			public NativeBooleanFilter forkForParallelWorker() {
+				return original.forkForParallelWorker();
+			}
+
+			@Override
+			public NativeBooleanFilter forkForParallelWorker(NativeScalarPlan.WorkerContext context) {
+				return original.forkForParallelWorker(context);
 			}
 
 			@Override

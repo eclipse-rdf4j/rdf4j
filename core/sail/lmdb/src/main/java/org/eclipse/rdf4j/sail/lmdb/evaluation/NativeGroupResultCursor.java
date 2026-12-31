@@ -811,8 +811,41 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		return direct == null ? null : plan.withInput(direct);
 	}
 
+	private static SlotPlan numericInput(SlotPlan input, RowState row) {
+		if (!(input instanceof ExtensionPlan extension) || !(extension.arg instanceof MultiJoinPlan join)
+				|| join.filters.length != 1) {
+			return input;
+		}
+		var prior = join.filters[0];
+		if (Long.bitCount(prior.mask) != 1) {
+			return input;
+		}
+		int slot = Long.numberOfTrailingZeros(prior.mask);
+		boolean stored = false;
+		for (SlotPlan child : join.children) {
+			if (child instanceof PatternPlan pattern) {
+				if ((child.producedMask() & prior.mask) != 0) {
+					if (pattern.o.slot != slot) {
+						return input;
+					}
+					stored = true;
+				}
+			} else if (!(child instanceof ValuesPlan) || (child.producedMask() & prior.mask) != 0) {
+				return input;
+			}
+		}
+		var test = stored ? LmdbNativePredicateProof.integerRangeFilter(prior.filter, slot, row) : null;
+		if (test == null) {
+			return input;
+		}
+		var filter = new MaskedFilter(test, prior.mask, prior.adaptive, prior.plannedDepth);
+		return new ExtensionPlan(new MultiJoinPlan(join.children, new MaskedFilter[] { filter }), extension.copies);
+	}
+
 	private RowCursor openInput(GroupingPlan plan) throws Exception {
-		RowCursor opened = plan.input().open(row);
+		SlotPlan source = plan.streaming() || plan.prefixSlots() != null ? plan.input()
+				: numericInput(plan.input(), row);
+		RowCursor opened = source.open(row);
 		return row.aggregateInput(iteration.requiresOpaqueEncounterOrder()
 				? LmdbNativeFactorAlgebra.logical(opened, row)
 				: opened);
