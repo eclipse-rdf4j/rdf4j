@@ -24,6 +24,8 @@ import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Complete per-write-transaction primitive event capture for the direct adjacency index (plan 27). Owned by
@@ -38,6 +40,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
  * 113-bytes-per-event seal-peak ceiling.
  */
 final class LmdbDirectAdjacencyCommitDelta {
+	private static final Logger logger = LoggerFactory.getLogger(LmdbDirectAdjacencyCommitDelta.class);
 
 	/** Conservative plan-worksheet seal-peak ceiling; the direct-row radix path remains below it. */
 	static final long PROJECTED_BYTES_PER_EVENT = 113;
@@ -81,7 +84,7 @@ final class LmdbDirectAdjacencyCommitDelta {
 	private long commitMaxBytes;
 	private long startRevision;
 	private boolean begun;
-	private boolean overflowed;
+	private String refusal;
 	private volatile long[] resolvedSelectedPredicates;
 
 	private long[] subjects = EMPTY_IDS;
@@ -120,7 +123,7 @@ final class LmdbDirectAdjacencyCommitDelta {
 		}
 		this.startRevision = startRevision;
 		this.begun = true;
-		this.overflowed = false;
+		this.refusal = null;
 		this.count = 0;
 		this.resolvedSelectedPredicates = null;
 		this.transactionDirty.set(false);
@@ -135,7 +138,7 @@ final class LmdbDirectAdjacencyCommitDelta {
 	}
 
 	boolean overflowed() {
-		return overflowed;
+		return refusal != null;
 	}
 
 	int eventCount() {
@@ -167,7 +170,7 @@ final class LmdbDirectAdjacencyCommitDelta {
 			count++;
 			return;
 		}
-		if (overflowed) {
+		if (overflowed()) {
 			return;
 		}
 		if (count == subjects.length && !grow()) {
@@ -204,9 +207,12 @@ final class LmdbDirectAdjacencyCommitDelta {
 		int newCapacity = subjects.length == 0 ? DIRECT_INITIAL_CAPACITY : Math.multiplyExact(subjects.length, 2);
 		long projectedPeak = Math.multiplyExact((long) newCapacity, PROJECTED_BYTES_PER_EVENT);
 		long newChargedBytes = (long) newCapacity * 33;
-		if (projectedPeak > commitMaxBytes
-				|| !account.tryReserve(MemoryKind.PENDING, newChargedBytes - chargedBytes)) {
-			markOverflowed();
+		if (projectedPeak > commitMaxBytes) {
+			markOverflowed("commit-cap");
+			return false;
+		}
+		if (!account.tryReserve(MemoryKind.PENDING, newChargedBytes - chargedBytes)) {
+			markOverflowed("account-growth");
 			return false;
 		}
 		chargedBytes = newChargedBytes;
@@ -218,8 +224,8 @@ final class LmdbDirectAdjacencyCommitDelta {
 		return true;
 	}
 
-	private void markOverflowed() {
-		overflowed = true;
+	private void markOverflowed(String reason) {
+		refusal = reason;
 		releaseArrays();
 	}
 
@@ -247,14 +253,25 @@ final class LmdbDirectAdjacencyCommitDelta {
 		if (asyncCapture != null) {
 			return awaitSealed(sealAsync(committedRevision));
 		}
+		return sealCaptured(committedRevision, "inline");
+	}
+
+	private SealedDirectDelta refused(long revision, String path, String reason) {
+		logger.warn("Direct adjacency capture refused revision={} path={} reason={} commitMaxBytes={}",
+				revision, path, reason, commitMaxBytes);
+		return SealedDirectDelta.overflowed(revision);
+	}
+
+	private SealedDirectDelta sealCaptured(long committedRevision, String path) {
 		if (!begun) {
 			throw new IllegalStateException("commit delta not begun");
 		}
 		begun = false;
-		if (overflowed) {
-			overflowed = false;
+		if (overflowed()) {
+			String reason = refusal;
+			refusal = null;
 			releaseMetadata();
-			return SealedDirectDelta.overflowed(committedRevision);
+			return refused(committedRevision, path, reason);
 		}
 		if (count == 0) {
 			return transferMetadata(SealedDirectDelta.empty(committedRevision));
@@ -270,7 +287,7 @@ final class LmdbDirectAdjacencyCommitDelta {
 		if (sealWorkspace == null) {
 			releaseArrays();
 			releaseMetadata();
-			return SealedDirectDelta.overflowed(committedRevision);
+			return refused(committedRevision, path, "account-seal");
 		}
 		PendingTable pending = null;
 		SealedDirectDelta sealed = null;
@@ -479,6 +496,7 @@ final class LmdbDirectAdjacencyCommitDelta {
 
 		private SealedDirectDelta sealNow(long revision, long[] coverage) {
 			if (cancelled) {
+				boolean metadataRefused = accumulator.pendingMetadata == null;
 				accumulator.reset();
 				if (failure instanceof Error error) {
 					throw error;
@@ -486,12 +504,12 @@ final class LmdbDirectAdjacencyCommitDelta {
 				if (failure != null) {
 					throw new IllegalStateException("delta batch capture failed", failure);
 				}
-				return SealedDirectDelta.overflowed(revision);
+				return accumulator.refused(revision, "async", metadataRefused ? "account-metadata" : "account-batch");
 			}
 			if (coverage != null) {
 				accumulator.captureResolvedSelectedPredicates(coverage);
 			}
-			return accumulator.seal(revision);
+			return accumulator.sealCaptured(revision, "async");
 		}
 
 		private void finishBatch() {
@@ -1259,7 +1277,7 @@ final class LmdbDirectAdjacencyCommitDelta {
 			capture.abort();
 		}
 		begun = false;
-		overflowed = false;
+		refusal = null;
 		transactionDirty.set(false);
 		resolvedSelectedPredicates = null;
 		releaseArrays();
