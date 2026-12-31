@@ -58,6 +58,22 @@ class LmdbPackedBirthAggregateTest {
 			""";
 
 	@Test
+	void replacingInlineEvaluatorRetainsKeyProofAndErrorMode() {
+		var original = new LmdbNativeCompiledInlineId(1L, true, row -> NativeLmdbQuerySource.UNKNOWN_ID);
+		var replacement = new LmdbNativeCompiledInlineId(1L, true, row -> NativeLmdbQuerySource.UNKNOWN_ID);
+		var copy = new CopyBinding(2, -1, NativeLmdbQuerySource.UNKNOWN_ID, original);
+		for (boolean occupied : List.of(false, true)) {
+			copy.setNullOnError = occupied;
+			var rebound = copy.withComputed(replacement);
+			assertThat(rebound.generatedKeyProof).isSameAs(copy.generatedKeyProof);
+			assertThat(rebound.setNullOnError).isEqualTo(occupied);
+			assertThat(rebound.targetSlot).isEqualTo(copy.targetSlot);
+			assertThat(rebound.computed).isSameAs(replacement);
+			assertThat(copy.computed).isSameAs(original);
+		}
+	}
+
+	@Test
 	void checksStoredDatesBeforeComputingQuarter(@TempDir File directory) throws Exception {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
 				.setNativeEvaluationEnabled(true)
@@ -88,10 +104,15 @@ class LmdbPackedBirthAggregateTest {
 					}
 					if (!strategy.isEmpty()) {
 						assertThat(opened).extracting(Selected::id).contains(strategy);
+					}
+					if (opened.stream().anyMatch(selection -> PACKED.equals(selection.id()))) {
 						String plan = query.explain(Explanation.Level.Telemetry).toJson();
-						// Only the surviving BIND expressions need the generic term evaluator.
-						assertThat(plan).containsPattern("\"nativeRowTermDomainEvaluationsActual\"\\s*:\\s*"
-								+ (empty ? 0 : 1024) + "\\b");
+						assertThat(plan).containsPattern("\"nativeRowTermDomainEvaluationsActual\"\\s*:\\s*0\\b");
+						if (empty) {
+							assertThat(plan).doesNotContainPattern("\"packedQuarterKeysActual\"\\s*:\\s*[1-9]");
+						} else {
+							assertThat(plan).containsPattern("\"packedQuarterKeysActual\"\\s*:\\s*1024\\b");
+						}
 						assertThat(plan).containsPattern("\"calendarFusedValuesActual\"\\s*:\\s*" + PEOPLE + "\\b");
 					}
 				}
@@ -190,8 +211,10 @@ class LmdbPackedBirthAggregateTest {
 				assertThat(opened).extracting(Selected::id).contains(PACKED);
 				String plan = query.explain(Explanation.Level.Telemetry).toJson();
 				if (stamps) {
+					assertThat(plan).doesNotContainPattern("\"packedQuarterKeysActual\"\\s*:\\s*[1-9]");
 					assertThat(plan).doesNotContainPattern("\"calendarFusedValuesActual\"\\s*:\\s*[1-9]");
 				} else {
+					assertThat(plan).containsPattern("\"packedQuarterKeysActual\"\\s*:\\s*3\\b");
 					assertThat(plan).containsPattern("\"calendarFusedValuesActual\"\\s*:\\s*5\\b");
 				}
 			}
