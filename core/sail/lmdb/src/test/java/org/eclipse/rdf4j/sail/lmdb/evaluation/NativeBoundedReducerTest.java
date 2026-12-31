@@ -20,9 +20,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.when;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.math.BigInteger;
 import java.util.HashMap;
 import java.util.List;
@@ -43,6 +47,79 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class NativeBoundedReducerTest {
+	@Test
+	void residentReducersDoNotAllocateSpillCodecs() {
+		var manager = LmdbQueryMemoryManager.createForTesting(65536L, 65536L);
+		AggContext context = new AggContext(source(), true);
+		try (var ledger = manager.openQuery(); var codecs = mockConstruction(NativeSpillValueCodec.class)) {
+			try (var slots = new NativeBoundedReducerValues(2, context, new NativeCancellationToken(), ledger)) {
+				var value = SimpleValueFactory.getInstance().createLiteral(1987);
+				slots.set(0, value);
+				assertEquals(value, slots.get(0));
+				assertNull(slots.get(1));
+				assertTrue(ledger.usedBytes() >= 4096L, "keep spill headroom reserved");
+				assertEquals(0, codecs.constructed().size());
+			}
+			assertEquals(0L, ledger.usedBytes());
+		} finally {
+			context.close();
+		}
+	}
+
+	@Test
+	void spillCodecRoundTripsReplacementsAndRefundsOwnership() {
+		var manager = LmdbQueryMemoryManager.createForTesting(65536L, 65536L);
+		AggContext context = new AggContext(source(), true);
+		String previous = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
+		long created = NativeBoundedReducerValues.SPILL_FILES_CREATED.get();
+		long deleted = NativeBoundedReducerValues.SPILL_FILES_DELETED.get();
+		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "4096");
+		try (var ledger = manager.openQuery()) {
+			try (var slots = new NativeBoundedReducerValues(2, context, new NativeCancellationToken(), ledger)) {
+				var first = payload("first", 1);
+				var second = SimpleValueFactory.getInstance().createLiteral("x", "en");
+				slots.set(0, first);
+				assertEquals(first, slots.get(0));
+				slots.set(0, second);
+				slots.set(1, first);
+				slots.releaseDecoded();
+				assertEquals(second, slots.get(0));
+				assertEquals(first, slots.get(1));
+				assertEquals(2L, NativeBoundedReducerValues.SPILL_FILES_CREATED.get() - created);
+				slots.set(1, null);
+				assertNull(slots.get(1));
+			}
+			assertEquals(2L, NativeBoundedReducerValues.SPILL_FILES_DELETED.get() - deleted);
+			assertEquals(0L, ledger.usedBytes());
+		} finally {
+			restore(NativeCountGroupStore.MAX_BYTES_PROPERTY, previous);
+			context.close();
+		}
+	}
+
+	@Test
+	void failedFirstSpillWriteClosesReducerAndRefundsFile() {
+		var manager = LmdbQueryMemoryManager.createForTesting(65536L, 65536L);
+		AggContext context = new AggContext(source(), true);
+		String previous = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
+		long deleted = NativeBoundedReducerValues.SPILL_FILES_DELETED.get();
+		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "4096");
+		try (var ledger = manager.openQuery();
+				var codecs = mockConstruction(NativeSpillValueCodec.class,
+						(codec, creation) -> doThrow(new IOException("write failed")).when(codec).write(any(), any()));
+				var slots = new NativeBoundedReducerValues(1, context, new NativeCancellationToken(), ledger)) {
+			var failure = assertThrows(UncheckedIOException.class, () -> slots.set(0, payload("first", 1)));
+			assertEquals("write failed", failure.getCause().getMessage());
+			assertEquals(1, codecs.constructed().size());
+			assertThrows(UncheckedIOException.class, () -> slots.get(0));
+			assertEquals(1L, NativeBoundedReducerValues.SPILL_FILES_DELETED.get() - deleted);
+			assertEquals(0L, ledger.usedBytes());
+		} finally {
+			restore(NativeCountGroupStore.MAX_BYTES_PROPERTY, previous);
+			context.close();
+		}
+	}
+
 	@Test
 	void firstCountArenaRefusalRespectsAggregateSpillScope() {
 		var manager = LmdbQueryMemoryManager.createForTesting(1L, 1L);

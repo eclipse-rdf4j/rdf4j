@@ -38,7 +38,8 @@ final class NativeBoundedReducerValues implements AutoCloseable {
 	private final long[] residentCharges, decodedCharges, payloadBytes;
 	private final Path[] paths;
 	private final boolean[] fileClaims;
-	private final NativeSpillValueCodec codec;
+	private final UnaryOperator<Value> representative;
+	private NativeSpillValueCodec codec;
 	private long residentBytes;
 	private boolean closed;
 	private Throwable terminalFailure;
@@ -64,11 +65,10 @@ final class NativeBoundedReducerValues implements AutoCloseable {
 			payloadBytes = new long[slots];
 			paths = new Path[slots];
 			fileClaims = new boolean[slots];
-			UnaryOperator<Value> representative = context.source instanceof SyntheticValueSource synthetic
+			representative = context.source instanceof SyntheticValueSource synthetic
 					&& synthetic.executionContext() != null
 							? synthetic.executionContext()::authoritativeQueryScopedValue
 							: UnaryOperator.identity();
-			codec = new NativeSpillValueCodec(cancellation, representative);
 		} catch (Throwable failure) {
 			NativeContextClosingIteration.throwFailure(KernelRuntime.closeResource(memory, failure));
 			throw new AssertionError("unreachable");
@@ -132,6 +132,10 @@ final class NativeBoundedReducerValues implements AutoCloseable {
 					SPILL_FILES_CREATED.incrementAndGet();
 				}
 				try (RandomAccessFile file = new RandomAccessFile(paths[slot].toFile(), "rw")) {
+					// Keep the workspace reservation, but allocate its buffer only for reducers that spill.
+					if (codec == null) {
+						codec = new NativeSpillValueCodec(cancellation, representative);
+					}
 					codec.write(file, value);
 					file.setLength(file.getFilePointer());
 				}
@@ -235,6 +239,7 @@ final class NativeBoundedReducerValues implements AutoCloseable {
 			return;
 		}
 		closed = true;
+		codec = null;
 		Arrays.fill(resident, null);
 		Arrays.fill(decoded, null);
 		Arrays.fill(residentCharges, 0L);
