@@ -25,6 +25,7 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -73,6 +74,44 @@ import jdk.jfr.consumer.RecordingFile;
 /** Actual interpreter workers feed the coordinator; only ordinary dictionary callbacks request cancellation. */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeCoordinatorCancellationTest {
+
+	@Test
+	void nestedPollChecksEachInterruptSourceOnce() throws Exception {
+		AtomicInteger reads = new AtomicInteger();
+		FutureTask<Void> task = new FutureTask<>(() -> {
+			var root = new NativeCancellationToken();
+			var child = new NativeCancellationToken(new NativeCancellationToken(root));
+			reads.set(0);
+			boolean cancelled = child.isCancellationRequested();
+			int localReads = reads.getAndSet(0);
+			boolean upstream = child.isUpstreamCancellationRequested();
+			int upstreamReads = reads.get();
+			assertThat(cancelled).isFalse();
+			assertThat(upstream).isFalse();
+			assertThat(localReads).as("owner reads per nested poll").isOne();
+			assertThat(upstreamReads).as("owner reads per upstream poll").isOne();
+			Thread.currentThread().interrupt();
+			try {
+				var signal = child.pollCancellation();
+				assertThat(signal).isNotNull();
+				assertThat(root.owns(signal)).isTrue();
+				assertThat(root.cancellationPublished()).isTrue();
+			} finally {
+				Thread.interrupted();
+			}
+			return null;
+		});
+		Thread owner = new Thread(task) {
+			@Override
+			public boolean isInterrupted() {
+				reads.incrementAndGet();
+				return super.isInterrupted();
+			}
+		};
+		owner.start();
+		task.get(10, TimeUnit.SECONDS);
+		assertThat(owner.join(Duration.ofSeconds(10))).isTrue();
+	}
 
 	private static final int TERMS = 4_096;
 	private static final int POLL_BOUND = 1_024;

@@ -326,11 +326,16 @@ class LmdbNativeOwnedWorkerCancellationRegressionTest {
 		Throwable workerSignal;
 		try {
 			workerSignal = executor.submit(() -> {
-				NativeCancellationToken workerChild = new NativeCancellationToken(root);
+				NativeCancellationToken parent = new NativeCancellationToken(root);
+				NativeCancellationToken workerChild = new NativeCancellationToken(parent);
 				workerChildRef.set(workerChild);
 				Thread.currentThread().interrupt();
 				try {
-					return catchThrowable(workerChild::check);
+					assertThat(workerChild.isUpstreamCancellationRequested()).isTrue();
+					assertThat(workerChild.cancellationPublished()).isFalse();
+					Throwable signal = catchThrowable(workerChild::check);
+					assertThat(parent.cancellationPublished()).isFalse();
+					return signal;
 				} finally {
 					Thread.interrupted();
 				}
