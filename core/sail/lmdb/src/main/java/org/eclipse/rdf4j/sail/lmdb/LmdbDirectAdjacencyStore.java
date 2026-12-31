@@ -3187,9 +3187,27 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	boolean ordinaryPreservesEncounterOrder(LmdbAdjacencyReadView view, long subject, long predicate, long object,
 			long context, boolean explicit, String index) {
 		String direct = definiteDirectIndexName(view, null, subject, predicate, object, context, explicit);
-		return direct != null && direct.startsWith(DIRECT_INDEX_PREFIX)
+		if (direct == null) {
+			recordUnresolvedRow(view, subject, predicate, object, explicit);
+			return false;
+		}
+		return direct.startsWith(DIRECT_INDEX_PREFIX)
 				&& sameVaryingOrder(direct.substring(DIRECT_INDEX_PREFIX.length()), index, subject, predicate, object,
 						context);
+	}
+
+	/** Records why a bound row has no order witness, as opening the row would when no encounter order is required. */
+	private void recordUnresolvedRow(LmdbAdjacencyReadView view, long subject, long predicate, long object,
+			boolean explicit) {
+		if (view == null || !view.servesSnapshot() || closed || options.mode() != DirectAdjacencyMode.PREFER
+				|| writeTransactionBlocksAdjacency() || exactFullSnapshot(view) || predicate <= 0L
+				|| subject <= 0L && object <= 0L || subject > 0L && object > 0L && !boundProbeEnabled()) {
+			return;
+		}
+		ResolvedRow row = resolveRow(view, subject > 0L ? subject : object, plane(subject > 0L, explicit), predicate);
+		if (row.handle == LmdbInMemoryAdjacencyIndex.NOT_COVERED) {
+			metrics.recordFallback(row.reason);
+		}
 	}
 
 	/**

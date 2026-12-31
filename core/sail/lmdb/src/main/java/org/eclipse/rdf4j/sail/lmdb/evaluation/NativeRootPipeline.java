@@ -196,7 +196,8 @@ final class NativeRootPipeline {
 			node = ((org.eclipse.rdf4j.query.algebra.UnaryTupleOperator) node).getArg();
 		}
 		if (!(node instanceof org.eclipse.rdf4j.query.algebra.Projection projection)
-				|| !needsSemanticProjection(projection)
+				|| !needsSemanticProjection(projection,
+						!substitutedEntry && NativeBGPOrigin.mayProjectAbsentNames(projection, context))
 				|| !wrappers.isEmpty() && !enabled()) {
 			return null;
 		}
@@ -342,6 +343,16 @@ final class NativeRootPipeline {
 	}
 
 	static boolean needsSemanticProjection(org.eclipse.rdf4j.query.algebra.Projection projection) {
+		return needsSemanticProjection(projection, false);
+	}
+
+	/**
+	 * @param absentNames whether a name that a plain pattern body can never bind may stay in the flat projection: it is
+	 *                    missing from every row, and the row step leaves an entry that supplies it to the ordinary
+	 *                    operators (see {@link NativeBGPOrigin.ProjectionFrame#supportsInput})
+	 */
+	private static boolean needsSemanticProjection(org.eclipse.rdf4j.query.algebra.Projection projection,
+			boolean absentNames) {
 		if (projection.getProjectionContext() != null || projection.getInheritedGraphParameter() != null) {
 			return true;
 		}
@@ -358,8 +369,14 @@ final class NativeRootPipeline {
 		Set<String> guaranteed = producer != null ? producer.guaranteedOutputs : authority.guaranteedLocal;
 		java.util.HashSet<String> targets = new java.util.HashSet<>();
 		for (var element : projection.getProjectionElemList().getElements()) {
-			if (!targets.add(element.getProjectionAlias().orElse(element.getName()))
-					|| !facts.guaranteedOutputs().contains(element.getName())
+			if (!targets.add(element.getProjectionAlias().orElse(element.getName()))) {
+				return true;
+			}
+			if (absentNames && producer != null
+					&& NativeBGPOrigin.neverBinds(projection.getArg(), element.getName())) {
+				continue;
+			}
+			if (!facts.guaranteedOutputs().contains(element.getName())
 					|| !guaranteed.contains(element.getName())) {
 				return true;
 			}

@@ -1315,7 +1315,8 @@ final class LmdbNativeKernelExecution {
 			// Keep the ordinary scan available for explicit comparison without letting its dominance edge
 			// remove the wildcard kernel from automatic selection. Buffer width limits read-ahead, not eligibility.
 			if (Boolean.FALSE.equals(wildcardFamily)) {
-				LmdbNativeAttemptMetrics.captureDecline(tag, "Single-pattern scan kernel requires explicit selection");
+				// Only a request that names the kernel runs it over a lone scan: there is nothing to fuse here either.
+				LmdbNativeAttemptMetrics.recordDecline(originalExpr, tag, "no-fusion-opportunity");
 				return null;
 			}
 			if (!row.source.mayHaveWildcardViews()) {

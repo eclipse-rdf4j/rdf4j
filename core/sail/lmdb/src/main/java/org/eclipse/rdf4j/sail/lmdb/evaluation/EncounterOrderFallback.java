@@ -156,7 +156,8 @@ enum AggKind {
 	/**
 	 * SAMPLE (M-F1): any value from the group's eligible inputs. Semantically nondeterministic — the native engine
 	 * keeps the first materialized value per group, which trivially satisfies the semantic predicate (value ∈ group
-	 * values; unbound on empty/error-only input). Serial-path only: parallel merging and kernel lowering decline.
+	 * values; unbound on empty/error-only input). The order and the multiplicity of the inputs do not matter, so a
+	 * marginal projection, a worker and a kernel may each keep a value, and a merge keeps either.
 	 */
 	SAMPLE,
 	/**
@@ -1190,8 +1191,7 @@ final class AggState {
 			prepareDistinctChannel(channel, row);
 		for (int i : indices) {
 			AggregateSpec spec = specs[i];
-			if (spec.rowSlots != null || spec.custom != null || spec.kind == AggKind.GROUP_CONCAT
-					|| spec.kind == AggKind.SAMPLE)
+			if (spec.rowSlots != null || spec.custom != null || spec.kind == AggKind.GROUP_CONCAT)
 				throw new IllegalArgumentException("Order-sensitive or full-row aggregate in a marginal projection");
 			if (!spec.hasInput(row))
 				continue;

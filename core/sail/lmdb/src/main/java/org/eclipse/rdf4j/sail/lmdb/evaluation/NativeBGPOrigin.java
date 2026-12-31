@@ -322,7 +322,24 @@ final class NativeBGPOrigin {
 		return new NativeRowProvenance(origin.producing(locals), graphs, tracked);
 	}
 
-	/** Only nonnullable, unique-target projections use this fast event proof. Other projections remain semantic. */
+	/**
+	 * Whether a projection at the root of a query may keep a name that its argument never binds. A sub-select takes
+	 * such a name from the row around it, and so does the operand of an EXISTS that substitutes its row.
+	 */
+	static boolean mayProjectAbsentNames(Projection projection, QueryEvaluationContext context) {
+		return context.getSubstitutionBindingNames().isEmpty()
+				&& !ProjectionIterator.hasEnclosingProjection(projection, context);
+	}
+
+	/** Whether no row of the expression has a value for the name, unless the row it starts from has one. */
+	static boolean neverBinds(TupleExpr expression, String name) {
+		return !expression.getBindingNames().contains(name);
+	}
+
+	/**
+	 * Only unique-target projections of names that are bound in every row, or in none, use this fast event proof. Other
+	 * projections remain semantic.
+	 */
 	static ProjectionFrame projection(TupleExpr expression,
 			QueryEvaluationContext context) {
 		TupleExpr node = expression instanceof QueryRoot root ? root.getArg() : expression;
@@ -343,9 +360,15 @@ final class NativeBGPOrigin {
 			return null;
 		}
 		Set<String> guaranteed = source != null ? source.guaranteedOutputs : authority.guaranteedLocal;
+		boolean absentNames = source != null && mayProjectAbsentNames(projection, context);
+		HashSet<String> absent = new HashSet<>();
 		HashSet<String> unique = new HashSet<>();
 		for (var element : projection.getProjectionElemList().getElements()) {
-			if (!guaranteed.contains(element.getName())
+			boolean missing = absentNames && neverBinds(projection.getArg(), element.getName());
+			if (missing) {
+				absent.add(element.getName());
+			}
+			if (!missing && !guaranteed.contains(element.getName())
 					|| !unique.add(element.getProjectionAlias().orElse(element.getName()))) {
 				return null;
 			}
@@ -360,15 +383,18 @@ final class NativeBGPOrigin {
 				.stream()
 				.map(e -> e.getProjectionAlias().orElse(e.getName()))
 				.toArray(String[]::new);
-		return new ProjectionFrame(source, authority, names, targets,
+		return new ProjectionFrame(source, authority, names, targets, Set.copyOf(absent),
 				ProjectionIterator
 						.hasEnclosingProjection(projection, context));
 	}
 
 	record ProjectionFrame(NativeBGPOrigin source, NativeProjectionAuthorityProof authority,
-			String[] names, String[] targets, boolean inherit) {
+			String[] names, String[] targets, Set<String> absent, boolean inherit) {
 		boolean supportsInput(BindingSet input) {
 			if (!NativeBGPOrigin.supportsInput(input) || source != null && !source.supportsFrame(input)) {
+				return false;
+			}
+			if (!absent.isEmpty() && suppliesAbsentName(input)) {
 				return false;
 			}
 			if (authority != null && !BindingSetOrigin.isTrackedInput(input)) {
@@ -379,6 +405,20 @@ final class NativeBGPOrigin {
 				}
 			}
 			return true;
+		}
+
+		/** The ordinary projection can recover a name that its argument leaves unbound from the entry. */
+		private boolean suppliesAbsentName(BindingSet input) {
+			BindingSetOrigin origin = BindingSetOrigin.of(input);
+			Set<String> graphs = GraphFrameBindings.from(input).retainedParametersForTransport().keySet();
+			for (String name : absent) {
+				if (input.hasBinding(name) || origin.requestNames().contains(name)
+						|| origin.localNames().contains(name)
+						|| origin.retainedParametersForTransport().containsKey(name) || graphs.contains(name)) {
+					return true;
+				}
+			}
+			return false;
 		}
 
 		NativeRowProvenance frame(BindingSet input) {

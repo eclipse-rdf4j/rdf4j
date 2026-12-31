@@ -27,8 +27,11 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -67,6 +70,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -82,6 +86,7 @@ class LmdbNativePackedMorselsTest {
 	private static final String PREFIX = "PREFIX ex: <" + EX + ">\n";
 	private static final String NATIVE = "rdf4j.lmdb.nativeQueryEngine.enabled";
 	private static final String MASTER = "rdf4j.lmdb.packedFtree.parallel.enabled";
+	private static final String BOUNDED_GROUPS = "rdf4j.lmdb.janinoCodegen.boundedGroups";
 	private static final String[] PROPERTIES = { NATIVE, MASTER, "rdf4j.lmdb.parallel.enabled",
 			"rdf4j.lmdb.parallel.threads", "rdf4j.lmdb.parallel.maxTasks", "rdf4j.lmdb.parallel.minWorkEstimate",
 			"rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition", LmdbNativePackedMorsels.ROWS_PROPERTY,
@@ -489,6 +494,9 @@ class LmdbNativePackedMorselsTest {
 					+ "GROUP BY ?c" })
 	void optionalClassHistogramPartitionsTheClassKeys(String query) throws Exception {
 		addClassKinds();
+		if (query.contains("UNION")) {
+			addLabelsOfUnusedClasses();
+		}
 		long before = LmdbNativePackedMorsels.AGGREGATE_RUNS.get();
 		long morsels = LmdbNativePackedMorsels.MORSELS.get();
 		assertSameBag(query, LmdbNativePackedFtree.AGGREGATE_PARALLEL, null);
@@ -496,6 +504,87 @@ class LmdbNativePackedMorselsTest {
 		long partitions = LmdbNativePackedMorsels.MORSELS.get() - morsels;
 		assertTrue(partitions >= 2 && partitions <= 6,
 				"partition the six class keys, not the 128 subjects, got " + partitions + " morsels");
+	}
+
+	/** With more labels than subjects a join of the two starts from the subjects, whose classes are the keys. */
+	private void addLabelsOfUnusedClasses() throws Exception {
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			connection.begin();
+			for (int k = 0; k < 2_000; k++) {
+				connection.add(vf.createIRI(EX, "unused" + k), vf.createIRI(EX, "classLabel"),
+						vf.createLiteral("unused" + k));
+			}
+			connection.commit();
+		}
+		assertTrue(((LmdbStore) repository.getSail()).awaitDirectAdjacencyReady(60, TimeUnit.SECONDS));
+	}
+
+	/** The body of a query, what it samples, and its counts. */
+	static Stream<Arguments> samplesWithoutGroups() {
+		String kind = "?s ex:kind ?c ";
+		String union = kind + "{ ?c ex:classLabel ?l } UNION { ?c ex:classLabel ?l }";
+		String optional = kind + "OPTIONAL { ?c ex:classLabel ?l }";
+		return Stream.of(
+				Arguments.of(union, "?l", "(COUNT(?s) AS ?n)"),
+				Arguments.of(union, "DISTINCT ?l", "(COUNT(?s) AS ?n) (COUNT(DISTINCT ?l) AS ?labels)"),
+				Arguments.of(optional, "?l", "(COUNT(?s) AS ?n) (COUNT(?l) AS ?labels) (COUNT(*) AS ?rows)"),
+				Arguments.of(optional + " BIND(STR(?l) AS ?text)", "?text",
+						"(COUNT(?s) AS ?n) (COUNT(?text) AS ?texts)"),
+				Arguments.of(kind + "OPTIONAL { ?c ex:r ?l }", "?l", "(COUNT(?s) AS ?n) (COUNT(?l) AS ?labels)"));
+	}
+
+	/** A label of a class without subjects is no value of the body, so no strategy may return it. */
+	@ParameterizedTest
+	@MethodSource("samplesWithoutGroups")
+	void sampleWithoutGroupsReturnsAValueOfTheBody(String body, String sampled, String counts) throws Exception {
+		addClassKinds();
+		addLabelsOfUnusedClasses();
+		var values = generic("SELECT DISTINCT (" + sampled.replace("DISTINCT ", "") + " AS ?x) WHERE { " + body + " }",
+				null).stream().map(row -> row.getValue("x")).filter(Objects::nonNull).collect(Collectors.toSet());
+		var expected = canonical(generic("SELECT " + counts + " WHERE { " + body + " }", null));
+		String query = "SELECT (SAMPLE(" + sampled + ") AS ?x) " + counts + " WHERE { " + body + " }";
+		for (String strategy : new String[] { LmdbNativePackedFtree.AGGREGATE_SERIAL,
+				LmdbNativePackedFtree.AGGREGATE_PARALLEL, null }) {
+			var rows = evaluate(query, strategy, null);
+			assertEquals(1, rows.size(), strategy);
+			Value sample = rows.getFirst().getValue("x");
+			assertTrue(sample == null ? values.isEmpty() : values.contains(sample), strategy + ": " + sample);
+			var others = new QueryBindingSet(rows.getFirst());
+			others.removeBinding("x");
+			assertEquals(expected, canonical(List.of(others)), strategy);
+		}
+	}
+
+	/** Without the bounded group store every group keeps its sample in a state of its own. */
+	@Test
+	void sampleOfAGroupWithoutTheBoundedStoreBelongsToTheGroup() throws Exception {
+		previous.put(BOUNDED_GROUPS, System.getProperty(BOUNDED_GROUPS));
+		System.setProperty(BOUNDED_GROUPS, "false");
+		addClassKinds();
+		String body = "{ ?s ex:kind ?c OPTIONAL { ?c ex:classLabel ?l } }";
+		Map<Value, Set<Value>> values = new HashMap<>();
+		for (BindingSet row : generic("SELECT DISTINCT ?c ?l WHERE " + body, null)) {
+			var labels = values.computeIfAbsent(row.getValue("c"), key -> new HashSet<>());
+			if (row.hasBinding("l")) {
+				labels.add(row.getValue("l"));
+			}
+		}
+		var expected = canonical(generic("SELECT ?c (COUNT(?s) AS ?n) WHERE " + body + " GROUP BY ?c", null));
+		for (String strategy : new String[] { LmdbNativePackedFtree.AGGREGATE_SERIAL,
+				LmdbNativePackedFtree.AGGREGATE_PARALLEL, null }) {
+			List<BindingSet> others = new ArrayList<>();
+			for (BindingSet row : evaluate("SELECT ?c (SAMPLE(?l) AS ?x) (COUNT(?s) AS ?n) WHERE " + body
+					+ " GROUP BY ?c", strategy, null)) {
+				var labels = values.get(row.getValue("c"));
+				Value sample = row.getValue("x");
+				assertTrue(sample == null ? labels.isEmpty() : labels.contains(sample), strategy + ": " + row);
+				var other = new QueryBindingSet(row);
+				other.removeBinding("x");
+				others.add(other);
+			}
+			assertEquals(expected, canonical(others), strategy);
+		}
 	}
 
 	@Test

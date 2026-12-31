@@ -43,7 +43,6 @@ final class LmdbNativePackedAlgebraAggregate {
 		}
 		for (AggregateSpec aggregate : aggregates) {
 			if (aggregate.kind == AggKind.GROUP_CONCAT || aggregate.kind == AggKind.CUSTOM
-					|| aggregate.kind == AggKind.SAMPLE
 					|| aggregate.reducer.mergeLaw == NativeReducerCapabilities.MergeLaw.OPAQUE) {
 				return true;
 			}

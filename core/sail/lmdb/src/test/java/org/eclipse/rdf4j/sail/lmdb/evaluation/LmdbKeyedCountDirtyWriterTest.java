@@ -26,6 +26,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.DirtyWriterTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
@@ -111,8 +112,8 @@ class LmdbKeyedCountDirtyWriterTest {
 	}
 
 	/**
-	 * The count of a changed key needs the members themselves, which are read by a cursor of their own. One key needs
-	 * no second cursor over the keys.
+	 * The count of a changed key with an explicit and an inferred statement of one member needs the members themselves,
+	 * which are read by a cursor of their own. One key needs no second cursor over the keys.
 	 */
 	@ParameterizedTest
 	@CsvSource(delimiter = '|', value = {
@@ -191,7 +192,11 @@ class LmdbKeyedCountDirtyWriterTest {
 				.isTrue();
 	}
 
-	/** Commits a change of the keys that the items have, and keeps it apart from the base of the adjacency. */
+	/**
+	 * Commits a change of the keys that the items have, and keeps it apart from the base of the adjacency. A changed
+	 * row carries the number of its members, but the explicit and the inferred row of a key are only counted by their
+	 * members: the first member is in both, in another graph.
+	 */
 	private void changeCountedKeys(boolean keyIsSubject) {
 		AdjacencyEngagementTestAccess.eagerFolding(store, false);
 		for (SailRepository target : List.of(repository, reference)) {
@@ -200,11 +205,23 @@ class LmdbKeyedCountDirtyWriterTest {
 				for (int key : CHANGED) {
 					addMember(connection, keyIsSubject, iri("k" + key), iri("late"));
 				}
+				if (target == repository) {
+					addInferredFirstMembers((InferencerConnection) connection.getSailConnection(), keyIsSubject);
+				}
 				connection.commit();
 			}
 		}
 		// Resuming the applier waits until the commit is published.
 		AdjacencyEngagementTestAccess.pauseApplier(store, false);
+	}
+
+	private static void addInferredFirstMembers(InferencerConnection connection, boolean keyIsSubject) {
+		for (int key : CHANGED) {
+			IRI counted = iri("k" + key);
+			IRI member = iri("m0");
+			connection.addInferredStatement(keyIsSubject ? counted : member, iri("member"),
+					keyIsSubject ? member : counted, iri("graph"));
+		}
 	}
 
 	private static void addMember(SailRepositoryConnection connection, boolean keyIsSubject, IRI key, IRI member) {

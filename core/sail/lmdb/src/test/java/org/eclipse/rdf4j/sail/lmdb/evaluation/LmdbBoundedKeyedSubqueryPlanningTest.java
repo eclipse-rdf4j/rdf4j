@@ -148,7 +148,7 @@ class LmdbBoundedKeyedSubqueryPlanningTest {
 			connection.commit();
 			assertTrue(AdjacencyEngagementTestAccess.buildNow(store));
 			// The second round needs a committed overlay over the built base; eager folding would merge the write
-			// into the base at once and the count would again come from the run header.
+			// into the base at once and the count would again come from the base.
 			AdjacencyEngagementTestAccess.eagerFolding(store, false);
 			var query = connection.prepareTupleQuery("SELECT ?key ?n WHERE { ?choice <urn:chosen> ?key . "
 					+ "{ SELECT ?key (COUNT(DISTINCT ?v) AS ?n) WHERE { ?v <urn:member> ?key } GROUP BY ?key } }");
@@ -171,8 +171,10 @@ class LmdbBoundedKeyedSubqueryPlanningTest {
 						bag.stream()
 								.map(row -> row.getValue("key").stringValue() + "/" + row.getValue("n").stringValue())
 								.toList());
-				assertEquals(overlay ? 1L : 0L, NativeKeyedSubqueryJoinPlan.ADJACENCY_DECODE_COUNTS.get() - decoded);
-				assertEquals(overlay ? 0L : 1L, NativeKeyedSubqueryJoinPlan.ADJACENCY_METADATA_COUNTS.get() - headers);
+				assertEquals(overlay ? 1L : 0L, AdjacencyEngagementTestAccess.overlayGenerationCount(store));
+				// A changed row carries its distinct-neighbor count, so neither round decodes the neighbors.
+				assertEquals(0L, NativeKeyedSubqueryJoinPlan.ADJACENCY_DECODE_COUNTS.get() - decoded);
+				assertEquals(1L, NativeKeyedSubqueryJoinPlan.ADJACENCY_METADATA_COUNTS.get() - headers);
 				var actual = query.explain(Explanation.Level.Telemetry).toJson();
 				assertTrue(actual.contains("\"nativeBoundKeyedSubqueryArm\" : \"adjacencyDistinctCount\""), actual);
 			}
