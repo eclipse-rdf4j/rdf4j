@@ -19,6 +19,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.BitSet;
@@ -444,7 +445,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 					started = true;
 				}
 				out.writeInt(slot);
-				out.write(compactStamp);
+				out.write(plane.correctionIndex.wideCorrection() ? wideCorrectionStamp(compactStamp) : compactStamp);
 				out.postings.write(plane.correctionIndex::writeSnapshot);
 				any = true;
 			}
@@ -464,6 +465,14 @@ final class LmdbPageSummaries implements AutoCloseable {
 		LmdbSnapshotCodec.check(any);
 		out.writeInt(-1);
 		return omitted;
+	}
+
+	// The compact stamp already binds casing and runtime semantics. Derive a distinct
+	// tag only for optional corrections which older readers must skip.
+	private static byte[] wideCorrectionStamp(byte[] compactStamp) {
+		var hash = LmdbSnapshotCodec.sha256();
+		hash.update(compactStamp);
+		return hash.digest("RDF4J compact correction ranks up to 20 bits v1".getBytes(StandardCharsets.US_ASCII));
 	}
 
 	private static boolean canLendCompact(LmdbInMemoryAdjacencyIndex base, int slot, Plane plane,
@@ -1114,13 +1123,15 @@ final class LmdbPageSummaries implements AutoCloseable {
 						LmdbSnapshotCodec
 								.check(plane != null && plane.changes != null && plane.correctionIndex == null);
 						byte[] saved = in.readNBytes(compactStamp.length);
-						if (!MessageDigest.isEqual(saved, compactStamp) || pending[slot] != null) {
+						boolean wide = !MessageDigest.isEqual(saved, compactStamp);
+						if (pending[slot] != null
+								|| wide && !MessageDigest.isEqual(saved, wideCorrectionStamp(compactStamp))) {
 							in.postings.skip();
 							continue;
 						}
 						in.postings.readOptional(section -> {
 							corrections[slot / 4] = LmdbCompactLiteralPostings.readCorrectionSnapshot(section, account,
-									plane.changes);
+									plane.changes, wide);
 							return true;
 						});
 						var correction = corrections[slot / 4];
@@ -3424,7 +3435,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 				// a prior index requires complete coverage, including all older IDs.
 				catchUp = source.changes != null && source.correctionIndex == null
 						&& source.known < source.pages && !source.changes.derived()
-						&& source.changes.exceptionCount() < LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS;
+						&& (source.changes.exceptionCount() < LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS
+								|| LmdbCompactLiteralPostings.supportsCorrections(source.changes.exceptionCount()));
 				boolean refresh = (source.correctionIndex != null || catchUp)
 						&& prefix.generationCount() == 1
 						&& prefix.generation(0).firstRevision() == prefix.generation(0).revision()
@@ -3451,9 +3463,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 					if (target.changes != null
 							&& (firstBatch || refresh
 									|| target.changes.exceptionCount() > LmdbLexicalChanges.BATCH_SIZE)
-							&& !target.changes.appendsTo(source.changes) && LmdbCompactLiteralPostings.canOffer(account,
+							&& !target.changes.appendsTo(source.changes)
+							&& LmdbCompactLiteralPostings.canOfferCorrections(account,
 									target.changes.exceptionCount())) {
-						target.correctionIndex = LmdbCompactLiteralPostings.create(account,
+						target.correctionIndex = LmdbCompactLiteralPostings.createCorrections(account,
 								target.changes.exceptionCount(), source.correctionIndex);
 						if (target.correctionIndex != null) {
 							worker.captureCorrections(target);
@@ -3630,10 +3643,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 		boolean small = count <= LmdbLexicalChanges.BATCH_SIZE;
 		if (worker.unavailable() || worker.stopped()
 				|| (small && !LmdbCompactLiteralPostings.offerFirstBatch(count, 0))
-				|| !LmdbCompactLiteralPostings.canOffer(account, count)) {
+				|| !LmdbCompactLiteralPostings.canOfferCorrections(account, count)) {
 			return;
 		}
-		var index = LmdbCompactLiteralPostings.create(account, count);
+		var index = LmdbCompactLiteralPostings.createCorrections(account, count, null);
 		if (index == null) {
 			return;
 		}

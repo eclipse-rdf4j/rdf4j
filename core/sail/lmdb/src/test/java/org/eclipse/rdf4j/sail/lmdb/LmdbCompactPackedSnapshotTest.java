@@ -14,25 +14,178 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.mockito.Mockito.mock;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.List;
 
 import org.eclipse.rdf4j.sail.lmdb.csf.CsfFragmentTestSupport;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.junit.jupiter.api.Test;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbCompactPackedSnapshotTest {
 	private static final int FIRST = 65534;
 	private static final int ROOTS = 73729;
 	private static final int MASK = (1 << 17) - 1;
 	private static final long FLAT = 256L + ROOTS * (Long.BYTES + Integer.BYTES);
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.unicodePostings", value = "true")
+	void wideCorrectionsRetainCandidatesAcrossPacking() throws IOException {
+		assertThat(LmdbCompactLiteralPostings.supportsCorrections(1 << 20)).isTrue();
+		assertThat(LmdbCompactLiteralPostings.supportsCorrections((1 << 20) + 1)).isFalse();
+		checkCorrections(545_521, 20);
+		checkCorrections(272_761, 19);
+		checkCorrections(262_144, 18);
+	}
+
+	private static void checkCorrections(int count, int width) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		int mask = (1 << width) - 1;
+		assertThat(LmdbCompactLiteralPostings.supportsDomain(count)).isFalse();
+		assertThat(LmdbCompactLiteralPostings.create(account, count)).isNull();
+		long initial = 256L + 24L * count;
+		try (var pressure = account.tryCharge(LmdbAdjacencyMemoryAccount.MemoryKind.PENDING,
+				account.availableBytes() - initial + 1)) {
+			assertThat(pressure).isNotNull();
+			assertThat(LmdbCompactLiteralPostings.canOfferCorrections(account, count)).isFalse();
+			assertThat(LmdbCompactLiteralPostings.createCorrections(account, count, null)).isNull();
+		}
+		assertThat(LmdbCompactLiteralPostings.canOfferCorrections(account, count)).isTrue();
+		var data = ByteBuffer.allocate(12 + 12 * count);
+		data.putInt(mask).putInt(count).putInt(count);
+		int[] entries = new int[count];
+		var expected = new BitSet();
+		var exact = new BitSet();
+		int narrow = 0;
+		int token = feature("hel");
+		for (int rank = 0; rank < count; rank++) {
+			data.putLong(id(rank));
+			String text = token(rank, count);
+			int code = feature(text);
+			entries[rank] = (code & ~mask) | rank;
+			expected.set(rank, (code & ~mask) == (token & ~mask));
+			exact.set(rank, text.equals("hel"));
+			if ((code >>> 18) == (token >>> 18)) {
+				narrow++;
+			}
+		}
+		System.out.printf("CORRECTION width=%d roots=%d exact=%d buckets18=%d selected=%d%n", width, count,
+				exact.cardinality(), narrow, expected.cardinality());
+		Arrays.sort(entries);
+		data.asIntBuffer().put(entries);
+		byte[] canonical = data.array();
+		try (var fresh = LmdbCompactLiteralPostings.createCorrections(account, count, null)) {
+			assertThat(fresh.bytes()).isEqualTo(initial);
+			for (int i = 0; i < count; i++) {
+				if (!fresh.add(id(i), token(i, count).toCharArray(), 3)) {
+					throw new AssertionError(i);
+				}
+			}
+			assertThat(fresh.seal()).isTrue();
+			assertThat(snapshot(fresh)).isEqualTo(canonical);
+		}
+		try (var owner = LmdbCharacterSummary.create(account, LmdbAdjacencyMemoryAccount.MemoryKind.LEXICAL_SEARCH);
+				var source = new DataInputStream(new ByteArrayInputStream(canonical, 8, 4 + 8 * count));
+				var changes = LmdbLexicalChanges.readSnapshot(source, account, owner, count);
+				var input = new LmdbSnapshotInput(new ByteArrayInputStream(canonical), null);
+				var restored = LmdbCompactLiteralPostings.readCorrectionSnapshot(input, account, changes, true)) {
+			assertThat(snapshot(restored)).isEqualTo(canonical);
+			var stream = restored.candidateBatches("hel", false, null);
+			assertThat(stream).isNotNull();
+			long[] buffer = new long[997];
+			int rank = expected.nextSetBit(0);
+			for (int n; (n = stream.applyAsInt(buffer)) != 0;) {
+				assertThat(n).isBetween(1, buffer.length);
+				for (int i = 0; i < n; i++) {
+					assertEquals(id(rank), buffer[i]);
+					rank = expected.nextSetBit(rank + 1);
+				}
+			}
+			assertThat(rank).isEqualTo(-1);
+			checkStamp(account, changes, restored, true);
+			try (var legacy = new LmdbSnapshotInput(new ByteArrayInputStream(canonical), null)) {
+				assertThatThrownBy(() -> LmdbCompactLiteralPostings.readCorrectionSnapshot(legacy, account,
+						changes, false)).isInstanceOf(IOException.class);
+			}
+			shrink(restored, canonical, mask, account);
+			for (int invalid : new int[] { (1 << (width - 1)) - 1, (1 << 21) - 1, mask - 1 }) {
+				ByteBuffer.wrap(canonical).putInt(invalid);
+				try (var invalidInput = new LmdbSnapshotInput(new ByteArrayInputStream(canonical), null)) {
+					assertThatThrownBy(() -> LmdbCompactLiteralPostings.readCorrectionSnapshot(invalidInput,
+							account, changes, true)).isInstanceOf(IOException.class);
+				}
+			}
+			exact.andNot(expected);
+			assertThat(exact.isEmpty()).isTrue();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void checkStamp(LmdbAdjacencyMemoryAccount account, LmdbLexicalChanges changes,
+			LmdbCompactLiteralPostings index, boolean wide) throws IOException {
+		var descriptor = new ByteArrayOutputStream();
+		try (var table = LmdbPageSummaries.create(1, account);
+				var output = new LmdbSnapshotOutput(descriptor, new ByteArrayOutputStream());
+				var postings = new LmdbSnapshotSection.Writer(output, account, 1)) {
+			int slot = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			long[] words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			words[5] = -1;
+			assertThat(table.install(slot, 1, 0, words, 0)).isTrue();
+			table.plane(slot).changes = changes.retain();
+			table.plane(slot).correctionIndex = index.retain();
+			output.postings = postings;
+			var stamp = new byte[32];
+			table.writeRecovered(output, stamp, mock(LmdbInMemoryAdjacencyIndex.class), true);
+			// Section version, correction table marker and slot precede the codec fingerprint.
+			byte[] saved = Arrays.copyOfRange(descriptor.toByteArray(), 12, 44);
+			assertThat(Arrays.equals(stamp, saved)).isEqualTo(!wide);
+		}
+	}
+
+	private static void shrink(LmdbCompactLiteralPostings prior, byte[] canonical, int mask,
+			LmdbAdjacencyMemoryAccount account) throws IOException {
+		// Keep a 17-bit rank population but never pretend to recover lost fingerprint bits.
+		int count = 65_537;
+		var prefix = Arrays.copyOfRange(canonical, 8, 12 + 8 * count);
+		ByteBuffer.wrap(prefix).putInt(count);
+		try (var owner = LmdbCharacterSummary.create(account, LmdbAdjacencyMemoryAccount.MemoryKind.LEXICAL_SEARCH);
+				var source = new DataInputStream(new ByteArrayInputStream(prefix));
+				var changes = LmdbLexicalChanges.readSnapshot(source, account, owner, count);
+				var shrunk = LmdbCompactLiteralPostings.createCorrections(account, count, prior)) {
+			assertThat(shrunk.sealCorrections(prior, changes, account, null, 0)).isTrue();
+			checkStamp(account, changes, shrunk, mask > 0x3ffff);
+			byte[] saved = snapshot(shrunk);
+			assertThat(ByteBuffer.wrap(saved).getInt()).isEqualTo(mask);
+			try (var input = new LmdbSnapshotInput(new ByteArrayInputStream(saved), null);
+					var reopened = LmdbCompactLiteralPostings.readCorrectionSnapshot(input, account, changes,
+							mask > 0x3ffff)) {
+				assertThat(snapshot(reopened)).isEqualTo(saved);
+				assertThat(reopened.candidates("hmr", false)).contains(id(0));
+				assertThat(reopened.candidates("o11", false)).contains(id(1));
+			}
+		}
+	}
+
+	private static String token(int rank, int count) {
+		if (rank < 2) {
+			return rank == 0 ? "hmr" : "o11";
+		}
+		if (rank >= count - 4097) {
+			return "hel";
+		}
+		return new String(new char[] { (char) ('a' + rank % 26), (char) ('a' + rank / 26 % 26),
+				(char) ('a' + rank / 676 % 26) });
+	}
 
 	@Test
 	void cancellationAtEndOfInputPreventsPublication() throws IOException {

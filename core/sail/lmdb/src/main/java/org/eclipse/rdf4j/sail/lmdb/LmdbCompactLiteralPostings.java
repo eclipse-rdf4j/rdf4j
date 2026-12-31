@@ -30,13 +30,15 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 /**
  * Complete scalar trigrams for one small, immutable incoming literal domain. Both raw and whole-string lowercase
  * streams contribute to one posting. Any hit, including an alternative casing or a collision, requires verification.
- * Entries use 16 to 18 ordinal bits and the remaining 15 to 13 non-sign bits for the fingerprint. A wider owner admits
- * more collisions, never missing occurrences. Always derive its width before subtracting corrections. The entire
- * attempt is disposable until the exact root and quad populations are proven. Never serialize this cache as a regular
- * trigram index or transfer local ordinals to a changed domain.
+ * Base entries use 16 to 18 ordinal bits. Correction entries allow up to 20. The remaining 15 to 11 non-sign bits
+ * encode the fingerprint. A wider owner admits more collisions, never missing occurrences. Always derive its width
+ * before subtracting corrections. The entire attempt is disposable until the exact root and quad populations are
+ * proven. Never serialize this cache as a regular trigram index or transfer local ordinals to a changed domain.
  */
 final class LmdbCompactLiteralPostings implements AutoCloseable {
 	private static final int MIN_AUTOMATIC_KEYS = 64;
+	// Keep at least eleven fingerprint bits and three packed ranks within one long.
+	private static final int MAX_CORRECTIONS = 1 << 20;
 
 	private final int ordinalMask;
 	private final int domainKeys;
@@ -435,6 +437,28 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		if (!supportsDomain(keys)) {
 			return null;
 		}
+		return allocateOwner(account, keys, prior);
+	}
+
+	static boolean supportsCorrections(long keys) {
+		return keys >= 2 && keys <= MAX_CORRECTIONS && LmdbTrigramIndex.unicodeEnabled();
+	}
+
+	static boolean canOfferCorrections(LmdbAdjacencyMemoryAccount account, long keys) {
+		if (keys < LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS) {
+			return canOffer(account, keys);
+		}
+		// A full correction owner must fund all IDs and its initial events up front.
+		return supportsCorrections(keys) && account.fitsSearchGrowth(allocationBytes((int) keys, 4 * (int) keys));
+	}
+
+	static LmdbCompactLiteralPostings createCorrections(LmdbAdjacencyMemoryAccount account, long keys,
+			LmdbCompactLiteralPostings prior) {
+		return supportsCorrections(keys) ? allocateOwner(account, keys, prior) : null;
+	}
+
+	private static LmdbCompactLiteralPostings allocateOwner(LmdbAdjacencyMemoryAccount account, long keys,
+			LmdbCompactLiteralPostings prior) {
 		// A deletion may shrink the rank space, but cannot recover feature bits
 		// omitted from the prior postings. Use one precision for old and fresh rows.
 		int width = prior == null ? mask(keys) : Math.max(mask(keys), prior.ordinalMask);
@@ -1284,7 +1308,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				start += 4;
 			}
 		} else {
-			// Three adjacent ranks need at most 54 bits. Read a second word only on a crossing.
+			// Three adjacent ranks need at most 60 bits. Read a second word only on a crossing.
 			int width = rankBits;
 			int mask = (1 << width) - 1;
 			long bit = (long) start * width;
@@ -1410,16 +1434,27 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	static LmdbCompactLiteralPostings readSnapshot(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account,
 			KeyDomain domain, LmdbLexicalChanges changes, LmdbFoldedPostingRanks.Capture capture, int slot)
 			throws IOException {
-		return readSnapshot(in, account, domain, changes, false, capture, slot);
+		return readSnapshot(in, account, domain, changes, false, false, capture, slot);
+	}
+
+	// Exactly 2^18 ranks still fit in 18 bits, but the legacy reader requires
+	// fewer roots. A shrunken owner may also retain a wider fingerprint mask.
+	boolean wideCorrection() {
+		return wideCorrection(roots, ordinalMask);
+	}
+
+	private static boolean wideCorrection(int roots, int ordinalMask) {
+		return roots >= LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS || ordinalMask > 0x3ffff;
 	}
 
 	static LmdbCompactLiteralPostings readCorrectionSnapshot(LmdbSnapshotInput in,
-			LmdbAdjacencyMemoryAccount account, LmdbLexicalChanges changes) throws IOException {
-		return readSnapshot(in, account, null, changes, true, null, -1);
+			LmdbAdjacencyMemoryAccount account, LmdbLexicalChanges changes, boolean wide) throws IOException {
+		return readSnapshot(in, account, null, changes, true, wide, null, -1);
 	}
 
 	private static LmdbCompactLiteralPostings readSnapshot(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account,
-			KeyDomain domain, LmdbLexicalChanges changes, boolean correction, LmdbFoldedPostingRanks.Capture capture,
+			KeyDomain domain, LmdbLexicalChanges changes, boolean correction, boolean wide,
+			LmdbFoldedPostingRanks.Capture capture,
 			int slot) throws IOException {
 		int ordinalMask = in.readInt();
 		int roots = in.readInt();
@@ -1428,9 +1463,10 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		// additions, which are outside its rank space. In either case
 		// the ordered IDs below must cover every uncorrected live key.
 		boolean valid = correction
-				? supportsDomain(roots) && (roots > LmdbLexicalChanges.BATCH_SIZE || roots == changes.exceptionCount())
+				? wide == wideCorrection(roots, ordinalMask) && supportsCorrections(roots)
+						&& (roots > LmdbLexicalChanges.BATCH_SIZE || roots == changes.exceptionCount())
 						&& roots <= changes.exceptionCount()
-						&& validWidth(ordinalMask, roots, LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS - 1)
+						&& validWidth(ordinalMask, roots, MAX_CORRECTIONS)
 				: plausible(roots, ordinalMask, domain.keyCount(), changes);
 		LmdbSnapshotCodec.check(valid && events > 0 && events <= Integer.MAX_VALUE - 8L
 				&& events <= (long) roots * ((1L << 31) / (ordinalMask + 1)));
