@@ -12,10 +12,13 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
 import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.File;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongPredicate;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryResults;
@@ -69,6 +72,69 @@ class LmdbDualPostingAccessTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	@Test
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.REQUIRE_EXISTING_POSTINGS, value = "false")
+	void restoredSliceServesEarlyAndBound(@TempDir File directory) throws Exception {
+		var oracle = new SailRepository(new MemoryStore());
+		try (var reference = oracle.getConnection()) {
+			seed(reference);
+			var source = new LmdbStore(directory,
+					MappedPostingFixture.config(true).setInlineLiterals(false).setDirectAdjacencyBuildOnStart(false));
+			var repo = new SailRepository(source);
+			LmdbDirectAdjacencyStore direct;
+			try (var writer = repo.getConnection()) {
+				direct = source.getBackingStore().directAdjacencyStore();
+				seed(writer);
+				assertThat(direct.rebuildNowForTest()).isTrue();
+				direct.awaitCompactionForTest();
+				direct.publishedStateForTest().base().awaitLexicalForTest();
+				assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS))
+						.isTrue();
+			} finally {
+				repo.shutDown();
+			}
+			assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+			System.setProperty(LmdbAdjacencyCheckpoint.REQUIRE_EXISTING_POSTINGS, "true");
+			var image = directory.toPath().resolve("adjacency.snapshot");
+			var key = LmdbSnapshotFileKey.read(image);
+			for (int restart = 0; restart < 2; restart++) {
+				var store = new LmdbStore(directory, MappedPostingFixture.config(true).setInlineLiterals(false));
+				var restored = new SailRepository(store);
+				try (var reader = restored.getConnection()) {
+					assertThat(store.awaitDirectAdjacencyReady(45, TimeUnit.SECONDS)).isTrue();
+					var backing = store.getBackingStore();
+					direct = backing.directAdjacencyStore();
+					var base = direct.publishedStateForTest().base();
+					assertThat(base.lexicalDiagnostics()).contains("lexical=restored")
+							.doesNotContain("+replay", "postingRepairReads=");
+					assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+					var early = check(reader, reference, SELECT + SEARCH, 3, false);
+					var joined = check(reader, reference, SELECT + "VALUES ?s { <urn:a> <urn:a> <urn:b> } "
+							+ "?s <urn:country> <urn:no> . " + SEARCH, 2, true);
+					assertThat(joined).isEqualTo(early);
+					var vf = reader.getValueFactory();
+					var label = backing.valueStore().getId(vf.createIRI(LABEL));
+					var hit = backing.valueStore().getId(vf.createLiteral("Helmet", "en"));
+					try (var pin = direct.acquire(base.baseRevision())) {
+						LongPredicate screen;
+						try (var view = (LmdbDirectNativeAdjacency) direct.adjacency(pin, label, false, true)) {
+							screen = LmdbLiteralPostingLookup.exclusions(view, "helmet", true);
+							assertThat(screen).isNotNull();
+							assertThat(screen.test(hit)).isFalse();
+						}
+						assertThatIllegalStateException().isThrownBy(() -> screen.test(hit));
+					}
+				} finally {
+					restored.shutDown();
+				}
+				assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+				assertThat(LmdbSnapshotFileKey.read(image)).isEqualTo(key);
+			}
+		} finally {
+			oracle.shutDown();
+		}
+	}
+
 	private static void seed(RepositoryConnection db) {
 		var vf = SimpleValueFactory.getInstance();
 		var label = vf.createIRI(LABEL);
@@ -113,6 +179,7 @@ class LmdbDualPostingAccessTest {
 			assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).as("joined residuals")
 					.isLessThanOrEqualTo(2);
 			assertThat(work(root, "lexicalCandidateIdsActual")).as("no predicate enumeration").isZero();
+			assertThat(work(root, "lexicalPostingBatchSkipsActual")).as("buffered rejections").isPositive();
 		} else {
 			assertThat(work(root, "lexicalCandidateScansActual")).isPositive();
 		}

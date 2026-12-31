@@ -445,7 +445,7 @@ final class LmdbNativeLexicalCandidates {
 		// Only the current, non-replayed producer may discard buffered quads. The first
 		// possible object still needs normal binding, context checks and residual evaluation.
 		void skipBufferedMisses(JoinCursor join) {
-			if (postingSize < 0 || !join.patternRightActive || join.patternBatchMemory == null
+			if (postingSize < 0 && exclusions == null || !join.patternRightActive || join.patternBatchMemory == null
 					|| join.capturingReplay || join.rightMaterialized) {
 				return;
 			}
@@ -453,7 +453,11 @@ final class LmdbNativeLexicalCandidates {
 			int end = join.patternBatchRows;
 			long[] batch = join.patternBatchMemory.values();
 			int next = start;
-			while (next < end && outsidePosting(batch[(next << 2) + TripleIndex.OBJ_IDX], postingSize)) {
+			while (next < end) {
+				long id = batch[(next << 2) + TripleIndex.OBJ_IDX];
+				if (exclusions != null ? id <= 0 || !exclusions.test(id) : !outsidePosting(id, postingSize)) {
+					break;
+				}
 				next++;
 			}
 			if (next > start) {

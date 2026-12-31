@@ -330,6 +330,7 @@ final class LmdbAdjacencyCheckpoint {
 				long before = summaries.bytes;
 				long pricingStart = System.nanoTime();
 				summaries.priceRestoredRegions();
+				summaries.indexCompactGroups(index, this::restoring);
 				pricingNanos = System.nanoTime() - pricingStart;
 				// Count the private image's growth once, excluding scratch and unrelated readers.
 				pricingBytes = summaries.bytes - before;
@@ -489,6 +490,10 @@ final class LmdbAdjacencyCheckpoint {
 
 	void onSaved(long regionBytes, long headroom, Runnable beforeFirst, Runnable completed, MappingSink sink) {
 		mapping = new Mapping(regionBytes, headroom, beforeFirst, completed, sink);
+	}
+
+	private synchronized boolean restoring() {
+		return !stopping;
 	}
 
 	private synchronized boolean current(LmdbSnapshotJournal pending, long cut) {

@@ -262,6 +262,38 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 	}
 
+	// Private build or verified clean restore only. Reserve optional navigation after primary admissions.
+	void indexCompactGroups(LmdbInMemoryAdjacencyIndex base, BooleanSupplier current) {
+		if (!Boolean.getBoolean("rdf4j.lmdb.adjacency.dualAccess")) {
+			return;
+		}
+		try (var scratch = account.tryChargeSearch(32L + Long.BYTES * (long) planes.length)) {
+			if (scratch == null) {
+				return;
+			}
+			long[] growth = new long[planes.length];
+			int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			for (int slot = incoming; slot < planes.length && current.getAsBoolean()
+					&& !Thread.currentThread().isInterrupted(); slot += 4) {
+				var plane = planes[slot];
+				if (plane == null || plane.firstSlot >= 0 && plane.firstSlot != slot) {
+					continue;
+				}
+				if (plane.sharesCharacters()) {
+					plane.bytes += growth[plane.characterSource];
+				} else if (plane.changes == null && plane.characters != null && plane.characters.hasCompactPostings()
+						&& plane.characters.covers(base.csfBase().quadCount(slot / 4, incoming))) {
+					var compact = plane.characters.compactPostings();
+					long before = compact.bytes();
+					compact.indexGroups(base.keyDomain(slot / 4, incoming));
+					growth[slot] = compact.bytes() - before;
+					plane.bytes += growth[slot];
+					bytes += growth[slot];
+				}
+			}
+		}
+	}
+
 	boolean hasCompactPostings() {
 		for (int slot = 0; slot < planes.length; slot++) {
 			if (planes[slot] != null && planes[slot].correctionIndex != null) {
