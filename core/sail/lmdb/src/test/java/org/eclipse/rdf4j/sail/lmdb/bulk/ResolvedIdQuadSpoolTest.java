@@ -25,7 +25,6 @@ import java.lang.reflect.Method;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Arrays;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
@@ -640,7 +639,7 @@ class ResolvedIdQuadSpoolTest {
 	private static long lookup(PartitionValueDictionary dictionary, byte[] key) throws Exception {
 		int partition = (int) CanonicalTermCodec.routeHash64(key) & (dictionary.partitionCount() - 1);
 		try (PartitionValueDictionary.PartitionReader reader = dictionary.openPartition(partition)) {
-			assertThat(Arrays.stream(reader.getClass().getDeclaredFields()).map(Field::getType))
+			assertThat(reader.getClass().getDeclaredFields()).extracting(Field::getGenericType)
 					.contains(MemorySegment.class)
 					.doesNotContain(FileChannel.class);
 			return reader.lookup(key);
