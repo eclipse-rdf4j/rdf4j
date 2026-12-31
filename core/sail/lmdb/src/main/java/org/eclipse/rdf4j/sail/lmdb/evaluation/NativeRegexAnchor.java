@@ -38,13 +38,29 @@ final class NativeRegexAnchor {
 		boolean insensitive = flags.indexOf('i') >= 0;
 		var run = new StringBuilder(Math.min(pattern.length(), 64));
 		String best = "";
+		int groups = 0;
 		for (int i = 0; i < pattern.length();) {
 			int point = pattern.codePointAt(i);
 			i += Character.charCount(point);
 			if (!quoted) {
 				switch (point) {
-				case '(', ')', '|', '{', '}', ']':
-					// An alternative, scope or counted repetition may remove a required run.
+				case '(':
+					// A mandatory capture or plain non-capturing group consumes its body exactly once.
+					// Keep contiguous runs across its delimiters. Decline flags, assertions and other scopes.
+					if (pattern.startsWith("?:", i)) {
+						i += 2;
+					} else if (pattern.startsWith("?", i)) {
+						return null;
+					}
+					groups++;
+					continue;
+				case ')':
+					if (--groups < 0 || i < pattern.length() && "?*+{".indexOf(pattern.charAt(i)) >= 0) {
+						return null;
+					}
+					continue;
+				case '|', '{', '}', ']':
+					// An alternative or counted repetition may remove a required run.
 					return null;
 				case '[':
 					int end = pattern.indexOf(']', i);
@@ -97,6 +113,9 @@ final class NativeRegexAnchor {
 			if (point >= 0) {
 				run.appendCodePoint(point);
 			}
+		}
+		if (groups != 0) {
+			return null;
 		}
 		return run.length() > best.length() ? run.toString() : best;
 	}
