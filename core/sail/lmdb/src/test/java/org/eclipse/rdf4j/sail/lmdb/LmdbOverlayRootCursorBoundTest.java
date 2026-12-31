@@ -14,7 +14,10 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -1235,15 +1238,61 @@ class LmdbOverlayRootCursorBoundTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	@ParameterizedTest
+	@CsvSource({ "false,false", "true,false", "false,true" })
+	void clippedCountsUseCertifiedRange(boolean mixed, boolean varying) throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 27);
+		long[] roots = new long[97];
+		Arrays.setAll(roots, i -> uri(1000 + i));
+		long[] removed = { roots[5], roots[20], roots[29], roots[80] };
+		try (var base = LmdbPagedCsfBaseBuilder.build(new Scanner(roots, mixed, varying),
+				LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 17);
+				var charge = account.tryCharge(MemoryKind.JAVA_METADATA, LmdbOverlayPages.reservationBytes(4))) {
+			var keys = base.keyDomain(base.bindPredicate(PREDICATE), PLANE);
+			var pages = LmdbOverlayPages.plan(null, keys, removed, new long[4], new int[5], roots.length - 4,
+					charge, null);
+			assertThat(pages.pageCount()).isEqualTo(5);
+			var tracked = spy(keys);
+			doAnswer(call -> spy(keys.pageCursor((long) call.getArgument(0), (long) call.getArgument(1))))
+					.when(tracked)
+					.pageCursor(anyLong(), anyLong());
+			var cursor = pages.new Cursor(null, tracked, 0, pages.pageCount());
+			int seen = 0;
+			for (int size : new int[] { 5, 14, 8, 50, 16 }) {
+				assertThat(cursor.advance()).isTrue();
+				assertThat(cursor.rows).isEqualTo(size);
+				int extra = varying ? (size + 1 - (seen & 1)) / 2 : 0;
+				assertThat(cursor.quads).isEqualTo(size * (mixed ? 3L : 1L) + extra);
+				assertThat(cursor.fibers).isEqualTo(size * (mixed ? 2 : 1) + extra);
+				for (int j = 0; j < size; j++) {
+					assertThat(cursor.delegate.rootAt(cursor.offset + j)).isEqualTo(roots[seen++]);
+				}
+				seen++;
+				if (!mixed) {
+					verify(cursor.delegate, never()).rootQuadCount(anyInt());
+					verify(cursor.delegate, never()).rootFiberCount(anyInt());
+				}
+			}
+			assertThat(cursor.advance()).isFalse();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	private static final class Scanner implements AdjacencySourceScanner {
 		private final long[] roots;
 		private final boolean mixed;
+		private final boolean varying;
 
 		Scanner(long[] roots) {
 			this(roots, false);
 		}
 
 		Scanner(long[] roots, boolean mixed) {
+			this(roots, mixed, false);
+		}
+
+		Scanner(long[] roots, boolean mixed, boolean varying) {
+			this.varying = varying;
 			this.mixed = mixed;
 			this.roots = Arrays.stream(roots)
 					.boxed()
@@ -1275,10 +1324,10 @@ class LmdbOverlayRootCursorBoundTest {
 					}
 				}
 				consumer.end();
-				if (mixed) {
+				if (mixed || varying) {
 					consumer.begin(uri(201), PREDICATE, LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT);
-					for (long root : roots) {
-						consumer.pair(root, 0L);
+					for (int i = 0; i < roots.length; i += varying ? 2 : 1) {
+						consumer.pair(roots[i], 0L);
 					}
 					consumer.end();
 				}
@@ -1288,11 +1337,13 @@ class LmdbOverlayRootCursorBoundTest {
 		@Override
 		public void scanIncoming(boolean explicit, GroupConsumer consumer) {
 			if (explicit) {
-				for (long root : roots) {
-					consumer.begin(root, PREDICATE, PLANE);
+				for (int i = 0; i < roots.length; i++) {
+					consumer.begin(roots[i], PREDICATE, PLANE);
 					consumer.pair(NEIGHBOR, 0L);
 					if (mixed) {
 						consumer.pair(NEIGHBOR, GRAPH);
+					}
+					if (mixed || varying && (i & 1) == 0) {
 						consumer.pair(uri(201), 0L);
 					}
 					consumer.end();

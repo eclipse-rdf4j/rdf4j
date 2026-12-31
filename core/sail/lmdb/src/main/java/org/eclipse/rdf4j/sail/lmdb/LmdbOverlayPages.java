@@ -374,6 +374,15 @@ final class LmdbOverlayPages {
 			if (partial) {
 				offset = (int) (bounds >>> 32);
 				rows = (int) bounds - offset;
+				// With one quad per fiber the clipped totals coincide, even for uneven root degrees.
+				if (delegate.hasUnitFiberWeights()) {
+					long count = delegate.rootRangeQuadCount(offset, offset + rows);
+					if (count >= 0) {
+						quads = count;
+						fibers = Math.toIntExact(count);
+						return true;
+					}
+				}
 				quads = 0;
 				fibers = 0;
 				for (int i = offset; i < offset + rows; i++) {
