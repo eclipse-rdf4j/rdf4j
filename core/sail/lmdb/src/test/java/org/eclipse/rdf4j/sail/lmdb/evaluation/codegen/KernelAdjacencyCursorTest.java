@@ -558,6 +558,76 @@ class KernelAdjacencyCursorTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(ints = { 4095, 4096, 4097, -1 })
+	void countsSparseNamedContextsOnceAcrossWitnessBoundary(int first) {
+		for (boolean reverse : List.of(false, true)) {
+			for (boolean fixed : List.of(false, true)) {
+				for (boolean accepts : List.of(false, true)) {
+					checkSparseWitness(first, reverse, fixed, accepts);
+				}
+			}
+		}
+	}
+
+	private static void checkSparseWitness(int first, boolean reverse, boolean fixed, boolean accepts) {
+		// Place witnesses around the sixteenth 256-row boundary and a full batch after it.
+		// Mirror the interior hits to scan both orders without disturbing the sorted neighbor ids.
+		long[] neighbors = new long[12_289];
+		long[] contexts = new long[neighbors.length];
+		long wanted = 73L;
+		int last = contexts.length - 1;
+		for (int i = 0; i <= last; i++) {
+			neighbors[i] = 100L + i;
+			int offset = reverse ? last - i : i;
+			if (first >= 0 && (offset == first || offset == first + 256 || offset == first + 257
+					|| offset == last - first)) {
+				contexts[i] = wanted;
+			} else if (fixed && (offset & 1) != 0) {
+				contexts[i] = 71L;
+			}
+		}
+		PageFixture pages = new PageFixture(List.of(Page.accepted(51L, neighbors, contexts)));
+		var program = new KernelProjectionCursor.Program() {
+			int roots;
+
+			@Override
+			public boolean enter(int grain, long predicate, KernelAdjacencyCursor cursor) {
+				if (grain == KernelProjectionCursor.ROOT) {
+					roots++;
+					assertEquals(51L, cursor.rootId());
+					assertEquals(first + 1L, cursor.contextValuesCopied());
+					return accepts;
+				}
+				return true;
+			}
+
+			@Override
+			public void restore(int grain) {
+			}
+		};
+		var manager = LmdbQueryMemoryManager.createForTesting(1L << 20, 1L << 20);
+		int root = 1 << KernelProjectionCursor.ROOT;
+		try (var ledger = manager.openQuery();
+				var projection = KernelProjectionCursor.open(KernelProjectionCursor.fixed(pages.adjacency()),
+						program, root, root, false, fixed, wanted, !fixed, null, ledger, 0)) {
+			assertNotNull(projection);
+			if (first >= 0 && accepts) {
+				assertTrue(projection.advance());
+				assertEquals(KernelProjectionCursor.ROOT, projection.grain());
+				assertEquals(4L, projection.weight());
+			}
+			assertFalse(projection.advance());
+			assertEquals(first < 0 ? 0 : 1, program.roots);
+			long expected = first < 0 || accepts ? contexts.length : first + 1L;
+			assertEquals(expected, projection.contextValuesCopied());
+			assertEquals(expected, projection.neighborValuesCopied());
+			assertEquals(0L, projection.fibersVisited());
+		}
+		assertTrue(pages.pageCursorClosed);
+		assertEquals(0L, manager.usedBytes());
+	}
+
 	@Test
 	void physicalCopyCountersCountReturnedFibersAndContexts() {
 		PageFixture pages = new PageFixture(List.of(
