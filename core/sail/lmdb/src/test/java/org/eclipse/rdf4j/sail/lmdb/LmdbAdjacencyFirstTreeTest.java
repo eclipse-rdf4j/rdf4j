@@ -20,6 +20,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -174,6 +175,65 @@ class LmdbAdjacencyFirstTreeTest {
 			set.release();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void rangeMergeRetainsBalancedSubtreesAfterOriginalPinDrains() {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		var first = sealed(account, 1, 1, 2, 3, 4, 5, 6, 7, 8, Long.MIN_VALUE, -1L);
+		var second = sealed(account, 2, 7, 9);
+		var third = sealed(account, 3, 7, 8, 10);
+		var tail = sealed(account, 4, 8, -1L);
+		var pinned = new LmdbAdjacencyOverlaySet(new LmdbAdjacencyDeltaGeneration[] { first, second, third, tail },
+				mock(LmdbAdjacencyContextCatalog.class), new long[0]);
+		var merged = sealed(account, 3, 7, 8, 9, 10);
+		merged.coversFrom(2);
+		long surviving = first.retainedBytes() + merged.retainedBytes() + tail.retainedBytes();
+		long overlapping = surviving + second.retainedBytes() + third.retainedBytes();
+		account.refuseKindForTest(MemoryKind.JAVA_METADATA);
+		first.retain();
+		tail.retain();
+		var replacement = new LmdbAdjacencyDeltaGeneration[] { first, merged, tail };
+		var current = pinned.withReplacedRange(replacement, 1, 2, mock(LmdbAdjacencyContextCatalog.class),
+				new long[0], pinned.liveLogicalBytes(), null);
+		try {
+			try {
+				assertThat(account.totalChargedBytes()).isEqualTo(overlapping);
+				assertThat(current.latestRowNodesSharedWithForTest(pinned)).isPositive();
+				assertThat(pinned.findLatest(7, 0, 7).generation()).isSameAs(third);
+				assertThat(pinned.findLatest(8, 0, 7).generation()).isSameAs(tail);
+			} finally {
+				pinned.release();
+			}
+			assertThat(account.totalChargedBytes()).isEqualTo(surviving);
+			var keys = new ArrayList<Long>();
+			current.forEachLatestRow((g, index, row) -> {
+				long key = g.rowKeyAt(row);
+				keys.add(key);
+				assertThat(g).isSameAs(replacement[index]);
+				var latest = current.findLatest(key, 0, 7);
+				assertThat(latest.generation()).isSameAs(g);
+				assertThat(latest.rowIndex()).isEqualTo(row);
+			});
+			assertThat(keys).containsExactly(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L, Long.MIN_VALUE, -1L);
+			assertThat(current.findLatest(1, 0, 7).generation()).isSameAs(first);
+			assertThat(current.findLatest(7, 0, 7).generation()).isSameAs(merged);
+			assertThat(current.findLatest(8, 0, 7).generation()).isSameAs(tail);
+			assertThat(current.findLatest(-1L, 0, 7).generation()).isSameAs(tail);
+		} finally {
+			current.release();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static LmdbAdjacencyDeltaGeneration sealed(LmdbAdjacencyMemoryAccount account, long revision,
+			long... keys) {
+		assertThat(account.tryReserve(MemoryKind.DELTA, 4096)).isTrue();
+		var arena = new LmdbAdjacencyArena(4096);
+		long[] predicates = new long[keys.length];
+		Arrays.fill(predicates, 7L);
+		return new LmdbAdjacencyDeltaGeneration(revision, arena, LmdbAdjacencyArenaCatalog.of(arena), account, 4096,
+				keys, new byte[keys.length], predicates, new long[keys.length]);
 	}
 
 	private static LmdbAdjacencyDeltaGeneration generation(int revision, long... keys) {
