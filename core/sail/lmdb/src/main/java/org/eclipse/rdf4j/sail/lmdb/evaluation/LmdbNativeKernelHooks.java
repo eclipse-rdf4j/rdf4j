@@ -938,8 +938,13 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		if (start < (closing ? 1 : 2)) {
 			return;
 		}
-		// Only mandatory probes may precede the label. No other filter can share its hook.
+		// DISTINCT can turn an unprojected mandatory branch into a presence check.
+		// It adds no binding and cannot share the optional arm's filter hook.
 		for (int i = 1; i < start; i++) {
+			if (optional && pipeline.get(i) instanceof LmdbNativeKernelIr.Exists witness
+					&& !witness.negated && witness.simplePresence()) {
+				continue;
+			}
 			if (!(pipeline.get(i) instanceof LmdbNativeKernelIr.Probe probe) || probe.ctxActive()) {
 				return;
 			}

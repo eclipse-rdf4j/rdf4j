@@ -103,7 +103,12 @@ class LmdbLatePostingChainTest {
 			check(writer, reference, tags + flags + "OPTIONAL { " + selected + " }", 13, "irKernel", true);
 			check(writer, reference, tags + shared + selected, 4, "irKernel", true);
 			check(writer, reference, tags + flags + selected.replace("'en'", "'fr'"), 0, "irKernel", true);
-			checkEarlyHit(writer, tags + flags + selected.replace("'ford'", "'decoy'"));
+			// The flag is mandatory but hidden by projection. Six different tag/label pairs
+			// and one null extension remain after eliminating duplicate flags.
+			String optional = tags + flags + "OPTIONAL { " + selected + " }";
+			check(writer, reference, optional, 7, "irKernel", true, "DISTINCT ?s ?t ?o");
+			checkEarlyHit(writer, tags + flags + selected.replace("'ford'", "'decoy'"), false);
+			checkEarlyHit(writer, optional.replace("'ford'", "'decoy'"), true);
 			// A decoy edge must null-extend even if the subject is already bound by the outer row.
 			checkNullable(writer, reference, tags + flags, false);
 			checkNullable(writer, reference, tags + flags, true);
@@ -114,11 +119,12 @@ class LmdbLatePostingChainTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
-	private static void checkEarlyHit(RepositoryConnection writer, String body) {
+	private static void checkEarlyHit(RepositoryConnection writer, String body, boolean distinct) {
+		String projection = distinct ? "DISTINCT ?s ?t ?o" : "?s ?t ?f ?o";
 		for (String strategy : List.of("auto", "irKernel", "irKernelInterpreted")) {
 			for (int limit : new int[] { 1, 100 }) {
 				long before = LmdbQueryMemoryManager.process().usedBytes();
-				String text = "SELECT ?s ?t ?f ?o WHERE { " + body + " } LIMIT " + limit;
+				String text = "SELECT " + projection + " WHERE { " + body + " } LIMIT " + limit;
 				var query = (SailTupleQuery) writer.prepareTupleQuery(text);
 				if (!strategy.equals("auto")) {
 					query.setForcedLmdbExecutionStrategy(strategy);
@@ -126,17 +132,26 @@ class LmdbLatePostingChainTest {
 				query.setIncludeInferred(false);
 				query.setLmdbResultCacheRequested(false);
 				try (var rows = query.evaluate()) {
-					assertThat(QueryResults.asList(rows)).hasSize(limit)
+					var values = QueryResults.asList(rows);
+					if (distinct) {
+						assertThat(values).doesNotHaveDuplicates();
+					}
+					assertThat(values).hasSize(limit)
 							.allSatisfy(row -> assertThat(row.getValue("o").stringValue()).startsWith("decoy-"));
 				}
 				var report = query.explain(Explanation.Level.Telemetry);
 				var plan = report.toGenericPlanNode();
-				boolean nested = strategy.equals("auto") && limit == 1;
-				String route = nested ? "nestedLoop" : strategy.equals("auto") ? "irKernel" : strategy;
+				boolean direct = strategy.equals("auto") && limit == 1;
+				String route = strategy.equals("auto") ? "irKernel" : strategy;
+				if (direct) {
+					route = distinct ? "orderedDistinct" : "nestedLoop";
+				}
 				assertThat(report.toString()).contains("strategy: " + route);
 				assertThat(work(plan, "lexicalMembershipProbesActual")).isZero();
-				assertThat(work(plan, "nativeRowTermDomainEvaluationsActual")).isEqualTo(limit);
-				assertThat(work(plan, "nativeIrValueFilterEvaluationsActual")).isEqualTo(nested ? 0 : limit);
+				// With DISTINCT outside the kernel, the first fill returns a complete batch.
+				int terms = distinct && !direct ? 256 : limit;
+				assertThat(work(plan, "nativeRowTermDomainEvaluationsActual")).isEqualTo(terms);
+				assertThat(work(plan, "nativeIrValueFilterEvaluationsActual")).isEqualTo(direct ? 0 : terms);
 				assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
 			}
 		}
@@ -198,7 +213,12 @@ class LmdbLatePostingChainTest {
 
 	private static void check(RepositoryConnection writer, RepositoryConnection reference, String body,
 			int size, String automatic, boolean bounded) throws Exception {
-		String text = "SELECT ?s ?t ?f ?o WHERE { " + body + " }" + (bounded ? " LIMIT 100" : "");
+		check(writer, reference, body, size, automatic, bounded, "?s ?t ?f ?o");
+	}
+
+	private static void check(RepositoryConnection writer, RepositoryConnection reference, String body,
+			int size, String automatic, boolean bounded, String projection) throws Exception {
+		String text = "SELECT " + projection + " WHERE { " + body + " }" + (bounded ? " LIMIT 100" : "");
 		var expected = reference.prepareTupleQuery(text);
 		expected.setIncludeInferred(false);
 		try (var oracleRows = expected.evaluate()) {
