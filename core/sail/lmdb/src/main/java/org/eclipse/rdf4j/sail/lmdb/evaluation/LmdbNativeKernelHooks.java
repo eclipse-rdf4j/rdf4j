@@ -578,6 +578,57 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		return !first.bySubject && !second.bySubject && first.predicate != second.predicate ? filter : null;
 	}
 
+	// A short VALUES domain may not justify enumerating a global posting. Bind only a directory that can
+	// reject individual incoming IDs. A possible hit always returns to the original expression.
+	void bindValuesDirectory(LmdbNativeKernelIr.Kernel kernel, LmdbNativeKernelBindings bindings,
+			BoundDomains domains, NativeLmdbQuerySource.NativeAdjacency[] views, RowState row) throws IOException {
+		if (domains.count() != 1 || domains.length(0) < CHAIN_POSTING_SAMPLE || bindings.keyDomains[0].literal == null
+				|| filters.length != 1 || filters[0].argSlots.length != 1 || sharedExclusions != null
+				|| !(kernel.terminal instanceof LmdbNativeKernelIr.Emit emit) || emit.distinct
+				|| emit.mods.limit >= 0 || emit.mods.offset != 0 || emit.mods.orderKeys != null
+				|| !LmdbNativeLexicalCandidates.Start.unrestricted(row) || row.hashedExpressionDomains
+				|| !MembershipFilter.dualAccessEnabled() || !LmdbNativeStructuralPlan.cleanInput(row)) {
+			return;
+		}
+		var pipeline = kernel.pipeline;
+		int adjacency;
+		int label;
+		if (pipeline.size() == 2 && pipeline.getFirst() instanceof LmdbNativeKernelIr.SipDomainProbe join
+				&& !join.ctxActive() && join.valueCol != join.keyCol) {
+			adjacency = join.probeAdjacency;
+			label = join.valueCol;
+		} else if (pipeline.size() == 4 && pipeline.getFirst() instanceof LmdbNativeKernelIr.EnumerateDomain domain
+				&& pipeline.get(1) instanceof LmdbNativeKernelIr.ProbeClose close && !close.dynamic
+				&& close.key.kind == LmdbNativeKernelIr.Operand.COL && close.key.index == domain.col
+				&& close.target.kind == LmdbNativeKernelIr.Operand.CONST
+				&& pipeline.get(2) instanceof LmdbNativeKernelIr.Probe probe && !probe.ctxActive()
+				&& probe.key.kind == LmdbNativeKernelIr.Operand.COL && probe.key.index == domain.col
+				&& probe.valueCol != domain.col) {
+			adjacency = probe.adjacency;
+			label = probe.valueCol;
+		} else {
+			return;
+		}
+		var request = adjacencyRequests[adjacency];
+		if (!request.bySubject || label < 0 || views[adjacency] == null || views[adjacency].hasDeferredCounts()
+				|| !(pipeline.getLast() instanceof LmdbNativeKernelIr.FilterValue filter)
+				|| filter.scalar != KernelScalar.Operation.CONTAINS || !filter.probesUnaryMemo()
+				|| filter.args[0].kind != LmdbNativeKernelIr.Operand.COL
+				|| filter.args[0].index != label) {
+			return;
+		}
+		var hook = filters[filter.filterId];
+		var screen = MembershipFilter.openExclusions(request.predicate, hook.argSlots[0], hook.source.filter, scratch);
+		if (screen != null) {
+			if (screen.hasBoundDirectory()) {
+				sharedFilterId = filter.filterId;
+				sharedExclusions = screen;
+			} else {
+				screen.close();
+			}
+		}
+	}
+
 	// Only a serial, mandatory outgoing probe or a pattern-backed object run supplies the
 	// predicate proof. Each evaluation still supplies both current operands in hook argument order.
 	void bindNeedle(LmdbNativeKernelIr.Kernel kernel, LmdbNativeKernelBindings bindings,

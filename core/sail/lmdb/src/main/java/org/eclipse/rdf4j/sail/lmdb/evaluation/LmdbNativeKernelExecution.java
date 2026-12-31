@@ -2259,6 +2259,7 @@ final class LmdbNativeKernelExecution {
 				domains = restriction.afterBinding(domains);
 			}
 			if (hooks != null) {
+				hooks.bindValuesDirectory(lowered.kernel, lowered.bindings, domains, views, row);
 				hooks.bindNeedle(lowered.kernel, lowered.bindings, domains, views, row);
 				if (domains.count() <= 1 && restriction == null) {
 					hooks.bindLabelPeer(lowered.kernel, views, row, domains.count());

@@ -1789,11 +1789,18 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	// caller's ordinary filter intact. Keep even the largest lookup directory bounded.
 	LongPredicate foldedExclusions(String needle, boolean lower, LongPredicate reserve) {
 		needle = postingNeedle(needle, lower);
-		if (!compatible || !hasText() || needle == null || needle.length() != 3) {
+		if (!compatible || !hasText() || needle == null || needle.length() < 3 || needle.length() > Long.SIZE) {
+			return null;
+		}
+		// Leave complete small lists (including proven empty windows) to the ordinary
+		// membership path. A positive here still needs the original full expression.
+		if (needle.length() > 3 && smallLists(new SmallWindows(needle)) != null) {
 			return null;
 		}
 		var lists = new Posting[4];
-		if (sealedAnchors(needle, lists).count() != 1) {
+		// Each selected folded window is necessary. Borrow only the smallest by
+		// batch count, without building or intersecting a second posting directory.
+		if (sealedAnchors(needle, lists).count() == 0) {
 			return null;
 		}
 		var driver = lists[0];
@@ -1805,6 +1812,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		var blocks = new LmdbLexicalPostingBlock[driver.sealed.count];
 		for (var block = driver.sealed; block != null; block = block.previous) {
+			if (Thread.currentThread().isInterrupted()) {
+				throw new CancellationException();
+			}
 			blocks[block.count - 1] = block;
 		}
 		var telemetry = LmdbRuntimeProperties.active().postingTelemetry;

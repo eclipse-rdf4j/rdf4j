@@ -12,10 +12,12 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.File;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
@@ -42,6 +44,83 @@ class LmdbLargeBoundProbeTest {
 	private static final String SELECT = "SELECT ?s ?o WHERE { ";
 
 	@Test
+	void longerConstantKeepsResidualAndRejectsDisjointIds(@TempDir File directory) throws Exception {
+		var store = new LmdbStore(directory,
+				MappedPostingFixture.config(true)
+						.setInlineLiterals(false)
+						.setDirectAdjacencyBuildOnStart(false)
+						.setDirectAdjacencyMaxBytes(512L << 20));
+		var repo = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account;
+		try (var writer = repo.getConnection()) {
+			var direct = store.getBackingStore().directAdjacencyStore();
+			account = direct.memoryAccount();
+			seed(writer, true);
+			var vf = SimpleValueFactory.getInstance();
+			var label = vf.createIRI(LABEL);
+			writer.begin();
+			writer.add(vf.createIRI("urn:a"), label, vf.createLiteral("Com-yes", "en"));
+			writer.add(vf.createIRI("urn:b"), label, vf.createLiteral("Com-no-yes", "en"));
+			writer.commit();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			long predicate = store.getBackingStore().valueStore().getId(label);
+			try (var pin = direct.acquire(direct.publishedStateForTest().appliedRevision());
+					var view = direct.adjacency(pin, predicate, false, true)) {
+				var tiny = new LmdbQueryMemoryManager(128, 128);
+				try (var ledger = tiny.openQuery(); var reservation = ledger.reserveIfAvailable(1)) {
+					assertThat(LmdbLiteralPostingLookup.exclusions(view, "com-yes", true,
+							reservation::tryGrowIfAvailable)).isNull();
+					assertThat(tiny.usedBytes()).isOne();
+				}
+				assertThat(tiny.usedBytes()).isZero();
+				var funded = new LmdbQueryMemoryManager(4096, 4096);
+				try (var ledger = funded.openQuery(); var reservation = ledger.reserveIfAvailable(1)) {
+					assertThat(LmdbLiteralPostingLookup.exclusions(view, "com-zzz", true,
+							reservation::tryGrowIfAvailable)).isNull();
+					assertThat(LmdbLiteralPostingLookup.exclusions(view, "com-yes".repeat(10), true,
+							reservation::tryGrowIfAvailable)).isNull();
+					assertThat(funded.usedBytes()).isOne();
+					try {
+						assertThatThrownBy(() -> LmdbLiteralPostingLookup.exclusions(view, "com-yes", true, bytes -> {
+							boolean granted = reservation.tryGrowIfAvailable(bytes);
+							Thread.currentThread().interrupt();
+							return granted;
+						})).isInstanceOf(CancellationException.class);
+					} finally {
+						Thread.interrupted();
+					}
+					assertThat(funded.usedBytes()).isGreaterThan(1);
+				}
+				assertThat(funded.usedBytes()).isZero();
+			}
+			long reserved = LmdbQueryMemoryManager.process().usedBytes();
+			var query = (SailTupleQuery) writer.prepareTupleQuery(SELECT + "VALUES ?s { <urn:a> <urn:a> <urn:b> } "
+					+ "?s <urn:country> <urn:no> . " + SEARCH.replace("com", "com-yes"));
+			query.setIncludeInferred(false);
+			query.setLmdbResultCacheRequested(false);
+			query.setForcedLmdbExecutionStrategy("nestedLoop");
+			try (var rows = query.evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("o").stringValue()))
+						.containsExactly("Com-yes", "Com-yes");
+			}
+			var root = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(work(root, "lexicalCandidateIdsActual")).isZero();
+			// "Com", "Com-no-yes" and the true hit require the original filter.
+			assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).as("long joined residuals")
+					.isLessThanOrEqualTo(5);
+			assertThat(work(root, "lexicalFoldedFenceMissesActual")
+					+ work(root, "lexicalFoldedBlockProbesActual")).isEqualTo(1024);
+			assertThat(work(root, "lexicalFoldedTailProbesActual")).isPositive();
+			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(reserved);
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void boundProbeSkipsLargeDisjointPrefix(@TempDir File directory) throws Exception {
 		var store = new LmdbStore(directory,
 				MappedPostingFixture.config(true)
@@ -53,7 +132,7 @@ class LmdbLargeBoundProbeTest {
 		try (var writer = repo.getConnection()) {
 			var direct = store.getBackingStore().directAdjacencyStore();
 			account = direct.memoryAccount();
-			seed(writer);
+			seed(writer, false);
 			assertThat(direct.rebuildNowForTest()).isTrue();
 			direct.awaitCompactionForTest();
 			direct.publishedStateForTest().base().awaitLexicalForTest();
@@ -115,7 +194,7 @@ class LmdbLargeBoundProbeTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
-	private static void seed(RepositoryConnection db) {
+	private static void seed(RepositoryConnection db, boolean broadPeer) {
 		var vf = SimpleValueFactory.getInstance();
 		var label = vf.createIRI(LABEL);
 		var a = vf.createIRI("urn:a");
@@ -131,7 +210,7 @@ class LmdbLargeBoundProbeTest {
 				db.begin();
 			}
 			String prefix = i >= 190_000 || i % 512 == 1 && i >= 1024 ? "com-" : "co-om-cm-";
-			db.add(i < 1024 ? b : c, label, vf.createLiteral(prefix + i, "en"));
+			db.add(i < 1024 ? b : c, label, vf.createLiteral(prefix + (broadPeer ? "yes-" : "") + i, "en"));
 		}
 		db.commit();
 		db.begin();
