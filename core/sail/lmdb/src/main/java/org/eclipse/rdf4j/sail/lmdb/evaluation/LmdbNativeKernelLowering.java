@@ -1328,7 +1328,7 @@ final class LmdbNativeKernelLowering {
 			}
 		}
 		Lowered lowered = builder.buildAggregate(groupSlots, aggregates, having,
-				distinctExpected(arg, row, groupSlots.length > 0));
+				distinctExpected(arg, row, groupSlots.length > 0, aggregates));
 		if (lowered == null) {
 			return aggregateDeclineOrBridge(arg, row, groupSlots, aggregates, having, declineTarget, builder.reason);
 		}
@@ -1655,7 +1655,7 @@ final class LmdbNativeKernelLowering {
 				}
 				if (admitted) {
 					Lowered lowered = factored.buildAggregate(groupSlots, aggregates, having,
-							distinctExpected(arg, row, groupSlots.length > 0));
+							distinctExpected(arg, row, groupSlots.length > 0, aggregates));
 					if (lowered != null && LmdbNativeKernelIr.factorPlan(lowered.kernel) != null)
 						return lowered;
 				}
@@ -1663,11 +1663,12 @@ final class LmdbNativeKernelLowering {
 		}
 		bridge.lowerPlanRows(arg, requiredMask, countsOnly);
 		return bridge.buildAggregate(groupSlots, aggregates, having,
-				distinctExpected(arg, row, groupSlots.length > 0));
+				distinctExpected(arg, row, groupSlots.length > 0, aggregates));
 	}
 
-	private static int distinctExpected(SlotPlan arg, RowState row, boolean grouped) {
-		if (grouped) {
+	private static int distinctExpected(SlotPlan arg, RowState row, boolean grouped, AggregateSpec[] aggregates) {
+		// Sizing a DISTINCT set may probe a mapped root for a bound input. No other accumulator uses this hint.
+		if (grouped || Arrays.stream(aggregates).noneMatch(spec -> spec.distinct)) {
 			// A total-row estimate is not a per-group estimate. Keep the bounded default rather than multiply a large
 			// guess by every group.
 			return 16;
