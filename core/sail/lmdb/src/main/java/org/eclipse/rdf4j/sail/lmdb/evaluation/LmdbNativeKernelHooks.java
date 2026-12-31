@@ -1564,6 +1564,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		long rowKey = 0;
 		LmdbNativeStructuralFilter.MaskTree tree = null;
 		LmdbNativeLexicalCandidates.Union group = null;
+		LmdbNativeLexicalCandidates.Posting required = null;
 		if (filter >= 0) {
 			var hook = filters[filter];
 			if (hook.argSlots.length != 1) {
@@ -1598,7 +1599,27 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			if (negative == null && group == null && predicate == null && scan == null && tree == null
 					&& (hook.scalar == null || hook.scalar.tree() == null
 							|| hook.scalar.tree().strings().isEmpty())) {
-				return null;
+				// A residual such as REGEX may have a necessary substring without any
+				// scalar string operation. Only screen small selective lists on an unrestricted
+				// incoming enumeration. Every survivor still runs the original filter.
+				var proof = hook.source.filter.capabilities();
+				if (groupLayout != null || !proof.replaySafe() || proof.effects() != EffectClass.PURE
+						|| !LmdbNativeLexicalCandidates.Start.unrestricted(scratch)
+						|| !LmdbNativeStructuralPlan.cleanInput(scratch) || view.hasDeferredCounts()) {
+					return null;
+				}
+				var anchors = LmdbNativeLexicalCandidates.anchors(hook.source.filter, hook.argSlots[0]);
+				var metadata = anchors == null ? null : scratch.source.accessMetadata();
+				if (metadata == null) {
+					return null;
+				}
+				long keys = view.keyCount();
+				required = anchors.choose(metadata, adjacencyRequests[adjacency].predicate,
+						p -> LmdbNativeLexicalCandidates.boundedPosting(p, scratch)
+								&& p.maximumIds() <= keys / 8 && p.searchSteps() <= keys);
+				if (required == null) {
+					return null;
+				}
 			}
 		} else {
 			var recipe = binds[bind].lexicalInteger();
@@ -1670,7 +1691,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				program.dictionary(this, scan);
 			}
 		}
-		if (program != null && group != null) {
+		if (program != null && required != null) {
+			program.candidates(adjacencyRequests[adjacency].predicate, required.recipe(), memory);
+		} else if (program != null && group != null) {
 			program.candidates(group, memory);
 		} else if (program != null && filter >= 0 && tree == null && !adjacencyRequests[adjacency].bySubject) {
 			var hook = filters[filter];
