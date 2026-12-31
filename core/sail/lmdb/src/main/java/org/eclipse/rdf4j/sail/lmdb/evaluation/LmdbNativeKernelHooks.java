@@ -84,6 +84,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private static final int MAX_PAIR_SITES = 4;
 	private static final int CHAIN_POSTING_SAMPLE = 256;
 	private int pairSites;
+	private int unaryRetrySites;
 	private ExtraSite[] extraSites;
 	private int sampledPairs;
 	private long pairSketch;
@@ -247,6 +248,11 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			this.adjacencyRequests = bindings.adjacencies;
 			this.filters = filterHooks;
 			initPairSites(liveRow);
+			// Sequential hooks use the binding array itself. Only forkFilterHooks constructs a separate
+			// filter array for a worker whose first input may be an arbitrary partition boundary.
+			if (filterHooks != bindings.filterHooks) {
+				unaryRetrySites = pairSites;
+			}
 			this.binds = bindHooks;
 			this.bindInputs = new long[binds.length][];
 			this.bindPrevious = new long[binds.length][];
@@ -1899,16 +1905,35 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		long sketch;
 		if (extra == null) {
 			sampled = sampledPairs++;
+			if (sampled < 0) {
+				return null;
+			}
 			pairSketch |= 1L << bucket;
 			sketch = pairSketch;
 		} else {
 			sampled = extra.sampled++;
+			if (sampled < 0) {
+				return null;
+			}
 			extra.sketch |= 1L << bucket;
 			sketch = extra.sketch;
 		}
 		if (sampled < LmdbNativeCompiledBoolean.PAIR_SAMPLE) {
 			if (!LmdbNativeCompiledBoolean.worthGroupingPairs(sketch)) {
-				pairSites &= ~(1 << site);
+				// A worker may start inside a diverse run, then spend the rest of the query
+				// on repeated values. Allow one fresh unary sample after a batch of inputs.
+				if ((unaryRetrySites & (1 << site)) != 0 && filters[site].argSlots.length == 1) {
+					unaryRetrySites &= ~(1 << site);
+					if (extra == null) {
+						sampledPairs = -LmdbNativeParallelKernelRows.FILL_ROWS;
+						pairSketch = 0;
+					} else {
+						extra.sampled = -LmdbNativeParallelKernelRows.FILL_ROWS;
+						extra.sketch = 0;
+					}
+				} else {
+					pairSites &= ~(1 << site);
+				}
 			}
 			return null;
 		}

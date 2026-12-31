@@ -74,7 +74,19 @@ class LmdbKernelNeedleResidualTest {
 		checkRegisters(mode, unary, 1);
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "retry", "distinct", "limited", "refused", "resident", "noThirdSample" })
+	void workerSamplesOnceMoreOnlyForDiverseUnaryPrefixes(String mode) {
+		checkRegisters(mode, true, 0, true);
+		checkRegisters(mode, true, 1, true);
+	}
+
 	private static void checkRegisters(String mode, boolean unary, int site) {
+		checkRegisters(mode, unary, site, false);
+	}
+
+	private static void checkRegisters(String mode, boolean unary, int site, boolean worker) {
+		int rows = worker ? 1024 : 128;
 		var slots = Map.of("label", 0, "needle", 1);
 		var layout = new NativeSlotLayout(slots, null);
 		layout.freeze(List.of("label", "needle"));
@@ -118,7 +130,8 @@ class LmdbKernelNeedleResidualTest {
 		var budget = LmdbQueryMemoryManager.createForTesting(65536, 65536);
 		try {
 			LmdbNativeHashJoin.queryMemoryOverride = budget;
-			var hooks = new LmdbNativeKernelHooks(row, bindings);
+			var hooks = worker ? new LmdbNativeKernelHooks(row, bindings, sites.clone())
+					: new LmdbNativeKernelHooks(row, bindings);
 			var ledger = row.memoryScope.ledger(budget);
 			boolean pressure = mode.equals("refused") || mode.equals("resident");
 			try (var block = pressure
@@ -134,7 +147,7 @@ class LmdbKernelNeedleResidualTest {
 				}
 				long before = budget.usedBytes();
 				var work = new KernelWorkCounters();
-				for (int i = 0; i < 128; i++) {
+				for (int i = 0; i < rows; i++) {
 					long right = 41 + (i & 1);
 					long left = 41 ^ Long.rotateLeft(41 ^ right, 31);
 					if (mode.equals("distinct")) {
@@ -142,15 +155,21 @@ class LmdbKernelNeedleResidualTest {
 						right = left + (i & 1);
 					}
 					if (unary) {
-						long id = mode.equals("distinct") ? left : right;
+						long id = worker && (i < 160 || mode.equals("noThirdSample") && i < 480)
+								? 41 + i
+								: mode.equals("distinct") ? left : right;
 						assertThat(unaryResult(hooks, site, id, work)).isEqualTo((i & 1) == 0);
 						assertThat(work.valueFilterEvaluations()).isEqualTo(calls.get());
 					} else {
 						assertThat(hooks.testScalar(site, left, right, -1)).isEqualTo((i & 1) == 0);
 					}
 				}
-				if (mode.equals("collision") || mode.equals("reuse")) {
-					assertThat(calls).hasValue(34);
+				if (mode.equals("collision") || mode.equals("reuse") || mode.equals("retry")) {
+					if (worker) {
+						assertThat(calls.get()).isBetween(256, 322);
+					} else {
+						assertThat(calls).hasValue(34);
+					}
 					assertThat(budget.usedBytes() - before).isEqualTo(NativeLexicalPairMemo.BYTES);
 					row.cancellation.requestCancellation();
 					assertThatThrownBy(() -> {
@@ -163,7 +182,7 @@ class LmdbKernelNeedleResidualTest {
 							.isInstanceOfSatisfying(KernelQueryCancelledException.class,
 									signal -> assertThat(row.cancellation.owns(signal)).isTrue());
 				} else {
-					assertThat(calls).hasValue(128);
+					assertThat(calls).hasValue(rows);
 					assertThat(budget.usedBytes()).isEqualTo(before);
 				}
 			} finally {
@@ -172,7 +191,7 @@ class LmdbKernelNeedleResidualTest {
 		} finally {
 			LmdbNativeHashJoin.queryMemoryOverride = previous;
 		}
-		verify(stats).recordFilterOutcome(expression, 64, 64);
+		verify(stats).recordFilterOutcome(expression, rows / 2, rows / 2);
 		assertThat(budget.usedBytes()).isZero();
 	}
 
