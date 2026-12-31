@@ -92,7 +92,7 @@ class LmdbAdjacencyRewriteParityTest {
 					: Set.of("nestedLoop", "batch");
 			case UNION -> count ? Set.of("nestedLoop", "irAggregate", "irAggregateInterpreted")
 					: Set.of("nestedLoop", "irKernel", "irKernelInterpreted");
-			case VALUES_UNION -> count ? Set.of() : Set.of("nestedLoop", "batch", "irKernel", "irKernelInterpreted");
+			case VALUES_UNION -> Set.of("nestedLoop", "batch", "irKernel", "irKernelInterpreted");
 			case BOUND_UNION -> Set.of();
 			};
 		}
@@ -299,12 +299,7 @@ class LmdbAdjacencyRewriteParityTest {
 			assertThat(paths).as("generic execution of %s", text).isEmpty();
 			return;
 		}
-		boolean genericCount = shape == Shape.VALUES_UNION && count;
-		if (genericCount) {
-			assertThat(paths).as("VALUES count uses generic evaluation").isEmpty();
-		} else {
-			assertThat(paths).as("native execution of %s", text).isNotEmpty();
-		}
+		assertThat(paths).as("native execution of %s", text).isNotEmpty();
 		if (!adjacencyEnabled) {
 			assertThat(paths).as("adjacency disabled for %s", text)
 					.noneMatch(path -> path.startsWith("structuralCount") || path.startsWith("adjacencyAggregate"));
@@ -315,8 +310,8 @@ class LmdbAdjacencyRewriteParityTest {
 				.stream()
 				.filter(LmdbNativeForceableStrategies::isForceable)
 				.toList();
-		if (shape == Shape.BOUND_UNION || genericCount) {
-			// Neither a conflicting initial binding nor the generic VALUES count advertises a forceable plan.
+		if (shape == Shape.BOUND_UNION) {
+			// A conflicting initial binding does not advertise a forceable plan.
 			assertThat(candidates).as("%s bindings=%s", text, query.getBindings()).isEmpty();
 			return;
 		}
@@ -339,13 +334,21 @@ class LmdbAdjacencyRewriteParityTest {
 			// The top-level aggregate fallback reports its state representation. A factorized
 			// row plan reports its chunk pipeline. Ordering can append another stage to the path.
 			String route = switch (candidate) {
-			case "nestedLoop" -> count ? "aggState" : "nestedLoop";
+			// The count over VALUES is generic: its leaves are native, and report their own route.
+			case "nestedLoop" -> count && shape != Shape.VALUES_UNION ? "aggState" : "nestedLoop";
 			case "factorizedRows" -> "chunkPipeline";
 			default -> candidate;
 			};
 			assertThat(actual).as("forced %s for %s", candidate, text).isNotEmpty();
-			String first = actual.getFirst().split(" [|] ", 2)[0];
-			assertThat(first.equals(route) || first.startsWith(route + "("))
+			// A projection that evaluates its input in a query scope of its own reports itself before that input.
+			String[] stages = actual.stream()
+					.filter(path -> !path.equals("nativeProjectionBoundary"))
+					.findFirst()
+					.orElseThrow()
+					.split(" [|] ");
+			// The full sort can be forced as well. It is the last stage: it reports itself after the rows it sorts.
+			String stage = candidate.equals("orderedFullSort") ? stages[stages.length - 1] : stages[0];
+			assertThat(stage.equals(route) || stage.startsWith(route + "("))
 					.as("forced %s for %s, observed %s", candidate, text, actual)
 					.isTrue();
 		}

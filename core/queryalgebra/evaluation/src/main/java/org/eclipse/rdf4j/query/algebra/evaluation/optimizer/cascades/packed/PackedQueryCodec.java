@@ -314,6 +314,11 @@ final class PackedQueryCodec {
 		return -1;
 	}
 
+	/** Whether the payload flags of a binding assignment say that it has rows, whatever else they say about them. */
+	static boolean hasRows(int assignmentFlags) {
+		return (assignmentFlags & PackedPlanMaterializer.DERIVED_VALUES) != 0;
+	}
+
 	private static boolean assignmentMatches(PackedQuery query, int relationId, BindingSetAssignment assignment) {
 		requireRepeatableBindingSets(assignment, "cache relation " + relationId);
 		int payloadId = query.relPayload(relationId);
@@ -328,8 +333,8 @@ final class PackedQueryCodec {
 			}
 		}
 		Iterable<BindingSet> rows = assignment.getBindingSets();
-		if (rows == null || (query.payloadFlags(payloadId) & 1) == 0) {
-			return rows == null && (query.payloadFlags(payloadId) & 1) == 0;
+		if (rows == null || !hasRows(query.payloadFlags(payloadId))) {
+			return rows == null && !hasRows(query.payloadFlags(payloadId));
 		}
 		Iterator<BindingSet> iterator = rows.iterator();
 		for (int ordinal = 0; ordinal < query.payloadChildCount(payloadId); ordinal++) {
@@ -776,7 +781,7 @@ final class PackedQueryCodec {
 		private void seedBindingSetAssignmentFact(int relationId, int groupId) {
 			int assignmentPayloadId = relations.payloadId(relationId);
 			int nameSetId = payloads.payloadId(assignmentPayloadId);
-			if (payloads.childCount(nameSetId) != 1 || payloads.executionDomainId(assignmentPayloadId) != 1) {
+			if (payloads.childCount(nameSetId) != 1 || !hasRows(payloads.executionDomainId(assignmentPayloadId))) {
 				return;
 			}
 			int nameId = payloads.childGroupId(nameSetId, 0);

@@ -257,7 +257,7 @@ class NativeWorkerPlanBinder implements AutoCloseable {
 		if (input instanceof MultiValuePatternPlan multi) {
 			return new MultiValuePatternPlan(context.source(), multi.constrainedSlot, multi.constants,
 					multi.alternatives, multi.fallback, multi.exactFilterRewrite, multi.exactProbeCount,
-					multi.membershipEquivalent);
+					multi.membershipEquivalent, multi.completeStoredDomain);
 		}
 		if (input instanceof PatternPlan || input instanceof ValuesPlan || input instanceof EmptyPlan
 				|| input instanceof SingletonPlan || input instanceof TripleTermScanPlan) {

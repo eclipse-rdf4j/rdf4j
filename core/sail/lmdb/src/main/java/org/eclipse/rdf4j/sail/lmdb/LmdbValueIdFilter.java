@@ -363,6 +363,23 @@ public final class LmdbValueIdFilter {
 		return requiredKinds.isEmpty() && !namedDomain;
 	}
 
+	/**
+	 * The term kinds that this restriction accepts, one bit per {@link ValueIds#termKind(long) kind}, when it tests the
+	 * kind of a single field and nothing else about it. Otherwise -1.
+	 */
+	public int acceptedTermKinds() {
+		if (namedDomain || requiredKinds.size() != 1) {
+			return -1;
+		}
+		return switch (requiredKinds.values().iterator().next()) {
+		case IRI -> 1 << ValueIds.TERM_KIND_IRI;
+		case BNODE -> 1 << ValueIds.TERM_KIND_BNODE;
+		case LITERAL -> 1 << ValueIds.TERM_KIND_LITERAL;
+		case RESOURCE -> 1 << ValueIds.TERM_KIND_IRI | 1 << ValueIds.TERM_KIND_BNODE;
+		default -> -1;
+		};
+	}
+
 	/** Whether the only pushed selection is the same literal test already evaluated by a whole-plane aggregate. */
 	public static boolean coveredByLiteralTest(StatementPattern pattern, String literalVariable) {
 		var filter = fromStatementPattern(pattern);

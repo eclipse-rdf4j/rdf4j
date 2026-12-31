@@ -117,6 +117,7 @@ import org.eclipse.rdf4j.query.algebra.ValueExprTripleRef;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.VariableScopeChange;
 import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.CompleteStoredDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.MaterializeTupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.EvidenceGuarantee;
@@ -626,6 +627,11 @@ final class PackedPlanMaterializer {
 		return group;
 	}
 
+	/** Payload flag of a binding assignment that has rows. The planner sets it on the assignments that it derives. */
+	static final int DERIVED_VALUES = 1;
+	/** Payload flag of a derived assignment that holds the complete stored domain of the pattern that it anchors. */
+	static final int COMPLETE_STORED_DOMAIN = 2;
+
 	private static BindingSetAssignment bindingSetAssignment(PackedQuery query, int payloadId, int sourceRelId) {
 		requirePayload(query, payloadId, PackedPayloadOp.BINDING_SET_ASSIGNMENT);
 		BindingSetAssignment assignment = new BindingSetAssignment();
@@ -639,7 +645,7 @@ final class PackedPlanMaterializer {
 			}
 			return assignment;
 		}
-		if ((query.payloadFlags(payloadId) & 1) != 0) {
+		if ((query.payloadFlags(payloadId) & DERIVED_VALUES) != 0) {
 			// Rows the planner derived itself from a finite filter domain: one variable, distinct values, and the
 			// filter they replace is gone. An engine may fold such an assignment into exact per-value probes, which
 			// it must not do for a VALUES block of the query (duplicate rows there are solutions).
@@ -651,6 +657,9 @@ final class PackedPlanMaterializer {
 				rows.add(bindingRow(query, query.payloadChild(payloadId, ordinal), stableRows));
 			}
 			assignment.setBindingSets(stableRows ? List.copyOf(rows) : rows);
+			if ((query.payloadFlags(payloadId) & COMPLETE_STORED_DOMAIN) != 0) {
+				CompleteStoredDomain.mark(assignment);
+			}
 			recordExactlyEmpty(assignment, rows);
 		}
 		return assignment;

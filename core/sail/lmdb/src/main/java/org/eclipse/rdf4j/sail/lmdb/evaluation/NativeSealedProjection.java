@@ -2394,7 +2394,7 @@ final class NativeSealedProjection {
 			if (nativeStep.canServeDistinctConsumer()) {
 				return new Choice(nativeStep.withConsumerDistinct(), semantic, RuntimeFeedbackTarget.NO_OP);
 			}
-			return nativeStep.canServeGeneratedKeyConsumer()
+			return nativeStep.canServeGeneratedKeyConsumer() || nativeStep.canServeUnboundKeyConsumer()
 					? new Choice(nativeStep.withOwnDistinct(), semantic, RuntimeFeedbackTarget.NO_OP)
 					: this;
 		}

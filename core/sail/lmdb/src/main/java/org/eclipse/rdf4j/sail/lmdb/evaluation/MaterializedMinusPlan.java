@@ -49,7 +49,7 @@ final class MaterializedMinusPlan implements SlotPlan {
 	final int[] keys;
 	/** The algebra operator that owns the execution records. */
 	private final TupleExpr operator;
-	private final boolean assuredKeys;
+	final boolean assuredKeys;
 	/** Counts the kept and the removed left rows for the planner; null for an operator that is no filter. */
 	private final NativeBooleanFilter outcomes;
 	private final RuntimeFeedbackTarget rightRowCount;

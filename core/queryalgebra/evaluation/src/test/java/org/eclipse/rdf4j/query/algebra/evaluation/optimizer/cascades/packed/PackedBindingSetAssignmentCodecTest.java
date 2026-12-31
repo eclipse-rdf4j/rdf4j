@@ -13,6 +13,8 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -52,5 +54,14 @@ class PackedBindingSetAssignmentCodecTest {
 						"rows=" + rows + " ordinal=" + i);
 			}
 		}
+	}
+
+	/** The rows of a complete stored domain are a value domain like those of every other VALUES. */
+	@Test
+	void theFlagOfACompleteStoredDomainDoesNotHideTheRows() {
+		assertFalse(PackedQueryCodec.hasRows(0));
+		assertTrue(PackedQueryCodec.hasRows(PackedPlanMaterializer.DERIVED_VALUES));
+		assertTrue(PackedQueryCodec
+				.hasRows(PackedPlanMaterializer.DERIVED_VALUES | PackedPlanMaterializer.COMPLETE_STORED_DOMAIN));
 	}
 }

@@ -44,6 +44,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.OrderedEv
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.PreparedRestrictionPlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.BindingScopeAnalysis;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.explanation.QueryExplanationContext;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.IdCapability;
 
@@ -177,7 +178,9 @@ final class LmdbNativeAggregateCompiler {
 
 	private static QueryEvaluationStep recordCompiledFragment(TupleExpr expr, CompileResult result) {
 		if (result.step != null) {
-			LmdbNativeStrategyPreview.inspect(result.step);
+			if (!NativeExactOriginStep.runsOrdinary(expr, QueryExplanationContext.bindings())) {
+				LmdbNativeStrategyPreview.inspect(result.step);
+			}
 			if (LmdbNativeExplain.recordsExecutionPaths(expr)) {
 				LmdbNativeExplain.mark(expr, result.kind, physicalPlan(result.step));
 			}

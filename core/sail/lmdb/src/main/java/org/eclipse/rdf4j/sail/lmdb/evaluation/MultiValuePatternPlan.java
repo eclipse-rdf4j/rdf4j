@@ -29,6 +29,8 @@ final class MultiValuePatternPlan implements SlotPlan {
 	final boolean exactFilterRewrite;
 	final int exactProbeCount;
 	final boolean membershipEquivalent;
+	/** Whether the constants are every stored value of a pattern in the same join, so that they restrict nothing. */
+	final boolean completeStoredDomain;
 	final long producedMask;
 	final double staticEstimate;
 
@@ -45,14 +47,23 @@ final class MultiValuePatternPlan implements SlotPlan {
 	MultiValuePatternPlan(NativeLmdbQuerySource source, int constrainedSlot, long[] constants,
 			PatternPlan[] alternatives, PatternPlan fallback, boolean exactFilterRewrite, int exactProbeCount,
 			boolean sameProjectedSlots) {
+		this(source, constrainedSlot, constants, alternatives, fallback, exactFilterRewrite, exactProbeCount,
+				sameProjectedSlots, false);
+	}
+
+	MultiValuePatternPlan(NativeLmdbQuerySource source, int constrainedSlot, long[] constants,
+			PatternPlan[] alternatives, PatternPlan fallback, boolean exactFilterRewrite, int exactProbeCount,
+			boolean sameProjectedSlots, boolean completeStoredDomain) {
 		this(constrainedSlot, constants, alternatives, fallback,
 				sameProjectedSlots && fallback != null ? ValueSetFilter.uniqueStoredIds(constrainedSlot, constants)
 						: null,
-				exactFilterRewrite, exactProbeCount);
+				exactFilterRewrite, exactProbeCount, completeStoredDomain);
 	}
 
 	private MultiValuePatternPlan(int constrainedSlot, long[] constants, PatternPlan[] alternatives,
-			PatternPlan fallback, ValueSetFilter fallbackFilter, boolean exactFilterRewrite, int exactProbeCount) {
+			PatternPlan fallback, ValueSetFilter fallbackFilter, boolean exactFilterRewrite, int exactProbeCount,
+			boolean completeStoredDomain) {
+		this.completeStoredDomain = completeStoredDomain;
 		this.constrainedSlot = constrainedSlot;
 		this.constants = constants;
 		this.alternatives = alternatives;
@@ -99,7 +110,7 @@ final class MultiValuePatternPlan implements SlotPlan {
 						? fallbackFilter.forkForParallelWorker()
 						: fallbackFilter.forkForParallelWorker(context);
 		return new MultiValuePatternPlan(constrainedSlot, constants, alternatives, fallback, workerFilter,
-				exactFilterRewrite, exactProbeCount);
+				exactFilterRewrite, exactProbeCount, completeStoredDomain);
 	}
 
 	@Override

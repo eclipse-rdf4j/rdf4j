@@ -48,7 +48,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.BindingSetAssignmentKeyability;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
-import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.sail.lmdb.LmdbCacheValueCopies;
 
 @Experimental
@@ -234,6 +233,15 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 		if (exactValues == null) {
 			return null;
 		}
+		if (completeStoredDomain(exactValues)
+				&& (join.getLeftArg() == exactValues || join.getRightArg() == exactValues)) {
+			TupleExpr other = join.getLeftArg() == exactValues ? join.getRightArg() : join.getLeftArg();
+			if (other instanceof StatementPattern pattern && pattern.getBindingNames()
+					.containsAll(exactValues.getBindingNames())) {
+				// One seek for each value of the pattern's own domain reads the same rows as the pattern alone.
+				return compileTuple(pattern, duplicateInsensitive);
+			}
+		}
 		OptimizerExactDomain optimizerDomain = optimizerExactDomain(exactValues, join);
 		ConstantFilter domain = optimizerDomain == null ? null : optimizerDomain.filter;
 		if (domain == null) {
@@ -248,8 +256,15 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 			return null;
 		}
 
-		DomainDrivenPlan compiled = compileJoinTreeWithoutExactValues(join, exactValues, domain,
-				optimizerDomain.logicalProbeCount, duplicateInsensitive);
+		boolean enclosing = drivesCompleteStoredDomain;
+		drivesCompleteStoredDomain = completeStoredDomain(exactValues);
+		DomainDrivenPlan compiled;
+		try {
+			compiled = compileJoinTreeWithoutExactValues(join, exactValues, domain,
+					optimizerDomain.logicalProbeCount, duplicateInsensitive);
+		} finally {
+			drivesCompleteStoredDomain = enclosing;
+		}
 		if (compiled == null || !compiled.driven) {
 			return null;
 		}
@@ -411,7 +426,7 @@ abstract class LmdbNativeAggregateValuesCompiler extends LmdbNativeAggregatePatt
 
 	private BindingSetAssignment firstOptimizerExactValuesLeaf(TupleExpr expr) {
 		if (expr instanceof BindingSetAssignment values) {
-			return values.getLongMetricPlanned(TelemetryMetricNames.OPTIMIZER_EXACT_VALUES) == 1L
+			return derivedByOptimizer(values)
 					&& values.getBindingNames().size() == 1 && hasOnlyDeclaredColumns(values) ? values : null;
 		}
 		if (!(expr instanceof Join join)) {

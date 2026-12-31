@@ -1766,11 +1766,22 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 
 	/**
 	 * Whether the dispatch decides alone how this group runs. A structural, metadata or graph choice that the planner
-	 * priced keeps its alternatives in competition instead, so that they are compared and reported.
+	 * priced keeps its alternatives in competition instead, so that they are compared and reported. A count that the
+	 * planner could not tell from its alternatives is left to the dispatch.
 	 */
 	private boolean dispatchOwnsGroupChoice() {
 		return groupChoice == null || groupChoice.payload() instanceof LmdbGroupDecisionProgram
 				|| LmdbNativeGroupedCountPlanning.ADAPTIVE_SCALAR.equals(groupChoice.strategy());
+	}
+
+	private SlotPlan patternInput;
+
+	/** The input as the patterns of the query, for the strategies that own whole joins and choose their own drivers. */
+	SlotPlan patternInput() {
+		if (patternInput == null) {
+			patternInput = NativeStoredDomains.operators(arg);
+		}
+		return patternInput;
 	}
 
 	private void offerIndexedCount(RowState row, LmdbNativeAttemptMetrics metrics,
@@ -1875,10 +1886,10 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			offerIndexedCount(row, metrics, arbiter, preparedCount, true);
 			return;
 		}
-		if (mayAnswerFromMetadata && groupSlots.length == 0 && arg instanceof MultiJoinPlan multi
+		if (mayAnswerFromMetadata && groupSlots.length == 0 && patternInput() instanceof MultiJoinPlan multi
 				&& multi.children.length >= 8 && LmdbNativePackedFtree.enabled()) {
-			var plan = LmdbNativeStructuralPlan.tryCreate(arg, groupSlots, aggregates, row);
-			var count = plan == null ? LmdbNativeWeightedTree.tryCreate(arg, groupSlots, aggregates, row)
+			var plan = LmdbNativeStructuralPlan.tryCreate(multi, groupSlots, aggregates, row);
+			var count = plan == null ? LmdbNativeWeightedTree.tryCreate(multi, groupSlots, aggregates, row)
 					: LmdbNativeStructuralCount.prepare(plan, row.source);
 			if (count != null && count.provesEmpty(row)) {
 				String tag = LmdbNativeStructuralCount.SERIAL;
@@ -1976,27 +1987,40 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				break;
 			}
 		}
-		FactorizedTail.Selection factorizedSelection = directMultiJoin == null ? null
+		FactorizedTail.Selection tailSelection = directMultiJoin == null ? null
 				: factorizedGroupBound == null
 						? FactorizedTail.select(directMultiJoin, row, groupSlots, aggregates, metrics.child())
 						: new FactorizedTail.Selection(factorizedGroupBound.order(),
 								factorizedGroupBound.shape().bind(aggregates, metrics.child()));
+		MultiJoinPlan factorizedInput = directMultiJoin;
+		if (directMultiJoin != null && tailSelection.tail == null
+				&& NativeStoredDomains.drop(directMultiJoin) instanceof MultiJoinPlan patterns
+				&& patterns != directMultiJoin && patterns.children.length >= 2) {
+			factorizedInput = patterns;
+			tailSelection = FactorizedTail.select(patterns, row, groupSlots, aggregates, metrics.child());
+		}
+		FactorizedTail.Selection factorizedSelection = tailSelection;
 		FactorizedTail factorized = factorizedSelection == null ? null : factorizedSelection.tail;
-		MultiJoinPlan factorizedPlan = directMultiJoin;
+		MultiJoinPlan factorizedPlan = factorizedInput;
 		if (existsIntersection != null && !LmdbNativeStrategyPreview.active()) {
 			existsIntersection.prepare(source, row);
 		}
 		// The enclosing HAVING step remains authoritative. Only a proved COUNT guard can also
 		// prune completed groups before rendering, replay or ranking.
 		var guard = LmdbNativeKernelLowering.recognizeHaving(havingCondition, aggregates);
-		if (replaySafe && !typeMatrixOwned && (havingCondition == null || groupSlots.length == 1
+		// Structural counting reads the postings of the patterns and never runs the input plan.
+		boolean countsPatterns = replaySafe || singleAuthority && !containsSerialComputedValueCopy(arg)
+				&& !AggregateSpec.anyFullRowDistinct(aggregates)
+				&& SlotPlan.encounterOrderReplaySafe(patternInput());
+		if (countsPatterns && !typeMatrixOwned && (havingCondition == null || groupSlots.length == 1
 				&& guard != null && aggregates[guard.outputIndex].kind == AggKind.COUNT)
 				&& LmdbNativePackedFtree.enabled()) {
-			var plan = LmdbNativeStructuralPlan.tryCreate(arg, groupSlots, aggregates, row);
-			var structural = plan == null ? LmdbNativeWeightedTree.tryCreate(arg, groupSlots, aggregates, row)
+			SlotPlan patterns = patternInput();
+			var plan = LmdbNativeStructuralPlan.tryCreate(patterns, groupSlots, aggregates, row);
+			var structural = plan == null ? LmdbNativeWeightedTree.tryCreate(patterns, groupSlots, aggregates, row)
 					: LmdbNativeStructuralCount.prepare(plan, row.source);
 			if (groupSlots.length == 1 || groupSlots.length == 2) {
-				var groups = LmdbNativeStructuralGroups.prepare(arg, groupSlots, aggregates, row);
+				var groups = LmdbNativeStructuralGroups.prepare(patterns, groupSlots, aggregates, row);
 				if (groups != null) {
 					String tag = LmdbNativeStructuralCount.SERIAL;
 					arbiter.offer(tag, () -> estimatedProposal(() -> groups.execute(this, row, metrics, 1),
@@ -2019,7 +2043,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 					offerStructuralCount(arbiter, row, metrics, structural, workers);
 				}
 			} else if (groupSlots.length == 0) {
-				var path = LmdbNativeStructuralPathCount.prepare(arg, aggregates, row);
+				var path = LmdbNativeStructuralPathCount.prepare(patterns, aggregates, row);
 				if (path != null) {
 					String tag = LmdbNativeStructuralCount.SERIAL;
 					var quote = path.quote();
@@ -2539,6 +2563,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 
 	// Limit the early proof to sparse diagonals and two-branch counts.
 	private BigInteger trySparseCount(RowState row) throws IOException {
+		SlotPlan arg = patternInput();
 		if (forcedExecutionStrategy != null || havingCondition != null || groupSlots.length != 0
 				|| aggregates.length != 1 || aggregates[0].kind != AggKind.COUNT || aggregates[0].distinct
 				|| LmdbNativeStrategyPreview.active() || !LmdbNativePackedFtree.enabled()) {

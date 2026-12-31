@@ -48,6 +48,7 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.CompleteStoredDomain;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -559,6 +560,9 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 				sp);
 	}
 
+	/** Whether the exact domain that is being folded into the patterns of a join is a complete stored domain. */
+	boolean drivesCompleteStoredDomain;
+
 	SlotPlan compileMultiValueStatementPattern(StatementPattern pattern, String variable, long[] ids,
 			boolean keepBinding, boolean allowPartial) {
 		return compileMultiValueStatementPattern(pattern, variable, ids, null, keepBinding, allowPartial);
@@ -619,7 +623,8 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 			}
 		}
 		return new MultiValuePatternPlan(source, slot(variable), Arrays.copyOf(validIds, validSize),
-				alternatives.toArray(PatternPlan[]::new), fallback, exactFilterRewrite, exactProbeCount, membership);
+				alternatives.toArray(PatternPlan[]::new), fallback, exactFilterRewrite, exactProbeCount, membership,
+				exactFilterRewrite && drivesCompleteStoredDomain);
 	}
 
 	Term compileTermWithConstant(Var var, NativePatternField field, String variable, long constantId,
@@ -785,7 +790,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		return new FilterPlan(scan, new RawStatementFilter(scan, restriction, readMask), readMask);
 	}
 
-	private record RawStatementFilter(PatternPlan scan, LmdbValueIdFilter restriction, long batchReadMask)
+	record RawStatementFilter(PatternPlan scan, LmdbValueIdFilter restriction, long batchReadMask)
 			implements NativeBooleanFilter {
 		@Override
 		public boolean accept(RowState row) {
@@ -1046,9 +1051,21 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 	}
 
 	SlotPlan compiledValues(ValuesRow[] rows, BindingSetAssignment assignment) {
-		boolean probes = assignment.getLongMetricPlanned(TelemetryMetricNames.OPTIMIZER_EXACT_VALUES) == 1L;
+		boolean probes = derivedByOptimizer(assignment);
 		layout.recordExactValuesProbes(probes && rows.length != 0);
-		return SlotPlan.values(rows, probes);
+		return rows.length == 0 ? SlotPlan.empty() : new ValuesPlan(rows, probes, completeStoredDomain(assignment));
+	}
+
+	/**
+	 * Whether the planner derived the rows itself: distinct values of one variable, not a VALUES block of the query.
+	 */
+	static boolean derivedByOptimizer(BindingSetAssignment assignment) {
+		return assignment.getLongMetricPlanned(TelemetryMetricNames.OPTIMIZER_EXACT_VALUES) == 1L;
+	}
+
+	/** Whether the rows are every stored value that a pattern of the same join has, so that they restrict nothing. */
+	static boolean completeStoredDomain(BindingSetAssignment assignment) {
+		return CompleteStoredDomain.holds(assignment);
 	}
 
 	private record OrderedRangeFilter(String variable, Compare.CompareOp operator, long constant) {

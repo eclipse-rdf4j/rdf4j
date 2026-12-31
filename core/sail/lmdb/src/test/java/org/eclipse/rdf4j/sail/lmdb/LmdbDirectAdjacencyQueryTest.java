@@ -2470,13 +2470,22 @@ class LmdbDirectAdjacencyQueryTest {
 
 		LmdbPrefixRunPlan.resetMetrics();
 		long hitsBefore = direct.snapshotMetrics().lookupHits;
-		assertThat(queryRows("SELECT DISTINCT ?s WHERE { ?s <" + P1 + "> ?o }", "s"))
+		// The key domain is under test. For three rows a scan of the edges and a count of the run lengths are cheaper.
+		assertThat(queryRowsVia("SELECT DISTINCT ?s WHERE { ?s <" + P1 + "> ?o }", "prefixRun", "s"))
 				.containsExactly(S1.stringValue(), s3Value.stringValue());
-		assertThat(queryRows("SELECT ?s (COUNT(?o) AS ?degree) WHERE { ?s <" + P1
-				+ "> ?o } GROUP BY ?s", "s", "degree"))
+		assertThat(queryRowsVia("SELECT ?s (COUNT(?o) AS ?degree) WHERE { ?s <" + P1
+				+ "> ?o } GROUP BY ?s", "adjacencyAggregate", "s", "degree"))
 						.containsExactly(S1.stringValue() + "=2", s3Value.stringValue() + "=1");
 		assertThat(LmdbPrefixRunPlan.OPENED.get()).isGreaterThan(0);
 		assertThat(direct.snapshotMetrics().lookupHits).isGreaterThan(hitsBefore);
+
+		assertThat(queryRows("SELECT DISTINCT ?s WHERE { ?s <" + P1 + "> ?o }", "s"))
+				.as("the route the engine selects itself")
+				.containsExactly(S1.stringValue(), s3Value.stringValue());
+		assertThat(queryRows("SELECT ?s (COUNT(?o) AS ?degree) WHERE { ?s <" + P1 + "> ?o } GROUP BY ?s", "s",
+				"degree"))
+						.as("the route the engine selects itself")
+						.containsExactly(S1.stringValue() + "=2", s3Value.stringValue() + "=1");
 	}
 
 	@Test

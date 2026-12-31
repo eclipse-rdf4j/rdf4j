@@ -1066,12 +1066,19 @@ final class ValuesPlan implements SlotPlan {
 	 */
 	final boolean bindsAllSlotsEveryRow;
 	final boolean exactFilterRewrite;
+	/** Whether the rows are every stored value of a pattern in the same join, so that they restrict nothing. */
+	final boolean completeStoredDomain;
 
 	ValuesPlan(ValuesRow[] rows) {
 		this(rows, false);
 	}
 
 	ValuesPlan(ValuesRow[] rows, boolean exactFilterRewrite) {
+		this(rows, exactFilterRewrite, false);
+	}
+
+	ValuesPlan(ValuesRow[] rows, boolean exactFilterRewrite, boolean completeStoredDomain) {
+		this.completeStoredDomain = completeStoredDomain;
 		this.rows = rows;
 		this.exactFilterRewrite = exactFilterRewrite;
 		long mask = 0L;

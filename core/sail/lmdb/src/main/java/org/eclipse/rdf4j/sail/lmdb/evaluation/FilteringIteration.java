@@ -562,6 +562,18 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 				&& !NativeGeneratedKeyPlan.distinct(LmdbNativeInteriorPlans.lexical(arg), sourceSlots).isEmpty();
 	}
 
+	/**
+	 * The same for a plan that can leave a projected column unbound, which is why its projection is sealed at all: an
+	 * unbound slot is a value of the key like any other, so equal keys still show the consumer equal rows. The row step
+	 * can then run the plan and the elimination of its duplicates as one.
+	 */
+	boolean canServeUnboundKeyConsumer() {
+		return sealedProjection != null && !distinct && orderSlots.length == 0 && offset == 0L && limit < 0L
+				&& consumerRequest == null && sealedProjection.factsFollowVisibleRow()
+				&& (NativeSlotOrder.mask(sourceSlots) & ~SlotPlan.assuredMask(arg)) != 0L
+				&& SlotPlan.encounterOrderReplaySafe(arg);
+	}
+
 	NativeRowsStep withOwnDistinct() {
 		return new NativeRowsStep(this, arg, sealedProjection, consumerDistinct, true);
 	}
@@ -3648,7 +3660,10 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan, 
 	}
 
 	private LmdbNativeStrategyProposal<NativeUnorderedInput> proposeFactorized(RowState row,
-			MultiJoinPlan multiJoin, boolean correlatedEntry, int[] retainedSlots) {
+			MultiJoinPlan input, boolean correlatedEntry, int[] retainedSlots) {
+		// The split chooses its own driver: a domain that only drives the join would be one more factor.
+		MultiJoinPlan multiJoin = input != null && NativeStoredDomains.drop(input) instanceof MultiJoinPlan patterns
+				&& patterns.children.length >= 2 ? patterns : input;
 		if (multiJoin == null) {
 			LmdbNativeAttemptMetrics.recordDecline(originalExpr, LmdbNativeAttemptMetrics.PATH_FACTORIZED_ROWS,
 					"not-multi-join");

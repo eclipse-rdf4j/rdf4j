@@ -2466,7 +2466,7 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 		}
 
 		int inputGroupId = relations.childGroupId(filterExpressionId, 0);
-		int anchorExpressionId = finiteBindingAssignment();
+		int anchorExpressionId = finiteBindingAssignment(PackedPlanMaterializer.DERIVED_VALUES);
 		binary[0] = relations.groupId(anchorExpressionId);
 		binary[1] = inputGroupId;
 		int alternativeId = addAlternative(filterExpressionId, PackedRelOp.JOIN, 0, binary, 2);
@@ -2560,7 +2560,8 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 				|| containsBindingAssignmentFor(observer, finiteSymbolId)) {
 			return;
 		}
-		int anchor = finiteBindingAssignment();
+		int anchor = finiteBindingAssignment(
+				PackedPlanMaterializer.DERIVED_VALUES | PackedPlanMaterializer.COMPLETE_STORED_DOMAIN);
 		binary[0] = relations.groupId(anchor);
 		binary[1] = patternGroup;
 		int anchored = canonicalRelation(PackedRelOp.JOIN, 0, binary, 2, patternGroup);
@@ -3188,7 +3189,7 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 		for (int ordinal = 0; ordinal < expandedCount; ordinal++) {
 			appendFiniteValueObject(expanded[ordinal]);
 		}
-		int anchorExpressionId = finiteBindingAssignment();
+		int anchorExpressionId = finiteBindingAssignment(PackedPlanMaterializer.DERIVED_VALUES);
 		binary[0] = relations.groupId(anchorExpressionId);
 		binary[1] = inputGroupId;
 		int alternativeId = addAlternative(filterExpressionId, PackedRelOp.JOIN, 0, binary, 2);
@@ -3267,7 +3268,7 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 		for (int ordinal = 0; ordinal < expandedCount; ordinal++) {
 			appendFiniteValueObject(expanded[ordinal]);
 		}
-		int anchorExpressionId = finiteBindingAssignment();
+		int anchorExpressionId = finiteBindingAssignment(PackedPlanMaterializer.DERIVED_VALUES);
 		binary[0] = relations.groupId(anchorExpressionId);
 		binary[1] = inputGroupId;
 		int alternativeId = addAlternative(filterExpressionId, PackedRelOp.JOIN, 0, binary, 2);
@@ -3849,7 +3850,7 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 				&& finiteDomainTermIdentitySafe()
 				&& relationAssuresSymbol(childId, finiteSymbolId)
 				&& !containsBindingAssignmentFor(childId, finiteSymbolId)) {
-			int anchorId = finiteBindingAssignment();
+			int anchorId = finiteBindingAssignment(PackedPlanMaterializer.DERIVED_VALUES);
 			int rewrittenId;
 			if (relations.operatorTag(childId) == PackedRelOp.FILTER
 					&& scalarContainsExists(filterCondition(childId))) {
@@ -4230,7 +4231,7 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 		metadata.addRelationRuleMask(alternativeId, ruleMask);
 	}
 
-	private int finiteBindingAssignment() {
+	private int finiteBindingAssignment(int valuesFlags) {
 		ensureFiniteDomainScratch();
 		unary[0] = finiteNameObjectId;
 		int namesPayloadId = payloads.internCanonical(PackedPayloadOp.NAME_SET, 0, 0, 0, unary, 0, 1);
@@ -4240,7 +4241,7 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 			finiteRowIds[ordinal] = bindingSets.internRow(bindingPair, 0, 1);
 		}
 		int assignmentPayloadId = payloads.internCanonical(PackedPayloadOp.BINDING_SET_ASSIGNMENT, namesPayloadId,
-				namesPayloadId, 1, finiteRowIds, 0, finiteValueCount);
+				namesPayloadId, valuesFlags, finiteRowIds, 0, finiteValueCount);
 		int before = relations.size();
 		int result = relations.internCanonical(PackedRelOp.BINDING_SET_ASSIGNMENT, assignmentPayloadId, 0, 0,
 				0, relations.graphDomainId(applyingExpressionId), finiteRowIds, 0, 0);

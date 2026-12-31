@@ -229,7 +229,7 @@ final class NativeRootPipeline {
 		// Null while the ordinary operators below the projection are not prepared: a sealed plan may run for good.
 		QueryEvaluationStep child = substitutedOperand
 				? substitutedArgument(projection, view, argumentContext, scopedKeys)
-				: argument.deferrable() ? null : argument.prepare();
+				: argument.deferrable() ? null : LmdbNativeStrategyPreview.deferred(argument::prepare);
 		QueryEvaluationStep result = null;
 		// An ORDER BY over projected variables directly above the projection, with the slice above it, can run
 		// inside the sealed row step: it sorts slot rows (or keeps the best offset+limit of them) instead of turning

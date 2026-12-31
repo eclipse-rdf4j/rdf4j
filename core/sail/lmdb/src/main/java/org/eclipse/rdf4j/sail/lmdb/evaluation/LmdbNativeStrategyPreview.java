@@ -14,9 +14,15 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.QueryExplanationContext;
 import org.eclipse.rdf4j.query.explanation.StrategyDecision;
 
@@ -27,6 +33,123 @@ final class LmdbNativeStrategyPreview {
 
 	static boolean active() {
 		return QueryExplanationContext.isPreview();
+	}
+
+	/**
+	 * Prepares a step that a plan above it may never run. What the preparation previews is reported once the
+	 * explanation reaches the step, so that it does not advertise strategies of an alternative the query does not take.
+	 */
+	static QueryEvaluationStep deferred(Supplier<QueryEvaluationStep> preparation) {
+		if (!active()) {
+			return preparation.get();
+		}
+		try (QueryExplanationContext scope = QueryExplanationContext.enter(Explanation.Level.Optimized,
+				QueryExplanationContext.bindings())) {
+			QueryEvaluationStep step = preparation.get();
+			List<StrategyDecision> decisions = scope.decisions();
+			if (decisions.isEmpty()) {
+				return step;
+			}
+			Deferred deferred = new Deferred(step, decisions);
+			return step instanceof NativeResultStep result ? new DeferredResult(result, deferred) : deferred;
+		}
+	}
+
+	/** Exists in explanations only: a query that runs prepares its steps without a preview. */
+	private record Deferred(QueryEvaluationStep step, List<StrategyDecision> decisions)
+			implements QueryEvaluationStep, LmdbNativePhysicalPlan {
+		private static final Pattern NUMBER = Pattern.compile("^Decision \\d+: ");
+
+		@Override
+		public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+			return step.evaluate(bindings);
+		}
+
+		@Override
+		public void explainStrategies() {
+			for (StrategyDecision decision : decisions) {
+				// The explanation numbers the decisions in the order in which it reports them.
+				record(null, new StrategyDecision(NUMBER.matcher(decision.decisionPoint()).replaceFirst(""),
+						decision.capturedAtMillis(), decision.mode(), decision.wouldSelect(), decision.fallback(),
+						decision.reason(), decision.candidates()));
+			}
+		}
+
+		@Override
+		public String nativePhysicalPlan() {
+			return step instanceof LmdbNativePhysicalPlan physical ? physical.nativePhysicalPlan()
+					: step.getClass().getSimpleName();
+		}
+	}
+
+	/** The steps above ask a native result step for its physical plans: an explanation must get the same answers. */
+	private record DeferredResult(NativeResultStep step, Deferred report)
+			implements NativeResultStep, LmdbNativePhysicalPlan {
+		@Override
+		public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+			return step.evaluate(bindings);
+		}
+
+		@Override
+		public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeRowDemand demand) {
+			return step.evaluate(bindings, demand);
+		}
+
+		@Override
+		public NativeResultCursor evaluateNative(BindingSet bindings) {
+			return step.evaluateNative(bindings);
+		}
+
+		@Override
+		public NativeResultCursor evaluateNative(BindingSet bindings, NativeRowDemand demand) {
+			return step.evaluateNative(bindings, demand);
+		}
+
+		@Override
+		public NativeResultCursor evaluateProjectedNative(BindingSet bindings, Set<String> columns) {
+			return step.evaluateProjectedNative(bindings, columns);
+		}
+
+		@Override
+		public NativeResultCursor evaluateProjectedNative(BindingSet bindings, Set<String> columns,
+				NativeRowDemand demand) {
+			return step.evaluateProjectedNative(bindings, columns, demand);
+		}
+
+		@Override
+		public boolean requiresPhysicalResults() {
+			return step.requiresPhysicalResults();
+		}
+
+		@Override
+		public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings) {
+			return step.boundedLexicalPlan(bindings);
+		}
+
+		@Override
+		public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings, NativeRowDemand demand) {
+			return step.boundedLexicalPlan(bindings, demand);
+		}
+
+		@Override
+		public NativePhysicalResultPlan physicalPlan(BindingSet bindings) {
+			return step.physicalPlan(bindings);
+		}
+
+		@Override
+		public NativePhysicalResultPlan physicalPlan(BindingSet bindings, NativeRowDemand demand) {
+			return step.physicalPlan(bindings, demand);
+		}
+
+		@Override
+		public void explainStrategies() {
+			report.explainStrategies();
+		}
+
+		@Override
+		public String nativePhysicalPlan() {
+			return report.nativePhysicalPlan();
+		}
 	}
 
 	static void inspect(QueryEvaluationStep step) {

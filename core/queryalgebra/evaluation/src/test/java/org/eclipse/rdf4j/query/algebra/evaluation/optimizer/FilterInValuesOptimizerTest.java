@@ -588,6 +588,34 @@ class FilterInValuesOptimizerTest {
 		});
 	}
 
+	@Test
+	void anIntersectedStoredDomainIsNoLongerComplete() throws Exception {
+		IRI selected = VF.createIRI("urn:selected");
+		IRI other = VF.createIRI("urn:other");
+		CountingSource source = new CountingSource();
+		source.add(VF.createIRI("urn:stored-domain:subject"), FLAGS, selected);
+		source.add(VF.createIRI("urn:stored-domain:other"), FLAGS, other);
+		BindingSetAssignment storedDomain = immutableValues("code", selected, other);
+		storedDomain.setLongMetricPlanned(TelemetryMetricNames.OPTIMIZER_EXACT_VALUES, 1L);
+		CompleteStoredDomain.mark(storedDomain);
+		QueryRoot original = new QueryRoot(equalityFilter(
+				new Join(storedDomain, pattern("subject", FLAGS, "code")), "code", selected));
+		assertThat(CompleteStoredDomain.holds(storedDomain)).as("before the optimizer").isTrue();
+		List<BindingSet> expected = evaluate(original.clone(), EmptyBindingSet.getInstance(), source);
+		assertThat(expected).hasSize(1);
+
+		QueryRoot optimized = original.clone();
+		new FilterInValuesOptimizer().optimize(optimized, null, EmptyBindingSet.getInstance());
+		assertThat(evaluate(optimized, EmptyBindingSet.getInstance(), source)).containsExactlyElementsOf(expected);
+		assertThat(assignments(optimized)).singleElement().satisfies(retained -> {
+			assertThat(assignmentRows(retained)).hasSize(1);
+			assertThat(CompleteStoredDomain.holds(retained))
+					.as("the rows now restrict the join, so no engine may leave them out")
+					.isFalse();
+			assertThat(retained.getLongMetricPlanned(TelemetryMetricNames.OPTIMIZER_EXACT_VALUES)).isEqualTo(1L);
+		});
+	}
+
 	private static void assertRequestParameterMasked(BindingSet row, String name, Value requested) {
 		assertThat(row.hasBinding(name)).isFalse();
 		assertThat(BindingSetOrigin.of(row).isLocal(name)).isTrue();
