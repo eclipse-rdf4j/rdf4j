@@ -45,6 +45,7 @@ import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.ValueResolutionScope;
+import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 
 /**
@@ -77,6 +78,8 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	/** Runtime interner of this evaluation; null on the compile-scoped carrier. */
 	private final NativeExecutionContext context;
 	private final LmdbNativeTermAuthority authority;
+	/** Verified inline namespace for this evaluation source only. Never share the worker's mutable decoder. */
+	private volatile ValueStore inlineDateStore;
 	private NativeGeneratedKeyPlan generatedKeyPlan = NativeGeneratedKeyPlan.NONE;
 	private NativeGeneratedKeyAuthority generatedKeyAuthority;
 	/**
@@ -315,10 +318,18 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 				|| !acceptsInlineArithmetic()) {
 			return UNKNOWN;
 		}
-		var codec = nativeValueCodec();
-		var store = codec == null ? null : codec.storeForSource(this);
-		if (store == null || !authority.ownsStoreIds(store) || authority.kind(id) != NativeIdKind.STORE) {
+		if (!(delegate.idSpace() instanceof ValueStore store) || !authority.ownsStoreIds(store)
+				|| authority.kind(id) != NativeIdKind.STORE) {
 			return UNKNOWN;
+		}
+		if (inlineDateStore != store) {
+			// The default codec factory creates fresh decoder caches. Only retain the identity proof, never a
+			// dictionary lookup or an ID. The format and authority checks still apply to every computed value.
+			var codec = nativeValueCodec();
+			if (codec == null || codec.storeForSource(this) != store) {
+				return UNKNOWN;
+			}
+			inlineDateStore = store;
 		}
 		var format = store.getFormat();
 		return KernelTermKindProof.validatedInline(id, format) && format.usesZeroFractionDateTimeIds()

@@ -157,6 +157,8 @@ class LmdbPackedDateResultTest {
 		when(store.getFormat()).thenReturn(LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setInlineLiterals(true)));
 		var backing = new NativeValueResolutionContractTest.Source() {
 			Object namespace = store;
+			LmdbNativeValueCodec active = codec;
+			int codecRequests;
 
 			@Override
 			public Object idSpace() {
@@ -165,7 +167,8 @@ class LmdbPackedDateResultTest {
 
 			@Override
 			public LmdbNativeValueCodec nativeValueCodec() {
-				return codec;
+				codecRequests++;
+				return active;
 			}
 		};
 		var copy = CopyBinding.computedValue(0, new LmdbNativeCompiledValue(0L, row -> DecodedValue.ERROR), true);
@@ -184,6 +187,8 @@ class LmdbPackedDateResultTest {
 			assertThatThrownBy(() -> source.internComputedValue(copy, date, ~ValuePosition.ALL))
 					.isInstanceOf(IllegalArgumentException.class);
 			assertThat(backing.calls.get()).isZero();
+			// The default source allocates a new decoder and caches on every request.
+			assertThat(backing.codecRequests).isEqualTo(1);
 			for (var other : List.of(DecodedValue.convertedCalendar(utc),
 					DecodedValue.packedCalendar(Values.packLiteral(vf.createLiteral("1840-01-01Z", XSD.DATE))),
 					DecodedValue.packedCalendar(
@@ -193,11 +198,33 @@ class LmdbPackedDateResultTest {
 				assertThat(otherId).isNotEqualTo(utc);
 				assertThat(source.lazyValue(otherId)).isEqualTo(LmdbNativeValueCodec.toValue(other));
 			}
+			// A nested synthetic delegate does not confer ownership of the underlying dictionary.
+			var nested = new SyntheticValueSource(source, PlanValueCatalog.EMPTY).independentEvaluation();
+			try {
+				long nestedId = nested.internComputedValue(copy, date, 0);
+				assertThat(nestedId).isNotEqualTo(utc);
+				assertThat(nested.lazyValue(nestedId)).isEqualTo(literal);
+			} finally {
+				nested.executionContext().close();
+			}
 			source.retainQueryScopedValue(literal);
 			long retained = source.internComputedValue(copy, date, 0);
 			assertThat(source.lazyValue(retained)).isSameAs(literal);
 		} finally {
 			source.executionContext().close();
+		}
+
+		backing.active = new LmdbNativeValueCodec(mock(ValueStore.class));
+		var otherWorker = NativeValueResolutionContractTest.eval(backing);
+		try {
+			assertThat(otherWorker.internComputedValue(copy, date, 0)).isNotEqualTo(utc);
+			backing.active = codec;
+			assertThat(otherWorker.internComputedValue(copy, date, 0)).isEqualTo(utc);
+			backing.namespace = new Object();
+			assertThat(otherWorker.internComputedValue(copy, date, 0)).isNotEqualTo(utc);
+		} finally {
+			backing.namespace = store;
+			otherWorker.executionContext().close();
 		}
 
 		var generated = NativeValueResolutionContractTest.eval(backing);
