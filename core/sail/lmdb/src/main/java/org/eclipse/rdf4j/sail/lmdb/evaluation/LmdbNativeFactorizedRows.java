@@ -31,6 +31,8 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.MembershipFilter;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.CaseMode;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Kind;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
@@ -406,6 +408,13 @@ final class LmdbNativeFactorizedRows {
 					&& driver.o.isConstant() && driver.p.isConstant() && driver.s.hasSlot()
 					&& pattern != null && pattern.s.slot == driver.s.slot) {
 				branches[0].driverRows = driver.population.objectDegree();
+			}
+			if (role == ROLE_ENUM && minimumFlatCount == 0 && seedMask == 0 && filters.length == 1
+					&& branchFilters.size() == 1 && order[0] instanceof ValuesPlan values
+					&& pattern != null && pattern.s.hasSlot()
+					&& !values.exactFilterRewrite && values.bindsAllSlotsEveryRow
+					&& values.producedMask() == (1L << pattern.s.slot)) {
+				branches[d - flatCount].valueRows = values.rows.length;
 			}
 			if (lexical != null) {
 				branches[d - flatCount].lexical = lexical;
@@ -1555,6 +1564,7 @@ final class LmdbNativeFactorizedRows {
 		private NativeLmdbQuerySource.SnapshotScope needleScope;
 		private Locale needleLocale;
 		private long driverRows = -1;
+		private int valueRows;
 		private int probesBeforeFilter;
 		private int joinedRows;
 		private LmdbNativeLexicalCandidates.PostingFilter postingFilter;
@@ -1706,6 +1716,9 @@ final class LmdbNativeFactorizedRows {
 				// For larger drivers still require real probes, since the memo may serve repeated keys.
 				// Unknown or partitioned inputs retain the conservative delay.
 				probesBeforeFilter = postingDelay();
+				if (valueRows > 0 && priceValuesDirectory(row)) {
+					openDirectory(row);
+				}
 			} else {
 				membershipMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L);
 				if (membershipMemory != null) {
@@ -1745,16 +1758,50 @@ final class LmdbNativeFactorizedRows {
 			} else if (membership == null && reads == (1L << pattern.o.slot) && MembershipFilter.dualAccessEnabled()
 					&& LmdbNativeValueRunExtrema.unrestrictedObjects(pattern)
 					&& LmdbNativeLexicalCandidates.anchors(filters[0], pattern.o.slot) != null) {
-				// A full batch can justify bound lookups even when the global posting
-				// is too broad to copy. Keep the ordinary scalar path without a directory.
-				var screen = MembershipFilter.openExclusions(pattern.p.constant, pattern.o.slot, filters[0], row);
-				if (screen != null) {
-					if (screen.hasBoundDirectory()) {
-						coldMembership = screen;
-						probesBeforeFilter = 0;
-					} else {
-						screen.close();
-					}
+				openDirectory(row);
+			}
+		}
+
+		// Only credit work before the usual delayed probe. A VALUES row is an estimate of one
+		// object, not a guarantee that the subject will survive the prefix or supply any labels.
+		private boolean priceValuesDirectory(RowState row) {
+			if (row.remainingDemand().bounded() || !MembershipFilter.dualAccessEnabled()
+					|| filters[0].batchReadMask() != (1L << pattern.o.slot)
+					|| !LmdbNativeValueRunExtrema.unrestricted(pattern)) {
+				return false;
+			}
+			int probes = Math.min(valueRows, probesBeforeFilter);
+			var prior = LmdbNativeStaticPrior.DEFAULT;
+			double setup = prior.coefficient(Feature.OPEN) + probes * prior.coefficient(Feature.ADJACENCY_PROBE);
+			double residual = probes * prior.coefficient(Feature.INTERPRETED_ROW);
+			if (setup >= residual) {
+				return false;
+			}
+			var choices = LmdbNativeLexicalCandidates.anchors(filters[0], pattern.o.slot);
+			var recipe = choices == null ? null : choices.soleRecipe();
+			var metadata = row.source.accessMetadata();
+			if (recipe == null || recipe.kind() != Kind.CONTAINS || !recipe.supportsDefaultLocale()
+					|| metadata == null || metadata.scope() == null) {
+				return false;
+			}
+			var profile = metadata.lexicalPostings(pattern.p.constant, recipe.needle(),
+					recipe.mode() == CaseMode.LOWER);
+			if (profile == null || profile.independentDriver() || profile.minimumReads() <= 0) {
+				return false;
+			}
+			long keys = row.source.adjacencyKeyDomainCardinality(pattern.p.constant, false).orElse(0);
+			return keys > 0 && setup < residual * (1D - (double) profile.maximumIds() / keys);
+		}
+
+		private void openDirectory(RowState row) throws IOException {
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalFactorizedDirectoryAttemptsActual", 1);
+			var screen = MembershipFilter.openExclusions(pattern.p.constant, pattern.o.slot, filters[0], row);
+			if (screen != null) {
+				if (screen.hasBoundDirectory()) {
+					coldMembership = screen;
+					probesBeforeFilter = 0;
+				} else {
+					screen.close();
 				}
 			}
 		}

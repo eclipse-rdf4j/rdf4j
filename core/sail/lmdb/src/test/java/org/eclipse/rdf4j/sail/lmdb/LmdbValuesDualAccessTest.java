@@ -102,7 +102,7 @@ class LmdbValuesDualAccessTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
-	private static void seed(RepositoryConnection db) {
+	static void seed(RepositoryConnection db) {
 		var vf = SimpleValueFactory.getInstance();
 		var label = vf.createIRI(LABEL);
 		var a = vf.createIRI("urn:a");
