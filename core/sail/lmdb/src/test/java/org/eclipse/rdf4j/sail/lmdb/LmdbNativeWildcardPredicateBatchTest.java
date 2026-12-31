@@ -2208,8 +2208,12 @@ class LmdbNativeWildcardPredicateBatchTest {
 				} else if (strategy.startsWith("irKernel")) {
 					assertThat(plan).contains("where: JaninoScan[").doesNotContain("operation=KERNEL]");
 				} else if (strategy.equals("batch")) {
-					// The planner has learned the filter's pass fraction from the unlimited query, so also LIMIT 1
-					// tests the object roots first.
+					if (input.endsWith(" LIMIT 1")) {
+						// The planner has learned the filter's pass fraction from the unlimited query, so also LIMIT 1
+						// tests the object roots first.
+						assertThat(plan).contains("filterSelectivitySource=learned_filter")
+								.doesNotContain("filterSelectivitySource=sampled");
+					}
 					assertThat(plan).contains("direction=object-to-subject,operation=PAYLOAD]");
 				}
 				var actual = QueryResults.asList(query.evaluate())
