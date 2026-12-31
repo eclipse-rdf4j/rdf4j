@@ -1945,6 +1945,24 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		}
 	}
 
+	private NativeUnorderedInput openPairedPosting(RowState row, LmdbPairedPostingJoin pair) throws IOException {
+		var first = pair.first();
+		var second = pair.second();
+		RowCursor cursor = LmdbNativePageFilterCursor.open(first, row);
+		if (cursor == null) {
+			return null;
+		}
+		try {
+			var joined = new MultiJoinPlan(new SlotPlan[] { first.labels(), second.labels() }, new MaskedFilter[0]);
+			cursor = new JoinCursor(cursor, second.labels(), row, first.labels().producedMask());
+			cursor = new FilterCursor(cursor, second.filter(), row);
+			return acceptNested(row, cursor, joined);
+		} catch (RuntimeException | Error failure) {
+			KernelRuntime.closeResource(cursor, failure);
+			throw failure;
+		}
+	}
+
 	private NativeUnorderedInput openLexicalStart(RowState row, LmdbNativeLexicalCandidates.Start start)
 			throws IOException {
 		var cursor = LmdbNativePageFilterCursor.open(start, row);
@@ -2242,12 +2260,24 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		} else if (!correlatedEntry) {
 			price = orderedPostingPrice(row, incoming);
 		}
+		var pair = multiJoin != null && lexical == null && direct == null && !correlatedEntry && !distinct
+				&& orderSlots.length == 0 && forcedExecutionStrategyName() == null
+						? LmdbPairedPostingJoin.price(multiJoin, row)
+						: null;
+		if (pair != null && row.remainingDemand().bounded() && price == null) {
+			price = pair::priceSlice;
+		}
 		var arbiter = new LmdbNativeOffers<NativeUnorderedInput>(LmdbNativeDecisionPoint.ROW, price)
 				.inputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));
 		if (lexical != null) {
 			arbiter.offer(() -> inputProposal(() -> openLexicalStart(row, lexical.start()),
 					LmdbNativeLexicalCandidates.Offer.TAG, LmdbNativeWork.UNKNOWN, lexical.quote().outputRows())
 							.withCostQuote(lexical.quote()));
+		}
+		if (pair != null) {
+			arbiter.offer(() -> inputProposal(() -> openPairedPosting(row, pair),
+					LmdbNativeLexicalCandidates.Offer.TAG, LmdbNativeWork.UNKNOWN, pair.quote().outputRows())
+							.withCostQuote(pair.quote()));
 		}
 		SlotPlan serialInput = direct == null ? arg : direct;
 		if (orderSlots.length == 0) {

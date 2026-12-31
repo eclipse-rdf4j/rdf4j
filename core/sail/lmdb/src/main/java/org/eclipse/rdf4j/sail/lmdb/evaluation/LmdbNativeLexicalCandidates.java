@@ -3899,14 +3899,23 @@ final class LmdbNativeLexicalCandidates {
 
 		// Price the posting driver before opening it. Only the array path sorts all inputs up front.
 		Offer offer(RowState row) {
-			if ((probe != Probe.NONE && probe != Probe.JOIN) || row.remainingDemand().bounded()
+			return offer(row, false);
+		}
+
+		// Both independently filtered arms are priced before selecting the incoming side.
+		Offer pairedOffer(RowState row) {
+			return probe == Probe.NONE ? offer(row, true) : null;
+		}
+
+		private Offer offer(RowState row, boolean paired) {
+			if ((probe != Probe.NONE && probe != Probe.JOIN) || row.remainingDemand().bounded() && !paired
 					|| !LmdbNativePageFilterCursor.eligible(labels, filter, mask, row)
 					|| mask != (1L << labels.o.slot)) {
 				return null;
 			}
 			var choices = rowAnchors(filter, labels.o.slot, !row.remainingDemand().bounded());
 			var profile = profile(row, choices);
-			if (profile == null) {
+			if (profile == null || paired && !smallPosting(profile)) {
 				return null;
 			}
 			long ids = profile.maximumIds();
@@ -3979,7 +3988,9 @@ final class LmdbNativeLexicalCandidates {
 				rows *= (double) checks / subjects;
 				high *= checks;
 			}
-			work.add(Feature.OUTPUT_MATERIALIZATION, 0, rows, high);
+			if (!paired) {
+				work.add(Feature.OUTPUT_MATERIALIZATION, 0, rows, high);
+			}
 			var quote = new LmdbNativeCostQuote(setup.build(), work.build(), rows, false, false);
 			var prior = LmdbNativeStaticPrior.DEFAULT;
 			if (probe != Probe.JOIN) {
