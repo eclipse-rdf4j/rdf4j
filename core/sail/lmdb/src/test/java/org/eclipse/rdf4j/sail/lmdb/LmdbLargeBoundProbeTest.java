@@ -178,6 +178,69 @@ class LmdbLargeBoundProbeTest {
 		}
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.minIntervalSeconds", value = "0")
+	void restoredBoundedFoldedListScreensUnchangedIds(@TempDir File directory) throws Exception {
+		for (int pass = 0; pass < 2; pass++) {
+			var store = new LmdbStore(directory, MappedPostingFixture.config(true)
+					.setInlineLiterals(false)
+					.setDirectAdjacencyBuildOnStart(false)
+					.setDirectAdjacencyMaxBytes(512L << 20));
+			var repo = new SailRepository(store);
+			LmdbAdjacencyMemoryAccount account;
+			try (var writer = repo.getConnection()) {
+				var direct = store.getBackingStore().directAdjacencyStore();
+				account = direct.memoryAccount();
+				var vf = writer.getValueFactory();
+				var label = vf.createIRI(LABEL);
+				var exception = vf.createBNode("blank");
+				if (pass == 0) {
+					// Two sealed blocks plus a tail, below the extended streaming threshold.
+					seed(writer, false, 261_808);
+					writer.add(vf.createIRI("urn:b"), label, exception);
+					assertThat(direct.rebuildNowForTest()).isTrue();
+					direct.awaitCompactionForTest();
+				} else {
+					assertThat(direct.buildNowForTest()).isTrue();
+					assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				}
+				var base = direct.publishedStateForTest().base();
+				base.awaitLexicalForTest();
+				assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(directory.toPath()
+						.resolve("adjacency.snapshot")) && direct.checkpointIdleForTest(), 30, TimeUnit.SECONDS))
+								.isTrue();
+				var values = store.getBackingStore().valueStore();
+				long predicate = values.getId(label);
+				var owner = base.eager(base.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				assertThat(owner.mixedWeightsProven).isTrue();
+				assertThat(owner.changes.onlyBlankNodeExceptions()).isTrue();
+				checkJoinedLimit(writer, "nestedLoop", "", false);
+				checkJoinedLimit(writer, "auto", "", false);
+				try (var pin = direct.acquire(base.baseRevision());
+						var view = direct.adjacency(pin, predicate, false, true)) {
+					assertThat(LmdbLiteralPostingLookup.exclusions(view, "com", true, bytes -> false)).isNull();
+					var screen = LmdbLiteralPostingLookup.exclusions(view, "com", true, bytes -> bytes == 272);
+					assertThat(screen).isNotNull();
+					assertThat(screen.test(values.getId(exception))).isFalse();
+					assertThat(screen.test(values.getId(vf.createLiteral("Com", "en")))).isFalse();
+					assertThat(screen.test(values.getId(vf.createLiteral("co-om-cm-0", "en")))).isTrue();
+				}
+			} finally {
+				repo.shutDown();
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+		var reference = new SailRepository(new LmdbStore(directory, MappedPostingFixture.config(false)
+				.setInlineLiterals(false)
+				.setNativeEvaluationEnabled(false)));
+		try (var reader = reference.getConnection()) {
+			assertThat(joinedLabels(reader)).containsExactlyInAnyOrder("Com", "Com");
+		} finally {
+			reference.shutDown();
+		}
+	}
+
 	private static List<String> joinedLabels(RepositoryConnection connection) {
 		var query = connection.prepareTupleQuery(SELECT + "VALUES ?s { <urn:a> <urn:a> <urn:b> } "
 				+ "?s <urn:country> <urn:no> . " + SEARCH);
@@ -322,6 +385,10 @@ class LmdbLargeBoundProbeTest {
 	}
 
 	private static void seed(RepositoryConnection db, boolean broadPeer) {
+		seed(db, broadPeer, 190_000);
+	}
+
+	private static void seed(RepositoryConnection db, boolean broadPeer, int denseStart) {
 		var vf = SimpleValueFactory.getInstance();
 		var label = vf.createIRI(LABEL);
 		var a = vf.createIRI("urn:a");
@@ -336,7 +403,7 @@ class LmdbLargeBoundProbeTest {
 				db.commit();
 				db.begin();
 			}
-			String prefix = i >= 190_000 || i % 512 == 1 && i >= 1024 ? "com-" : "co-om-cm-";
+			String prefix = i >= denseStart || i % 512 == 1 && i >= 1024 ? "com-" : "co-om-cm-";
 			db.add(i < 1024 ? b : c, label, vf.createLiteral(prefix + (broadPeer ? "yes-" : "") + i, "en"));
 		}
 		db.commit();

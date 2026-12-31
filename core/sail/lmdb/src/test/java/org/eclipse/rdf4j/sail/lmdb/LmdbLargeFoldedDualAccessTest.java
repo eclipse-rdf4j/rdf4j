@@ -207,6 +207,38 @@ class LmdbLargeFoldedDualAccessTest {
 	}
 
 	@Test
+	void boundedSingleGramNeedsASealedBlockAndAnOrderedTail() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		for (int count : new int[] { FRAME, FRAME + 1, FRAME + 2, 16 * FRAME }) {
+			try (var index = LmdbTrigramIndex.createWorker(account,
+					new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL).fixedFolded(true), ROOTS,
+					LmdbTrigramIndex.Alphabet.of(""), false)) {
+				var text = FEATURE.toCharArray();
+				for (int i = 0; i < count; i++) {
+					// In the two-entry tail repeat an earlier key across the sealed boundary.
+					int rank = count == FRAME + 2 && i == FRAME + 1 ? 10 : i;
+					index.add(id(rank), text, text.length, 1);
+				}
+				index.sealWorker();
+				index.finishPublication();
+				if (count == FRAME || count == FRAME + 2) {
+					assertNull(index.foldedExclusions(FEATURE, true, bytes -> {
+						throw new AssertionError("No directory for a small or unordered posting");
+					}));
+				} else {
+					var screen = index.foldedExclusions(FEATURE, true, bytes -> bytes <= 512);
+					assertNotNull(screen);
+					for (int rank = 0; rank < count; rank++) {
+						assertFalse(screen.test(id(rank)));
+						assertTrue(screen.test(id(rank) + 128));
+					}
+				}
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
 	void overlappingTailCannotCertifyAbsence() {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
 		try (var index = LmdbTrigramIndex.createWorker(account,

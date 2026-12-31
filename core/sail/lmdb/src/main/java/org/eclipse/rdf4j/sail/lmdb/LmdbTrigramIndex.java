@@ -1804,7 +1804,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return null;
 		}
 		var driver = lists[0];
-		if (!driver.extended()) {
+		// A single folded trigram can borrow its sealed blocks even below the extended
+		// streaming threshold. Keep small lists and bounded multi-run setup on their usual paths.
+		if (!driver.extended() && (needle.length() != 3 || driver.older != null)) {
 			return null;
 		}
 		if (driver.older != null) {
