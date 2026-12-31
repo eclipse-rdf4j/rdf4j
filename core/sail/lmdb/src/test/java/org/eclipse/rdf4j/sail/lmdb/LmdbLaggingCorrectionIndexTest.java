@@ -207,12 +207,19 @@ class LmdbLaggingCorrectionIndexTest {
 					assertThat(merged.changes).as("full fold retains the posting owner").isNotNull();
 					int retained = deleted ? 2 * live - 1 : 2 * live;
 					assertThat(merged.changes.exceptionCount()).isEqualTo(retained);
+					if (mode == Churn.REFUSED) {
+						assertThat(merged.pairedCorrections).isNull();
+						assertThat(merged.changes.contains(backing.valueStore().getId(FIRST))).isTrue();
+						assertThat(merged.changes.contains(backing.valueStore().getId(LAST))).isTrue();
+						assertThat(original.servesSnapshot()).isTrue();
+					}
 					if (promote) {
 						assertThat(merged.pairedCorrections).isNotNull();
 						assertThat(merged.pairedCorrections.first()).isSameAs(plane.correctionIndex);
 						assertThat(merged.pairedCorrections.second().rootCount()).isEqualTo(live);
 						assertThat(original.servesSnapshot()).isTrue();
 						if (mode == Churn.EDIT) {
+							pressure(backing.valueStore(), account, plane, merged, partial.overlays());
 							var budget = new LmdbAdjacencyMemoryAccount(1);
 							var cancellable = new LmdbAdjacencyMemoryAccount(64L << 20);
 							var calls = new AtomicInteger();
@@ -311,6 +318,64 @@ class LmdbLaggingCorrectionIndexTest {
 				restored.shutDown();
 			}
 			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	// The published pair remains live. All private attempts also count against that same repository.
+	private static void pressure(ValueStore values, LmdbAdjacencyMemoryAccount account, LmdbPageSummaries.Plane first,
+			LmdbPageSummaries.Plane merged, LmdbAdjacencyOverlaySet overlays) throws Exception {
+		int live = first.changes.exceptionCount();
+		long initial = 256L + 24L * live;
+		long firstBytes = first.correctionIndex.bytes();
+		long secondBytes = merged.pairedCorrections.bytes() - firstBytes;
+		long raw = merged.changes.bytes() - LmdbLexicalChanges.postings(merged).bytes();
+		assertThat(raw).isEqualTo(224L + 2L * live * Long.BYTES);
+		long peak = 0;
+		try (var snapshot = values.tryLexicalBuildSnapshot()) {
+			for (int attempt = 0; attempt < 5; attempt++) {
+				long cap = switch (attempt) {
+				case 0 -> initial; // No room for the owner alongside the arrays.
+				case 1 -> secondBytes; // Enough to keep the result but not to construct it.
+				case 2 -> 32 * initial; // Measure peak with ample space.
+				case 3 -> peak - 1; // All reads complete, sort reservation refused.
+				default -> peak;
+				};
+				var child = account.childBudget(cap);
+				try (var worker = snapshot.openWorker(() -> false)) {
+					var result = merged.changes.pair(first, overlays, worker, child);
+					long reads = worker.dictionaryReads();
+					if (attempt == 2 || attempt == 4) {
+						assertThat(result).isNotNull();
+						try (var pin = result.retain()) {
+							result.close();
+							assertThat(child.totalChargedBytes()).isEqualTo(secondBytes);
+							assertThat(reads).isEqualTo(live);
+							assertThat(pin.first()).isSameAs(first.correctionIndex);
+							assertThat(pin.second().rootCount()).isEqualTo(live);
+							assertThat(pin.bytes()).isEqualTo(secondBytes + firstBytes);
+							assertThat(pin.first().corrections("helmet", false, 4096, null).ids())
+									.containsExactly(values.getId(FIRST));
+							assertThat(pin.second().corrections("helmet", false, 4096, null).ids())
+									.containsExactly(values.getId(LAST));
+							peak = child.highWaterBytes();
+						}
+					} else {
+						try (result) {
+							assertThat(result).isNull();
+						}
+						if (attempt == 0) {
+							assertThat(reads).isZero();
+						} else if (attempt == 1) {
+							assertThat(reads).isPositive().isLessThan(live);
+						} else {
+							assertThat(reads).isEqualTo(live);
+						}
+					}
+				}
+				assertThat(child.totalChargedBytes()).isZero();
+				assertThat(merged.changes.exceptionCount()).isEqualTo(2 * live);
+				assertThat(first.correctionIndex.rootCount()).isEqualTo(live);
+			}
 		}
 	}
 
