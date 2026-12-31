@@ -228,7 +228,23 @@ class LmdbGroupSliceProbeTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	@Test
+	void threeGenerationFoldRetainsInteriorSlices(@TempDir File directory) throws Exception {
+		checkPartialFold(directory, true, true, 0, true);
+	}
+
+	@Test
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "256")
+	void threeGenerationFoldProtectsNewLanguageAcrossGroupBoundary(@TempDir File directory) throws Exception {
+		checkPartialFold(directory, false, true, 63 * 1024, true);
+	}
+
 	private static void checkPartialFold(File directory, boolean sameId, boolean scatter, int offset)
+			throws Exception {
+		checkPartialFold(directory, sameId, scatter, offset, false);
+	}
+
+	private static void checkPartialFold(File directory, boolean sameId, boolean scatter, int offset, boolean split)
 			throws Exception {
 		// Usually edits flank an interior slice in page two. For the joint case
 		// move them to the page that also borrows the next group's first row.
@@ -287,6 +303,10 @@ class LmdbGroupSliceProbeTest {
 					var prior = direct.adjacency(original, predicate, false, true)) {
 				writer.begin();
 				writer.remove(RDF.BAG, RDF.VALUE, value(offset + 100, "en"));
+				if (joint && !sameId) {
+					// Offset the extra key inserted before the borrowed row.
+					writer.remove(RDF.BAG, RDF.VALUE, value(offset + 101, "en"));
+				}
 				if (joint) {
 					// Touch the short group too, so the fold repacks both pages.
 					writer.remove(RDF.BAG, RDF.VALUE, value(offset + 1900, "en"));
@@ -294,7 +314,18 @@ class LmdbGroupSliceProbeTest {
 				if (sameId) {
 					writer.remove(RDF.BAG, RDF.VALUE, inserted);
 				}
+				if (split) {
+					// Leave the same-ID deletion in an earlier generation than the reinsert.
+					writer.commit();
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					writer.begin();
+				}
 				writer.add(RDF.SEQ, RDF.VALUE, inserted);
+				if (split) {
+					writer.commit();
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					writer.begin();
+				}
 				if (scatter) {
 					writer.remove(RDF.BAG, RDF.VALUE, value(origin + 1980, "en"));
 					writer.add(RDF.SEQ, RDF.VALUE, value(origin + 1980, "en"));
@@ -311,10 +342,11 @@ class LmdbGroupSliceProbeTest {
 				writer.commit();
 				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 				assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
-				assertThat(direct.publishedStateForTest().overlays().generationCount()).isEqualTo(2);
-				direct.consolidatePrefixNowForTest(1);
+				int prefix = split ? 3 : 1;
+				assertThat(direct.publishedStateForTest().overlays().generationCount()).isEqualTo(prefix + 1);
+				direct.consolidatePrefixNowForTest(prefix);
 				var state = direct.publishedStateForTest();
-				assertThat(state.baseRevision()).isEqualTo(base.baseRevision() + 1);
+				assertThat(state.baseRevision()).isEqualTo(base.baseRevision() + prefix);
 				assertThat(state.overlays().generationCount()).isOne();
 				assertThat(state.base().summaries().incomingFoldReads).isZero();
 				var plane = state.base().eager(ordinal, PLANE_INCOMING_EXPLICIT);
@@ -374,7 +406,7 @@ class LmdbGroupSliceProbeTest {
 						assertThat(view.groupProbe(GroupField.LANGUAGE, "en").excludesPage(cursor)).isFalse();
 					}
 					assertThat(visible)
-							.isEqualTo(offset + (sameId ? 2046 : 2047) - (scatter ? 1 : 0) - (joint ? 1 : 0));
+							.isEqualTo(offset + (sameId || joint ? 2046 : 2047) - (scatter ? 1 : 0) - (joint ? 1 : 0));
 					if (scatter) {
 						assertThat(interior).isPositive();
 					}

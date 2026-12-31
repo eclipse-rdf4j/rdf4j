@@ -3501,9 +3501,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 			merger.fill(source == null ? 0 : source.pages, target.pages);
 			if (worker == null && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
 					&& source != null && source.groupMasks != null && target.known < target.pages
-					&& prefix.generationCount() == 1) {
+					&& changes.containsKey(slot)) {
 				retainSlices(source, previous.keyDomain(ordinal, direction), target, domain,
-						prefix.generation(0), predicate);
+						prefix, predicate, changes.get(slot).roots);
 			}
 			if (prepared && source.changes == null && merger.before != null && !worker.unavailable()
 					&& !worker.stopped()) {
@@ -4015,17 +4015,31 @@ final class LmdbPageSummaries implements AutoCloseable {
 	}
 
 	private void retainSlices(Plane source, KeyDomain before, Plane target, KeyDomain after,
-			LmdbAdjacencyDeltaGeneration generation, long predicate) {
+			LmdbAdjacencyOverlaySet prefix, long predicate, long incoming) {
 		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
-		if (generation.firstRevision() != generation.revision() || !generation.hasRows(plane, predicate)
-				|| before.pageCount() != source.pages || after.pageCount() != target.pages) {
+		long limit = 4096L + GROUP * (long) target.pages;
+		if (before.pageCount() != source.pages || after.pageCount() != target.pages
+				|| (long) (target.pages - target.known) * GROUP < target.pages) {
 			return;
 		}
-		var rows = generation.incomingRows(predicate);
-		long visits = rows == null ? generation.rowCount() : rows.visits();
-		// Bound directory visits and avoid a plane-sized table for isolated holes.
-		if (visits > 4096L + GROUP * (long) target.pages
-				|| (long) (target.pages - target.known) * GROUP < target.pages) {
+		boolean multiple = prefix.generationCount() > 1;
+		// The latest-row walk includes both directions. Charge at most one such walk per fold,
+		// keeping the original bound on incoming lookups from the changed-pages census.
+		if (multiple && (!prefix.supportsLatestCursor() || prefix.generationCount() > GROUP
+				|| prefix.latestRowCount() > 2 * limit || incoming > limit)) {
+			return;
+		}
+		for (int i = 0; i < prefix.generationCount(); i++) {
+			var part = prefix.generation(i);
+			if (part.firstRevision() != part.revision() || !part.hasRows(plane, predicate)
+					|| multiple && !part.solePredicate(predicate)) {
+				return;
+			}
+		}
+		var generation = prefix.generation(0);
+		var rows = multiple ? null : generation.incomingRows(predicate);
+		long visits = multiple ? prefix.latestRowCount() : rows == null ? generation.rowCount() : rows.visits();
+		if (!multiple && visits > limit) {
 			return;
 		}
 		var charge = account.tryChargeLexicalMetadata(192L + 16L * target.pages);
@@ -4039,12 +4053,26 @@ final class LmdbPageSummaries implements AutoCloseable {
 			long[] required = new long[target.pages];
 			// Mark every live replacement, even if its numeric ID and weight are unchanged.
 			// Tombstones cannot survive in after.
-			try (var lookup = new LookupCursor()) {
+			// The AVL cursor stores one reference per level of an int-sized balanced tree.
+			try (var path = multiple ? account.tryChargeLexicalMetadata(512) : null;
+					var lookup = new LookupCursor()) {
+				if (multiple && path == null) {
+					return;
+				}
+				var cursor = multiple ? prefix.latestCursor() : null;
 				for (int i = 0; i < visits; i++) {
 					if ((i & 255) == 0 && Thread.currentThread().isInterrupted()) {
 						return;
 					}
-					int row = rows == null ? i : rows.rowAt(i);
+					int row;
+					if (cursor != null) {
+						// Earlier tombstones and replacements must not mask a later reuse of the same ID.
+						var latest = cursor.next();
+						generation = latest.generation();
+						row = latest.rowIndex();
+					} else {
+						row = rows == null ? i : rows.rowAt(i);
+					}
 					if (generation.rowPlaneAt(row) != plane || generation.rowPredicateAt(row) != predicate
 							|| generation.tombstoneAt(row)) {
 						continue;
