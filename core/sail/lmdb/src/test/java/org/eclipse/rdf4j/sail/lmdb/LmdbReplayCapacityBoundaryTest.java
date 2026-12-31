@@ -34,14 +34,40 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 
 @SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "enabled", value = "true")
 @ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "maxReplayBytes")
-@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds")
 class LmdbReplayCapacityBoundaryTest {
 	private static final int CAPACITY = (4 << 20) / LmdbSnapshotJournal.EVENT;
 	private static final int BATCH = 1_000;
+	private static final int CUTOFF = CAPACITY / 2 + 2;
+
+	private enum Trace {
+		BOUNDARY,
+		FOLD_DURING_COOLDOWN,
+		FOLD_AFTER_COOLDOWN
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds")
+	void fullFoldInsideDefaultCooldownStillExhaustsReplay(boolean pinned, @TempDir File directory) throws Exception {
+		checkTrace(CAPACITY + 1, directory, Trace.FOLD_DURING_COOLDOWN, pinned);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds", value = "0")
+	void eligibleFullFoldRotatesOnlyAtAnOverlayFreeCut(boolean pinned, @TempDir File directory) throws Exception {
+		checkTrace(CAPACITY + 1, directory, Trace.FOLD_AFTER_COOLDOWN, pinned);
+	}
 
 	@ParameterizedTest
 	@ValueSource(ints = { CAPACITY - 1, CAPACITY, CAPACITY + 1 })
+	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds")
 	void replayCapacityIsIndependentOfTransactionSize(int events, @TempDir File directory) throws Exception {
+		checkTrace(events, directory, Trace.BOUNDARY, false);
+	}
+
+	private static void checkTrace(int events, File directory, Trace trace, boolean pinned)
+			throws Exception {
 		assertThat(CAPACITY).isEqualTo(127_100);
 		var seed = new SailRepository(new LmdbStore(directory, config(false)));
 		try (var connection = seed.getConnection()) {
@@ -54,15 +80,16 @@ class LmdbReplayCapacityBoundaryTest {
 		Path values = root.resolve("values/data.mdb");
 		var tripleFile = LmdbSnapshotFileKey.read(triples);
 		var valueFile = LmdbSnapshotFileKey.read(values);
-		writeSuffix(directory, events);
+		writeSuffix(directory, events, trace, pinned);
 		var redo = root.resolve("adjacency.snapshot.redo");
-		if (events <= CAPACITY) {
-			assertThat(redo).hasSize(Long.BYTES + (long) events * LmdbSnapshotJournal.EVENT);
+		int suffix = trace == Trace.FOLD_AFTER_COOLDOWN ? events - CUTOFF : events;
+		if (suffix <= CAPACITY) {
+			assertThat(redo).hasSize(Long.BYTES + (long) suffix * LmdbSnapshotJournal.EVENT);
 		} else {
 			assertThat(redo).as("never seal a truncated prefix").doesNotExist();
 		}
-		reopen(directory, events, events <= CAPACITY);
-		reopen(directory, events, true);
+		reopen(directory, events, trace, suffix <= CAPACITY);
+		reopen(directory, events, trace, true);
 		assertThat(LmdbSnapshotFileKey.read(triples)).isEqualTo(tripleFile);
 		assertThat(LmdbSnapshotFileKey.read(values)).isEqualTo(valueFile);
 	}
@@ -75,7 +102,7 @@ class LmdbReplayCapacityBoundaryTest {
 				.setDirectAdjacencyMaxBytes(512L << 20);
 	}
 
-	private static void writeSuffix(File directory, int events) throws Exception {
+	private static void writeSuffix(File directory, int events, Trace trace, boolean pinned) throws Exception {
 		var store = new LmdbStore(directory, config(true));
 		var repo = new SailRepository(store);
 		LmdbDirectAdjacencyStore direct;
@@ -88,27 +115,85 @@ class LmdbReplayCapacityBoundaryTest {
 			var triples = store.getBackingStore().getTripleStore();
 			long start = triples.getDataRevision();
 			var vf = connection.getValueFactory();
-			for (int i = 0; i < events; i += BATCH) {
-				connection.begin();
-				for (int j = i + 1; j <= Math.min(events, i + BATCH); j++) {
-					connection.add(RDF.BAG, RDF.VALUE, vf.createLiteral(j));
-				}
-				connection.commit();
-				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
-				var state = direct.applierStateForTest();
-				assertThat(state.appliedRevision()).isEqualTo(start + i / BATCH + 1);
-				assertThat(state.gapFromRevision()).isEqualTo(Long.MAX_VALUE);
+			boolean fold = trace != Trace.BOUNDARY;
+			if (fold) {
+				direct.eagerFoldingForTest(false);
 			}
-			assertThat(triples.getDataRevision() - start).isEqualTo(128);
-			assertThat(LmdbSnapshotFileKey.read(image)).as("no refresh during the trace").isEqualTo(identity);
-			assertAnswers(connection, events);
+			try (var pin = pinned ? direct.acquire(start) : null) {
+				int from = 0;
+				for (int commit = 1; from < events; commit++) {
+					// Isolate the two events straddling half capacity from automatic size-based folding.
+					int end = fold && commit >= 63 && commit <= 65 ? CUTOFF - (65 - commit)
+							: Math.min(events, commit * BATCH);
+					// Rewriting the supernode at the boundary would automatically fold the two test overlays.
+					var subject = fold && commit == 64 ? RDF.SEQ : fold && commit == 65 ? RDF.ALT : RDF.BAG;
+					connection.begin();
+					for (int j = from + 1; j <= end; j++) {
+						connection.add(subject, RDF.VALUE, vf.createLiteral(j));
+					}
+					connection.commit();
+					from = end;
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					var state = direct.applierStateForTest();
+					assertThat(state.appliedRevision()).isEqualTo(start + commit);
+					assertThat(state.gapFromRevision()).isEqualTo(Long.MAX_VALUE);
+					if (fold && commit == 63) {
+						// Below half the payload budget even with all overlays folded.
+						foldThrough(direct, start + 63);
+						awaitImage(direct, image);
+						assertThat(LmdbSnapshotFileKey.read(image)).isEqualTo(identity);
+					}
+					if (fold && commit == 65) {
+						assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+						assertThat(direct.snapshotMetrics().overlayGenerationCount).isEqualTo(2);
+						direct.consolidatePrefixNowForTest(1);
+						assertThat(direct.snapshotMetrics().overlayGenerationCount).isOne();
+						assertThat(direct.applierStateForTest().base().baseRevision()).isEqualTo(start + 64);
+						awaitImage(direct, image);
+						assertThat(LmdbSnapshotFileKey.read(image)).as("partial fold retains a suffix")
+								.isEqualTo(identity);
+						foldThrough(direct, start + 65);
+						awaitImage(direct, image);
+						if (trace == Trace.FOLD_AFTER_COOLDOWN) {
+							assertThat(LmdbSnapshotFileKey.read(image)).isNotEqualTo(identity);
+							identity = LmdbSnapshotFileKey.read(image);
+						} else {
+							assertThat(LmdbSnapshotFileKey.read(image)).isEqualTo(identity);
+						}
+						assertAnswers(connection, CUTOFF, trace);
+					}
+				}
+				assertThat(triples.getDataRevision() - start).isEqualTo(128);
+				assertThat(LmdbSnapshotFileKey.read(image)).as("no unplanned refresh").isEqualTo(identity);
+				assertAnswers(connection, events, trace);
+				if (pin != null) {
+					assertThat(pin.isExact()).isTrue();
+					assertThat(pin.base().csfBase().totalQuadCount(0)).isOne();
+					long subject = store.getBackingStore().valueStore().getId(RDF.BAG);
+					long predicate = store.getBackingStore().valueStore().getId(RDF.VALUE);
+					try (var rows = direct.tryOpen(pin, null, subject, predicate, -1, 0, true)) {
+						assertThat(rows).isNotNull();
+						assertThat(rows.next()[TripleIndex.OBJ_IDX])
+								.isEqualTo(store.getBackingStore().valueStore().getId(vf.createLiteral(0)));
+						assertThat(rows.next()).isNull();
+					}
+				}
+			}
 		} finally {
 			repo.shutDown();
 		}
 		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
 	}
 
-	private static void reopen(File directory, int events, boolean restore) throws Exception {
+	private static void foldThrough(LmdbDirectAdjacencyStore direct, long revision) throws Exception {
+		direct.consolidateNowForTest();
+		assertThat(direct.snapshotMetrics().overlayGenerationCount).isZero();
+		var base = direct.applierStateForTest().base();
+		assertThat(base.baseRevision()).isEqualTo(revision);
+		base.awaitLexicalForTest();
+	}
+
+	private static void reopen(File directory, int events, Trace trace, boolean restore) throws Exception {
 		var store = new LmdbStore(directory, config(true));
 		var repo = new SailRepository(store);
 		LmdbDirectAdjacencyStore direct;
@@ -117,7 +202,7 @@ class LmdbReplayCapacityBoundaryTest {
 			assertThat(direct.snapshotMetrics().pass3SourceVisits == 0).as("restored without a primary scan")
 					.isEqualTo(restore);
 			assertThat(direct.applierStateForTest().base().csfBase().totalQuadCount(0)).isEqualTo(events + 1);
-			assertAnswers(connection, events);
+			assertAnswers(connection, events, trace);
 			awaitImage(direct, directory.toPath().resolve("adjacency.snapshot"));
 		} finally {
 			repo.shutDown();
@@ -138,13 +223,19 @@ class LmdbReplayCapacityBoundaryTest {
 				() -> direct.checkpointIdleForTest() && Files.isRegularFile(image), 30, TimeUnit.SECONDS)).isTrue();
 	}
 
-	private static void assertAnswers(RepositoryConnection connection, int events) {
+	private static void assertAnswers(RepositoryConnection connection, int events, Trace trace) {
 		assertThat(connection.size()).isEqualTo(events + 1);
 		var seen = new BitSet(events + 1);
-		String query = "SELECT ?n WHERE { <" + RDF.BAG + "> <" + RDF.VALUE + "> ?n }";
+		String query = "SELECT ?s ?n WHERE { ?s <" + RDF.VALUE + "> ?n }";
 		try (var result = connection.prepareTupleQuery(query).evaluate()) {
 			while (result.hasNext()) {
-				int value = ((Literal) result.next().getValue("n")).intValue();
+				var row = result.next();
+				int value = ((Literal) row.getValue("n")).intValue();
+				var expected = trace == Trace.BOUNDARY ? RDF.BAG
+						: value == CUTOFF - 1 ? RDF.SEQ : value == CUTOFF ? RDF.ALT : RDF.BAG;
+				if (!expected.equals(row.getValue("s"))) {
+					throw new AssertionError("Wrong subject for " + row);
+				}
 				if (value < 0 || value > events || seen.get(value)) {
 					throw new AssertionError("Unexpected or duplicate value " + value);
 				}
