@@ -451,6 +451,30 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@Test
+	void integerPageBoundsRespectPhysicalTagsAndInteriorGaps() {
+		long first = id(ValueIds.T_ORD_LONG, ValueIds.ORDERED_BIAS);
+		// The mixed page has equal numeric endpoints and head count to the dense page,
+		// but a second facet of zero replaces the otherwise present numeric value one.
+		for (long second : new long[] { first + 128, id(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS) }) {
+			long[] keys = { first, second, first + 256, first + 384 };
+			List<Row> rows = new ArrayList<>();
+			for (long key : keys) {
+				rows.add(new Row(key, new long[] { id(1, 1) }, new long[1]));
+			}
+			try (var index = build(1, 0, 0, rows)) {
+				var domain = index.keyDomain(0, 0);
+				int expected = 0;
+				for (long probe = first - 127; probe <= first + 512; probe++) {
+					while (expected < keys.length && keys[expected] < probe) {
+						expected++;
+					}
+					assertThat(domain.lowerBoundOrdinal(probe)).isEqualTo(expected);
+				}
+			}
+		}
+	}
+
+	@Test
 	void partitionEndpointsIncludeContinuationOnlyTail() {
 		long hub = id(1, 10);
 		ImmutablePagedQuadCsfIndex.KeyDomain domain;

@@ -17,6 +17,7 @@ import static org.mockito.Mockito.mockStatic;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardWatchEventKinds;
+import java.util.HashSet;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -38,9 +39,12 @@ class LmdbResidentEndpointTest {
 		try (var connection = seed.getConnection()) {
 			var vf = seed.getValueFactory();
 			var p = vf.createIRI("urn:p");
+			var sparse = vf.createIRI("urn:sparse");
 			connection.begin();
 			for (int i = -2048; i <= 2048; i++) {
-				connection.add(vf.createIRI("urn:s:" + i), p, vf.createLiteral((long) i));
+				var subject = vf.createIRI("urn:s:" + i);
+				connection.add(subject, p, vf.createLiteral((long) i));
+				connection.add(subject, sparse, vf.createLiteral(3L * i + 1));
 			}
 			connection.commit();
 		} finally {
@@ -67,13 +71,32 @@ class LmdbResidentEndpointTest {
 		try (var c = repo.getConnection()) {
 			assertThat(restored.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
 			var count = new AtomicInteger();
+			var pricing = new HashSet<Long>();
+			var execution = new HashSet<Long>();
 			try (var hook = mockStatic(CompactCsfPageReader.class, call -> {
-				if (call.getMethod().getName().equals("trustedRowAt") && StackWalker.getInstance()
-						.walk(frames -> frames.anyMatch(f -> f.getMethodName().equals("orderedIntegerPageDomain")))) {
-					count.incrementAndGet();
+				String method = call.getMethod().getName();
+				if (method.equals("trustedRowAt") || method.equals("trustedQuadsBeforeRow")) {
+					var methods = StackWalker.getInstance()
+							.walk(frames -> frames.map(StackWalker.StackFrame::getMethodName).toList());
+					if (methods.contains("orderedIntegerPageDomain")) {
+						count.incrementAndGet();
+					}
+					if (methods.contains("rangeTotals")) {
+						var pages = methods.contains("exactObjectRangeRows") ? pricing : execution;
+						pages.add((Long) call.getArgument(0));
+					}
 				}
 				return call.callRealMethod();
 			})) {
+				var boundary = c.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:p> ?o FILTER (?o >= 0) }");
+				try (var result = boundary.evaluate()) {
+					assertThat(result.next().getValue("n").stringValue()).isEqualTo("2049");
+					assertThat(result.hasNext()).isFalse();
+				}
+				assertThat(boundary.explain(Explanation.Level.Telemetry).toJson())
+						.contains("winner=adjacencyIntegerSummary;", "objectRangeCountsActual");
+				assertThat(pricing).isEmpty();
+				assertThat(execution).isEmpty();
 				var query = c.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:p> ?o FILTER (?o >= 42) }");
 				try (var result = query.evaluate()) {
 					assertThat(result.next().getValue("n").stringValue()).isEqualTo("2007");
@@ -89,6 +112,19 @@ class LmdbResidentEndpointTest {
 						assertThat(result.hasNext()).isFalse();
 					}
 				}
+				assertThat(pricing).isEmpty();
+				assertThat(execution).isEmpty();
+				// A gap inside a non-affine page requires exact keys. Only that page should be touched.
+				var gap = c.prepareTupleQuery(
+						"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:sparse> ?o FILTER (?o >= 32) }");
+				try (var result = gap.evaluate()) {
+					assertThat(result.next().getValue("n").stringValue()).isEqualTo("2038");
+					assertThat(result.hasNext()).isFalse();
+				}
+				assertThat(gap.explain(Explanation.Level.Telemetry).toJson())
+						.contains("winner=adjacencyIntegerSummary;", "objectRangeCountsActual");
+				assertThat(pricing).hasSize(1);
+				assertThat(execution).isEqualTo(pricing);
 				assertThat(count.get()).isZero();
 			}
 		} finally {

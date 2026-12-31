@@ -6956,17 +6956,49 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			if (route != null) {
 				return route.domain.lowerBound(key, rows);
 			}
-			long low = 0;
-			long high = keyCount();
+			// Only the first page whose upper fence reaches the unsigned key can contain the cut.
+			// Use its resident head rank for page boundaries and gaps, including clipped fragments.
+			int page = pageBound(key, false);
+			if (page == pageCount()) {
+				return rows;
+			}
+			int global = pageStart(owner.partitionStart(partition)) + page;
+			int index = owner.shardForPage(global);
+			CsfShard shard = owner.shardAt(index);
+			int local = global - owner.firstPage(index);
+			int heads = shard.pageUniqueRows(local);
+			if (heads == 0) {
+				// A continuation with a head in this domain would have matched that earlier page.
+				return 0;
+			}
+			long rank = owner.firstRowOrdinal(index) + shard.pageFirstRowOrdinal(local);
+			long first = shard.pageFirstRow(local);
+			if (Long.compareUnsigned(key, first) <= 0) {
+				return rank;
+			}
+			int low = 1;
+			int high = heads - 1;
+			long last = shard.pageLastRow(local);
+			if (key == last) {
+				return rank + high;
+			}
+			// Ordered integer extrema and a single datatype certify one common physical tag.
+			// Distinct sorted heads spanning exactly heads - 1 values cannot have any gaps.
+			// Round up because the search key can carry any tag, including a synthetic cut.
+			int proof = CompactCsfPageFormat.FLAG_ROW_EXTREMA | CompactCsfPageFormat.FLAG_UNIFORM_ROW_LITERAL_DATATYPE;
+			if (last - first == (long) high << 7 && ValueIds.isOrderedInteger(first)
+					&& (shard.summaryInt(local, 0) & proof) == proof) {
+				return rank + ((key - first + 127) >>> 7);
+			}
 			while (low < high) {
-				long mid = (low + high) >>> 1;
-				if (Long.compareUnsigned(keyAtUnchecked(mid), key) < 0) {
+				int mid = (low + high) >>> 1;
+				if (Long.compareUnsigned(shard.rowAt(local, mid), key) < 0) {
 					low = mid + 1;
 				} else {
 					high = mid;
 				}
 			}
-			return low;
+			return rank + low;
 		}
 
 		public boolean contains(long key) {
