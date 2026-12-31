@@ -25,7 +25,6 @@ import java.util.function.Supplier;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
-import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.CaseMode;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Binary;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Expr;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Input;
@@ -433,16 +432,15 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 		if (metadata == null || metadata.scope() == null) {
 			return this;
 		}
-		var recipe = anchors.soleRecipe();
-		var trial = recipe == null ? null
-				: metadata.lexicalTrialPrice(predicate, recipe.needle(), recipe.mode() == CaseMode.LOWER);
+		var choice = anchors.groupedTrial(metadata, predicate);
+		var trial = choice == null ? null : choice.quote();
 		if (trial != null && (trial.expectedIds() < 0 || trial.expectedIds() > SUBJECT_LIMIT)) {
 			return this;
 		}
 		var posting = trial == null
 				? anchors.choose(metadata, predicate,
 						profile -> profile.maximumIds() >= 0 && profile.maximumIds() <= SUBJECT_LIMIT)
-				: new LmdbNativeLexicalCandidates.Posting(recipe, trial.profile());
+				: new LmdbNativeLexicalCandidates.Posting(choice.recipe(), trial.profile());
 		if (posting == null) {
 			return this;
 		}

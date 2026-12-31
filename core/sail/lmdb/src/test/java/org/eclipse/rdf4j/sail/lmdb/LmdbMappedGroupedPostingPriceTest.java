@@ -227,12 +227,16 @@ class LmdbMappedGroupedPostingPriceTest {
 					}
 					if (early >= 4096) {
 						check(db, generic, true, needle, early + (gap == 0 ? 1 : 0), 0, 1);
+						if (prefixed && gap == 0) {
+							checkConjunction(db, generic, needle, early + 1, 0, 1);
+						}
 					} else {
 						check(db, generic, true, needle, early + 1, early, 0);
 					}
 				} else {
 					check(db, generic, false, needle, 4, 3, 0);
 					check(db, generic, true, needle, 3, 3, 0);
+					checkConjunction(db, generic, needle, 3, 3, 0);
 					check(db, generic, true, "東3京", 0, 0, 0);
 					check(db, generic, true, "!@#", 8189, 0, 0);
 				}
@@ -248,9 +252,24 @@ class LmdbMappedGroupedPostingPriceTest {
 		}
 	}
 
+	private static void checkConjunction(RepositoryConnection db, RepositoryConnection generic, String needle,
+			int matches, int candidates, int declines) {
+		// Every label contains this common prefix. Keep the selective driver in either order,
+		// including its early refusal guard when promotion underestimates the true population.
+		String common = "CONTAINS(STR(?label), '100101')";
+		String rare = "CONTAINS(STR(?label), '" + needle + "')";
+		checkFilter(db, generic, true, rare + " && " + common, matches, candidates, declines);
+		checkFilter(db, generic, true, common + " && " + rare, matches, candidates, declines);
+	}
+
 	private static void check(RepositoryConnection db, RepositoryConnection generic, boolean group, String needle,
 			int matches, int candidates, int declines) {
-		String filter = "?s <urn:label> ?label FILTER(CONTAINS(STR(?label), '" + needle + "'))";
+		checkFilter(db, generic, group, "CONTAINS(STR(?label), '" + needle + "')", matches, candidates, declines);
+	}
+
+	private static void checkFilter(RepositoryConnection db, RepositoryConnection generic, boolean group,
+			String expression, int matches, int candidates, int declines) {
+		String filter = "?s <urn:label> ?label FILTER(" + expression + ")";
 		String sparql = group
 				? "SELECT ?t (COUNT(*) AS ?n) WHERE { ?s <urn:tag> ?t . " + filter + " } GROUP BY ?t"
 				: "SELECT ?s ?label WHERE { " + filter + " }";

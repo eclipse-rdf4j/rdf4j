@@ -48,6 +48,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.Recipe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralFilter.MaskTree;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessMetadata;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingTrial;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalSegmentEstimate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
@@ -4464,6 +4465,26 @@ final class LmdbNativeLexicalCandidates {
 
 		Recipe soleRecipe() {
 			return size == 1 ? options[0] : null;
+		}
+
+		record GroupedTrial(Recipe recipe, LexicalPostingTrial quote) {
+		}
+
+		GroupedTrial groupedTrial(AccessMetadata metadata, long predicate) {
+			GroupedTrial best = null;
+			for (int i = 0; i < size; i++) {
+				var recipe = options[i];
+				var trial = metadata.lexicalTrialPrice(predicate, recipe.needle(), recipe.mode() == CaseMode.LOWER);
+				if (trial == null || trial.expectedIds() < 0) {
+					// Retain full pricing when any required alternative lacks resident evidence.
+					return null;
+				}
+				if (best == null || trial.expectedIds() < best.quote.expectedIds()
+						|| trial.expectedIds() == best.quote.expectedIds() && earlier(recipe, best.recipe)) {
+					best = new GroupedTrial(recipe, trial);
+				}
+			}
+			return best;
 		}
 
 		SubjectTrial subjectTrial(AccessMetadata metadata, long predicate, NativeBooleanFilter filter, int limit,
