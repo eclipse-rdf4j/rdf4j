@@ -411,6 +411,18 @@ class LmdbLaggingCorrectionIndexTest {
 					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 					results(writer, STABLE, LAST, VF.createLiteral("next helmet", "fr"));
 					late(writer, Phase.OVERLAY);
+					try (var pin = direct.acquire(start + 7);
+							var view = direct.adjacency(pin, predicate, false, true)) {
+						assertThat(LmdbLiteralPostingLookup.exclusions(view, "last", false, bytes -> false))
+								.isNull();
+						var screen = LmdbLiteralPostingLookup.exclusions(view, "last", false, bytes -> true);
+						assertThat(screen).isNotNull();
+						var values = backing.valueStore();
+						// FIRST is a definite miss in the old pair but was touched by the tombstone.
+						assertThat(screen.test(values.getId(FIRST))).isFalse();
+						assertThat(screen.test(values.getId(VF.createLiteral("next helmet", "fr")))).isFalse();
+						assertThat(screen.test(values.getId(replacement(4)))).isTrue();
+					}
 					direct.consolidateNowForTest();
 					results(writer, STABLE, LAST, VF.createLiteral("next helmet", "fr"));
 					late(writer, Phase.REFOLDED);
@@ -790,10 +802,9 @@ class LmdbLaggingCorrectionIndexTest {
 		long skips = work(root, "lexicalPostingBatchSkipsActual");
 		long evaluations = work(root, "nativeRowTermDomainEvaluationsActual");
 		if (phase == Phase.OVERLAY) {
-			// The new membership invalidates both directories until the fold.
-			assertThat(reads).isZero();
-			assertThat(skips).isZero();
-			assertThat(evaluations).isGreaterThan(140_000);
+			// The new membership must survive, while untouched identities remain prunable.
+			assertThat(evaluations).isEqualTo(4);
+			assertThat(skips).isGreaterThan(140_000);
 		} else if (phase == Phase.REFOLDED) {
 			// The replacement base drops the pair. Changed IDs need the original filter.
 			assertThat(evaluations).isBetween(3070L, 3074L);

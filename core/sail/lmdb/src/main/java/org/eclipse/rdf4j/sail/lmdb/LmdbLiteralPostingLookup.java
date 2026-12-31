@@ -37,8 +37,7 @@ public final class LmdbLiteralPostingLookup {
 	/** The pinned query owns any accepted directory growth until its membership screen closes. */
 	public static LongPredicate exclusions(NativeAdjacency view, String needle, boolean lower, LongPredicate reserve) {
 		if (!(view instanceof LmdbObjectSummaryAdjacency local)
-				|| local.plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
-				|| !local.basePostingKeysVisible()) {
+				|| local.plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
 			return null;
 		}
 		// Weight-only overlays preserve object IDs. The caller resolves visible rows and multiplicities.
@@ -50,8 +49,20 @@ public final class LmdbLiteralPostingLookup {
 		if (facts == null) {
 			return null;
 		}
-		LongPredicate screen;
 		var changes = facts.changes;
+		long[] touched;
+		if (local.basePostingKeysVisible()) {
+			touched = null;
+		} else if (local instanceof LmdbDirectNativeAdjacency direct && dualAccessEnabled()
+				&& changes != null && facts.pairedCorrections != null) {
+			touched = direct.postingExceptions(reserve);
+			if (touched == null) {
+				return null;
+			}
+		} else {
+			return null;
+		}
+		LongPredicate screen;
 		if (changes != null) {
 			// A sealed correction may recycle an old ID. Only the unmodified IDs can be screened.
 			boolean dual = dualAccessEnabled();
@@ -108,13 +119,16 @@ public final class LmdbLiteralPostingLookup {
 			if (local.postingGapKeys() != keys || local.summaryPredicate() != predicate) {
 				throw new IllegalStateException("Posting screen used after predicate rebind");
 			}
+			if (touched != null && Arrays.binarySearch(touched, id) >= 0) {
+				return false;
+			}
 			if (changes != null && (fenced == null ? changes.contains(id) : fenced.test(id))) {
 				return edits != null && edits.test(id);
 			}
 			return screen.test(id);
 		};
 		var owner = LmdbLexicalChanges.postings(facts);
-		if (owner.hasCompactPostings() && dualAccessEnabled() && local.lexicalKeys() == keys
+		if (touched == null && owner.hasCompactPostings() && dualAccessEnabled() && local.lexicalKeys() == keys
 				&& facts.pages == keys.pageCount()
 				&& (changes != null || facts.known == facts.pages && facts.literals == facts.pages)) {
 			return owner.compactPostings().buffered(checked, reserve, needle, lower, changes);

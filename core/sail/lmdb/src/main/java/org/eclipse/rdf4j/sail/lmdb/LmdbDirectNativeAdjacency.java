@@ -22,6 +22,7 @@ import java.util.function.IntToLongFunction;
 import java.util.function.IntUnaryOperator;
 import java.util.function.LongBinaryOperator;
 import java.util.function.LongConsumer;
+import java.util.function.LongPredicate;
 import java.util.function.LongUnaryOperator;
 import java.util.function.ToIntFunction;
 
@@ -1230,6 +1231,29 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	@Override
 	boolean basePostingKeysVisible() {
 		return baseOnly || baseKeys != null && overlays.preservesRowKeys(snapshotRevision, plane, predicate);
+	}
+
+	// Only a single uncoalesced commit can use this bounded overlay fence. Include
+	// tombstones and all context changes, even when their object is still visible.
+	long[] postingExceptions(LongPredicate reserve) {
+		ensureOpen();
+		if (baseOnly || applicableGenerationCount != 1 || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+			return null;
+		}
+		var generation = overlays.generation(0);
+		long rows = generation.rowCount();
+		if (generation.firstRevision() != generation.revision() || generation.revision() != base.baseRevision() + 1
+				|| rows <= 0 || rows > Long.SIZE || !reserve.test(32L + rows * Long.BYTES)) {
+			return null;
+		}
+		long[] ids = new long[(int) rows];
+		for (int i = 0; i < ids.length; i++) {
+			if (generation.rowPlaneAt(i) == plane && generation.rowPredicateAt(i) == predicate) {
+				ids[i] = generation.rowKeyAt(i);
+			}
+		}
+		Arrays.sort(ids);
+		return ids;
 	}
 
 	private LmdbOverlayPages overlayPages() {

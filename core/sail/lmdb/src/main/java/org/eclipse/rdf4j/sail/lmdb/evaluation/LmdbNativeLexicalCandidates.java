@@ -377,12 +377,10 @@ final class LmdbNativeLexicalCandidates {
 						&& view.pageCount() < NativeAdjacency.LEXICAL_GROUP_PAGES;
 				if (view != null && eligible && (!directoryOnly || scope == Scope.GROUPS_OR_DIRECTORY)) {
 					var membership = new MembershipFilter(mask, memory, probe, view, capacity, slot, exclusionsOnly);
-					// Overlay corrections preserve candidate IDs but not page coordinates. Only a
-					// complete list can screen these rows. Never fall through to positional probes.
-					if (correctedIdsOnly) {
-						if (membership.tinyPosting(row, predicate, filter) >= 0) {
-							return membership;
-						}
+					// Corrections do not preserve page coordinates. Use only an exhaustive
+					// list or an ID-only screen that guards every changed identity.
+					if (correctedIdsOnly && membership.tinyPosting(row, predicate, filter) >= 0) {
+						return membership;
 					} else {
 						if (exclusionsOnly && capacity == 0 && dualAccessEnabled() && !row.remainingDemand().bounded()
 								&& !row.hashedExpressionDomains && Start.reorderable(row)) {
@@ -405,7 +403,7 @@ final class LmdbNativeLexicalCandidates {
 								&& !row.hashedExpressionDomains && Start.reorderable(row)) {
 							membership.tinyPosting(row, predicate, filter);
 						}
-						if (!directoryOnly || membership.hasBoundDirectory()) {
+						if (!correctedIdsOnly && !directoryOnly || membership.hasBoundDirectory()) {
 							return membership;
 						}
 					}
@@ -664,7 +662,8 @@ final class LmdbNativeLexicalCandidates {
 					return 0;
 				}
 				int result = exclusions != null && exclusions.test(id) ? -1
-						: index >= 0 ? mask.probe(view, id) : outsidePosting(id, postingSize) ? -1 : 0;
+						: exclusions != null && view.hasDeferredCounts() ? 0
+								: index >= 0 ? mask.probe(view, id) : outsidePosting(id, postingSize) ? -1 : 0;
 				if (exclusionsOnly && result > 0) {
 					// A partially learned subtree never authorizes acceptance on the cold path.
 					result = 0;
