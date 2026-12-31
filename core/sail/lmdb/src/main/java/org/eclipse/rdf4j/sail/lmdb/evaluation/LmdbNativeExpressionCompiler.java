@@ -129,9 +129,9 @@ public final class LmdbNativeExpressionCompiler {
 		this.source = source;
 		this.codec = codec;
 		this.slots = slots;
-		this.scalar = new LmdbNativeScalarExpressionCompiler(source, codec, slots, assuredMask, allowVolatile,
-				scopedEvaluation, compileContext, this::compileValue, this::compileString, this::compileLength,
-				() -> invocationCompiler);
+		this.scalar = new LmdbNativeScalarExpressionCompiler(source, codec, slots, strictCompare, assuredMask,
+				allowVolatile, scopedEvaluation, compileContext, this::compileValue, this::compileString,
+				this::compileLength, () -> invocationCompiler);
 		this.strictCompare = strictCompare;
 		this.assuredMask = assuredMask;
 		this.inlineResultsAvailable = codec.inlinesLiterals();

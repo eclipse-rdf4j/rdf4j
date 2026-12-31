@@ -25,6 +25,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestSystemProperties;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -34,7 +35,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
-// Restore method-specific shard targets and kernel settings between parameterized invocations.
+// Each test sets its shard target and kernel settings itself: method annotations outlive a parameterized test.
 @RestoreSystemProperties
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
 @SetSystemProperty(key = "rdf4j.lmdb.native.rangePushdown", value = "false")
@@ -44,33 +45,37 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
 @SetSystemProperty(key = LmdbNativeParallelPipelines.MIN_WORK_ESTIMATE_PROPERTY, value = "0")
 class LmdbNativeRangeExecutionTest {
+	private static final String SHARD_TARGET_PAGES_PROPERTY = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages";
 	private static final String PROJECTION = "SELECT ?s WHERE { ?s <urn:year> ?year FILTER (?year >= 7777) }";
 
 	@ParameterizedTest
-	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "4")
 	@ValueSource(strings = { "nestedLoop", "irKernel", "irKernelParallel" })
-	@SetSystemProperty(key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY, value = "true")
-	@SetSystemProperty(key = LmdbNativeKernelInterpreter.ENABLED_PROPERTY, value = "false")
 	void projectedRowsSkipRejectedShards(String route, @TempDir File directory) throws Exception {
-		checkProjection(route, directory, true);
+		try (var properties = LmdbTestSystemProperties.set(SHARD_TARGET_PAGES_PROPERTY, "4",
+				LmdbNativeJaninoCodegen.ENABLED_PROPERTY, "true",
+				LmdbNativeKernelInterpreter.ENABLED_PROPERTY, "false")) {
+			checkProjection(route, directory, true);
+		}
 	}
 
 	@ParameterizedTest
-	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "4")
 	@ValueSource(strings = { "irKernelInterpreted", "irKernelParallelInterpreted" })
-	@SetSystemProperty(key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY, value = "false")
-	@SetSystemProperty(key = LmdbNativeKernelInterpreter.ENABLED_PROPERTY, value = "true")
 	void interpretedRowsSkipRejectedShards(String route, @TempDir File directory) throws Exception {
-		checkProjection(route, directory, true);
+		try (var properties = LmdbTestSystemProperties.set(SHARD_TARGET_PAGES_PROPERTY, "4",
+				LmdbNativeJaninoCodegen.ENABLED_PROPERTY, "false",
+				LmdbNativeKernelInterpreter.ENABLED_PROPERTY, "true")) {
+			checkProjection(route, directory, true);
+		}
 	}
 
 	@ParameterizedTest
 	@ValueSource(strings = { "irKernelParallel", "irKernelParallelInterpreted" })
-	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "16")
-	@SetSystemProperty(key = LmdbNativeJaninoCodegen.ENABLED_PROPERTY, value = "true")
-	@SetSystemProperty(key = LmdbNativeKernelInterpreter.ENABLED_PROPERTY, value = "true")
 	void clippedShardsRequirePageChecks(String route, @TempDir File directory) throws Exception {
-		checkProjection(route, directory, false);
+		try (var properties = LmdbTestSystemProperties.set(SHARD_TARGET_PAGES_PROPERTY, "16",
+				LmdbNativeJaninoCodegen.ENABLED_PROPERTY, "true",
+				LmdbNativeKernelInterpreter.ENABLED_PROPERTY, "true")) {
+			checkProjection(route, directory, false);
+		}
 	}
 
 	private void checkProjection(String route, File directory, boolean wholeShards) throws Exception {

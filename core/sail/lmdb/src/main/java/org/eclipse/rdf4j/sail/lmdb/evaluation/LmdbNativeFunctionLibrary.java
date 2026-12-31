@@ -153,6 +153,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.Split;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.SplitPart;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.Translate;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.Trim;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.support.ValueOrderAware;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.text.DamerauLevenshtein;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.text.ILike;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.text.JaroSimilarity;
@@ -184,6 +185,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.UnsignedIntCast;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.UnsignedLongCast;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.UnsignedShortCast;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
@@ -249,17 +251,24 @@ final class LmdbNativeFunctionLibrary {
 		final boolean comparableResult;
 		/** Whether the evaluator needs the evaluation scope (NOW); such entries compile only where a scope exists. */
 		final boolean needsEvaluationScope;
-		/** Value-channel evaluator, or null when a dedicated channel in the scalar compiler owns this URI. */
+		/**
+		 * Value-channel evaluator, or null when a dedicated channel in the scalar compiler owns this URI. For a
+		 * function whose result depends on how values compare, this one compares in the strict mode; a query takes its
+		 * evaluator from {@link #evaluator(ValueComparator)}.
+		 */
 		final FunctionEvaluator evaluator;
+		/** The function itself when its result depends on how values compare, otherwise null. */
+		private final ValueOrderAware<?> orderAware;
 		/** Optional raw-inline-id fast path (calendar functions), consulted before the evaluator for bare Vars. */
 		final InlineFastPath inlineFastPath;
 
-		private Entry(String uri, Class<? extends Function> implementationClass, int minArity, int maxArity,
+		private Entry(String uri, Function function, int minArity, int maxArity,
 				EffectClass effect, boolean guaranteedInlineResult,
 				boolean comparableResult, boolean needsEvaluationScope, FunctionEvaluator evaluator,
 				InlineFastPath inlineFastPath) {
 			this.uri = uri;
-			this.implementationClass = implementationClass;
+			this.implementationClass = function.getClass();
+			this.orderAware = function instanceof ValueOrderAware<?> aware ? aware : null;
 			this.minArity = minArity;
 			this.maxArity = maxArity;
 			this.effect = effect;
@@ -268,6 +277,16 @@ final class LmdbNativeFunctionLibrary {
 			this.needsEvaluationScope = needsEvaluationScope;
 			this.evaluator = evaluator;
 			this.inlineFastPath = inlineFastPath;
+		}
+
+		/** Whether the evaluator depends on the value order of the query. */
+		boolean ordersValues() {
+			return orderAware != null;
+		}
+
+		/** The evaluator that compares values in the given order, that of the query. */
+		FunctionEvaluator evaluator(ValueComparator order) {
+			return orderAware == null ? evaluator : delegating((Function) orderAware.withValueOrder(order));
 		}
 	}
 
@@ -670,7 +689,7 @@ final class LmdbNativeFunctionLibrary {
 		register(function, 1, 1, EffectClass.PURE, guaranteedInlineResult, comparableResult, false,
 				evaluator, id -> evaluatePackedCalendar(id, null, packed), familyProperty);
 		String uri = function.getURI();
-		LEXICAL_CALENDAR_ENTRIES.put(uri, new Entry(uri, function.getClass(), 1, 1, EffectClass.PURE,
+		LEXICAL_CALENDAR_ENTRIES.put(uri, new Entry(uri, function, 1, 1, EffectClass.PURE,
 				guaranteedInlineResult, comparableResult, false, lexical, null));
 	}
 
@@ -680,7 +699,7 @@ final class LmdbNativeFunctionLibrary {
 			Predicate<LmdbRuntimeProperties> familyProperty) {
 		String uri = function.getURI();
 		ENTRIES.put(uri,
-				new Entry(uri, function.getClass(), minArity, maxArity, effect, guaranteedInlineResult,
+				new Entry(uri, function, minArity, maxArity, effect, guaranteedInlineResult,
 						comparableResult,
 						needsEvaluationScope, evaluator, inlineFastPath));
 		if (familyProperty != null) {

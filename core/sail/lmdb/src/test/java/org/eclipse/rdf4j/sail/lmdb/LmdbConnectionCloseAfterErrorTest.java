@@ -175,7 +175,7 @@ class LmdbConnectionCloseAfterErrorTest {
 			}
 		},
 		/** The same from a thread that works for the read. */
-		CLOSES_ON_A_WORKER("activate", "install", "enterRetainedReadViews", "beginReadExposureScope",
+		CLOSES_ON_A_WORKER("activateRead", "install", "enterRetainedReadViews", "beginReadExposureScope",
 				"retainCleanupFailure") {
 			@Override
 			void run(Attempt attempt) throws Throwable {

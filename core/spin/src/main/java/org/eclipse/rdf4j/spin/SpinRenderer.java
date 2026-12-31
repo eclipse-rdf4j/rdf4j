@@ -828,15 +828,10 @@ public class SpinRenderer {
 		}
 
 		/**
-		 * Lists the elements of a group together with its filters. The filters apply to the whole group wherever they
-		 * are listed; they are placed before the MINUS elements that end the group.
+		 * Lists the elements of a group and then its filters. The filters apply to the whole group wherever they are
+		 * listed.
 		 */
 		private void renderFiltered(TupleExpr body, List<ValueExpr> conditions) throws RDFHandlerException {
-			if (body instanceof Difference difference && !isScopeChange(difference)) {
-				renderFiltered(difference.getLeftArg(), conditions);
-				renderMinus(difference);
-				return;
-			}
 			hasGroup = false;
 			renderPattern(body, false);
 			if (!hasGroup) {
@@ -1295,10 +1290,6 @@ public class SpinRenderer {
 		@Override
 		public void meet(Difference node) throws RDFHandlerException {
 			renderPattern(node.getLeftArg(), false);
-			renderMinus(node);
-		}
-
-		private void renderMinus(Difference node) throws RDFHandlerException {
 			listEntry();
 			handler.handleStatement(valueFactory.createStatement(subject, RDF.TYPE, SP.MINUS_CLASS));
 			renderPatternList(SP.ELEMENTS_PROPERTY, node.getRightArg(), true);

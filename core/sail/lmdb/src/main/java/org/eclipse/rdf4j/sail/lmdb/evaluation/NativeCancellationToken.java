@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.UnaryOperator;
 
 import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancellation;
@@ -28,6 +29,9 @@ class NativeCancellationToken implements KernelCancellation.QueryCancellation {
 	static final int POLL_INTERVAL = 1_024;
 	private static final AtomicLong NEXT_EVALUATION_ID = new AtomicLong();
 	private static final ThreadLocal<NativeCancellationToken> CURRENT = new ThreadLocal<>();
+
+	/** Test seam: makes the token of an operator from its parent, so that a test can observe its polls. */
+	static volatile UnaryOperator<NativeCancellationToken> operatorTokenFactoryForTest;
 
 	/**
 	 * Thread that created the root evaluation. {@code SailSourceConnection.explain} enforces its deadline by
@@ -109,7 +113,8 @@ class NativeCancellationToken implements KernelCancellation.QueryCancellation {
 		if (scoped != null && parent != null && scoped.evaluationId == parent.evaluationId) {
 			parent = scoped;
 		}
-		return new NativeCancellationToken(parent);
+		UnaryOperator<NativeCancellationToken> factory = operatorTokenFactoryForTest;
+		return factory == null ? new NativeCancellationToken(parent) : factory.apply(parent);
 	}
 
 	/** Nested roots inherit local cancellation only while executing within the identical query owner. */

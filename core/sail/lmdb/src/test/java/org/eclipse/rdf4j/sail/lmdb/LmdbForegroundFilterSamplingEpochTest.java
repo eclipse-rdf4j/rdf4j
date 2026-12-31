@@ -1905,7 +1905,9 @@ class LmdbForegroundFilterSamplingEpochTest {
 
 	@Test
 	void interruptedWaitForTheDictionaryWriterIsAnInterruptedAdmission() throws Exception {
-		withSamplingStore(samplingConfig(), (sail, pause, stats, filter) -> {
+		// The writer below holds no writer lease. A pass of the background cleanup could therefore begin a publication
+		// and wait for that writer inside it, and the admission would then wait for the publication instead.
+		withSamplingStore(samplingConfig().setAsyncValueCleanup(false), (sail, pause, stats, filter) -> {
 			CountDownLatch committed = new CountDownLatch(1);
 			CountDownLatch release = new CountDownLatch(1);
 			ExecutorService writer = Executors.newSingleThreadExecutor();
@@ -1946,6 +1948,62 @@ class LmdbForegroundFilterSamplingEpochTest {
 				release.countDown();
 				writer.shutdown();
 				assertTrue(writer.awaitTermination(10, TimeUnit.SECONDS), "The dictionary writer must terminate");
+			}
+		});
+	}
+
+	/** The cleanup has begun a publication and waits in it for the dictionary writer; the admission waits for both. */
+	@Test
+	void interruptedWaitForAPublicationBehindTheDictionaryWriterIsAnInterruptedAdmission() throws Exception {
+		withSamplingStore(samplingConfig(), (sail, pause, stats, filter) -> {
+			CountDownLatch committed = new CountDownLatch(1);
+			CountDownLatch release = new CountDownLatch(1);
+			CountDownLatch startCleanup = new CountDownLatch(1);
+			CompletableFuture<Thread> cleanup = new CompletableFuture<>();
+			ExecutorService threads = Executors.newFixedThreadPool(2);
+			try {
+				pause.beforeCleanupPass.set(() -> {
+					cleanup.complete(Thread.currentThread());
+					awaitRelease(startCleanup);
+				});
+				Thread cleaner = cleanup.get(10, TimeUnit.SECONDS);
+				Future<Void> commit = threads.submit(() -> {
+					pause.afterNativeCommit.set(() -> {
+						committed.countDown();
+						awaitRelease(release);
+					});
+					sail.valueStore().startTransaction(true);
+					sail.valueStore().storeValue(SimpleValueFactory.getInstance().createLiteral("a new term"));
+					sail.valueStore().commit();
+					return null;
+				});
+				assertTrue(committed.await(10, TimeUnit.SECONDS), "The writer must reach its native commit");
+				startCleanup.countDown();
+				awaitFrame(cleaner, "acquireAssociationGate", "The cleanup must wait for the dictionary writer");
+
+				CompletableFuture<Thread> reader = new CompletableFuture<>();
+				Future<Boolean> admission = threads.submit(() -> {
+					reader.complete(Thread.currentThread());
+					assertThrows(InterruptedSailException.class,
+							() -> sail.getBackingStore()
+									.beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ, null)
+									.close());
+					return Thread.interrupted();
+				});
+				Thread waiting = reader.get(10, TimeUnit.SECONDS);
+				awaitFrame(waiting, "awaitStablePublication", "The admission must wait for the publication");
+				waiting.interrupt();
+
+				assertTrue(admission.get(10, TimeUnit.SECONDS), "The caller must still find its interrupt");
+				release.countDown();
+				commit.get(10, TimeUnit.SECONDS);
+				assertAllReaderPermitsReturned(sail);
+			} finally {
+				pause.beforeCleanupPass.set(null);
+				startCleanup.countDown();
+				release.countDown();
+				threads.shutdown();
+				assertTrue(threads.awaitTermination(10, TimeUnit.SECONDS), "The writer and the reader must terminate");
 			}
 		});
 	}
@@ -2124,11 +2182,15 @@ class LmdbForegroundFilterSamplingEpochTest {
 
 	/** The closer holds the native source exclusively from before this method until the writer has ended. */
 	private static void awaitNativeSnapshotClose(Thread closer) {
+		awaitFrame(closer, "closeNativeSnapshots", "The close must reach the native snapshots");
+	}
+
+	private static void awaitFrame(Thread thread, String method, String message) {
 		long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(10L);
-		while (List.of(closer.getStackTrace())
+		while (List.of(thread.getStackTrace())
 				.stream()
-				.noneMatch(frame -> frame.getMethodName().equals("closeNativeSnapshots"))) {
-			assertTrue(System.nanoTime() - limit < 0L, "The close must reach the native snapshots");
+				.noneMatch(frame -> frame.getMethodName().equals(method))) {
+			assertTrue(System.nanoTime() - limit < 0L, message);
 			Thread.onSpinWait();
 		}
 	}
@@ -2307,6 +2369,8 @@ class LmdbForegroundFilterSamplingEpochTest {
 		private final ThreadLocal<IOException> snapshotReservationFailure = new ThreadLocal<>();
 		private final ThreadLocal<Runnable> beforeReaderAdmissionWait = new ThreadLocal<>();
 		private final ThreadLocal<Runnable> afterNativeCommit = new ThreadLocal<>();
+		/** Runs once, on the thread of the background cleanup. */
+		private final AtomicReference<Runnable> beforeCleanupPass = new AtomicReference<>();
 		private final ThreadLocal<Runnable> afterCursorRow = new ThreadLocal<>();
 		private final ThreadLocal<Runnable> beforeCursorRead = new ThreadLocal<>();
 		private final ThreadLocal<Runnable> beforeCursorClose = new ThreadLocal<>();
@@ -2439,7 +2503,15 @@ class LmdbForegroundFilterSamplingEpochTest {
 				return created;
 			};
 			return new LmdbSailStore(dataDir, properties, config, valueStoreFactory,
-					tripleStoreFactory, PersistentSetFactory::new, statsFactory);
+					tripleStoreFactory, PersistentSetFactory::new, statsFactory) {
+				@Override
+				void beforeAsyncValueCleanupForTest() {
+					Runnable beforePass = pause.beforeCleanupPass.getAndSet(null);
+					if (beforePass != null) {
+						beforePass.run();
+					}
+				}
+			};
 		}
 
 		private ValueStore valueStore() {

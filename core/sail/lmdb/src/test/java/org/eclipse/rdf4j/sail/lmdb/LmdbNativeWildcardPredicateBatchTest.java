@@ -24,6 +24,7 @@ import java.io.StringWriter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -97,6 +98,7 @@ class LmdbNativeWildcardPredicateBatchTest {
 	private LmdbStore store;
 	/** Without samples the planner knows nothing about a filter until its first evaluation. */
 	private boolean optimizerSampling = true;
+	private long optimizerSamplingMaxMillis = LmdbStoreConfig.OPTIMIZER_SAMPLING_MAX_MILLIS;
 	private final String previousSynchronous = System.getProperty(JANINO_SYNCHRONOUS_PROPERTY);
 
 	@AfterEach
@@ -2438,8 +2440,12 @@ class LmdbNativeWildcardPredicateBatchTest {
 	}
 
 	@Test
-	void sampledFilterStartsAtTheSelectiveRoots(@TempDir File dataDir) {
+	void sampledFilterStartsAtTheSelectiveRoots(@TempDir File dataDir) throws Exception {
+		// The row limit bounds the sample. The default time limit of 2 ms can end a cold sample without evidence.
+		optimizerSamplingMaxMillis = 20_000L;
 		openEmpty(dataDir, false);
+		// The statistics that sample are created after the start of the store.
+		LmdbTestUtil.awaitPostReadyInitialization(store, 30L, TimeUnit.SECONDS);
 		System.setProperty(PARALLEL_PROPERTY, "false");
 		try (RepositoryConnection connection = repository.getConnection()) {
 			ValueFactory vf = connection.getValueFactory();
@@ -3077,7 +3083,8 @@ class LmdbNativeWildcardPredicateBatchTest {
 				.setDirectAdjacencyEnabled(mode != DirectAdjacencyMode.DISABLED)
 				.setDirectAdjacencyMode(mode)
 				.setDirectAdjacencyMaxBytes(1L << 30)
-				.setOptimizerSamplingEnabled(optimizerSampling);
+				.setOptimizerSamplingEnabled(optimizerSampling)
+				.setOptimizerSamplingMaxMillis(optimizerSamplingMaxMillis);
 		store = new LmdbStore(dataDir, config);
 		repository = new SailRepository(store);
 		repository.init();

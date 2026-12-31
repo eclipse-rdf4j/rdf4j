@@ -21,13 +21,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
-import static org.mockito.Mockito.clearInvocations;
-import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
-import static org.mockito.Mockito.verify;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -38,8 +34,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.IntSupplier;
 
 import org.eclipse.rdf4j.common.iteration.BufferedIteration;
@@ -322,29 +320,29 @@ public class LmdbNativeKernelScanPartitionTest {
 	@ParameterizedTest
 	@ValueSource(strings = { "irKernel", "irKernelParallel" })
 	void bufferedTerminalTransferChecksCancellationAtEntryAndBeforeEmission(String route) throws Exception {
-		List<NativeCancellationToken> owners = new ArrayList<>();
+		List<ObservedToken> owners = new ArrayList<>();
 		AtomicReference<NativeCancellationToken> cancelOnNextCheck = new AtomicReference<>();
 		Thread consumer = Thread.currentThread();
-		try (var tokens = mockStatic(NativeCancellationToken.class, CALLS_REAL_METHODS)) {
-			tokens.when(() -> NativeCancellationToken.forSource(any())).thenAnswer(call -> {
-				NativeCancellationToken owner = spy((NativeCancellationToken) call.callRealMethod());
-				doAnswer(check -> {
-					boolean stopped = (boolean) check.callRealMethod();
-					if (Thread.currentThread() == consumer && cancelOnNextCheck.compareAndSet(owner, null)) {
-						owner.requestCancellation();
+		try {
+			NativeCancellationToken.operatorTokenFactoryForTest = parent -> {
+				if (Thread.currentThread() != consumer) {
+					return new NativeCancellationToken(parent);
+				}
+				ObservedToken owner = new ObservedToken(parent, token -> {
+					if (Thread.currentThread() == consumer && cancelOnNextCheck.compareAndSet(token, null)) {
+						token.requestCancellation();
 					}
-					return stopped;
-				}).when(owner).isCancellationRequested();
+				});
 				owners.add(owner);
 				return owner;
-			});
+			};
 			withKernelRows(ROWS_SCAN_JOIN, route, (rows, ready) -> {
-				NativeCancellationToken owner = owners.getLast();
+				ObservedToken owner = owners.getLast();
 				rows.next();
 				assertTrue(ready.getAsInt() > 0);
-				clearInvocations(owner);
+				owner.polls.set(0);
 				assertTrue(rows.hasNext());
-				verify(owner, times(2)).isCancellationRequested();
+				assertEquals(2, owner.polls.get());
 				rows.next();
 				assertTrue(ready.getAsInt() > 0);
 				// Publish a stop immediately after the entry poll. The post-transfer check must suppress this row.
@@ -352,6 +350,30 @@ public class LmdbNativeKernelScanPartitionTest {
 				assertFalse(rows.hasNext());
 				assertEquals(0, ready.getAsInt());
 			});
+		} finally {
+			NativeCancellationToken.operatorTokenFactoryForTest = null;
+		}
+	}
+
+	/**
+	 * Counts the polls and runs an action after each. A spy of the token would instrument its class for the rest of the
+	 * test JVM, see {@code LmdbPublicationPathMockingArchitectureTest}.
+	 */
+	private static final class ObservedToken extends NativeCancellationToken {
+		private final AtomicInteger polls = new AtomicInteger();
+		private final Consumer<NativeCancellationToken> afterPoll;
+
+		private ObservedToken(NativeCancellationToken parent, Consumer<NativeCancellationToken> afterPoll) {
+			super(parent);
+			this.afterPoll = afterPoll;
+		}
+
+		@Override
+		public boolean isCancellationRequested() {
+			polls.incrementAndGet();
+			boolean stopped = super.isCancellationRequested();
+			afterPoll.accept(this);
+			return stopped;
 		}
 	}
 
