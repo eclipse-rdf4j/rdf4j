@@ -33,9 +33,37 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 class LmdbGrowingGroupFoldTest {
 	private static final int SLOT = PLANE_INCOMING_EXPLICIT;
+
+	@Test
+	void attributesCapturedPageReadsToAdjustmentOnly() throws Exception {
+		var logger = (Logger) LoggerFactory.getLogger(LmdbPageSummaries.class);
+		var previous = logger.getLevel();
+		var events = new ListAppender<ILoggingEvent>();
+		events.start();
+		logger.addAppender(events);
+		try {
+			logger.setLevel(Level.DEBUG);
+			fold(false, true, true, false);
+			assertThat(events.list).extracting(ILoggingEvent::getFormattedMessage)
+					.contains("Incoming lexical fold slot=" + SLOT
+							+ " dictionaryReads=3 pageReduction=0 adjustment=3 extrema=0 correctionRecovery=0",
+							"Incoming lexical fold slot=" + SLOT
+									+ " dictionaryReads=3 pageReduction=3 adjustment=0 extrema=0 correctionRecovery=0");
+		} finally {
+			logger.setLevel(previous);
+			logger.detachAppender(events);
+			events.stop();
+		}
+	}
 
 	@ParameterizedTest
 	@CsvSource({ "true, true", "false, true", "false, false" })
@@ -135,6 +163,14 @@ class LmdbGrowingGroupFoldTest {
 			assertThat(worker.inlineReads() - reads).isEqualTo(oversized ? 0 : 3);
 			assertThat(target.incomingFoldReads).isEqualTo(oversized ? 3 : 0);
 			assertThat(target.reweightedRoots).isEqualTo(2);
+			if (oversized && !restricted) {
+				// Same roots, but no previous summary. All reads must now belong to page reduction.
+				try (var rebuilt = LmdbPageSummaries.create(1, account)) {
+					rebuilt.fold(next, previous, null, prefix, worker);
+					assertThat(rebuilt.incomingFoldReads).isEqualTo(3);
+					assertThat(rebuilt.reweightedRoots).isZero();
+				}
+			}
 			assertThat(plane.featureGap(0, 1, LmdbGroupFeatures.LANGUAGE, LmdbGroupFeatures.languageBit("de"))).isOne();
 			assertThat(plane.groupMasks.hasDatatype()).isEqualTo(!limitedTarget);
 			assertThat(plane.featureGap(0, 1, LmdbGroupFeatures.DATATYPE,

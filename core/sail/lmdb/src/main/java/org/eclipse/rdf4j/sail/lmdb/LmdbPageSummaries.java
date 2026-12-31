@@ -34,6 +34,8 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.LookupCursor;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.PageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe.ShardResult;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Immutable after publication. A snapshot owns a directory of predicate directions. Unchanged directions retain one
@@ -41,6 +43,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe.ShardResult;
  * entry is unknown. A rewrite can also retain root facts when every weight and page boundary is preserved.
  */
 final class LmdbPageSummaries implements AutoCloseable {
+	private static final Logger logger = LoggerFactory.getLogger(LmdbPageSummaries.class);
+
 	// Negative tags cannot alias owner slots. A rank table follows all mandatory posting allocations.
 	private static final int CORRECTION_TABLE_V1 = 0xC04E0001;
 	private static final int RANK_TABLE_V1 = 0xD24B0001;
@@ -3576,13 +3580,23 @@ final class LmdbPageSummaries implements AutoCloseable {
 						bytes += target.languages.bytes();
 					}
 				}
+				long beforeExtrema = worker.dictionaryReads();
 				target.repairExtrema(worker, endpoints, merger.retainedPages == target.pages ? source : null);
+				long beforeCorrections = worker.dictionaryReads();
 				if (direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT && source != null
 						&& source.changes != null && source.correctionIndex == null && !prepared
 						&& target.changes == source.changes && target.correctionIndex == null) {
 					recoverCorrections(target, domain, worker);
 				}
-				incomingFoldReads += worker.dictionaryReads() - reads;
+				long endReads = worker.dictionaryReads();
+				incomingFoldReads += endReads - reads;
+				if (endReads != reads && logger.isDebugEnabled()) {
+					// Count each dictionary attempt once, even when the page reducer also builds postings.
+					logger.debug("Incoming lexical fold slot={} dictionaryReads={} pageReduction={} adjustment={}"
+							+ " extrema={} correctionRecovery={}", slot, endReads - reads, merger.reductionReads,
+							beforeExtrema - reads - merger.reductionReads, beforeCorrections - beforeExtrema,
+							endReads - beforeCorrections);
+				}
 			}
 			bytes -= sharedMaskBytes(slot, target);
 			missingPages += pages - target.known;
@@ -4034,6 +4048,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 	}
 
 	private final class Merger {
+		private long reductionReads;
 		private final Plane target;
 		private final KeyDomain domain;
 		private final LmdbLexicalAccumulator worker;
@@ -4397,6 +4412,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 		// Only a full literal reduction certifies new page-local facts. A partial
 		// adjustment or missing record must leave the corresponding coverage open.
 		private boolean rebuild(PageCursor cursor, LmdbLexicalRuns.Builder runs) throws IOException {
+			long before = worker.dictionaryReads();
+			boolean rebuilt = reducePage(cursor, runs);
+			reductionReads += worker.dictionaryReads() - before;
+			return rebuilt;
+		}
+
+		private boolean reducePage(PageCursor cursor, LmdbLexicalRuns.Builder runs) throws IOException {
 			boolean literal = (rebuildGroupMasks || runs != null)
 					&& cursor.kindQuads(true, ValueIds.TERM_KIND_LITERAL) == cursor.quads();
 			if (!literal) {
