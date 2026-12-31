@@ -17,8 +17,11 @@ import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.File;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
@@ -70,6 +73,18 @@ class LmdbBoundValuesLimitTest {
 			check(writer, reference, text);
 			checkControls(writer, reference, text);
 			checkSkew(writer, reference, text.replace("urn:miss1", "urn:miss6"));
+
+			// The same small list now requires a stream to reconcile changed IDs.
+			String small = text.replace("e-6", "000");
+			checkSmall(writer, reference, small, false);
+			direct.eagerFoldingForTest(false);
+			for (var db : List.of(reference, writer)) {
+				var vf = db.getValueFactory();
+				db.add(vf.createIRI("urn:miss10001"), vf.createIRI(LABEL), vf.createLiteral("new000 suffix", "en"));
+			}
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			direct.consolidateNowForTest();
+			checkSmall(writer, reference, small, true);
 		} finally {
 			repo.shutDown();
 			oracle.shutDown();
@@ -185,6 +200,49 @@ class LmdbBoundValuesLimitTest {
 					assertThat(probes).isEqualTo(limit == 1 ? 0L : 64L);
 					assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
 				}
+			}
+		}
+	}
+
+	private static void checkSmall(RepositoryConnection writer, RepositoryConnection reference, String text,
+			boolean folded) {
+		try (var oracle = reference.prepareTupleQuery(text).evaluate()) {
+			var truth = QueryResults.asList(oracle);
+			assertThat(truth.stream().filter(row -> row.getValue("o").stringValue().equals("new000 suffix")).count())
+					.isEqualTo(folded ? 1 : 0);
+			for (String route : List.of("auto", "irKernel", "irKernelInterpreted")) {
+				long before = LmdbQueryMemoryManager.process().usedBytes();
+				var query = prepare(writer, text, route);
+				try (var rows = query.evaluate()) {
+					assertThat(QueryResults.asList(rows)).containsExactlyInAnyOrderElementsOf(truth);
+				}
+				var report = query.explain(Explanation.Level.Telemetry);
+				assertThat(report.toString()).contains("strategy: " + (route.equals("auto") ? "irKernel" : route));
+				var plan = report.toGenericPlanNode();
+				assertThat(work(plan, "lexicalPostingFiltersActual")).isEqualTo(folded ? 1 : 0);
+				assertThat(work(plan, "lexicalDualBoundReadsActual")).isZero();
+				if (folded) {
+					assertThat(work(plan, "lexicalMembershipProbesActual")).isGreaterThan(4096L);
+					assertThat(work(plan, "nativeIrValueFilterEvaluationsActual")).isLessThan(64L);
+					for (boolean opened : List.of(false, true)) {
+						try (var rows = query.evaluate()) {
+							if (opened) {
+								rows.next();
+							}
+							assertThat(CooperativeCancellation.forward(rows)).isTrue();
+							assertThatThrownBy(rows::next).isInstanceOf(QueryInterruptedException.class);
+						}
+						assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
+					}
+				}
+				var limited = prepare(writer, text.replace("LIMIT 256", "LIMIT 1"), route);
+				try (var rows = limited.evaluate()) {
+					assertThat(QueryResults.asList(rows)).hasSize(1).isSubsetOf(truth);
+				}
+				var shortPlan = limited.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				assertThat(work(shortPlan, "lexicalIrDirectoryAttemptsActual")).isZero();
+				assertThat(work(shortPlan, "lexicalPostingFiltersActual")).isZero();
+				assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
 			}
 		}
 	}

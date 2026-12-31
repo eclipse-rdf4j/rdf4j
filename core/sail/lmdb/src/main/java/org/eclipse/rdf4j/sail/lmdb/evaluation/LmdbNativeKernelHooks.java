@@ -658,7 +658,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				: MembershipFilter.openBoundDirectory(request.predicate, hook.argSlots[0], hook.source.filter, scratch);
 		if (screen != null) {
 			sharedExclusions = screen;
+			// A folded correction can turn a tiny array into a stream. Bounded joined
+			// setup already tried the list and cached its outcome, including refusal.
 			if (demand.bounded()
+					&& screen.tinyPosting(scratch, request.predicate, hook.source.filter) < 0
 					&& !screen.tryPrefixDirectory(scratch, request.predicate, hook.source.filter, probes)) {
 				sharedExclusions = null;
 				screen.close();
