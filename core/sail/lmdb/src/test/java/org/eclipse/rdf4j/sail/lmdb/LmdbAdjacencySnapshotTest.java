@@ -1283,7 +1283,7 @@ class LmdbAdjacencySnapshotTest {
 		}
 	}
 
-	private static long groupMaskBytes(LmdbInMemoryAdjacencyIndex index) {
+	static long groupMaskBytes(LmdbInMemoryAdjacencyIndex index) {
 		var owners = new HashSet<LmdbGroupMasks>();
 		for (int slot = 0; slot < index.predicateCatalog().size() * 4; slot++) {
 			var plane = index.summaries().plane(slot);

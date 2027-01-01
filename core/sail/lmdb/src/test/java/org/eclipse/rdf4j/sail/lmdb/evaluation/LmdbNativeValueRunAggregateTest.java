@@ -1885,13 +1885,21 @@ class LmdbNativeValueRunAggregateTest {
 		checkLongNestedLanguage(dir, LanguageJoin.UNION);
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void learnedLanguageUnionKeepsNewObjectAcrossFold(@TempDir File dir) {
+		checkLongNestedLanguage(dir, LanguageJoin.OVERLAY);
+	}
+
 	private enum LanguageJoin {
 		REPEATED,
 		OFFERED,
-		UNION
+		UNION,
+		OVERLAY
 	}
 
 	private static void checkLongNestedLanguage(File dir, LanguageJoin shape) {
+		boolean overlay = shape == LanguageJoin.OVERLAY;
 		boolean offered = shape == LanguageJoin.OFFERED;
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -1915,12 +1923,12 @@ class LmdbNativeValueRunAggregateTest {
 						}
 					}
 					for (int i = start; i < Math.min(start + 512, 8257); i++) {
-						boolean german = shape == LanguageJoin.UNION && i == 0;
+						boolean german = overlay ? i >= 8000 && i % 64 >= 32 : shape == LanguageJoin.UNION && i == 0;
 						boolean french = !german && (i < 2048 || i >= 4096 && i % 64 < 32);
 						String tag = french ? "fr" : german ? "de" : "en";
 						var value = vf.createLiteral((french ? "French " : german ? "German " : "English ") + i, tag);
 						con.add(vf.createIRI("urn:s" + (i % 32)), label, value);
-						if (i < 16 || i >= 2048 && i < 2064) {
+						if (!overlay && i < 16 || i >= 2048 && i < 2064) {
 							for (int j = 0; j < 4; j++) {
 								var chosen = vf.createIRI("urn:chosen" + j);
 								con.add(chosen, label, value);
@@ -1954,20 +1962,21 @@ class LmdbNativeValueRunAggregateTest {
 			seed.setLmdbResultCacheRequested(false);
 			seed.setForcedLmdbExecutionStrategy("nestedLoop");
 			try (var rows = seed.evaluate()) {
-				assertThat(rows.stream().count()).isEqualTo(shape == LanguageJoin.UNION ? 4385 - 17 : 4385);
+				long expectedFrench = shape == LanguageJoin.UNION ? 4385 - 17 : 4385;
+				assertThat(rows.stream().count()).isEqualTo(overlay ? 4129 : expectedFrench);
 			}
 			assertThat(seed.explain(Explanation.Level.Telemetry).toString())
 					.contains("direction=object-to-subject")
 					.containsPattern("lexicalMembershipPagesActual=[1-9]");
 
-			if (shape == LanguageJoin.UNION) {
+			if (overlay || shape == LanguageJoin.UNION) {
 				// Both learned masks lack bits in the English-only group. Neither absence alone rejects OR.
 				var second = (SailTupleQuery) connection.prepareTupleQuery("SELECT ?s ?o WHERE { "
 						+ body.replace("'fr'", "'de'") + " }");
 				second.setLmdbResultCacheRequested(false);
 				second.setForcedLmdbExecutionStrategy("nestedLoop");
 				try (var rows = second.evaluate()) {
-					assertThat(rows.stream().count()).isEqualTo(17);
+					assertThat(rows.stream().count()).isEqualTo(overlay ? 128 : 17);
 				}
 				assertThat(second.explain(Explanation.Level.Telemetry).toString())
 						.containsPattern("lexicalMembershipPagesActual=[1-9]");
@@ -1975,6 +1984,36 @@ class LmdbNativeValueRunAggregateTest {
 			}
 			String query = "SELECT ?g ?k ?s ?o WHERE { ?g <urn:kind> ?k . ?g <urn:gate> ?s . "
 					+ (offered ? "?g <urn:offer> ?o . " : "") + body + " }";
+			if (overlay) {
+				// Both tags exist elsewhere, but no gated subject initially has either.
+				try (var pinned = repo.getConnection()) {
+					pinned.begin(IsolationLevels.SNAPSHOT);
+					var old = (SailTupleQuery) pinned.prepareTupleQuery(query);
+					var current = (SailTupleQuery) connection.prepareTupleQuery(query);
+					for (var q : List.of(old, current)) {
+						q.setLmdbResultCacheRequested(false);
+						q.setForcedLmdbExecutionStrategy("nestedLoop");
+					}
+					assertPostingResult(old, false, List.of());
+					for (var con : List.of(connection, generic)) {
+						var vf = con.getValueFactory();
+						con.add(vf.createIRI("urn:chosen1"), vf.createIRI("urn:label"),
+								vf.createLiteral("English 2048", "de"));
+					}
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+					try (var rows = generic.prepareTupleQuery(query).evaluate()) {
+						var added = QueryResults.asList(rows);
+						assertThat(added).hasSize(1);
+						assertPostingResult(current, false, added);
+						AdjacencyEngagementTestAccess.foldHead(store);
+						assertPostingResult(old, false, List.of());
+						assertPostingResult(current, false, added);
+						pinned.rollback();
+						assertPostingResult(current, false, added);
+					}
+				}
+				return;
+			}
 			List<BindingSet> expected;
 			try (var rows = generic.prepareTupleQuery(query).evaluate()) {
 				expected = QueryResults.asList(rows);
@@ -2014,11 +2053,64 @@ class LmdbNativeValueRunAggregateTest {
 				assertThat(plan.toJson()).containsPattern("\"lexicalMembershipProbesActual\"\\s*:\\s*32\\b");
 			}
 			assertThat(plan.toString()).doesNotContainPattern("nativeIrValueFilterEvaluationsActual=[1-9]");
+			if (shape == LanguageJoin.UNION) {
+				var single = (SailTupleQuery) connection.prepareTupleQuery(query.replace(" || LANG(?o) = 'de'", ""));
+				single.setLmdbResultCacheRequested(false);
+				for (String strategy : List.of("nestedLoop", "factorizedRows")) {
+					single.setForcedLmdbExecutionStrategy(strategy);
+					join.setForcedLmdbExecutionStrategy(strategy);
+					checkLanguageAdmission(single, join, expected);
+				}
+			}
 		} finally {
 			LmdbNativeHashJoin.queryMemoryOverride = previous;
 			repo.shutDown();
 			oracle.shutDown();
 		}
+	}
+
+	private static void checkLanguageAdmission(SailTupleQuery single, SailTupleQuery join, List<BindingSet> expected) {
+		// Measure the reservation for this consumer and require the second tag to carry its own charge.
+		var measured = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
+		LmdbNativeHashJoin.queryMemoryOverride = measured;
+		assertThat(single.explain(Explanation.Level.Telemetry).toString())
+				.containsPattern("lexicalMembershipProbesActual=[1-9]");
+		assertThat(measured.usedBytes()).isZero();
+		long singleBytes = measured.peakUsedBytes();
+		assertThat(singleBytes).isPositive();
+		assertPostingResult(join, false, expected);
+		assertThat(measured.usedBytes()).isZero();
+		long bytes = measured.peakUsedBytes();
+		assertThat(bytes).isGreaterThan(singleBytes);
+
+		var shortBudget = LmdbQueryMemoryManager.createForTesting(bytes - 1, bytes - 1);
+		LmdbNativeHashJoin.queryMemoryOverride = shortBudget;
+		assertPostingResult(join, false, expected);
+		assertThat(join.explain(Explanation.Level.Telemetry).toString())
+				.doesNotContain("lexicalMembershipProbesActual=")
+				.containsPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
+		assertThat(shortBudget.usedBytes()).isZero();
+
+		var exact = LmdbQueryMemoryManager.createForTesting(bytes, bytes);
+		LmdbNativeHashJoin.queryMemoryOverride = exact;
+		assertPostingResult(join, false, expected);
+		assertThat(join.explain(Explanation.Level.Telemetry).toString())
+				.containsPattern("lexicalMembershipProbesActual=[1-9]")
+				.doesNotContainPattern("nativeRowTermDomainEvaluationsActual=[1-9]");
+		assertThat(exact.usedBytes()).isZero();
+		try (var rows = join.evaluate()) {
+			assertThat(rows.hasNext()).isTrue();
+			assertThat(exact.usedBytes()).isPositive();
+			Thread.currentThread().interrupt();
+			try {
+				// IterationWrapper closes the interrupted cursor before reporting exhaustion.
+				assertThat(rows.hasNext()).isFalse();
+				assertThat(exact.usedBytes()).isZero();
+			} finally {
+				Thread.interrupted();
+			}
+		}
+		assertThat(exact.usedBytes()).isZero();
 	}
 
 	@Test

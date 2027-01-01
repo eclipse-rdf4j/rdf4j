@@ -205,8 +205,10 @@ class LmdbSnapshotProjectionRepairTest {
 		fixture.seed();
 		fixture.open(Opening.BUILD);
 		var image = Image.capture(directory);
-		long peak = fixture.restoreWithRoom(Long.MAX_VALUE);
-		fixture.restoreWithRoom(peak - 1);
+		var peak = fixture.restoreWithRoom(Long.MAX_VALUE);
+		// Group fields can decline independently. Put the mandatory block one byte over budget
+		// even if every optional group field is dropped during restore.
+		fixture.restoreWithRoom(peak.total() - peak.groupMasks() - 1);
 		image.unchanged();
 		assertThat(fixture.restoreWithRoom(Long.MAX_VALUE)).isEqualTo(peak);
 	}
@@ -270,11 +272,14 @@ class LmdbSnapshotProjectionRepairTest {
 			}
 		}
 
-		long restoreWithRoom(long room) throws Exception {
+		private record RestorePeak(long total, long groupMasks) {
+		}
+
+		RestorePeak restoreWithRoom(long room) throws Exception {
 			var sail = store(true);
 			var repo = new SailRepository(sail);
 			LmdbDirectAdjacencyStore direct;
-			long peak;
+			RestorePeak peak;
 			try (var c = repo.getConnection()) {
 				direct = sail.getBackingStore().directAdjacencyStore();
 				var account = direct.memoryAccount();
@@ -288,7 +293,8 @@ class LmdbSnapshotProjectionRepairTest {
 						assertThat(account.refusedCount()).isPositive();
 						assertThat(direct.ownsCheckpointSeal()).as("preserve the original deferred seal").isFalse();
 					}
-					peak = account.highWaterBytes();
+					peak = new RestorePeak(account.highWaterBytes(), tight ? 0
+							: LmdbAdjacencySnapshotTest.groupMaskBytes(direct.publishedStateForTest().base()));
 					assertThat(c.size()).isEqualTo(4);
 				}
 			} finally {

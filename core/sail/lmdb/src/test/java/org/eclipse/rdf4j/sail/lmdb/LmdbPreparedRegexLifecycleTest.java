@@ -156,22 +156,26 @@ class LmdbPreparedRegexLifecycleTest {
 	}
 
 	private static List<Probe> prepare(RepositoryConnection db) {
-		return List.of("irKernelInterpreted", "irKernel", "auto")
+		return List.of("irKernelInterpreted", "irKernel", "factorizedRows", "auto")
 				.stream()
-				.flatMap(route -> List.of(false, true).stream().map(graph -> {
-					String body = "?s <urn:label> ?o";
-					// A scoped single pattern has no IR fusion site. The mandatory tag adds exactly one witness.
-					String input = graph ? "GRAPH ?g { " + body + " . ?s <urn:tag> ?t }" : body;
-					String text = "SELECT ?s ?o WHERE { " + input
-							+ " FILTER(REGEX(STR(?o), ?p, ?f) && LANG(?o) = ?l) }";
-					var query = (SailTupleQuery) db.prepareTupleQuery(text);
-					query.setIncludeInferred(false);
-					query.setLmdbResultCacheRequested(false);
-					if (!route.equals("auto")) {
-						query.setForcedLmdbExecutionStrategy(route);
-					}
-					return new Probe(route, text, graph, query);
-				}))
+				.flatMap(route -> List.of(false, true)
+						.stream()
+						.filter(graph -> graph || !route.equals("factorizedRows"))
+						.map(graph -> {
+							String body = "?s <urn:label> ?o";
+							// A scoped single pattern has no IR fusion site. The mandatory tag adds exactly one
+							// witness.
+							String input = graph ? "GRAPH ?g { " + body + " . ?s <urn:tag> ?t }" : body;
+							String text = "SELECT ?s ?o WHERE { " + input
+									+ " FILTER(REGEX(STR(?o), ?p, ?f) && LANG(?o) = ?l) }";
+							var query = (SailTupleQuery) db.prepareTupleQuery(text);
+							query.setIncludeInferred(false);
+							query.setLmdbResultCacheRequested(false);
+							if (!route.equals("auto")) {
+								query.setForcedLmdbExecutionStrategy(route);
+							}
+							return new Probe(route, text, graph, query);
+						}))
 				.toList();
 	}
 
@@ -222,7 +226,7 @@ class LmdbPreparedRegexLifecycleTest {
 					var root = plan.toGenericPlanNode();
 					long ids = work(root, "lexicalCandidateIdsActual");
 					long checks = work(root, "nativeIrValueFilterEvaluationsActual");
-					if (!probe.route.equals("auto")) {
+					if (probe.route.startsWith("irKernel")) {
 						String tier = probe.route.endsWith("Interpreted") ? "Interpreted" : "Generated";
 						assertThat(plan.toString()).as(name).contains("nativeExecutionPath=" + probe.route + ",");
 						assertThat(work(root, "nativeIr" + tier + "FillEntriesActual")).as(name).isPositive();
@@ -233,6 +237,14 @@ class LmdbPreparedRegexLifecycleTest {
 							assertThat(ids).as(name).isBetween(1L, 12L);
 							assertThat(checks).as(name).isBetween(1L, 12L);
 						}
+					} else if (probe.route.equals("auto") && probe.graph && trial == first
+							&& !phase.equals("overlay") && ids > 0) {
+						// A selective resident posting can move the label arm ahead of the graph witness.
+						assertThat(plan.toString()).as(name).contains("nativeExecutionPath=irKernel,");
+						assertThat(work(root, "nativeIrGeneratedFillEntriesActual")).as(name).isPositive();
+						assertThat(ids).as(name).isBetween(1L, 12L);
+						assertThat(checks).as(name).isBetween(1L, 12L);
+						assertThat(work(root, "nativeIrRootsVisitedActual")).as(name).isBetween(1L, 16L);
 					} else if (probe.graph) {
 						assertThat(plan.toString()).as(name).contains("nativeExecutionPath=chunkPipeline(");
 					} else if (trial == first) {
