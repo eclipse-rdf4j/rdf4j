@@ -2130,6 +2130,7 @@ final class LmdbNativeLexicalCandidates {
 	private IntToLongFunction lazyLane;
 	private ProbeWork probes;
 	private boolean checkedBatch;
+	private boolean implicitPrefix;
 	private long languageKey;
 	private NativeAdjacency.GroupProbe languageGroup;
 	private NativeAdjacency.GroupProbe datatypeGroup;
@@ -3534,10 +3535,12 @@ final class LmdbNativeLexicalCandidates {
 	record UnionChoice(Union preferred, Union repair) {
 		private static final UnionChoice NONE = new UnionChoice(null, null);
 
-		// An implicit page filter has no priced Start. Certify a single mandatory driver
-		// only for first-witness demand. Keep compound and unpriced alternatives untouched.
+		// Only called with a mandatory recipe. Collection descends through AND, never OR
+		// or negation. The complete filter still decides every surviving candidate.
 		static UnionChoice implicit(NativeBooleanFilter filter, RowState row) {
-			return row.remainingDemand().rows() == 1 && !Start.junction(filter, true) ? NONE : null;
+			return row.remainingDemand().rows() == 1 && (Start.conjunction(filter) || !Start.junction(filter, true))
+					? NONE
+					: null;
 		}
 	}
 
@@ -5916,7 +5919,9 @@ final class LmdbNativeLexicalCandidates {
 			// This pinned compact cursor respects the output length, including on retries.
 			int size = Math.clamp(posting.minimumPostingReads(), 1, LIMIT);
 			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateScansActual", 1);
-			return requireLiteral(new LmdbNativeLexicalCandidates(new long[size], new long[size], stream), recipe);
+			var result = new LmdbNativeLexicalCandidates(new long[size], new long[size], stream);
+			result.implicitPrefix = start == null && size > 256 && posting.minimumPostingReads() <= LIMIT;
+			return requireLiteral(result, recipe);
 		}
 		long[] ids = view.lexicalCandidates(recipe.needle(), recipe.mode() == CaseMode.LOWER);
 		int count;
@@ -6619,12 +6624,20 @@ final class LmdbNativeLexicalCandidates {
 				if (batches == null) {
 					return false;
 				}
-				size = resolved != null ? resolved.readResolved(ids, handles) : batches.applyAsInt(ids);
+				// A short single posting fills its buffer. Try one ID on the first pull,
+				// then resume the same cursor with the ordinary buffer after a residual miss.
+				var output = resolved == null && implicitPrefix && index == 0 && Start.conjunction(filter)
+						? new long[1]
+						: ids;
+				size = resolved != null ? resolved.readResolved(ids, handles) : batches.applyAsInt(output);
 				if (size == 0) {
 					return false;
 				}
-				if (size < 0 || size > ids.length) {
+				if (size < 0 || size > output.length) {
 					throw new IllegalStateException("Invalid lexical batch size: " + size);
+				}
+				if (output != ids) {
+					ids[0] = output[0];
 				}
 				index = 0;
 				checkedBatch = resolved != null && resolved.hasResolvedHandles();

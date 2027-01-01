@@ -17,6 +17,7 @@ import java.io.File;
 import java.util.HashSet;
 import java.util.List;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.sail.SailBooleanQuery;
@@ -237,6 +238,38 @@ class LmdbCompactDemandBoundaryTest {
 				}
 				assertThat(budget.usedBytes()).isZero();
 			}
+			if (match != 898) {
+				String miss = "CONTAINS(STR(?o),'ford')";
+				String alternative = "(" + miss + " || CONTAINS(STR(?o),'ord-1499'))";
+				String mandatory = "CONTAINS(STR(?o),'ord')";
+				// The disjunction can succeed through either arm. Only ord is mandatory.
+				for (String condition : List.of(alternative + " && " + mandatory,
+						mandatory + " && " + alternative, "!" + alternative + " && STR(?o) = 'ord-1499'",
+						alternative + " || CONTAINS(STR(?o),'vanished')")) {
+					String nested = text.replace(miss, "(" + condition + ")");
+					boolean truth = generic.prepareBooleanQuery(nested).evaluate();
+					var probe = (SailBooleanQuery) db.prepareBooleanQuery(nested);
+					probe.setIncludeInferred(false);
+					probe.setLmdbResultCacheRequested(false);
+					for (long bytes : new long[] { 1L << 24, 128L << 10 }) {
+						var memory = LmdbQueryMemoryManager.createForTesting(bytes, bytes);
+						LmdbNativeHashJoin.queryMemoryOverride = memory;
+						assertThat(probe.evaluate()).as(nested).isEqualTo(truth);
+						var report = probe.explain(Explanation.Level.Telemetry);
+						var root = report.toGenericPlanNode();
+						assertThat(report.toString()).contains("nativeExecutionPath=batch,");
+						if (bytes == 128L << 10 || !condition.contains(mandatory)) {
+							assertThat(metric(root, "lexicalCompactPostingCursorsActual")).isNull();
+						} else {
+							long consumed = match == 0 ? 1 : 1500;
+							assertThat(metric(root, "lexicalCandidateIdsActual")).as(condition).isEqualTo(consumed);
+							assertThat(metric(root, "lexicalProbeValuesVerifiedActual")).isEqualTo(consumed);
+							assertThat(metric(root, "lexicalCompactPostingCursorsActual")).isOne();
+						}
+						assertThat(memory.usedBytes()).isZero();
+					}
+				}
+			}
 			for (String query : List.of(distinct + " OFFSET 1 LIMIT 1 } }",
 					"ASK WHERE { { SELECT DISTINCT ?o" + body + " OFFSET 1 LIMIT 1 } }",
 					distinct + " ORDER BY ?word LIMIT 1 } }")) {
@@ -332,6 +365,90 @@ class LmdbCompactDemandBoundaryTest {
 			} finally {
 				oracle.shutDown();
 			}
+		}
+	}
+
+	@Test
+	void implicitAndFollowsPinnedRevision(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setInlineLiterals(false)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		var budget = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
+		LmdbNativeHashJoin.queryMemoryOverride = budget;
+		try (var db = repo.getConnection(); var reader = repo.getConnection()) {
+			var vf = db.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var extra = vf.createIRI("urn:unrelated");
+			var subject = vf.createIRI("urn:subject");
+			var first = vf.createLiteral("ford", "en");
+			db.add(subject, label, first);
+			db.begin();
+			for (int i = 0; i < 32768; i++) {
+				if (i % 7 == 0) {
+					db.add(subject, extra, vf.createLiteral("unrelated-" + i, "fr"));
+				}
+				db.add(subject, label, vf.createLiteral((i % 23 == 0 ? "ord-" : "other-") + i, "en"));
+			}
+			db.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			String text = "ASK WHERE { { SELECT DISTINCT (STR(?o) AS ?word) WHERE { ?s <urn:label> ?o "
+					+ "FILTER(CONTAINS(STR(?o),'ord') && (CONTAINS(STR(?o),'ford') || "
+					+ "CONTAINS(STR(?o),'sword'))) } LIMIT 1 } }";
+			reader.begin(IsolationLevels.SNAPSHOT);
+			var pinned = (SailBooleanQuery) reader.prepareBooleanQuery(text);
+			var current = (SailBooleanQuery) db.prepareBooleanQuery(text);
+			for (var query : List.of(pinned, current)) {
+				query.setIncludeInferred(false);
+				query.setLmdbResultCacheRequested(false);
+			}
+			checkRevision(pinned, true, "original");
+			AdjacencyEngagementTestAccess.pauseApplier(store, true);
+			try {
+				db.remove(subject, label, first);
+				checkRevision(current, false, "pending removal");
+				checkRevision(pinned, true, "pinned pending");
+			} finally {
+				AdjacencyEngagementTestAccess.pauseApplier(store, false);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			checkRevision(current, false, "removed");
+			checkRevision(pinned, true, "pinned removal");
+			AdjacencyEngagementTestAccess.foldHead(store);
+			assertThat(AdjacencyEngagementTestAccess.coldWork(store).base())
+					.isEqualTo(AdjacencyEngagementTestAccess.coldWork(store).revision());
+			checkRevision(current, false, "removed fold");
+			checkRevision(pinned, true, "pinned fold");
+			db.add(subject, label, vf.createLiteral("sword", "en"));
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			checkRevision(current, true, "inserted");
+			AdjacencyEngagementTestAccess.foldHead(store);
+			assertThat(AdjacencyEngagementTestAccess.coldWork(store).base())
+					.isEqualTo(AdjacencyEngagementTestAccess.coldWork(store).revision());
+			checkRevision(current, true, "inserted fold");
+			checkRevision(pinned, true, "pinned second fold");
+			reader.commit();
+			assertThat(budget.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			repo.shutDown();
+		}
+	}
+
+	private static void checkRevision(SailBooleanQuery query, boolean expected, String phase) {
+		assertThat(query.evaluate()).as(phase).isEqualTo(expected);
+		var report = query.explain(Explanation.Level.Telemetry);
+		var plan = report.toGenericPlanNode();
+		assertThat(report.toString()).as(phase).contains("nativeExecutionPath=batch,");
+		if (phase.equals("original") || phase.startsWith("pinned")) {
+			assertThat(metric(plan, "lexicalCompactPostingCursorsActual")).as(phase).isOne();
+			assertThat(metric(plan, "lexicalCandidateIdsActual")).as(phase).isOne();
+			assertThat(metric(plan, "lexicalProbeValuesVerifiedActual")).as(phase).isOne();
 		}
 	}
 
