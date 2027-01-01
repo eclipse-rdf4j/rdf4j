@@ -13,7 +13,6 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -30,7 +29,6 @@ import java.util.Random;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Resource;
-import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryParseOptions;
 import org.eclipse.rdf4j.query.QueryParseOptions.GraphAlgebraMode;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -661,17 +659,6 @@ class LmdbNativeStructuralCountTest {
 				if (route != null) {
 					query.setForcedLmdbExecutionStrategy(route);
 				}
-				if (olderSnapshot && LmdbNativeStructuralCount.PARALLEL.equals(route)) {
-					// Fresh sibling transactions cannot join an older pinned reader.
-					assertThatThrownBy(() -> {
-						try (var results = query.evaluate()) {
-							results.hasNext();
-						}
-					}).isInstanceOf(QueryEvaluationException.class)
-							.hasMessageContaining("structuralCount(parallel)")
-							.hasMessageContaining("offered and declined");
-					continue;
-				}
 				try (var results = query.evaluate()) {
 					assertThat(((Literal) results.next().getValue("c")).longValue()).as("%s %s", route, pattern)
 							.isEqualTo(restricted ? scoped : scoped + 3);
@@ -679,6 +666,10 @@ class LmdbNativeStructuralCountTest {
 				}
 				String plan = query.explain(Explanation.Level.Telemetry).toString();
 				boolean parallel = plan.contains("strategy: " + LmdbNativeStructuralCount.PARALLEL);
+				if (olderSnapshot && LmdbNativeStructuralCount.PARALLEL.equals(route)) {
+					// New LMDB siblings would see the later commit. Both workers must stay on the original pin.
+					assertThat(plan).contains("structuralCountPinnedWorkersActual=2");
+				}
 				assertThat(plan).containsPattern(parallel ? "structuralCountClippedMixedTagReplaysActual=[1-9]"
 						: "structuralCountMixedTagReplaysActual=[1-9]");
 				assertThat(plan).contains("strategy: " + (route == null ? "structuralCount(" : route))

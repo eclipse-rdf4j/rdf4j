@@ -110,6 +110,11 @@ final class LmdbAdjacencyReadView implements AutoCloseable {
 		return fullyApplied && state != null;
 	}
 
+	/** Admission hint only. Reading the immutable flags does not require access to the detachable state. */
+	boolean pendingAtAcquisition() {
+		return servesSnapshot && !fullyApplied;
+	}
+
 	boolean missingContext(long id) {
 		assert id > 0;
 		long cached = lastContext;

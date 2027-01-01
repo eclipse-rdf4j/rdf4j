@@ -16794,8 +16794,7 @@ class LmdbSailStore implements SailStore {
 
 		@Override
 		public NativeLmdbQuerySource forEvaluation() {
-			if (snapshotScope == null || adjacencyView == null || adjacencyView.fullyApplied()
-					|| !adjacencyView.servesSnapshot()) {
+			if (snapshotScope == null || adjacencyView == null || !adjacencyView.pendingAtAcquisition()) {
 				return this;
 			}
 			return withNativeSourceRead(this::appliedSourceForEvaluation);
@@ -16824,6 +16823,13 @@ class LmdbSailStore implements SailStore {
 					applied.close();
 				}
 			}
+		}
+
+		@Override
+		public boolean supportsPinnedAdjacencyWorkers() {
+			// Each retained probe takes its own read stamp, revalidates the pin and owns its own adapters.
+			return withNativeSourceRead(
+					() -> directEligible() && pinnedReadOnlySnapshot() && adjacencyView.fullyApplied());
 		}
 
 		@Override

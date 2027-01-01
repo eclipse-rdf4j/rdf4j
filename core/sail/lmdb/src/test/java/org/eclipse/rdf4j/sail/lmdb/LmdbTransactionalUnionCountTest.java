@@ -12,7 +12,6 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.util.concurrent.CountDownLatch;
@@ -23,7 +22,6 @@ import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.RDFS;
-import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -160,6 +158,8 @@ class LmdbTransactionalUnionCountTest {
 	}
 
 	private static void run(File directory, String edit) throws Exception {
+		int roots = edit.equals("combined") ? 4 * ROOTS : ROOTS;
+		String automatic = roots == ROOTS ? "strategy: structuralCount(serial)" : "strategy: structuralCount(parallel)";
 		var store = new LmdbStore(new File(directory, edit), new LmdbStoreConfig("spoc,posc")
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -169,6 +169,7 @@ class LmdbTransactionalUnionCountTest {
 		var repo = new SailRepository(store);
 		var oracle = new SailRepository(new LmdbStore(new File(directory, edit + "-generic"),
 				new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(false).setDirectAdjacencyEnabled(false)));
+		LmdbAdjacencyMemoryAccount account;
 		try (var old = repo.getConnection(); var fresh = repo.getConnection(); var generic = oracle.getConnection()) {
 			var vf = SimpleValueFactory.getInstance();
 			var p31 = vf.createIRI("http://www.wikidata.org/prop/direct/P31");
@@ -177,7 +178,7 @@ class LmdbTransactionalUnionCountTest {
 			var other = vf.createIRI("urn:other");
 			for (var c : new RepositoryConnection[] { fresh, generic }) {
 				c.begin(IsolationLevels.NONE);
-				for (int i = 0; i < ROOTS; i++) {
+				for (int i = 0; i < roots; i++) {
 					var s = vf.createIRI("urn:s:" + i);
 					if ((i & 3) == 1) {
 						c.add(s, RDF.TYPE, shared);
@@ -191,13 +192,15 @@ class LmdbTransactionalUnionCountTest {
 				c.commit();
 			}
 			var direct = store.getBackingStore().directAdjacencyStore();
+			account = direct.memoryAccount();
 			direct.eagerFoldingForTest(false);
 			assertThat(direct.buildNowForTest()).isTrue();
 			old.begin(IsolationLevels.SNAPSHOT);
-			int expected = 7 * ROOTS / 4;
+			int expected = 7 * roots / 4;
 			check(generic, null, expected);
 			check(old, edit + "-base", expected);
-			check(old, edit + "-base-parallel", expected);
+			assertThat(check(old, edit + "-base-parallel", expected))
+					.containsPattern("\"structuralCountPinnedWorkersActual\"\\s*:\\s*2\\b");
 			var backing = store.getBackingStore();
 			backing.enableMultiThreading = false;
 			var dirty = new CountDownLatch(1);
@@ -219,8 +222,8 @@ class LmdbTransactionalUnionCountTest {
 					assertThat(dirty.await(10, TimeUnit.SECONDS)).isTrue();
 					assertThat(direct.writeTransactionBlocksAdjacency()).isTrue();
 					assertThat(check(old, edit + "-dirty", expected))
-							.contains("strategy: structuralCount(serial)")
-							.containsPattern("\"structuralCountRootWordRowsActual\"\\s*:\\s*32768\\b");
+							.contains(automatic)
+							.containsPattern("\"structuralCountRootWordRowsActual\"\\s*:\\s*" + roots + "\\b");
 				} finally {
 					release.countDown();
 					task.get();
@@ -248,16 +251,18 @@ class LmdbTransactionalUnionCountTest {
 			fresh.begin(IsolationLevels.SNAPSHOT);
 			check(fresh, edit + "-fresh", next);
 			fresh.rollback();
-			check(old, edit + "-pinned", expected);
+			assertThat(check(old, edit + "-pinned", expected)).contains(automatic);
 			check(old, edit + "-serial", expected);
-			assertThatThrownBy(() -> check(old, edit + "-parallel", expected))
-					.isInstanceOf(QueryEvaluationException.class)
-					.hasMessageContaining("offered and declined");
+			assertThat(check(old, edit + "-parallel", expected))
+					.contains("strategy: structuralCount(parallel)")
+					.containsPattern("\"structuralCountPinnedWorkersActual\"\\s*:\\s*2\\b")
+					.containsPattern("\"structuralCountCompletedWorkersActual\"\\s*:\\s*2\\b");
 			old.rollback();
 		} finally {
 			repo.shutDown();
 			oracle.shutDown();
 		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	private static String check(RepositoryConnection c, String phase, int expected) {

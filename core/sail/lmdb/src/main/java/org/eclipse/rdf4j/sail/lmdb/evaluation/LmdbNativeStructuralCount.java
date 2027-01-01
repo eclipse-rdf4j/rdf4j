@@ -783,6 +783,23 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 		}
 	}
 
+	private NativeLmdbQuerySource pinnedWorkerSource(NativeLmdbQuerySource source) {
+		if (!lexicalWork.isZero() || leaves.stream().anyMatch(leaf -> leaf.filter() != null)) {
+			return null;
+		}
+		// Inspect the backing only. Each probe must still use the query wrapper and its synthetic-ID guards.
+		var querySource = source;
+		while (source instanceof SyntheticValueSource synthetic) {
+			source = synthetic.delegate;
+		}
+		if (source instanceof CompositeNativeLmdbQuerySource composite && composite.activeSources().size() == 1) {
+			source = composite.activeSources().getFirst();
+		}
+		return source instanceof NativeLmdbQuerySource.AppliedSnapshotSource pinned
+				&& querySource.idSpace() != null && LmdbAdjacencyRootCounter.hasCanonicalBacking(querySource)
+				&& pinned.supportsPinnedAdjacencyWorkers() ? querySource : null;
+	}
+
 	private BigInteger parallel(RowState row, JaninoKernel kernel, long[] cuts, int workers,
 			StructuralCountKernel.GroupConsumer groups, RangeWork[] ranges, LmdbInverseChain inverse, PairProof proof)
 			throws IOException {
@@ -792,22 +809,28 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 		var next = new AtomicInteger();
 		var ready = groups == null ? null : new ArrayBlockingQueue<GroupPage>(workers);
 		var futures = new ArrayList<Future<BigInteger>>(workers);
-		var sources = row.source.openParallelSources(workers);
-		if (sources == null) {
+		// An older pin cannot acquire matching LMDB siblings. Pure structural work only needs independent
+		// probes over its immutable adjacency. Workers close their probes before the coordinator returns.
+		var pinned = pinnedWorkerSource(row.source);
+		var sources = pinned == null ? row.source.openParallelSources(workers) : null;
+		if (pinned == null && sources == null) {
 			return null;
 		}
 		Throwable failure = null;
 		try {
-			if (sources.length != workers || row.source.idSpace() == null) {
-				return null;
-			}
-			for (var source : sources) {
-				if (source == null || source.idSpace() != row.source.idSpace()
-						|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(source)) {
+			if (sources != null) {
+				if (sources.length != workers || row.source.idSpace() == null) {
 					return null;
 				}
+				for (var source : sources) {
+					if (source == null || source.idSpace() != row.source.idSpace()
+							|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(source)) {
+						return null;
+					}
+				}
 			}
-			for (var source : sources) {
+			for (int lane = 0; lane < workers; lane++) {
+				var source = sources == null ? pinned : sources[lane];
 				int worker = futures.size();
 				var context = NativeExecutionContext.captureWorkerContext();
 				var page = ready == null ? null : new GroupPage(ready, stop);
@@ -839,6 +862,9 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 				total = total.add(value);
 			}
 			row.cancellation.check();
+			if (pinned != null) {
+				LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "structuralCountPinnedWorkersActual", workers);
+			}
 			return total;
 		} catch (InterruptedException interrupted) {
 			Thread.currentThread().interrupt();

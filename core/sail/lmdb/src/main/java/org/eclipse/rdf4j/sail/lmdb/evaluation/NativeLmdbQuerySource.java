@@ -447,6 +447,14 @@ public interface NativeLmdbQuerySource {
 		 * Return this source if the pending view cannot be improved.
 		 */
 		NativeLmdbQuerySource forEvaluation();
+
+		/**
+		 * Whether separate worker probes can concurrently use only {@link NativeProbe#adjacency(long, boolean)} on this
+		 * pinned view. This grants no access to statement cursors or the dictionary.
+		 */
+		default boolean supportsPinnedAdjacencyWorkers() {
+			return false;
+		}
 	}
 
 	/**
