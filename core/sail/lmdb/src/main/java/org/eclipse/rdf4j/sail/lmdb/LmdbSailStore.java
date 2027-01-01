@@ -15325,6 +15325,11 @@ class LmdbSailStore implements SailStore {
 			return view;
 		}
 
+		// exactAdjacencyView already checked the sibling transaction version.
+		private boolean pinnedReadOnlySnapshot(LmdbAdjacencyReadView view) {
+			return snapshotScope != null && txn.snapshotRevision() == view.snapshotRevision();
+		}
+
 		private RecordIterator tryDirect(StatementOrder order, long subj, long pred, long obj, long context,
 				LmdbAdjacencyLookupContext searchContext,
 				LmdbDirectAdjacencyIterator reusableIterator, AdjacencyAccessObserver observer,
@@ -16272,7 +16277,8 @@ class LmdbSailStore implements SailStore {
 						return null;
 					}
 					NativeLmdbQuerySource.WildcardAdjacency result = directAdjacency.bindWildcardAdjacency(view,
-							bySubject, explicit, null);
+							bySubject, explicit, null,
+							pinnedReadOnlySnapshot(view));
 					if (result instanceof LmdbDirectWildcardAdjacency direct) {
 						ownedWildcardAdjacencies = direct.attachToProbe(ownedWildcardAdjacencies);
 					}
@@ -16497,7 +16503,8 @@ class LmdbSailStore implements SailStore {
 			LmdbAdjacencyReadView view = exactAdjacencyView(false);
 			return view == null
 					? OptionalLong.empty()
-					: directAdjacency.keyDomainCardinality(view, predicate, bySubject, explicit);
+					: directAdjacency.keyDomainCardinality(view, predicate, bySubject, explicit,
+							pinnedReadOnlySnapshot(view));
 		}
 
 		@Override
@@ -16968,6 +16975,11 @@ class LmdbSailStore implements SailStore {
 
 		private boolean directEligible() {
 			return adjacencyView != null && adjacencyView.isExact() && txn.version() == pinnedTxnVersion;
+		}
+
+		// Called only after directEligible checked the immutable view and the pinned transaction version.
+		private boolean pinnedReadOnlySnapshot() {
+			return snapshotScope != null && adjacencyView.snapshotRevision() == snapshotRevision;
 		}
 
 		private String directAdjacencyUnavailableReason() {
@@ -18218,8 +18230,10 @@ class LmdbSailStore implements SailStore {
 						return null;
 					}
 					if (directEligible()) {
-						NativeLmdbQuerySource.NativeAdjacency result = directAdjacency.adjacency(adjacencyView,
-								predicate, bySubject, explicit, observer);
+						NativeLmdbQuerySource.NativeAdjacency result = pinnedReadOnlySnapshot()
+								? directAdjacency.adjacencyForPinnedSnapshot(adjacencyView, predicate, bySubject,
+										explicit, observer)
+								: directAdjacency.adjacency(adjacencyView, predicate, bySubject, explicit, observer);
 						if (result instanceof LmdbDirectNativeAdjacency direct) {
 							ownedAdjacencies = direct.attachToProbe(ownedAdjacencies);
 						}
@@ -18308,7 +18322,7 @@ class LmdbSailStore implements SailStore {
 					return null;
 				}
 				NativeLmdbQuerySource.WildcardAdjacency result = directAdjacency.bindWildcardAdjacency(adjacencyView,
-						bySubject, explicit, null);
+						bySubject, explicit, null, pinnedReadOnlySnapshot());
 				if (result instanceof LmdbDirectWildcardAdjacency direct) {
 					ownedWildcardAdjacencies = direct.attachToProbe(ownedWildcardAdjacencies);
 				}
@@ -18703,7 +18717,8 @@ class LmdbSailStore implements SailStore {
 				if (!hasStatementsInSource() || !directEligible()) {
 					return OptionalLong.empty();
 				}
-				return directAdjacency.keyDomainCardinality(adjacencyView, predicate, bySubject, explicit);
+				return directAdjacency.keyDomainCardinality(adjacencyView, predicate, bySubject, explicit,
+						pinnedReadOnlySnapshot());
 			});
 		}
 

@@ -3402,8 +3402,12 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	private boolean coversAppliedSnapshot(LmdbAdjacencyReadView view, long predicate) {
+		return coversAppliedSnapshot(view, predicate, false);
+	}
+
+	private boolean coversAppliedSnapshot(LmdbAdjacencyReadView view, long predicate, boolean pinnedSnapshot) {
 		return !closed && options.mode() == DirectAdjacencyMode.PREFER
-				&& !writeTransactionBlocksAdjacency()
+				&& (pinnedSnapshot || !writeTransactionBlocksAdjacency())
 				&& (view.base().coverage().isFull() || predicate > 0 && planeCovered(view, predicate));
 	}
 
@@ -3958,7 +3962,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		return adjacency(view, predicate, bySubject, explicit, observer, false);
 	}
 
-	/** Only for workers whose native snapshot and already-admitted immutable view are pinned together. */
+	/** Only for readers whose native snapshot and already-admitted immutable view are pinned together. */
 	NativeLmdbQuerySource.NativeAdjacency adjacencyForPinnedSnapshot(LmdbAdjacencyReadView view, long predicate,
 			boolean bySubject, boolean explicit, AdjacencyAccessObserver observer) {
 		return adjacency(view, predicate, bySubject, explicit, observer, true);
@@ -4261,7 +4265,12 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	/** Binds the projection-independent predicate domain and its reusable fixed-plane cursor. */
 	NativeLmdbQuerySource.WildcardAdjacency bindWildcardAdjacency(LmdbAdjacencyReadView view, boolean bySubject,
 			boolean explicit, AdjacencyAccessObserver observer) {
-		if (!exactFullSnapshot(view) || !view.state().base().coverage().isFull()) {
+		return bindWildcardAdjacency(view, bySubject, explicit, observer, false);
+	}
+
+	NativeLmdbQuerySource.WildcardAdjacency bindWildcardAdjacency(LmdbAdjacencyReadView view, boolean bySubject,
+			boolean explicit, AdjacencyAccessObserver observer, boolean pinnedSnapshot) {
+		if (view == null || !view.fullyApplied() || !coversAppliedSnapshot(view, -1, pinnedSnapshot)) {
 			observeWildcardPredicate(observer, false, "WILDCARD_ADJACENCY_REQUIRES_EXACT_FULL_SNAPSHOT", bySubject);
 			return null;
 		}
@@ -4733,7 +4742,12 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 
 	OptionalLong keyDomainCardinality(LmdbAdjacencyReadView view, long predicate, boolean bySubject,
 			boolean explicit) {
-		LmdbAdjacencyPlaneStatistics statistics = predicateStatistics(view, predicate);
+		return keyDomainCardinality(view, predicate, bySubject, explicit, false);
+	}
+
+	OptionalLong keyDomainCardinality(LmdbAdjacencyReadView view, long predicate, boolean bySubject,
+			boolean explicit, boolean pinnedSnapshot) {
+		LmdbAdjacencyPlaneStatistics statistics = predicateStatistics(view, predicate, pinnedSnapshot);
 		return statistics == null ? OptionalLong.empty()
 				: OptionalLong.of(statistics.keyCount(predicate, plane(bySubject, explicit)));
 	}
@@ -4770,8 +4784,14 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 
 	/** The published counters cover exactly the revision visible to this reader. */
 	private LmdbAdjacencyPlaneStatistics predicateStatistics(LmdbAdjacencyReadView view, long predicate) {
+		return predicateStatistics(view, predicate, false);
+	}
+
+	private LmdbAdjacencyPlaneStatistics predicateStatistics(LmdbAdjacencyReadView view, long predicate,
+			boolean pinnedSnapshot) {
 		return predicate > 0L && view != null && view.servesSnapshot() && !closed
-				&& options.mode() == DirectAdjacencyMode.PREFER && !writeTransactionBlocksAdjacency()
+				&& options.mode() == DirectAdjacencyMode.PREFER
+				&& (pinnedSnapshot || !writeTransactionBlocksAdjacency())
 				&& view.snapshotRevision() == view.state().appliedRevision() && planeCovered(view, predicate)
 						? view.state().planeStatistics()
 						: null;

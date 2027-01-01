@@ -2152,7 +2152,15 @@ class LmdbDirectAdjacencyQueryTest {
 						.as("the writer must dirty the store before the worker binds")
 						.isTrue();
 				try (var worker = source.newProbe();
+						var wildcard = worker.wildcardAdjacency(true);
 						var adjacency = worker.adjacency(p1, true)) {
+					assertThat(wildcard).isNotNull();
+					wildcard.bind(wildcard.predicateOrdinal(p1));
+					long[] handles = new long[1];
+					wildcard.findBatch(new long[] { s1 }, 0, 1, handles, 0);
+					assertThat(wildcard.size(handles[0])).isEqualTo(2);
+					assertThat(source.adjacencyKeyDomainCardinality(p1, true)).hasValue(2L);
+					assertThat(dataset.source.adjacencyKeyDomainCardinality(p1, true)).hasValue(2L);
 					assertThat(adjacency).as("the worker still owns the original committed snapshot").isNotNull();
 					assertThat(adjacency.size(adjacency.find(s1))).isEqualTo(2);
 				}

@@ -17,6 +17,8 @@ import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
@@ -87,8 +89,13 @@ class LmdbPinnedLiteralCensusTest {
 			try (var historical = direct.acquire(start + 1);
 					var view = direct.adjacency(historical, predicate, true, true)) {
 				assertThat(view.planeKindWeights(TermKindColumn.NEIGHBOR)).isNull();
+				assertThat(direct.keyDomainCardinality(historical, predicate, true, true, true)).isEmpty();
 			}
-			direct.consolidateNowForTest();
+			try (var pending = delayed.evaluate()) {
+				direct.consolidateNowForTest();
+				assertThat(((Literal) pending.next().getValue("count")).longValue()).isEqualTo(ROWS + 1);
+				assertThat(pending.hasNext()).isFalse();
+			}
 			try (var oldView = direct.acquire(start); var middleView = direct.acquire(start + 1)) {
 				assertThat(oldView.fallbackReason())
 						.isEqualTo(LmdbAdjacencyMetrics.FallbackReason.SNAPSHOT_BEFORE_BASE);
@@ -97,9 +104,60 @@ class LmdbPinnedLiteralCensusTest {
 			}
 			check(old, "base after fold", ROWS, missed);
 			check(middle, "middle after fold", ROWS + 1, missed);
+			// Match the panel trigger after the transaction has pinned its read view. Keep a removal
+			// uncommitted through all executions so the check is independent of scheduling.
+			var backing = store.getBackingStore();
+			backing.enableMultiThreading = false;
+			writer.begin(IsolationLevels.SNAPSHOT);
+			assertThat(writer.hasStatement(vf.createIRI("urn:s:1"), p, vf.createLiteral("value-1"), false)).isTrue();
+			var dirty = new CountDownLatch(1);
+			var release = new CountDownLatch(1);
+			try (var executor = Executors.newSingleThreadExecutor();
+					var current = direct.acquire(direct.publishedStateForTest().appliedRevision())) {
+				var task = executor.submit(() -> {
+					try (var sink = backing.getExplicitSailSource().sink(IsolationLevels.READ_COMMITTED)) {
+						try {
+							sink.deprecate(vf.createStatement(vf.createIRI("urn:s:1"), p, vf.createLiteral("value-1")));
+							dirty.countDown();
+							release.await();
+						} finally {
+							backing.rollback();
+						}
+					}
+					return null;
+				});
+				try {
+					assertThat(dirty.await(10, TimeUnit.SECONDS)).isTrue();
+					assertThat(direct.writeTransactionBlocksAdjacency()).isTrue();
+					assertThat(direct.bindWildcardAdjacency(current, true, true, null)).isNull();
+					assertThat(direct.adjacency(current, predicate, true, true)).isNull();
+					assertThat(direct.keyDomainCardinality(current, predicate, true, true)).isEmpty();
+					check(writer, "fresh while dirty", ROWS, missed);
+					check(old, "base while dirty", ROWS, missed);
+					check(middle, "middle while dirty", ROWS + 1, missed);
+				} finally {
+					release.countDown();
+					task.get();
+				}
+			}
+			writer.rollback();
+			check(old, "base after rollback", ROWS, missed);
 			middle.rollback();
 			old.rollback();
 			check(writer, "folded", ROWS, missed);
+			writer.begin(IsolationLevels.SNAPSHOT);
+			var own = (SailTupleQuery) writer.prepareTupleQuery(QUERY);
+			own.setLmdbResultCacheRequested(false);
+			try (var result = own.evaluate()) {
+				assertThat(((Literal) result.next().getValue("count")).longValue()).isEqualTo(ROWS);
+				assertThat(result.hasNext()).isFalse();
+			}
+			writer.remove(vf.createIRI("urn:s:1"), p, vf.createLiteral("value-1"));
+			try (var result = own.evaluate()) {
+				assertThat(((Literal) result.next().getValue("count")).longValue()).isEqualTo(ROWS - 1);
+				assertThat(result.hasNext()).isFalse();
+			}
+			writer.rollback();
 		} finally {
 			repo.shutDown();
 		}
