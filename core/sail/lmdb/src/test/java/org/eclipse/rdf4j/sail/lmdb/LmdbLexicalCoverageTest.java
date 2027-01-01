@@ -307,6 +307,7 @@ class LmdbLexicalCoverageTest {
 	@SetSystemProperty(key = DETAIL, value = "true")
 	@RestoreSystemProperties
 	void reportsAccountedNativeCapacityAndCurrentHeapPressure() {
+		LmdbSnapshotTestHeap.requireHeadroom();
 		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
 		try (var lane = account.tryReserveLexicalScratch(1024);
 				var slab = account.tryChargeSearch(96, 65536)) {

@@ -31,6 +31,16 @@ import org.junit.platform.launcher.listeners.SummaryGeneratingListener;
 /** Leave unreachable objects from an earlier test in the same VM without retaining a live heap reservation. */
 class LmdbSnapshotForkReuseTest {
 	@Test
+	void lexicalCoverageAfterDeadAllocations(@TempDir Path root) throws Exception {
+		run(root, LmdbLexicalCoverageTest.class.getName() + "#reportsAccountedNativeCapacityAndCurrentHeapPressure");
+	}
+
+	@Test
+	void compactPublicationAfterDeadAllocations(@TempDir Path root) throws Exception {
+		run(root, LmdbCompactPublicationRecoveryTest.class.getName() + "#unrecoverableLexicalReserveCannotPublish");
+	}
+
+	@Test
 	void cleanReopenAfterDeadAllocations(@TempDir Path root) throws Exception {
 		run(root, LmdbAdjacencySnapshotDefaultTest.class.getName() + "#cleanReopenUsesImageByDefault(java.io.File)");
 	}

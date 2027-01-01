@@ -134,6 +134,7 @@ class LmdbCompactPublicationRecoveryTest {
 
 	@Test
 	void unrecoverableLexicalReserveCannotPublish() {
+		LmdbSnapshotTestHeap.requireHeadroom();
 		String warn = "rdf4j.query.breaker.warn.free.mb";
 		String previous = System.getProperty(warn);
 		var account = new LmdbAdjacencyMemoryAccount(1L << 20);

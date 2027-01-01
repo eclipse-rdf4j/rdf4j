@@ -49,6 +49,7 @@ class LmdbAdjacencyMemoryAccountTest {
 	@RestoreSystemProperties
 	void sparseScratchProtectsSearchAcrossStoresUntilTheLastLaneCloses() {
 		System.setProperty(WARN_FREE_MB, "0");
+		LmdbSnapshotTestHeap.requireHeadroom();
 		var root = new LmdbAdjacencyMemoryAccount(4096);
 		var builder = root.childBudget(2048);
 		var other = new LmdbAdjacencyMemoryAccount(4096);
@@ -97,6 +98,7 @@ class LmdbAdjacencyMemoryAccountTest {
 	@RestoreSystemProperties
 	void fragmentAllocationDoesNotConsumeAnIndependentLanePromise() {
 		System.setProperty(WARN_FREE_MB, "1");
+		LmdbSnapshotTestHeap.requireHeadroom();
 		long lane = LmdbLexicalAccumulator.WORKER_BYTES;
 		var fragments = new LmdbAdjacencyMemoryAccount(4 * lane);
 		var worker = new LmdbAdjacencyMemoryAccount(4 * lane);
@@ -162,6 +164,7 @@ class LmdbAdjacencyMemoryAccountTest {
 	@RestoreSystemProperties
 	void parallelMixedCountersProtectAnAdmittedButUnallocatedDirectory() throws Exception {
 		System.setProperty(WARN_FREE_MB, "0");
+		LmdbSnapshotTestHeap.requireHeadroom();
 		long mib = 1L << 20;
 		long directory = 256L + (1L << 18) * Integer.BYTES;
 		long grant = 32 * mib;
@@ -259,6 +262,7 @@ class LmdbAdjacencyMemoryAccountTest {
 	@RestoreSystemProperties
 	void extraHeapCannotConsumePriorityRoomButSlabPayloadCanUseNativeCapacity() {
 		System.setProperty(WARN_FREE_MB, "0");
+		LmdbSnapshotTestHeap.requireHeadroom();
 		long mib = 1L << 20;
 		var root = new LmdbAdjacencyMemoryAccount(4096 * mib);
 		try (var lane = root.tryReserveLexicalScratch(64)) {
@@ -411,6 +415,7 @@ class LmdbAdjacencyMemoryAccountTest {
 	@RestoreSystemProperties
 	void optionalGrowthStillHonoursHeapAndParentRefusal() {
 		System.setProperty(WARN_FREE_MB, "0");
+		LmdbSnapshotTestHeap.requireHeadroom();
 		var root = new LmdbAdjacencyMemoryAccount(4096);
 		var mixed = root.guardedBudget(256, 512);
 		try (var lane = root.tryReserveLexicalScratch(64); var held = mixed.tryChargeSearch(256)) {
@@ -981,6 +986,7 @@ class LmdbAdjacencyMemoryAccountTest {
 	@Test
 	@RestoreSystemProperties
 	void logsOnlyTheFirstActualHeapRefusalAtTheRoot() {
+		LmdbSnapshotTestHeap.requireHeadroom();
 		Logger logger = (Logger) LoggerFactory.getLogger(LmdbAdjacencyMemoryAccount.class);
 		ListAppender<ILoggingEvent> appender = new ListAppender<>();
 		appender.start();

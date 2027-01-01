@@ -52,6 +52,7 @@ class LmdbSnapshotHeapReserveTest {
 	@Test
 	@SetSystemProperty(key = WARN, value = "1")
 	void runPayloadNeedsLiveHeapAfterDirectoryAdmission() {
+		LmdbSnapshotTestHeap.requireHeadroom();
 		var account = new LmdbAdjacencyMemoryAccount(4096);
 		// A two-byte run encoding one occurrence of the one-byte label x.
 		byte[] bytes = { 0, 0, 0, 2, 4, 'x' };
@@ -73,6 +74,7 @@ class LmdbSnapshotHeapReserveTest {
 	@Test
 	@SetSystemProperty(key = WARN, value = "1")
 	void blockNeedsLiveHeapAfterPlaneAdmission(@TempDir Path root) throws IOException {
+		LmdbSnapshotTestHeap.requireHeadroom();
 		var source = new LmdbAdjacencyMemoryAccount(256L << 20);
 		try (var store = new TripleStore(root.toFile(), new LmdbStoreConfig("spoc,posc"), null)) {
 			store.startTransaction();

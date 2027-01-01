@@ -43,6 +43,7 @@ class LmdbLexicalRunsSurplusTest {
 	@Test
 	@SetSystemProperty(key = WARN_FREE_MB, value = "1")
 	void sparsePromiseProtectsRunWorkspaceGrowth() {
+		LmdbSnapshotTestHeap.requireHeadroom();
 		var account = new LmdbAdjacencyMemoryAccount(ROOM);
 		var other = new LmdbAdjacencyMemoryAccount(ROOM);
 		var budget = new LmdbLexicalRuns.Budget(account);
@@ -70,6 +71,7 @@ class LmdbLexicalRunsSurplusTest {
 	@Test
 	@SetSystemProperty(key = WARN_FREE_MB, value = "1")
 	void sparsePromiseProtectsOrdinaryRunCopy() {
+		LmdbSnapshotTestHeap.requireHeadroom();
 		var account = new LmdbAdjacencyMemoryAccount(ROOM);
 		var other = new LmdbAdjacencyMemoryAccount(ROOM);
 		var budget = new LmdbLexicalRuns.Budget(account);
