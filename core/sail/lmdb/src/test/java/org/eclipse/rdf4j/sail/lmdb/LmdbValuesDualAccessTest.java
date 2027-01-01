@@ -71,25 +71,31 @@ class LmdbValuesDualAccessTest {
 			direct.awaitCompactionForTest();
 			direct.publishedStateForTest().base().awaitLexicalForTest();
 			for (String tier : List.of("Generated", "Interpreted")) {
-				StringBuilder subjects = new StringBuilder("<urn:hot> <urn:absent> ");
-				for (int i = 0; i <= 2; i++) {
-					String text = "SELECT ?o WHERE { VALUES ?s { " + subjects + " } ?s <" + LABEL
-							+ "> ?o FILTER(CONTAINS(STR(?o),'rareword')) }";
-					var query = (SailTupleQuery) writer.prepareTupleQuery(text);
-					query.setIncludeInferred(false);
-					query.setLmdbResultCacheRequested(false);
-					query.setForcedLmdbExecutionStrategy(tier.equals("Generated") ? "irKernel" : "irKernelInterpreted");
-					long before = LmdbQueryMemoryManager.process().usedBytes();
-					try (var result = query.evaluate()) {
-						assertThat(QueryResults.asList(result)).isEmpty();
+				// A copied posting and a borrowed directory must both use the first ID after the sample.
+				for (String needle : List.of("rareword", "e-6")) {
+					StringBuilder subjects = new StringBuilder("<urn:hot> <urn:absent> ");
+					for (int i = 0; i <= 2; i++) {
+						String text = "SELECT ?o WHERE { VALUES ?s { " + subjects + " } ?s <" + LABEL
+								+ "> ?o FILTER(CONTAINS(STR(?o),'" + needle + "')) }";
+						var query = (SailTupleQuery) writer.prepareTupleQuery(text);
+						query.setIncludeInferred(false);
+						query.setLmdbResultCacheRequested(false);
+						query.setForcedLmdbExecutionStrategy(
+								tier.equals("Generated") ? "irKernel" : "irKernelInterpreted");
+						long before = LmdbQueryMemoryManager.process().usedBytes();
+						try (var result = query.evaluate()) {
+							assertThat(QueryResults.asList(result)).isEmpty();
+						}
+						var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+						assertThat(work(plan, "nativeIr" + tier + "FillEntriesActual")).as(tier).isPositive();
+						assertThat(work(plan, "nativeIrValueFilterEvaluationsActual")).as(tier + i)
+								.isEqualTo(Math.min(1024, 1023 + i));
+						assertThat(work(plan, "lexicalMembershipProbesActual")).as(tier + i).isEqualTo(i == 2 ? 1 : 0);
+						assertThat(work(plan, "lexicalIrDirectoryAttemptsActual"))
+								.isEqualTo(i == 2 && needle.equals("e-6") ? 1 : 0);
+						assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
+						subjects.append("<urn:miss").append(i).append("> ");
 					}
-					var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
-					assertThat(work(plan, "nativeIr" + tier + "FillEntriesActual")).as(tier).isPositive();
-					assertThat(work(plan, "nativeIrValueFilterEvaluationsActual")).as(tier + i)
-							.isEqualTo(Math.min(1024, 1023 + i));
-					assertThat(work(plan, "lexicalMembershipProbesActual")).as(tier + i).isEqualTo(i == 2 ? 1 : 0);
-					assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
-					subjects.append("<urn:miss").append(i).append("> ");
 				}
 			}
 		} finally {

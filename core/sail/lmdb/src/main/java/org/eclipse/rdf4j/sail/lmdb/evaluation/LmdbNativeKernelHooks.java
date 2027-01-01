@@ -667,7 +667,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				&& kernel.terminal instanceof LmdbNativeKernelIr.Emit emit && !emit.distinct
 				&& LmdbAdjacencyAggregatePlan.enabled() && hook.source.filter.capabilities().replaySafe()) {
 			bindOptionalFilter(filter, adjacency);
-			postingSample = VALUES_POSTING_SAMPLE;
+			// Open only when the next ID can use the completed sample.
+			postingSample = VALUES_POSTING_SAMPLE + 1;
 			valuesDirectory = true;
 			return;
 		}
@@ -1932,6 +1933,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				&& (postingSample > 0 ? ++optionalRows >= postingSample
 						: MembershipFilter.ready(scratch, ++optionalRows))) {
 			openOptionalFilter();
+			// The ordinary list check above preceded activation. Use the new list on this ID too.
+			if (valuesDirectory && sharedRows != null && sharedRows.rejects(id)) {
+				return KernelTermKindProof.FALSE_BIT;
+			}
 		}
 		if (sharedExclusions != null && sharedFilterId == filterId) {
 			boolean reject = sharedExclusions.rejects(scratch, id);
