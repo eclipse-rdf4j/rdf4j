@@ -326,11 +326,11 @@
       ]
     },
     {
-      "id": "maven:com.aayushatharva.brotli4j:brotli4j:1.23.0",
+      "id": "maven:com.aayushatharva.brotli4j:brotli4j:1.24.0",
       "name": "com.aayushatharva.brotli4j:brotli4j",
-      "version": "1.23.0",
-      "includedWhenComponent": "maven:com.aayushatharva.brotli4j:brotli4j:1.23.0",
-      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/brotli4j/1.23.0/brotli4j-1.23.0.pom",
+      "version": "1.24.0",
+      "includedWhenComponent": "maven:com.aayushatharva.brotli4j:brotli4j:1.24.0",
+      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/brotli4j/1.24.0/brotli4j-1.24.0.pom",
       "reason": "Exact release POM and source-artifact notices retained with SHA-256 provenance; primary complete license text supplements artifacts that omit it. This is evidence collection, not approval or a choice among licenses.",
       "declaredLicenses": [
         "Apache License 2.0"
@@ -338,8 +338,8 @@
       "attribution": [],
       "documents": [
         {
-          "path": "scripts/third-party-licenses/brotli4j-1.23.0/pom.xml",
-          "sha256": "fd8f51d637cb34bed81b8958f26e5c41dcbe4c89f072d91debc2ec0daca095bf",
+          "path": "scripts/third-party-licenses/brotli4j-1.24.0/pom.xml",
+          "sha256": "9ac294e9b245a630307bb4678d8cac54fd6348e6c52629eac8d8334e1c3550ea",
           "kind": "provenance"
         },
         {
@@ -353,33 +353,33 @@
           "kind": "license"
         },
         {
-          "path": "scripts/third-party-licenses/brotli4j-1.23.0/source-notices.txt",
-          "sha256": "ff5956e40bf0259a0eec3b98e4396dbd06eb79551d9f7176080198be97e4bf2d",
+          "path": "scripts/third-party-licenses/brotli4j-1.24.0/source-notices.txt",
+          "sha256": "b3675e2a55300062f0949a5ca06298892e6e1c7f238efddbc0126f50c833b016",
           "kind": "notice"
         },
         {
-          "path": "scripts/third-party-licenses/brotli4j-1.23.0/source-notice-origins.json",
-          "sha256": "85259ba46ae91f14360d84b5014cd8b6d866e6c641a16476ca2da83b1454fc60",
+          "path": "scripts/third-party-licenses/brotli4j-1.24.0/source-notice-origins.json",
+          "sha256": "e85d9da7165c87d6f1811e1450a3c9b13f616bfdccb663a363f351d861210c4a",
           "kind": "provenance"
         }
       ]
     },
     {
-      "id": "maven:com.aayushatharva.brotli4j:native-linux-aarch64:1.23.0",
+      "id": "maven:com.aayushatharva.brotli4j:native-linux-aarch64:1.24.0",
       "name": "com.aayushatharva.brotli4j:native-linux-aarch64",
-      "version": "1.23.0",
-      "includedWhenComponent": "maven:com.aayushatharva.brotli4j:native-linux-aarch64:1.23.0",
-      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-linux-aarch64/1.23.0/native-linux-aarch64-1.23.0.pom",
-      "reason": "Exact release POM and source-artifact notices retained with SHA-256 provenance; primary complete license text supplements artifacts that omit it. This is evidence collection, not approval or a choice among licenses. Release v1.23.0 resolves to upstream commit 205afeafd65d1e1c83f88a059e150687a1117426; version header identifies bundled Brotli 1.2.0 and classifier build/CMake inputs compile that vendored source.",
+      "version": "1.24.0",
+      "includedWhenComponent": "maven:com.aayushatharva.brotli4j:native-linux-aarch64:1.24.0",
+      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-linux-aarch64/1.24.0/native-linux-aarch64-1.24.0.pom",
+      "reason": "Exact release POM and source-artifact notices retained with SHA-256 provenance; primary complete license text supplements artifacts that omit it. This is evidence collection, not approval or a choice among licenses. Release v1.24.0 resolves to upstream commit 14cf7b218018493443348cf2b68aef53e784f537; version header identifies bundled Brotli 1.2.1 and classifier build/CMake inputs compile that vendored source.",
       "declaredLicenses": [
         "Apache License 2.0",
-        "MIT (bundled Google Brotli 1.2.0)"
+        "MIT (bundled Google Brotli 1.2.1)"
       ],
       "attribution": [],
       "documents": [
         {
-          "path": "scripts/third-party-licenses/native-linux-aarch64-1.23.0/pom.xml",
-          "sha256": "4448378836320c50909c7770435c0c3bdafb60bb7d255359e468104a59f695fc",
+          "path": "scripts/third-party-licenses/native-linux-aarch64-1.24.0/pom.xml",
+          "sha256": "90afa5e7f7c1f991ff55e633c9126c67c6509e8a3042e97cda37cb766f56f1b5",
           "kind": "provenance"
         },
         {
@@ -399,7 +399,7 @@
         },
         {
           "path": "scripts/third-party-licenses/native/brotli--brotli__common__version.h",
-          "sha256": "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+          "sha256": "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
           "kind": "provenance"
         },
         {
@@ -409,7 +409,7 @@
         },
         {
           "path": "scripts/third-party-licenses/native/brotli--pom.xml",
-          "sha256": "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
+          "sha256": "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
           "kind": "provenance"
         },
         {
@@ -418,13 +418,13 @@
           "kind": "provenance"
         },
         {
-          "path": "scripts/third-party-licenses/native-linux-aarch64-1.23.0/source-notices.txt",
+          "path": "scripts/third-party-licenses/native-linux-aarch64-1.24.0/source-notices.txt",
           "sha256": "c65eda2afebd7befbe1b33ae24fc26e0b3929577afaec2e28a844dfaccbb5cc9",
           "kind": "notice"
         },
         {
-          "path": "scripts/third-party-licenses/native-linux-aarch64-1.23.0/source-notice-origins.json",
-          "sha256": "4406dd6fe47730019698f77bcb512dd828fbf48361e9dfaa79a04df2fe050c50",
+          "path": "scripts/third-party-licenses/native-linux-aarch64-1.24.0/source-notice-origins.json",
+          "sha256": "7bb57c93ecc8fd855907179b4d4a9768c9348c1103523b71c7524561284acc81",
           "kind": "provenance"
         }
       ],
@@ -433,21 +433,21 @@
       ]
     },
     {
-      "id": "maven:com.aayushatharva.brotli4j:native-linux-armv7:1.23.0",
+      "id": "maven:com.aayushatharva.brotli4j:native-linux-armv7:1.24.0",
       "name": "com.aayushatharva.brotli4j:native-linux-armv7",
-      "version": "1.23.0",
-      "includedWhenComponent": "maven:com.aayushatharva.brotli4j:native-linux-armv7:1.23.0",
-      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-linux-armv7/1.23.0/native-linux-armv7-1.23.0.pom",
-      "reason": "Exact release POM and source-artifact notices retained with SHA-256 provenance; primary complete license text supplements artifacts that omit it. This is evidence collection, not approval or a choice among licenses. Release v1.23.0 resolves to upstream commit 205afeafd65d1e1c83f88a059e150687a1117426; version header identifies bundled Brotli 1.2.0 and classifier build/CMake inputs compile that vendored source.",
+      "version": "1.24.0",
+      "includedWhenComponent": "maven:com.aayushatharva.brotli4j:native-linux-armv7:1.24.0",
+      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-linux-armv7/1.24.0/native-linux-armv7-1.24.0.pom",
+      "reason": "Exact release POM and source-artifact notices retained with SHA-256 provenance; primary complete license text supplements artifacts that omit it. This is evidence collection, not approval or a choice among licenses. Release v1.24.0 resolves to upstream commit 14cf7b218018493443348cf2b68aef53e784f537; version header identifies bundled Brotli 1.2.1 and classifier build/CMake inputs compile that vendored source.",
       "declaredLicenses": [
         "Apache License 2.0",
-        "MIT (bundled Google Brotli 1.2.0)"
+        "MIT (bundled Google Brotli 1.2.1)"
       ],
       "attribution": [],
       "documents": [
         {
-          "path": "scripts/third-party-licenses/native-linux-armv7-1.23.0/pom.xml",
-          "sha256": "6b12d633c431acb8c91bbc6da6240702d560a0ffa8a75ac4d26afe74fecbab9f",
+          "path": "scripts/third-party-licenses/native-linux-armv7-1.24.0/pom.xml",
+          "sha256": "a4321245b236748cbc207b585302ee992b9d68c3e32d0feeb83d2937dcd4ce69",
           "kind": "provenance"
         },
         {
@@ -467,7 +467,7 @@
         },
         {
           "path": "scripts/third-party-licenses/native/brotli--brotli__common__version.h",
-          "sha256": "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+          "sha256": "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
           "kind": "provenance"
         },
         {
@@ -477,7 +477,7 @@
         },
         {
           "path": "scripts/third-party-licenses/native/brotli--pom.xml",
-          "sha256": "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
+          "sha256": "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
           "kind": "provenance"
         },
         {
@@ -486,13 +486,13 @@
           "kind": "provenance"
         },
         {
-          "path": "scripts/third-party-licenses/native-linux-armv7-1.23.0/source-notices.txt",
+          "path": "scripts/third-party-licenses/native-linux-armv7-1.24.0/source-notices.txt",
           "sha256": "41ddc515236702359b8e2c9f8db1c49a4d2ba777836265ab5d91337bd87f8a7c",
           "kind": "notice"
         },
         {
-          "path": "scripts/third-party-licenses/native-linux-armv7-1.23.0/source-notice-origins.json",
-          "sha256": "e92dcdf86e61a8d6e23103f0d69d1802c0111d69a71f0ffaf339345376afef0f",
+          "path": "scripts/third-party-licenses/native-linux-armv7-1.24.0/source-notice-origins.json",
+          "sha256": "3b8bddc5780e5ec24f7080fcd2f107bf9adb609974946f9f92272af02bea01a6",
           "kind": "provenance"
         }
       ],
@@ -501,21 +501,21 @@
       ]
     },
     {
-      "id": "maven:com.aayushatharva.brotli4j:native-linux-ppc64le:1.23.0",
+      "id": "maven:com.aayushatharva.brotli4j:native-linux-ppc64le:1.24.0",
       "name": "com.aayushatharva.brotli4j:native-linux-ppc64le",
-      "version": "1.23.0",
-      "includedWhenComponent": "maven:com.aayushatharva.brotli4j:native-linux-ppc64le:1.23.0",
-      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-linux-ppc64le/1.23.0/native-linux-ppc64le-1.23.0.pom",
-      "reason": "Exact release POM and source-artifact notices retained with SHA-256 provenance; primary complete license text supplements artifacts that omit it. This is evidence collection, not approval or a choice among licenses. Release v1.23.0 resolves to upstream commit 205afeafd65d1e1c83f88a059e150687a1117426; version header identifies bundled Brotli 1.2.0 and classifier build/CMake inputs compile that vendored source.",
+      "version": "1.24.0",
+      "includedWhenComponent": "maven:com.aayushatharva.brotli4j:native-linux-ppc64le:1.24.0",
+      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-linux-ppc64le/1.24.0/native-linux-ppc64le-1.24.0.pom",
+      "reason": "Exact release POM and source-artifact notices retained with SHA-256 provenance; primary complete license text supplements artifacts that omit it. This is evidence collection, not approval or a choice among licenses. Release v1.24.0 resolves to upstream commit 14cf7b218018493443348cf2b68aef53e784f537; version header identifies bundled Brotli 1.2.1 and classifier build/CMake inputs compile that vendored source.",
       "declaredLicenses": [
         "Apache License 2.0",
-        "MIT (bundled Google Brotli 1.2.0)"
+        "MIT (bundled Google Brotli 1.2.1)"
       ],
       "attribution": [],
       "documents": [
         {
-          "path": "scripts/third-party-licenses/native-linux-ppc64le-1.23.0/pom.xml",
-          "sha256": "f366987e4fcfba980c1f651e497c529b4aca71323aaf3a7451c8d1e42ee72a97",
+          "path": "scripts/third-party-licenses/native-linux-ppc64le-1.24.0/pom.xml",
+          "sha256": "aaa10a1a9c32aab2497cbc650416d1fce6faa8b9f1c9398f0412a5a12ed6ae56",
           "kind": "provenance"
         },
         {
@@ -535,7 +535,7 @@
         },
         {
           "path": "scripts/third-party-licenses/native/brotli--brotli__common__version.h",
-          "sha256": "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+          "sha256": "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
           "kind": "provenance"
         },
         {
@@ -545,7 +545,7 @@
         },
         {
           "path": "scripts/third-party-licenses/native/brotli--pom.xml",
-          "sha256": "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
+          "sha256": "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
           "kind": "provenance"
         },
         {
@@ -554,13 +554,13 @@
           "kind": "provenance"
         },
         {
-          "path": "scripts/third-party-licenses/native-linux-ppc64le-1.23.0/source-notices.txt",
+          "path": "scripts/third-party-licenses/native-linux-ppc64le-1.24.0/source-notices.txt",
           "sha256": "a07e3606106483307b92864008cd77b2c2c154945c9cd1d595e84d1157ccdc88",
           "kind": "notice"
         },
         {
-          "path": "scripts/third-party-licenses/native-linux-ppc64le-1.23.0/source-notice-origins.json",
-          "sha256": "094b4971accc154d941e5228545cda58abbb6113e3b80cf2998adfaa60908f09",
+          "path": "scripts/third-party-licenses/native-linux-ppc64le-1.24.0/source-notice-origins.json",
+          "sha256": "cf9481d4eca4c677df6a21ecfd2c7cfdaa632caa0b12c21280ab3f666ac23356",
           "kind": "provenance"
         }
       ],
@@ -569,21 +569,21 @@
       ]
     },
     {
-      "id": "maven:com.aayushatharva.brotli4j:native-linux-riscv64:1.23.0",
+      "id": "maven:com.aayushatharva.brotli4j:native-linux-riscv64:1.24.0",
       "name": "com.aayushatharva.brotli4j:native-linux-riscv64",
-      "version": "1.23.0",
-      "includedWhenComponent": "maven:com.aayushatharva.brotli4j:native-linux-riscv64:1.23.0",
-      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-linux-riscv64/1.23.0/native-linux-riscv64-1.23.0.pom",
-      "reason": "Exact release POM and source-artifact notices retained with SHA-256 provenance; primary complete license text supplements artifacts that omit it. This is evidence collection, not approval or a choice among licenses. Release v1.23.0 resolves to upstream commit 205afeafd65d1e1c83f88a059e150687a1117426; version header identifies bundled Brotli 1.2.0 and classifier build/CMake inputs compile that vendored source.",
+      "version": "1.24.0",
+      "includedWhenComponent": "maven:com.aayushatharva.brotli4j:native-linux-riscv64:1.24.0",
+      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-linux-riscv64/1.24.0/native-linux-riscv64-1.24.0.pom",
+      "reason": "Exact release POM and source-artifact notices retained with SHA-256 provenance; primary complete license text supplements artifacts that omit it. This is evidence collection, not approval or a choice among licenses. Release v1.24.0 resolves to upstream commit 14cf7b218018493443348cf2b68aef53e784f537; version header identifies bundled Brotli 1.2.1 and classifier build/CMake inputs compile that vendored source.",
       "declaredLicenses": [
         "Apache License 2.0",
-        "MIT (bundled Google Brotli 1.2.0)"
+        "MIT (bundled Google Brotli 1.2.1)"
       ],
       "attribution": [],
       "documents": [
         {
-          "path": "scripts/third-party-licenses/native-linux-riscv64-1.23.0/pom.xml",
-          "sha256": "c9c55076e2fd7c0d3f7eb002f68b15eb91714a5e5999aa14cf0d5befcacbc717",
+          "path": "scripts/third-party-licenses/native-linux-riscv64-1.24.0/pom.xml",
+          "sha256": "9f869a3c1ccbf7f2fa3553e53beda0c7a0f49e605fbee51071fb53e9efd7013c",
           "kind": "provenance"
         },
         {
@@ -603,7 +603,7 @@
         },
         {
           "path": "scripts/third-party-licenses/native/brotli--brotli__common__version.h",
-          "sha256": "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+          "sha256": "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
           "kind": "provenance"
         },
         {
@@ -613,7 +613,7 @@
         },
         {
           "path": "scripts/third-party-licenses/native/brotli--pom.xml",
-          "sha256": "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
+          "sha256": "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
           "kind": "provenance"
         },
         {
@@ -622,13 +622,13 @@
           "kind": "provenance"
         },
         {
-          "path": "scripts/third-party-licenses/native-linux-riscv64-1.23.0/source-notices.txt",
+          "path": "scripts/third-party-licenses/native-linux-riscv64-1.24.0/source-notices.txt",
           "sha256": "75fc2ea78e37a747deba3c0869046e4fe0679fcc29032197c9b877f0c6c90b60",
           "kind": "notice"
         },
         {
-          "path": "scripts/third-party-licenses/native-linux-riscv64-1.23.0/source-notice-origins.json",
-          "sha256": "5e090c26be872925ee0b65ec6b4d0f7413df3666779a75c58f54705d398b8a4f",
+          "path": "scripts/third-party-licenses/native-linux-riscv64-1.24.0/source-notice-origins.json",
+          "sha256": "b874c563afe14679e71638aac237b0c727f1170979d08b6e71e8b62992a913da",
           "kind": "provenance"
         }
       ],
@@ -637,21 +637,21 @@
       ]
     },
     {
-      "id": "maven:com.aayushatharva.brotli4j:native-linux-s390x:1.23.0",
+      "id": "maven:com.aayushatharva.brotli4j:native-linux-s390x:1.24.0",
       "name": "com.aayushatharva.brotli4j:native-linux-s390x",
-      "version": "1.23.0",
-      "includedWhenComponent": "maven:com.aayushatharva.brotli4j:native-linux-s390x:1.23.0",
-      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-linux-s390x/1.23.0/native-linux-s390x-1.23.0.pom",
-      "reason": "Exact release POM and source-artifact notices retained with SHA-256 provenance; primary complete license text supplements artifacts that omit it. This is evidence collection, not approval or a choice among licenses. Release v1.23.0 resolves to upstream commit 205afeafd65d1e1c83f88a059e150687a1117426; version header identifies bundled Brotli 1.2.0 and classifier build/CMake inputs compile that vendored source.",
+      "version": "1.24.0",
+      "includedWhenComponent": "maven:com.aayushatharva.brotli4j:native-linux-s390x:1.24.0",
+      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-linux-s390x/1.24.0/native-linux-s390x-1.24.0.pom",
+      "reason": "Exact release POM and source-artifact notices retained with SHA-256 provenance; primary complete license text supplements artifacts that omit it. This is evidence collection, not approval or a choice among licenses. Release v1.24.0 resolves to upstream commit 14cf7b218018493443348cf2b68aef53e784f537; version header identifies bundled Brotli 1.2.1 and classifier build/CMake inputs compile that vendored source.",
       "declaredLicenses": [
         "Apache License 2.0",
-        "MIT (bundled Google Brotli 1.2.0)"
+        "MIT (bundled Google Brotli 1.2.1)"
       ],
       "attribution": [],
       "documents": [
         {
-          "path": "scripts/third-party-licenses/native-linux-s390x-1.23.0/pom.xml",
-          "sha256": "5d52708ef10646984b98c9dac11d133790ee546da1c6c6d2d8c4a8015eb30918",
+          "path": "scripts/third-party-licenses/native-linux-s390x-1.24.0/pom.xml",
+          "sha256": "98b48c66c5a8c341b3a970a6db48645a1dfeb534519c65fae30c71723c0023df",
           "kind": "provenance"
         },
         {
@@ -671,7 +671,7 @@
         },
         {
           "path": "scripts/third-party-licenses/native/brotli--brotli__common__version.h",
-          "sha256": "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+          "sha256": "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
           "kind": "provenance"
         },
         {
@@ -681,7 +681,7 @@
         },
         {
           "path": "scripts/third-party-licenses/native/brotli--pom.xml",
-          "sha256": "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
+          "sha256": "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
           "kind": "provenance"
         },
         {
@@ -690,13 +690,13 @@
           "kind": "provenance"
         },
         {
-          "path": "scripts/third-party-licenses/native-linux-s390x-1.23.0/source-notices.txt",
+          "path": "scripts/third-party-licenses/native-linux-s390x-1.24.0/source-notices.txt",
           "sha256": "fb21fcb3e125fa50715293aa01f19365111dfc025a871e28ffba6cb5ff4a62d0",
           "kind": "notice"
         },
         {
-          "path": "scripts/third-party-licenses/native-linux-s390x-1.23.0/source-notice-origins.json",
-          "sha256": "7baccaf2261ee6b6acd45dee7efdc3281c77d0e6fa95feebab190e9c21b015e7",
+          "path": "scripts/third-party-licenses/native-linux-s390x-1.24.0/source-notice-origins.json",
+          "sha256": "3d9ad8501f406908ddec6a005fd14aa86f251cce4cd168c19be3b8b12edba3b9",
           "kind": "provenance"
         }
       ],
@@ -705,21 +705,21 @@
       ]
     },
     {
-      "id": "maven:com.aayushatharva.brotli4j:native-linux-x86_64:1.23.0",
+      "id": "maven:com.aayushatharva.brotli4j:native-linux-x86_64:1.24.0",
       "name": "com.aayushatharva.brotli4j:native-linux-x86_64",
-      "version": "1.23.0",
-      "includedWhenComponent": "maven:com.aayushatharva.brotli4j:native-linux-x86_64:1.23.0",
-      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-linux-x86_64/1.23.0/native-linux-x86_64-1.23.0.pom",
-      "reason": "Exact release POM and source-artifact notices retained with SHA-256 provenance; primary complete license text supplements artifacts that omit it. This is evidence collection, not approval or a choice among licenses. Release v1.23.0 resolves to upstream commit 205afeafd65d1e1c83f88a059e150687a1117426; version header identifies bundled Brotli 1.2.0 and classifier build/CMake inputs compile that vendored source.",
+      "version": "1.24.0",
+      "includedWhenComponent": "maven:com.aayushatharva.brotli4j:native-linux-x86_64:1.24.0",
+      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-linux-x86_64/1.24.0/native-linux-x86_64-1.24.0.pom",
+      "reason": "Exact release POM and source-artifact notices retained with SHA-256 provenance; primary complete license text supplements artifacts that omit it. This is evidence collection, not approval or a choice among licenses. Release v1.24.0 resolves to upstream commit 14cf7b218018493443348cf2b68aef53e784f537; version header identifies bundled Brotli 1.2.1 and classifier build/CMake inputs compile that vendored source.",
       "declaredLicenses": [
         "Apache License 2.0",
-        "MIT (bundled Google Brotli 1.2.0)"
+        "MIT (bundled Google Brotli 1.2.1)"
       ],
       "attribution": [],
       "documents": [
         {
-          "path": "scripts/third-party-licenses/native-linux-x86_64-1.23.0/pom.xml",
-          "sha256": "7d49c72349f876b3f995b7878fdeba22b6fbc30491908f6bae7d7d8a0491b4a8",
+          "path": "scripts/third-party-licenses/native-linux-x86_64-1.24.0/pom.xml",
+          "sha256": "54477ab590d14aa72cfc4def9d985966b3385d4ef09fbde1ae19ed60216c63d1",
           "kind": "provenance"
         },
         {
@@ -739,7 +739,7 @@
         },
         {
           "path": "scripts/third-party-licenses/native/brotli--brotli__common__version.h",
-          "sha256": "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+          "sha256": "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
           "kind": "provenance"
         },
         {
@@ -749,7 +749,7 @@
         },
         {
           "path": "scripts/third-party-licenses/native/brotli--pom.xml",
-          "sha256": "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
+          "sha256": "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
           "kind": "provenance"
         },
         {
@@ -758,13 +758,13 @@
           "kind": "provenance"
         },
         {
-          "path": "scripts/third-party-licenses/native-linux-x86_64-1.23.0/source-notices.txt",
+          "path": "scripts/third-party-licenses/native-linux-x86_64-1.24.0/source-notices.txt",
           "sha256": "149d1ab7a45bebf250de958257f1d35503b2e5595b88e147c2af8f04db739563",
           "kind": "notice"
         },
         {
-          "path": "scripts/third-party-licenses/native-linux-x86_64-1.23.0/source-notice-origins.json",
-          "sha256": "581c9770d3f0b6243aa8351d41256592c5fe77b2c8321508fd4f591aff3fb823",
+          "path": "scripts/third-party-licenses/native-linux-x86_64-1.24.0/source-notice-origins.json",
+          "sha256": "1836cb11aa85147843356024c4024bf7b114466f9935185088d227f99909d4a6",
           "kind": "provenance"
         }
       ],
@@ -773,21 +773,21 @@
       ]
     },
     {
-      "id": "maven:com.aayushatharva.brotli4j:native-osx-aarch64:1.23.0",
+      "id": "maven:com.aayushatharva.brotli4j:native-osx-aarch64:1.24.0",
       "name": "com.aayushatharva.brotli4j:native-osx-aarch64",
-      "version": "1.23.0",
-      "includedWhenComponent": "maven:com.aayushatharva.brotli4j:native-osx-aarch64:1.23.0",
-      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-osx-aarch64/1.23.0/native-osx-aarch64-1.23.0.pom",
-      "reason": "Exact release POM and source-artifact notices retained with SHA-256 provenance; primary complete license text supplements artifacts that omit it. This is evidence collection, not approval or a choice among licenses. Release v1.23.0 resolves to upstream commit 205afeafd65d1e1c83f88a059e150687a1117426; version header identifies bundled Brotli 1.2.0 and classifier build/CMake inputs compile that vendored source.",
+      "version": "1.24.0",
+      "includedWhenComponent": "maven:com.aayushatharva.brotli4j:native-osx-aarch64:1.24.0",
+      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-osx-aarch64/1.24.0/native-osx-aarch64-1.24.0.pom",
+      "reason": "Exact release POM and source-artifact notices retained with SHA-256 provenance; primary complete license text supplements artifacts that omit it. This is evidence collection, not approval or a choice among licenses. Release v1.24.0 resolves to upstream commit 14cf7b218018493443348cf2b68aef53e784f537; version header identifies bundled Brotli 1.2.1 and classifier build/CMake inputs compile that vendored source.",
       "declaredLicenses": [
         "Apache License 2.0",
-        "MIT (bundled Google Brotli 1.2.0)"
+        "MIT (bundled Google Brotli 1.2.1)"
       ],
       "attribution": [],
       "documents": [
         {
-          "path": "scripts/third-party-licenses/native-osx-aarch64-1.23.0/pom.xml",
-          "sha256": "15526a1f36e808ed2740d4d4b43d038e2bd99d3d0fa98ab856e6563027435e92",
+          "path": "scripts/third-party-licenses/native-osx-aarch64-1.24.0/pom.xml",
+          "sha256": "6bd67e867c0b92bb52bd022da7404a3b4ccccd0355e610e184dd5b8694b58848",
           "kind": "provenance"
         },
         {
@@ -807,7 +807,7 @@
         },
         {
           "path": "scripts/third-party-licenses/native/brotli--brotli__common__version.h",
-          "sha256": "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+          "sha256": "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
           "kind": "provenance"
         },
         {
@@ -817,7 +817,7 @@
         },
         {
           "path": "scripts/third-party-licenses/native/brotli--pom.xml",
-          "sha256": "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
+          "sha256": "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
           "kind": "provenance"
         },
         {
@@ -826,13 +826,13 @@
           "kind": "provenance"
         },
         {
-          "path": "scripts/third-party-licenses/native-osx-aarch64-1.23.0/source-notices.txt",
+          "path": "scripts/third-party-licenses/native-osx-aarch64-1.24.0/source-notices.txt",
           "sha256": "50ebc8901dabcabeda89e4b43ceb39bd684595bcaef808448db8f5ce6ec6a41b",
           "kind": "notice"
         },
         {
-          "path": "scripts/third-party-licenses/native-osx-aarch64-1.23.0/source-notice-origins.json",
-          "sha256": "e34dfd745f6eb83ce34318f0734f16a5f73b5b3a1e44e568e95b805d39282b5f",
+          "path": "scripts/third-party-licenses/native-osx-aarch64-1.24.0/source-notice-origins.json",
+          "sha256": "7553f7f5767e60d3b783b8d70d7886250fc83f53e5cb81f09061f6829d22310b",
           "kind": "provenance"
         }
       ],
@@ -841,21 +841,21 @@
       ]
     },
     {
-      "id": "maven:com.aayushatharva.brotli4j:native-osx-x86_64:1.23.0",
+      "id": "maven:com.aayushatharva.brotli4j:native-osx-x86_64:1.24.0",
       "name": "com.aayushatharva.brotli4j:native-osx-x86_64",
-      "version": "1.23.0",
-      "includedWhenComponent": "maven:com.aayushatharva.brotli4j:native-osx-x86_64:1.23.0",
-      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-osx-x86_64/1.23.0/native-osx-x86_64-1.23.0.pom",
-      "reason": "Exact release POM and source-artifact notices retained with SHA-256 provenance; primary complete license text supplements artifacts that omit it. This is evidence collection, not approval or a choice among licenses. Release v1.23.0 resolves to upstream commit 205afeafd65d1e1c83f88a059e150687a1117426; version header identifies bundled Brotli 1.2.0 and classifier build/CMake inputs compile that vendored source.",
+      "version": "1.24.0",
+      "includedWhenComponent": "maven:com.aayushatharva.brotli4j:native-osx-x86_64:1.24.0",
+      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-osx-x86_64/1.24.0/native-osx-x86_64-1.24.0.pom",
+      "reason": "Exact release POM and source-artifact notices retained with SHA-256 provenance; primary complete license text supplements artifacts that omit it. This is evidence collection, not approval or a choice among licenses. Release v1.24.0 resolves to upstream commit 14cf7b218018493443348cf2b68aef53e784f537; version header identifies bundled Brotli 1.2.1 and classifier build/CMake inputs compile that vendored source.",
       "declaredLicenses": [
         "Apache License 2.0",
-        "MIT (bundled Google Brotli 1.2.0)"
+        "MIT (bundled Google Brotli 1.2.1)"
       ],
       "attribution": [],
       "documents": [
         {
-          "path": "scripts/third-party-licenses/native-osx-x86_64-1.23.0/pom.xml",
-          "sha256": "585d803a2089f13e6f382d886941eb8a4dbffdf8f37995f31ed05eed3984cca9",
+          "path": "scripts/third-party-licenses/native-osx-x86_64-1.24.0/pom.xml",
+          "sha256": "4af561fda479d632a3820d5b079c720d4237399f59a66b6694415990dea90860",
           "kind": "provenance"
         },
         {
@@ -875,7 +875,7 @@
         },
         {
           "path": "scripts/third-party-licenses/native/brotli--brotli__common__version.h",
-          "sha256": "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+          "sha256": "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
           "kind": "provenance"
         },
         {
@@ -885,7 +885,7 @@
         },
         {
           "path": "scripts/third-party-licenses/native/brotli--pom.xml",
-          "sha256": "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
+          "sha256": "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
           "kind": "provenance"
         },
         {
@@ -894,13 +894,13 @@
           "kind": "provenance"
         },
         {
-          "path": "scripts/third-party-licenses/native-osx-x86_64-1.23.0/source-notices.txt",
+          "path": "scripts/third-party-licenses/native-osx-x86_64-1.24.0/source-notices.txt",
           "sha256": "8dbee2c30a226ebb5ac8390136345f7efdbdc06afbee63980c8752368a757744",
           "kind": "notice"
         },
         {
-          "path": "scripts/third-party-licenses/native-osx-x86_64-1.23.0/source-notice-origins.json",
-          "sha256": "bd455d00e68fc3164aba45a90a4723d8cac286825667d4719454ab2a1578df3a",
+          "path": "scripts/third-party-licenses/native-osx-x86_64-1.24.0/source-notice-origins.json",
+          "sha256": "11f9b7d94c85227e5a38d48bb698e90705439565a1a3268fa992d078ceea5aed",
           "kind": "provenance"
         }
       ],
@@ -909,21 +909,21 @@
       ]
     },
     {
-      "id": "maven:com.aayushatharva.brotli4j:native-windows-aarch64:1.23.0",
+      "id": "maven:com.aayushatharva.brotli4j:native-windows-aarch64:1.24.0",
       "name": "com.aayushatharva.brotli4j:native-windows-aarch64",
-      "version": "1.23.0",
-      "includedWhenComponent": "maven:com.aayushatharva.brotli4j:native-windows-aarch64:1.23.0",
-      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-windows-aarch64/1.23.0/native-windows-aarch64-1.23.0.pom",
-      "reason": "Exact release POM and source-artifact notices retained with SHA-256 provenance; primary complete license text supplements artifacts that omit it. This is evidence collection, not approval or a choice among licenses. Release v1.23.0 resolves to upstream commit 205afeafd65d1e1c83f88a059e150687a1117426; version header identifies bundled Brotli 1.2.0 and classifier build/CMake inputs compile that vendored source.",
+      "version": "1.24.0",
+      "includedWhenComponent": "maven:com.aayushatharva.brotli4j:native-windows-aarch64:1.24.0",
+      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-windows-aarch64/1.24.0/native-windows-aarch64-1.24.0.pom",
+      "reason": "Exact release POM and source-artifact notices retained with SHA-256 provenance; primary complete license text supplements artifacts that omit it. This is evidence collection, not approval or a choice among licenses. Release v1.24.0 resolves to upstream commit 14cf7b218018493443348cf2b68aef53e784f537; version header identifies bundled Brotli 1.2.1 and classifier build/CMake inputs compile that vendored source.",
       "declaredLicenses": [
         "Apache License 2.0",
-        "MIT (bundled Google Brotli 1.2.0)"
+        "MIT (bundled Google Brotli 1.2.1)"
       ],
       "attribution": [],
       "documents": [
         {
-          "path": "scripts/third-party-licenses/native-windows-aarch64-1.23.0/pom.xml",
-          "sha256": "e9995eb11ce3f08bb62ae4bf15e496fcbc9daa733d3fc80be380a4fc4d8036a8",
+          "path": "scripts/third-party-licenses/native-windows-aarch64-1.24.0/pom.xml",
+          "sha256": "c47dc1e83b5914758f331fffbfac4238229f4c12fd968dd412a56694b09f6229",
           "kind": "provenance"
         },
         {
@@ -943,7 +943,7 @@
         },
         {
           "path": "scripts/third-party-licenses/native/brotli--brotli__common__version.h",
-          "sha256": "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+          "sha256": "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
           "kind": "provenance"
         },
         {
@@ -953,7 +953,7 @@
         },
         {
           "path": "scripts/third-party-licenses/native/brotli--pom.xml",
-          "sha256": "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
+          "sha256": "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
           "kind": "provenance"
         },
         {
@@ -962,13 +962,13 @@
           "kind": "provenance"
         },
         {
-          "path": "scripts/third-party-licenses/native-windows-aarch64-1.23.0/source-notices.txt",
+          "path": "scripts/third-party-licenses/native-windows-aarch64-1.24.0/source-notices.txt",
           "sha256": "f00c8ea57006f59750f01cda395fe04a58ff44a52a651e02a511c622a5cf8c50",
           "kind": "notice"
         },
         {
-          "path": "scripts/third-party-licenses/native-windows-aarch64-1.23.0/source-notice-origins.json",
-          "sha256": "ee536db3a48743673f6f9dde8baee9c2de8053b69275aea62b385f70dce45475",
+          "path": "scripts/third-party-licenses/native-windows-aarch64-1.24.0/source-notice-origins.json",
+          "sha256": "dc6d06132f9100c23f83ab6d0eb937f1b2426056fc860d5a9415bae1a1735189",
           "kind": "provenance"
         }
       ],
@@ -977,21 +977,21 @@
       ]
     },
     {
-      "id": "maven:com.aayushatharva.brotli4j:native-windows-x86_64:1.23.0",
+      "id": "maven:com.aayushatharva.brotli4j:native-windows-x86_64:1.24.0",
       "name": "com.aayushatharva.brotli4j:native-windows-x86_64",
-      "version": "1.23.0",
-      "includedWhenComponent": "maven:com.aayushatharva.brotli4j:native-windows-x86_64:1.23.0",
-      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-windows-x86_64/1.23.0/native-windows-x86_64-1.23.0.pom",
-      "reason": "Exact release POM and source-artifact notices retained with SHA-256 provenance; primary complete license text supplements artifacts that omit it. This is evidence collection, not approval or a choice among licenses. Release v1.23.0 resolves to upstream commit 205afeafd65d1e1c83f88a059e150687a1117426; version header identifies bundled Brotli 1.2.0 and classifier build/CMake inputs compile that vendored source.",
+      "version": "1.24.0",
+      "includedWhenComponent": "maven:com.aayushatharva.brotli4j:native-windows-x86_64:1.24.0",
+      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-windows-x86_64/1.24.0/native-windows-x86_64-1.24.0.pom",
+      "reason": "Exact release POM and source-artifact notices retained with SHA-256 provenance; primary complete license text supplements artifacts that omit it. This is evidence collection, not approval or a choice among licenses. Release v1.24.0 resolves to upstream commit 14cf7b218018493443348cf2b68aef53e784f537; version header identifies bundled Brotli 1.2.1 and classifier build/CMake inputs compile that vendored source.",
       "declaredLicenses": [
         "Apache License 2.0",
-        "MIT (bundled Google Brotli 1.2.0)"
+        "MIT (bundled Google Brotli 1.2.1)"
       ],
       "attribution": [],
       "documents": [
         {
-          "path": "scripts/third-party-licenses/native-windows-x86_64-1.23.0/pom.xml",
-          "sha256": "f4c21619af52e5f7a02331e15e1f6e78fdeba5d2dbd33953c7d18b0fe2bf2b9a",
+          "path": "scripts/third-party-licenses/native-windows-x86_64-1.24.0/pom.xml",
+          "sha256": "3f10190aeef60ce9d4714f2ab51a9f4173c647f410c289569a843485183bed4e",
           "kind": "provenance"
         },
         {
@@ -1011,7 +1011,7 @@
         },
         {
           "path": "scripts/third-party-licenses/native/brotli--brotli__common__version.h",
-          "sha256": "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+          "sha256": "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
           "kind": "provenance"
         },
         {
@@ -1021,7 +1021,7 @@
         },
         {
           "path": "scripts/third-party-licenses/native/brotli--pom.xml",
-          "sha256": "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
+          "sha256": "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
           "kind": "provenance"
         },
         {
@@ -1030,13 +1030,13 @@
           "kind": "provenance"
         },
         {
-          "path": "scripts/third-party-licenses/native-windows-x86_64-1.23.0/source-notices.txt",
+          "path": "scripts/third-party-licenses/native-windows-x86_64-1.24.0/source-notices.txt",
           "sha256": "f979c81a67334013a288316a2c4060808fd618b40eb17e50073ed5083f0284b8",
           "kind": "notice"
         },
         {
-          "path": "scripts/third-party-licenses/native-windows-x86_64-1.23.0/source-notice-origins.json",
-          "sha256": "8da16fd1ccbb526347c8e67918341d3f9af825b7d2648651e4e096786a06aa97",
+          "path": "scripts/third-party-licenses/native-windows-x86_64-1.24.0/source-notice-origins.json",
+          "sha256": "df427fc450823a67cd6094506e455438fc1814fc76f3d1a2d5cd0af456eb6bd6",
           "kind": "provenance"
         }
       ],
@@ -1045,11 +1045,11 @@
       ]
     },
     {
-      "id": "maven:com.aayushatharva.brotli4j:service:1.23.0",
+      "id": "maven:com.aayushatharva.brotli4j:service:1.24.0",
       "name": "com.aayushatharva.brotli4j:service",
-      "version": "1.23.0",
-      "includedWhenComponent": "maven:com.aayushatharva.brotli4j:service:1.23.0",
-      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/service/1.23.0/service-1.23.0.pom",
+      "version": "1.24.0",
+      "includedWhenComponent": "maven:com.aayushatharva.brotli4j:service:1.24.0",
+      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/service/1.24.0/service-1.24.0.pom",
       "reason": "Exact release POM and source-artifact notices retained with SHA-256 provenance; primary complete license text supplements artifacts that omit it. This is evidence collection, not approval or a choice among licenses.",
       "declaredLicenses": [
         "Apache License 2.0"
@@ -1057,8 +1057,8 @@
       "attribution": [],
       "documents": [
         {
-          "path": "scripts/third-party-licenses/service-1.23.0/pom.xml",
-          "sha256": "6b28b242770cb508103a855615bb1f96a0fc63988c26a16b96156096a5d90a2e",
+          "path": "scripts/third-party-licenses/service-1.24.0/pom.xml",
+          "sha256": "1f4c593821803c7fcabb8c85213ac8b0ae12c29c8ef3fe34303302aa60d2c9cc",
           "kind": "provenance"
         },
         {
@@ -1072,13 +1072,13 @@
           "kind": "license"
         },
         {
-          "path": "scripts/third-party-licenses/service-1.23.0/source-notices.txt",
+          "path": "scripts/third-party-licenses/service-1.24.0/source-notices.txt",
           "sha256": "8ae150df51c3591b7812c7df31686751628fe70d085ecc94be6069f841184e33",
           "kind": "notice"
         },
         {
-          "path": "scripts/third-party-licenses/service-1.23.0/source-notice-origins.json",
-          "sha256": "260c00fcce27a48158d68d5930645b120b11a27bd4c6d9153247cca966ac824c",
+          "path": "scripts/third-party-licenses/service-1.24.0/source-notice-origins.json",
+          "sha256": "dbb2e93235ff72bf8ba8789ff6c55da9aceaa149a3dc6764e7ba3147d732e96d",
           "kind": "provenance"
         }
       ]

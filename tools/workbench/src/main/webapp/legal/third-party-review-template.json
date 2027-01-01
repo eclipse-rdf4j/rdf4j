@@ -496,14 +496,14 @@
       }
     },
     {
-      "id": "maven:com.aayushatharva.brotli4j:native-linux-aarch64:1.23.0",
+      "id": "maven:com.aayushatharva.brotli4j:native-linux-aarch64:1.24.0",
       "name": "com.aayushatharva.brotli4j:native-linux-aarch64",
-      "version": "1.23.0",
-      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-linux-aarch64/1.23.0/native-linux-aarch64-1.23.0.pom; native-linux-aarch64-1.23.0.jar",
+      "version": "1.24.0",
+      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-linux-aarch64/1.24.0/native-linux-aarch64-1.24.0.pom; native-linux-aarch64-1.24.0.jar",
       "reason": "Manual evidence required for: Compound license/exception declaration retained verbatim; verify all required texts and choices; Contains native binary payloads; review embedded native component licenses and attribution; Wrapper Apache and bundled Brotli MIT texts are collected from the exact release; review native binary/source correspondence and distribution obligations before approval.",
       "declaredLicenses": [
         "Apache License 2.0",
-        "MIT (bundled Google Brotli 1.2.0)"
+        "MIT (bundled Google Brotli 1.2.1)"
       ],
       "attribution": [],
       "documents": [],
@@ -515,18 +515,18 @@
       "discoveryEvidence": {
         "artifacts": [
           {
-            "source": "native-linux-aarch64-1.23.0.jar",
-            "sha256": "900c73dac7330ebe966071c770d2d4357c4de3f9417262ed4408dc08f2b573b6"
+            "source": "native-linux-aarch64-1.24.0.jar",
+            "sha256": "25a03e939aba702375563c9248797cc9c76480b91dbd92dfe4a21fc51ce0ffdf"
           }
         ],
         "installations": [],
         "nativePayloads": [
           {
-            "artifact": "native-linux-aarch64-1.23.0.jar",
-            "artifactSha256": "900c73dac7330ebe966071c770d2d4357c4de3f9417262ed4408dc08f2b573b6",
+            "artifact": "native-linux-aarch64-1.24.0.jar",
+            "artifactSha256": "25a03e939aba702375563c9248797cc9c76480b91dbd92dfe4a21fc51ce0ffdf",
             "path": "lib/linux-aarch64/libbrotli.so",
-            "sha256": "11fc7f195b7df18652b19b22da29d480e6298a69909393bb5cf81a104601101e",
-            "source": "native-linux-aarch64-1.23.0.jar!/lib/linux-aarch64/libbrotli.so"
+            "sha256": "c9b07ed064c7e1f11002e5ba3c75ca5a468aa3e2210201b0897e3e78d5b746c0",
+            "source": "native-linux-aarch64-1.24.0.jar!/lib/linux-aarch64/libbrotli.so"
           }
         ],
         "licenseMetadata": [
@@ -542,18 +542,18 @@
             "kind": "license"
           },
           {
-            "sha256": "4448378836320c50909c7770435c0c3bdafb60bb7d255359e468104a59f695fc",
-            "source": "scripts/third-party-licenses/native-linux-aarch64-1.23.0/pom.xml",
+            "sha256": "90afa5e7f7c1f991ff55e633c9126c67c6509e8a3042e97cda37cb766f56f1b5",
+            "source": "scripts/third-party-licenses/native-linux-aarch64-1.24.0/pom.xml",
             "kind": "provenance"
           },
           {
-            "sha256": "4406dd6fe47730019698f77bcb512dd828fbf48361e9dfaa79a04df2fe050c50",
-            "source": "scripts/third-party-licenses/native-linux-aarch64-1.23.0/source-notice-origins.json",
+            "sha256": "7bb57c93ecc8fd855907179b4d4a9768c9348c1103523b71c7524561284acc81",
+            "source": "scripts/third-party-licenses/native-linux-aarch64-1.24.0/source-notice-origins.json",
             "kind": "provenance"
           },
           {
             "sha256": "c65eda2afebd7befbe1b33ae24fc26e0b3929577afaec2e28a844dfaccbb5cc9",
-            "source": "scripts/third-party-licenses/native-linux-aarch64-1.23.0/source-notices.txt",
+            "source": "scripts/third-party-licenses/native-linux-aarch64-1.24.0/source-notices.txt",
             "kind": "notice"
           },
           {
@@ -572,7 +572,7 @@
             "kind": "license"
           },
           {
-            "sha256": "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+            "sha256": "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
             "source": "scripts/third-party-licenses/native/brotli--brotli__common__version.h",
             "kind": "provenance"
           },
@@ -582,7 +582,7 @@
             "kind": "provenance"
           },
           {
-            "sha256": "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
+            "sha256": "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
             "source": "scripts/third-party-licenses/native/brotli--pom.xml",
             "kind": "provenance"
           }
@@ -590,14 +590,14 @@
       }
     },
     {
-      "id": "maven:com.aayushatharva.brotli4j:native-linux-armv7:1.23.0",
+      "id": "maven:com.aayushatharva.brotli4j:native-linux-armv7:1.24.0",
       "name": "com.aayushatharva.brotli4j:native-linux-armv7",
-      "version": "1.23.0",
-      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-linux-armv7/1.23.0/native-linux-armv7-1.23.0.pom; native-linux-armv7-1.23.0.jar",
+      "version": "1.24.0",
+      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-linux-armv7/1.24.0/native-linux-armv7-1.24.0.pom; native-linux-armv7-1.24.0.jar",
       "reason": "Manual evidence required for: Compound license/exception declaration retained verbatim; verify all required texts and choices; Contains native binary payloads; review embedded native component licenses and attribution; Wrapper Apache and bundled Brotli MIT texts are collected from the exact release; review native binary/source correspondence and distribution obligations before approval.",
       "declaredLicenses": [
         "Apache License 2.0",
-        "MIT (bundled Google Brotli 1.2.0)"
+        "MIT (bundled Google Brotli 1.2.1)"
       ],
       "attribution": [],
       "documents": [],
@@ -609,18 +609,18 @@
       "discoveryEvidence": {
         "artifacts": [
           {
-            "source": "native-linux-armv7-1.23.0.jar",
-            "sha256": "7f5f472962f33317ed810b34c8fe7d0b66dc64e637e1c5947d4df17f55098e5c"
+            "source": "native-linux-armv7-1.24.0.jar",
+            "sha256": "19c82a7bc8f2a8a32ed7ddab36699b91498b9792e81ed9e66ab0034e7bf48abc"
           }
         ],
         "installations": [],
         "nativePayloads": [
           {
-            "artifact": "native-linux-armv7-1.23.0.jar",
-            "artifactSha256": "7f5f472962f33317ed810b34c8fe7d0b66dc64e637e1c5947d4df17f55098e5c",
+            "artifact": "native-linux-armv7-1.24.0.jar",
+            "artifactSha256": "19c82a7bc8f2a8a32ed7ddab36699b91498b9792e81ed9e66ab0034e7bf48abc",
             "path": "lib/linux-armv7/libbrotli.so",
-            "sha256": "853f2097a2ce496a4239c7aedfde97d4b3b020dfac0845c9360ff8af8afce40c",
-            "source": "native-linux-armv7-1.23.0.jar!/lib/linux-armv7/libbrotli.so"
+            "sha256": "99dea23c450de6a8c08151e2c724acfd20d7b7e8e14ccbd08b467215a4d4d739",
+            "source": "native-linux-armv7-1.24.0.jar!/lib/linux-armv7/libbrotli.so"
           }
         ],
         "licenseMetadata": [
@@ -636,18 +636,18 @@
             "kind": "license"
           },
           {
-            "sha256": "6b12d633c431acb8c91bbc6da6240702d560a0ffa8a75ac4d26afe74fecbab9f",
-            "source": "scripts/third-party-licenses/native-linux-armv7-1.23.0/pom.xml",
+            "sha256": "a4321245b236748cbc207b585302ee992b9d68c3e32d0feeb83d2937dcd4ce69",
+            "source": "scripts/third-party-licenses/native-linux-armv7-1.24.0/pom.xml",
             "kind": "provenance"
           },
           {
-            "sha256": "e92dcdf86e61a8d6e23103f0d69d1802c0111d69a71f0ffaf339345376afef0f",
-            "source": "scripts/third-party-licenses/native-linux-armv7-1.23.0/source-notice-origins.json",
+            "sha256": "3b8bddc5780e5ec24f7080fcd2f107bf9adb609974946f9f92272af02bea01a6",
+            "source": "scripts/third-party-licenses/native-linux-armv7-1.24.0/source-notice-origins.json",
             "kind": "provenance"
           },
           {
             "sha256": "41ddc515236702359b8e2c9f8db1c49a4d2ba777836265ab5d91337bd87f8a7c",
-            "source": "scripts/third-party-licenses/native-linux-armv7-1.23.0/source-notices.txt",
+            "source": "scripts/third-party-licenses/native-linux-armv7-1.24.0/source-notices.txt",
             "kind": "notice"
           },
           {
@@ -666,7 +666,7 @@
             "kind": "license"
           },
           {
-            "sha256": "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+            "sha256": "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
             "source": "scripts/third-party-licenses/native/brotli--brotli__common__version.h",
             "kind": "provenance"
           },
@@ -676,7 +676,7 @@
             "kind": "provenance"
           },
           {
-            "sha256": "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
+            "sha256": "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
             "source": "scripts/third-party-licenses/native/brotli--pom.xml",
             "kind": "provenance"
           }
@@ -684,14 +684,14 @@
       }
     },
     {
-      "id": "maven:com.aayushatharva.brotli4j:native-linux-ppc64le:1.23.0",
+      "id": "maven:com.aayushatharva.brotli4j:native-linux-ppc64le:1.24.0",
       "name": "com.aayushatharva.brotli4j:native-linux-ppc64le",
-      "version": "1.23.0",
-      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-linux-ppc64le/1.23.0/native-linux-ppc64le-1.23.0.pom; native-linux-ppc64le-1.23.0.jar",
+      "version": "1.24.0",
+      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-linux-ppc64le/1.24.0/native-linux-ppc64le-1.24.0.pom; native-linux-ppc64le-1.24.0.jar",
       "reason": "Manual evidence required for: Compound license/exception declaration retained verbatim; verify all required texts and choices; Contains native binary payloads; review embedded native component licenses and attribution; Wrapper Apache and bundled Brotli MIT texts are collected from the exact release; review native binary/source correspondence and distribution obligations before approval.",
       "declaredLicenses": [
         "Apache License 2.0",
-        "MIT (bundled Google Brotli 1.2.0)"
+        "MIT (bundled Google Brotli 1.2.1)"
       ],
       "attribution": [],
       "documents": [],
@@ -703,18 +703,18 @@
       "discoveryEvidence": {
         "artifacts": [
           {
-            "source": "native-linux-ppc64le-1.23.0.jar",
-            "sha256": "544ee0cffdb11f28526f2559b97a425bec4cbc393f5a90ee12cc3ff82571dcfa"
+            "source": "native-linux-ppc64le-1.24.0.jar",
+            "sha256": "7b4a5f5f0d58bb2dc972ca2fa34efbbf06c6af713fd1f3710698ff5cccac811f"
           }
         ],
         "installations": [],
         "nativePayloads": [
           {
-            "artifact": "native-linux-ppc64le-1.23.0.jar",
-            "artifactSha256": "544ee0cffdb11f28526f2559b97a425bec4cbc393f5a90ee12cc3ff82571dcfa",
+            "artifact": "native-linux-ppc64le-1.24.0.jar",
+            "artifactSha256": "7b4a5f5f0d58bb2dc972ca2fa34efbbf06c6af713fd1f3710698ff5cccac811f",
             "path": "lib/linux-ppc64le/libbrotli.so",
-            "sha256": "f1c448a279ebf096c33ae7849e9773ceaa5a0376b771fe4e0617ae20f4694fd7",
-            "source": "native-linux-ppc64le-1.23.0.jar!/lib/linux-ppc64le/libbrotli.so"
+            "sha256": "795208f47cb05343c44e1b8b2005b416edf2f2fbab35bc2f8429fd2efb2c0bf8",
+            "source": "native-linux-ppc64le-1.24.0.jar!/lib/linux-ppc64le/libbrotli.so"
           }
         ],
         "licenseMetadata": [
@@ -730,18 +730,18 @@
             "kind": "license"
           },
           {
-            "sha256": "f366987e4fcfba980c1f651e497c529b4aca71323aaf3a7451c8d1e42ee72a97",
-            "source": "scripts/third-party-licenses/native-linux-ppc64le-1.23.0/pom.xml",
+            "sha256": "aaa10a1a9c32aab2497cbc650416d1fce6faa8b9f1c9398f0412a5a12ed6ae56",
+            "source": "scripts/third-party-licenses/native-linux-ppc64le-1.24.0/pom.xml",
             "kind": "provenance"
           },
           {
-            "sha256": "094b4971accc154d941e5228545cda58abbb6113e3b80cf2998adfaa60908f09",
-            "source": "scripts/third-party-licenses/native-linux-ppc64le-1.23.0/source-notice-origins.json",
+            "sha256": "cf9481d4eca4c677df6a21ecfd2c7cfdaa632caa0b12c21280ab3f666ac23356",
+            "source": "scripts/third-party-licenses/native-linux-ppc64le-1.24.0/source-notice-origins.json",
             "kind": "provenance"
           },
           {
             "sha256": "a07e3606106483307b92864008cd77b2c2c154945c9cd1d595e84d1157ccdc88",
-            "source": "scripts/third-party-licenses/native-linux-ppc64le-1.23.0/source-notices.txt",
+            "source": "scripts/third-party-licenses/native-linux-ppc64le-1.24.0/source-notices.txt",
             "kind": "notice"
           },
           {
@@ -760,7 +760,7 @@
             "kind": "license"
           },
           {
-            "sha256": "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+            "sha256": "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
             "source": "scripts/third-party-licenses/native/brotli--brotli__common__version.h",
             "kind": "provenance"
           },
@@ -770,7 +770,7 @@
             "kind": "provenance"
           },
           {
-            "sha256": "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
+            "sha256": "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
             "source": "scripts/third-party-licenses/native/brotli--pom.xml",
             "kind": "provenance"
           }
@@ -778,14 +778,14 @@
       }
     },
     {
-      "id": "maven:com.aayushatharva.brotli4j:native-linux-riscv64:1.23.0",
+      "id": "maven:com.aayushatharva.brotli4j:native-linux-riscv64:1.24.0",
       "name": "com.aayushatharva.brotli4j:native-linux-riscv64",
-      "version": "1.23.0",
-      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-linux-riscv64/1.23.0/native-linux-riscv64-1.23.0.pom; native-linux-riscv64-1.23.0.jar",
+      "version": "1.24.0",
+      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-linux-riscv64/1.24.0/native-linux-riscv64-1.24.0.pom; native-linux-riscv64-1.24.0.jar",
       "reason": "Manual evidence required for: Compound license/exception declaration retained verbatim; verify all required texts and choices; Contains native binary payloads; review embedded native component licenses and attribution; Wrapper Apache and bundled Brotli MIT texts are collected from the exact release; review native binary/source correspondence and distribution obligations before approval.",
       "declaredLicenses": [
         "Apache License 2.0",
-        "MIT (bundled Google Brotli 1.2.0)"
+        "MIT (bundled Google Brotli 1.2.1)"
       ],
       "attribution": [],
       "documents": [],
@@ -797,18 +797,18 @@
       "discoveryEvidence": {
         "artifacts": [
           {
-            "source": "native-linux-riscv64-1.23.0.jar",
-            "sha256": "bda3a3bcfde019f636d54ddcab9fc575fae560489b323e969a6458bd44c123cd"
+            "source": "native-linux-riscv64-1.24.0.jar",
+            "sha256": "4643d9bb366deaca5ead5108f9f85a38327addd2ee3f24aa1e1ec0520e3ccd31"
           }
         ],
         "installations": [],
         "nativePayloads": [
           {
-            "artifact": "native-linux-riscv64-1.23.0.jar",
-            "artifactSha256": "bda3a3bcfde019f636d54ddcab9fc575fae560489b323e969a6458bd44c123cd",
+            "artifact": "native-linux-riscv64-1.24.0.jar",
+            "artifactSha256": "4643d9bb366deaca5ead5108f9f85a38327addd2ee3f24aa1e1ec0520e3ccd31",
             "path": "lib/linux-riscv64/libbrotli.so",
-            "sha256": "703b5a662d5be324f6f1d3633a4fee85ad319665c5a06c1740513fbfb3bc4aad",
-            "source": "native-linux-riscv64-1.23.0.jar!/lib/linux-riscv64/libbrotli.so"
+            "sha256": "80b6500f6b4bdc5fb198d90bcbc1adc705f7aa9b6c7db8b1087dbbfa34988bdb",
+            "source": "native-linux-riscv64-1.24.0.jar!/lib/linux-riscv64/libbrotli.so"
           }
         ],
         "licenseMetadata": [
@@ -824,18 +824,18 @@
             "kind": "license"
           },
           {
-            "sha256": "c9c55076e2fd7c0d3f7eb002f68b15eb91714a5e5999aa14cf0d5befcacbc717",
-            "source": "scripts/third-party-licenses/native-linux-riscv64-1.23.0/pom.xml",
+            "sha256": "9f869a3c1ccbf7f2fa3553e53beda0c7a0f49e605fbee51071fb53e9efd7013c",
+            "source": "scripts/third-party-licenses/native-linux-riscv64-1.24.0/pom.xml",
             "kind": "provenance"
           },
           {
-            "sha256": "5e090c26be872925ee0b65ec6b4d0f7413df3666779a75c58f54705d398b8a4f",
-            "source": "scripts/third-party-licenses/native-linux-riscv64-1.23.0/source-notice-origins.json",
+            "sha256": "b874c563afe14679e71638aac237b0c727f1170979d08b6e71e8b62992a913da",
+            "source": "scripts/third-party-licenses/native-linux-riscv64-1.24.0/source-notice-origins.json",
             "kind": "provenance"
           },
           {
             "sha256": "75fc2ea78e37a747deba3c0869046e4fe0679fcc29032197c9b877f0c6c90b60",
-            "source": "scripts/third-party-licenses/native-linux-riscv64-1.23.0/source-notices.txt",
+            "source": "scripts/third-party-licenses/native-linux-riscv64-1.24.0/source-notices.txt",
             "kind": "notice"
           },
           {
@@ -854,7 +854,7 @@
             "kind": "license"
           },
           {
-            "sha256": "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+            "sha256": "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
             "source": "scripts/third-party-licenses/native/brotli--brotli__common__version.h",
             "kind": "provenance"
           },
@@ -864,7 +864,7 @@
             "kind": "provenance"
           },
           {
-            "sha256": "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
+            "sha256": "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
             "source": "scripts/third-party-licenses/native/brotli--pom.xml",
             "kind": "provenance"
           }
@@ -872,14 +872,14 @@
       }
     },
     {
-      "id": "maven:com.aayushatharva.brotli4j:native-linux-s390x:1.23.0",
+      "id": "maven:com.aayushatharva.brotli4j:native-linux-s390x:1.24.0",
       "name": "com.aayushatharva.brotli4j:native-linux-s390x",
-      "version": "1.23.0",
-      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-linux-s390x/1.23.0/native-linux-s390x-1.23.0.pom; native-linux-s390x-1.23.0.jar",
+      "version": "1.24.0",
+      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-linux-s390x/1.24.0/native-linux-s390x-1.24.0.pom; native-linux-s390x-1.24.0.jar",
       "reason": "Manual evidence required for: Compound license/exception declaration retained verbatim; verify all required texts and choices; Contains native binary payloads; review embedded native component licenses and attribution; Wrapper Apache and bundled Brotli MIT texts are collected from the exact release; review native binary/source correspondence and distribution obligations before approval.",
       "declaredLicenses": [
         "Apache License 2.0",
-        "MIT (bundled Google Brotli 1.2.0)"
+        "MIT (bundled Google Brotli 1.2.1)"
       ],
       "attribution": [],
       "documents": [],
@@ -891,18 +891,18 @@
       "discoveryEvidence": {
         "artifacts": [
           {
-            "source": "native-linux-s390x-1.23.0.jar",
-            "sha256": "1db63bfba6a367be7008574f5373f2c6a85c98ab498547b15084d98c4bb66ea9"
+            "source": "native-linux-s390x-1.24.0.jar",
+            "sha256": "dec67294c9643216e33cdef285b94bba66c3cce264296187daeaf22ad6aaf294"
           }
         ],
         "installations": [],
         "nativePayloads": [
           {
-            "artifact": "native-linux-s390x-1.23.0.jar",
-            "artifactSha256": "1db63bfba6a367be7008574f5373f2c6a85c98ab498547b15084d98c4bb66ea9",
+            "artifact": "native-linux-s390x-1.24.0.jar",
+            "artifactSha256": "dec67294c9643216e33cdef285b94bba66c3cce264296187daeaf22ad6aaf294",
             "path": "lib/linux-s390x/libbrotli.so",
-            "sha256": "bea656d3e03e4d4b1a7cf7fcb54405883bddbe9f203ce57164abac455c7a10aa",
-            "source": "native-linux-s390x-1.23.0.jar!/lib/linux-s390x/libbrotli.so"
+            "sha256": "213272fec82240943d2f44e9a95aee92b6b301d950b3b52fb0b98c5cc3131cad",
+            "source": "native-linux-s390x-1.24.0.jar!/lib/linux-s390x/libbrotli.so"
           }
         ],
         "licenseMetadata": [
@@ -918,18 +918,18 @@
             "kind": "license"
           },
           {
-            "sha256": "5d52708ef10646984b98c9dac11d133790ee546da1c6c6d2d8c4a8015eb30918",
-            "source": "scripts/third-party-licenses/native-linux-s390x-1.23.0/pom.xml",
+            "sha256": "98b48c66c5a8c341b3a970a6db48645a1dfeb534519c65fae30c71723c0023df",
+            "source": "scripts/third-party-licenses/native-linux-s390x-1.24.0/pom.xml",
             "kind": "provenance"
           },
           {
-            "sha256": "7baccaf2261ee6b6acd45dee7efdc3281c77d0e6fa95feebab190e9c21b015e7",
-            "source": "scripts/third-party-licenses/native-linux-s390x-1.23.0/source-notice-origins.json",
+            "sha256": "3d9ad8501f406908ddec6a005fd14aa86f251cce4cd168c19be3b8b12edba3b9",
+            "source": "scripts/third-party-licenses/native-linux-s390x-1.24.0/source-notice-origins.json",
             "kind": "provenance"
           },
           {
             "sha256": "fb21fcb3e125fa50715293aa01f19365111dfc025a871e28ffba6cb5ff4a62d0",
-            "source": "scripts/third-party-licenses/native-linux-s390x-1.23.0/source-notices.txt",
+            "source": "scripts/third-party-licenses/native-linux-s390x-1.24.0/source-notices.txt",
             "kind": "notice"
           },
           {
@@ -948,7 +948,7 @@
             "kind": "license"
           },
           {
-            "sha256": "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+            "sha256": "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
             "source": "scripts/third-party-licenses/native/brotli--brotli__common__version.h",
             "kind": "provenance"
           },
@@ -958,7 +958,7 @@
             "kind": "provenance"
           },
           {
-            "sha256": "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
+            "sha256": "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
             "source": "scripts/third-party-licenses/native/brotli--pom.xml",
             "kind": "provenance"
           }
@@ -966,14 +966,14 @@
       }
     },
     {
-      "id": "maven:com.aayushatharva.brotli4j:native-linux-x86_64:1.23.0",
+      "id": "maven:com.aayushatharva.brotli4j:native-linux-x86_64:1.24.0",
       "name": "com.aayushatharva.brotli4j:native-linux-x86_64",
-      "version": "1.23.0",
-      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-linux-x86_64/1.23.0/native-linux-x86_64-1.23.0.pom; native-linux-x86_64-1.23.0.jar",
+      "version": "1.24.0",
+      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-linux-x86_64/1.24.0/native-linux-x86_64-1.24.0.pom; native-linux-x86_64-1.24.0.jar",
       "reason": "Manual evidence required for: Compound license/exception declaration retained verbatim; verify all required texts and choices; Contains native binary payloads; review embedded native component licenses and attribution; Wrapper Apache and bundled Brotli MIT texts are collected from the exact release; review native binary/source correspondence and distribution obligations before approval.",
       "declaredLicenses": [
         "Apache License 2.0",
-        "MIT (bundled Google Brotli 1.2.0)"
+        "MIT (bundled Google Brotli 1.2.1)"
       ],
       "attribution": [],
       "documents": [],
@@ -985,18 +985,18 @@
       "discoveryEvidence": {
         "artifacts": [
           {
-            "source": "native-linux-x86_64-1.23.0.jar",
-            "sha256": "c504e243961c4229d8e486ca8f87b757ad9a033dda471061c0134c050ddcaa7c"
+            "source": "native-linux-x86_64-1.24.0.jar",
+            "sha256": "49e5c5bcefb2d4247d3a2859d15ae90086b4c4089e08f2a560b8ac011e61ab06"
           }
         ],
         "installations": [],
         "nativePayloads": [
           {
-            "artifact": "native-linux-x86_64-1.23.0.jar",
-            "artifactSha256": "c504e243961c4229d8e486ca8f87b757ad9a033dda471061c0134c050ddcaa7c",
+            "artifact": "native-linux-x86_64-1.24.0.jar",
+            "artifactSha256": "49e5c5bcefb2d4247d3a2859d15ae90086b4c4089e08f2a560b8ac011e61ab06",
             "path": "lib/linux-x86_64/libbrotli.so",
-            "sha256": "2d99ab966892c4e3f1a5f359491724a4d3f6d8374a3c67d60ec9160c1adf6dcd",
-            "source": "native-linux-x86_64-1.23.0.jar!/lib/linux-x86_64/libbrotli.so"
+            "sha256": "b09cfa703dd40f89994fe51c951bbcf3f8f8a4f22179ac32f88290f8111ddff1",
+            "source": "native-linux-x86_64-1.24.0.jar!/lib/linux-x86_64/libbrotli.so"
           }
         ],
         "licenseMetadata": [
@@ -1012,18 +1012,18 @@
             "kind": "license"
           },
           {
-            "sha256": "7d49c72349f876b3f995b7878fdeba22b6fbc30491908f6bae7d7d8a0491b4a8",
-            "source": "scripts/third-party-licenses/native-linux-x86_64-1.23.0/pom.xml",
+            "sha256": "54477ab590d14aa72cfc4def9d985966b3385d4ef09fbde1ae19ed60216c63d1",
+            "source": "scripts/third-party-licenses/native-linux-x86_64-1.24.0/pom.xml",
             "kind": "provenance"
           },
           {
-            "sha256": "581c9770d3f0b6243aa8351d41256592c5fe77b2c8321508fd4f591aff3fb823",
-            "source": "scripts/third-party-licenses/native-linux-x86_64-1.23.0/source-notice-origins.json",
+            "sha256": "1836cb11aa85147843356024c4024bf7b114466f9935185088d227f99909d4a6",
+            "source": "scripts/third-party-licenses/native-linux-x86_64-1.24.0/source-notice-origins.json",
             "kind": "provenance"
           },
           {
             "sha256": "149d1ab7a45bebf250de958257f1d35503b2e5595b88e147c2af8f04db739563",
-            "source": "scripts/third-party-licenses/native-linux-x86_64-1.23.0/source-notices.txt",
+            "source": "scripts/third-party-licenses/native-linux-x86_64-1.24.0/source-notices.txt",
             "kind": "notice"
           },
           {
@@ -1042,7 +1042,7 @@
             "kind": "license"
           },
           {
-            "sha256": "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+            "sha256": "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
             "source": "scripts/third-party-licenses/native/brotli--brotli__common__version.h",
             "kind": "provenance"
           },
@@ -1052,7 +1052,7 @@
             "kind": "provenance"
           },
           {
-            "sha256": "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
+            "sha256": "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
             "source": "scripts/third-party-licenses/native/brotli--pom.xml",
             "kind": "provenance"
           }
@@ -1060,14 +1060,14 @@
       }
     },
     {
-      "id": "maven:com.aayushatharva.brotli4j:native-osx-aarch64:1.23.0",
+      "id": "maven:com.aayushatharva.brotli4j:native-osx-aarch64:1.24.0",
       "name": "com.aayushatharva.brotli4j:native-osx-aarch64",
-      "version": "1.23.0",
-      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-osx-aarch64/1.23.0/native-osx-aarch64-1.23.0.pom; native-osx-aarch64-1.23.0.jar",
+      "version": "1.24.0",
+      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-osx-aarch64/1.24.0/native-osx-aarch64-1.24.0.pom; native-osx-aarch64-1.24.0.jar",
       "reason": "Manual evidence required for: Compound license/exception declaration retained verbatim; verify all required texts and choices; Contains native binary payloads; review embedded native component licenses and attribution; Wrapper Apache and bundled Brotli MIT texts are collected from the exact release; review native binary/source correspondence and distribution obligations before approval.",
       "declaredLicenses": [
         "Apache License 2.0",
-        "MIT (bundled Google Brotli 1.2.0)"
+        "MIT (bundled Google Brotli 1.2.1)"
       ],
       "attribution": [],
       "documents": [],
@@ -1079,18 +1079,18 @@
       "discoveryEvidence": {
         "artifacts": [
           {
-            "source": "native-osx-aarch64-1.23.0.jar",
-            "sha256": "be3bc53688dbaff26d9d554301837de2bfa9ec09090b64d1ebf1fb6b23c28e61"
+            "source": "native-osx-aarch64-1.24.0.jar",
+            "sha256": "e005668daaf6dfaa1d23b6960ab0256ca989e536c1925c4e6478769841f89aad"
           }
         ],
         "installations": [],
         "nativePayloads": [
           {
-            "artifact": "native-osx-aarch64-1.23.0.jar",
-            "artifactSha256": "be3bc53688dbaff26d9d554301837de2bfa9ec09090b64d1ebf1fb6b23c28e61",
+            "artifact": "native-osx-aarch64-1.24.0.jar",
+            "artifactSha256": "e005668daaf6dfaa1d23b6960ab0256ca989e536c1925c4e6478769841f89aad",
             "path": "lib/osx-aarch64/libbrotli.dylib",
-            "sha256": "96ce20753d78542770b49ad5d98762f4a7418f7a84b528840fdedf5ed6df87ac",
-            "source": "native-osx-aarch64-1.23.0.jar!/lib/osx-aarch64/libbrotli.dylib"
+            "sha256": "4e5f1d1e2f7416cef9343295b4f2430e80d4f71fc89d9de0d1e254e08578901f",
+            "source": "native-osx-aarch64-1.24.0.jar!/lib/osx-aarch64/libbrotli.dylib"
           }
         ],
         "licenseMetadata": [
@@ -1106,18 +1106,18 @@
             "kind": "license"
           },
           {
-            "sha256": "15526a1f36e808ed2740d4d4b43d038e2bd99d3d0fa98ab856e6563027435e92",
-            "source": "scripts/third-party-licenses/native-osx-aarch64-1.23.0/pom.xml",
+            "sha256": "6bd67e867c0b92bb52bd022da7404a3b4ccccd0355e610e184dd5b8694b58848",
+            "source": "scripts/third-party-licenses/native-osx-aarch64-1.24.0/pom.xml",
             "kind": "provenance"
           },
           {
-            "sha256": "e34dfd745f6eb83ce34318f0734f16a5f73b5b3a1e44e568e95b805d39282b5f",
-            "source": "scripts/third-party-licenses/native-osx-aarch64-1.23.0/source-notice-origins.json",
+            "sha256": "7553f7f5767e60d3b783b8d70d7886250fc83f53e5cb81f09061f6829d22310b",
+            "source": "scripts/third-party-licenses/native-osx-aarch64-1.24.0/source-notice-origins.json",
             "kind": "provenance"
           },
           {
             "sha256": "50ebc8901dabcabeda89e4b43ceb39bd684595bcaef808448db8f5ce6ec6a41b",
-            "source": "scripts/third-party-licenses/native-osx-aarch64-1.23.0/source-notices.txt",
+            "source": "scripts/third-party-licenses/native-osx-aarch64-1.24.0/source-notices.txt",
             "kind": "notice"
           },
           {
@@ -1136,7 +1136,7 @@
             "kind": "license"
           },
           {
-            "sha256": "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+            "sha256": "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
             "source": "scripts/third-party-licenses/native/brotli--brotli__common__version.h",
             "kind": "provenance"
           },
@@ -1146,7 +1146,7 @@
             "kind": "provenance"
           },
           {
-            "sha256": "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
+            "sha256": "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
             "source": "scripts/third-party-licenses/native/brotli--pom.xml",
             "kind": "provenance"
           }
@@ -1154,14 +1154,14 @@
       }
     },
     {
-      "id": "maven:com.aayushatharva.brotli4j:native-osx-x86_64:1.23.0",
+      "id": "maven:com.aayushatharva.brotli4j:native-osx-x86_64:1.24.0",
       "name": "com.aayushatharva.brotli4j:native-osx-x86_64",
-      "version": "1.23.0",
-      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-osx-x86_64/1.23.0/native-osx-x86_64-1.23.0.pom; native-osx-x86_64-1.23.0.jar",
+      "version": "1.24.0",
+      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-osx-x86_64/1.24.0/native-osx-x86_64-1.24.0.pom; native-osx-x86_64-1.24.0.jar",
       "reason": "Manual evidence required for: Compound license/exception declaration retained verbatim; verify all required texts and choices; Contains native binary payloads; review embedded native component licenses and attribution; Wrapper Apache and bundled Brotli MIT texts are collected from the exact release; review native binary/source correspondence and distribution obligations before approval.",
       "declaredLicenses": [
         "Apache License 2.0",
-        "MIT (bundled Google Brotli 1.2.0)"
+        "MIT (bundled Google Brotli 1.2.1)"
       ],
       "attribution": [],
       "documents": [],
@@ -1173,18 +1173,18 @@
       "discoveryEvidence": {
         "artifacts": [
           {
-            "source": "native-osx-x86_64-1.23.0.jar",
-            "sha256": "392774ced607a625ac316b5efeb7065d300e722fe03d8963ab0ffb2fdd40e982"
+            "source": "native-osx-x86_64-1.24.0.jar",
+            "sha256": "adf6e516de53d6c9836759eaf52e9b9cb2c1faca2897cdb8019219d27a72b2c1"
           }
         ],
         "installations": [],
         "nativePayloads": [
           {
-            "artifact": "native-osx-x86_64-1.23.0.jar",
-            "artifactSha256": "392774ced607a625ac316b5efeb7065d300e722fe03d8963ab0ffb2fdd40e982",
+            "artifact": "native-osx-x86_64-1.24.0.jar",
+            "artifactSha256": "adf6e516de53d6c9836759eaf52e9b9cb2c1faca2897cdb8019219d27a72b2c1",
             "path": "lib/osx-x86_64/libbrotli.dylib",
-            "sha256": "c619dd756585fe4231b1cb0de054cafd8f663d433c8f631d9fa5dfe1ac7e87ac",
-            "source": "native-osx-x86_64-1.23.0.jar!/lib/osx-x86_64/libbrotli.dylib"
+            "sha256": "c0d3951da72a98ce25110c52be40f5d2754fc39362171c8b60e489db591b3527",
+            "source": "native-osx-x86_64-1.24.0.jar!/lib/osx-x86_64/libbrotli.dylib"
           }
         ],
         "licenseMetadata": [
@@ -1200,18 +1200,18 @@
             "kind": "license"
           },
           {
-            "sha256": "585d803a2089f13e6f382d886941eb8a4dbffdf8f37995f31ed05eed3984cca9",
-            "source": "scripts/third-party-licenses/native-osx-x86_64-1.23.0/pom.xml",
+            "sha256": "4af561fda479d632a3820d5b079c720d4237399f59a66b6694415990dea90860",
+            "source": "scripts/third-party-licenses/native-osx-x86_64-1.24.0/pom.xml",
             "kind": "provenance"
           },
           {
-            "sha256": "bd455d00e68fc3164aba45a90a4723d8cac286825667d4719454ab2a1578df3a",
-            "source": "scripts/third-party-licenses/native-osx-x86_64-1.23.0/source-notice-origins.json",
+            "sha256": "11f9b7d94c85227e5a38d48bb698e90705439565a1a3268fa992d078ceea5aed",
+            "source": "scripts/third-party-licenses/native-osx-x86_64-1.24.0/source-notice-origins.json",
             "kind": "provenance"
           },
           {
             "sha256": "8dbee2c30a226ebb5ac8390136345f7efdbdc06afbee63980c8752368a757744",
-            "source": "scripts/third-party-licenses/native-osx-x86_64-1.23.0/source-notices.txt",
+            "source": "scripts/third-party-licenses/native-osx-x86_64-1.24.0/source-notices.txt",
             "kind": "notice"
           },
           {
@@ -1230,7 +1230,7 @@
             "kind": "license"
           },
           {
-            "sha256": "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+            "sha256": "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
             "source": "scripts/third-party-licenses/native/brotli--brotli__common__version.h",
             "kind": "provenance"
           },
@@ -1240,7 +1240,7 @@
             "kind": "provenance"
           },
           {
-            "sha256": "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
+            "sha256": "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
             "source": "scripts/third-party-licenses/native/brotli--pom.xml",
             "kind": "provenance"
           }
@@ -1248,14 +1248,14 @@
       }
     },
     {
-      "id": "maven:com.aayushatharva.brotli4j:native-windows-aarch64:1.23.0",
+      "id": "maven:com.aayushatharva.brotli4j:native-windows-aarch64:1.24.0",
       "name": "com.aayushatharva.brotli4j:native-windows-aarch64",
-      "version": "1.23.0",
-      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-windows-aarch64/1.23.0/native-windows-aarch64-1.23.0.pom; native-windows-aarch64-1.23.0.jar",
+      "version": "1.24.0",
+      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-windows-aarch64/1.24.0/native-windows-aarch64-1.24.0.pom; native-windows-aarch64-1.24.0.jar",
       "reason": "Manual evidence required for: Compound license/exception declaration retained verbatim; verify all required texts and choices; Contains native binary payloads; review embedded native component licenses and attribution; Wrapper Apache and bundled Brotli MIT texts are collected from the exact release; review native binary/source correspondence and distribution obligations before approval.",
       "declaredLicenses": [
         "Apache License 2.0",
-        "MIT (bundled Google Brotli 1.2.0)"
+        "MIT (bundled Google Brotli 1.2.1)"
       ],
       "attribution": [],
       "documents": [],
@@ -1267,18 +1267,18 @@
       "discoveryEvidence": {
         "artifacts": [
           {
-            "source": "native-windows-aarch64-1.23.0.jar",
-            "sha256": "47220a8cbaa2c10131618cee9e454bfe570a2add7f72227110cac966db0bcfbb"
+            "source": "native-windows-aarch64-1.24.0.jar",
+            "sha256": "0d99f2dc1a17f603be7931402c461372280c56ad832196ecdb6f7ef36f8635c5"
           }
         ],
         "installations": [],
         "nativePayloads": [
           {
-            "artifact": "native-windows-aarch64-1.23.0.jar",
-            "artifactSha256": "47220a8cbaa2c10131618cee9e454bfe570a2add7f72227110cac966db0bcfbb",
+            "artifact": "native-windows-aarch64-1.24.0.jar",
+            "artifactSha256": "0d99f2dc1a17f603be7931402c461372280c56ad832196ecdb6f7ef36f8635c5",
             "path": "lib/windows-aarch64/brotli.dll",
-            "sha256": "238733d72e4977fb3c018dde790879218d70bc353269fdc313f7b0423c39390c",
-            "source": "native-windows-aarch64-1.23.0.jar!/lib/windows-aarch64/brotli.dll"
+            "sha256": "873f7d0c8ebf2040dbaa1d8044a6b9d5addd36ec0963d6c76db5b1bb210fa99f",
+            "source": "native-windows-aarch64-1.24.0.jar!/lib/windows-aarch64/brotli.dll"
           }
         ],
         "licenseMetadata": [
@@ -1294,18 +1294,18 @@
             "kind": "license"
           },
           {
-            "sha256": "e9995eb11ce3f08bb62ae4bf15e496fcbc9daa733d3fc80be380a4fc4d8036a8",
-            "source": "scripts/third-party-licenses/native-windows-aarch64-1.23.0/pom.xml",
+            "sha256": "c47dc1e83b5914758f331fffbfac4238229f4c12fd968dd412a56694b09f6229",
+            "source": "scripts/third-party-licenses/native-windows-aarch64-1.24.0/pom.xml",
             "kind": "provenance"
           },
           {
-            "sha256": "ee536db3a48743673f6f9dde8baee9c2de8053b69275aea62b385f70dce45475",
-            "source": "scripts/third-party-licenses/native-windows-aarch64-1.23.0/source-notice-origins.json",
+            "sha256": "dc6d06132f9100c23f83ab6d0eb937f1b2426056fc860d5a9415bae1a1735189",
+            "source": "scripts/third-party-licenses/native-windows-aarch64-1.24.0/source-notice-origins.json",
             "kind": "provenance"
           },
           {
             "sha256": "f00c8ea57006f59750f01cda395fe04a58ff44a52a651e02a511c622a5cf8c50",
-            "source": "scripts/third-party-licenses/native-windows-aarch64-1.23.0/source-notices.txt",
+            "source": "scripts/third-party-licenses/native-windows-aarch64-1.24.0/source-notices.txt",
             "kind": "notice"
           },
           {
@@ -1324,7 +1324,7 @@
             "kind": "license"
           },
           {
-            "sha256": "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+            "sha256": "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
             "source": "scripts/third-party-licenses/native/brotli--brotli__common__version.h",
             "kind": "provenance"
           },
@@ -1334,7 +1334,7 @@
             "kind": "provenance"
           },
           {
-            "sha256": "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
+            "sha256": "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
             "source": "scripts/third-party-licenses/native/brotli--pom.xml",
             "kind": "provenance"
           }
@@ -1342,14 +1342,14 @@
       }
     },
     {
-      "id": "maven:com.aayushatharva.brotli4j:native-windows-x86_64:1.23.0",
+      "id": "maven:com.aayushatharva.brotli4j:native-windows-x86_64:1.24.0",
       "name": "com.aayushatharva.brotli4j:native-windows-x86_64",
-      "version": "1.23.0",
-      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-windows-x86_64/1.23.0/native-windows-x86_64-1.23.0.pom; native-windows-x86_64-1.23.0.jar",
+      "version": "1.24.0",
+      "source": "https://repo.maven.apache.org/maven2/com/aayushatharva/brotli4j/native-windows-x86_64/1.24.0/native-windows-x86_64-1.24.0.pom; native-windows-x86_64-1.24.0.jar",
       "reason": "Manual evidence required for: Compound license/exception declaration retained verbatim; verify all required texts and choices; Contains native binary payloads; review embedded native component licenses and attribution; Wrapper Apache and bundled Brotli MIT texts are collected from the exact release; review native binary/source correspondence and distribution obligations before approval.",
       "declaredLicenses": [
         "Apache License 2.0",
-        "MIT (bundled Google Brotli 1.2.0)"
+        "MIT (bundled Google Brotli 1.2.1)"
       ],
       "attribution": [],
       "documents": [],
@@ -1361,18 +1361,18 @@
       "discoveryEvidence": {
         "artifacts": [
           {
-            "source": "native-windows-x86_64-1.23.0.jar",
-            "sha256": "8f770f6d6c29caade53fc9fc7d848338a09471b080096ed7d5ce851e31cb9504"
+            "source": "native-windows-x86_64-1.24.0.jar",
+            "sha256": "77a4007ba47e2676e9599075bee9dc8fc83ece642895170314c5fb1d1518a1c0"
           }
         ],
         "installations": [],
         "nativePayloads": [
           {
-            "artifact": "native-windows-x86_64-1.23.0.jar",
-            "artifactSha256": "8f770f6d6c29caade53fc9fc7d848338a09471b080096ed7d5ce851e31cb9504",
+            "artifact": "native-windows-x86_64-1.24.0.jar",
+            "artifactSha256": "77a4007ba47e2676e9599075bee9dc8fc83ece642895170314c5fb1d1518a1c0",
             "path": "lib/windows-x86_64/brotli.dll",
-            "sha256": "c7e723b214ba09e655793e348828935c15ff5f3d95520c6b47c6874f152f035c",
-            "source": "native-windows-x86_64-1.23.0.jar!/lib/windows-x86_64/brotli.dll"
+            "sha256": "072f3a94933b22bbaf4f152c509e6b7686ee296dec9055b9d5f8eab61ab9954a",
+            "source": "native-windows-x86_64-1.24.0.jar!/lib/windows-x86_64/brotli.dll"
           }
         ],
         "licenseMetadata": [
@@ -1388,18 +1388,18 @@
             "kind": "license"
           },
           {
-            "sha256": "f4c21619af52e5f7a02331e15e1f6e78fdeba5d2dbd33953c7d18b0fe2bf2b9a",
-            "source": "scripts/third-party-licenses/native-windows-x86_64-1.23.0/pom.xml",
+            "sha256": "3f10190aeef60ce9d4714f2ab51a9f4173c647f410c289569a843485183bed4e",
+            "source": "scripts/third-party-licenses/native-windows-x86_64-1.24.0/pom.xml",
             "kind": "provenance"
           },
           {
-            "sha256": "8da16fd1ccbb526347c8e67918341d3f9af825b7d2648651e4e096786a06aa97",
-            "source": "scripts/third-party-licenses/native-windows-x86_64-1.23.0/source-notice-origins.json",
+            "sha256": "df427fc450823a67cd6094506e455438fc1814fc76f3d1a2d5cd0af456eb6bd6",
+            "source": "scripts/third-party-licenses/native-windows-x86_64-1.24.0/source-notice-origins.json",
             "kind": "provenance"
           },
           {
             "sha256": "f979c81a67334013a288316a2c4060808fd618b40eb17e50073ed5083f0284b8",
-            "source": "scripts/third-party-licenses/native-windows-x86_64-1.23.0/source-notices.txt",
+            "source": "scripts/third-party-licenses/native-windows-x86_64-1.24.0/source-notices.txt",
             "kind": "notice"
           },
           {
@@ -1418,7 +1418,7 @@
             "kind": "license"
           },
           {
-            "sha256": "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+            "sha256": "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
             "source": "scripts/third-party-licenses/native/brotli--brotli__common__version.h",
             "kind": "provenance"
           },
@@ -1428,7 +1428,7 @@
             "kind": "provenance"
           },
           {
-            "sha256": "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
+            "sha256": "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
             "source": "scripts/third-party-licenses/native/brotli--pom.xml",
             "kind": "provenance"
           }
@@ -2653,442 +2653,442 @@
       ]
     },
     {
-      "component": "maven:com.aayushatharva.brotli4j:native-linux-aarch64:1.23.0",
-      "version": "1.23.0",
+      "component": "maven:com.aayushatharva.brotli4j:native-linux-aarch64:1.24.0",
+      "version": "1.24.0",
       "type": "license-choice",
       "status": "pending",
-      "evidenceSha256": "d014e420a402761f1a1d3136d84b8ca20e1e97af6bf57fd6cf58611b981cf940",
+      "evidenceSha256": "b3bd1fdafda53f6a745d02d636ce06616a7800df246d4fe24e294189387a11b6",
       "reviewer": "",
       "date": "",
       "reason": "",
       "documentSha256": [
-        "4406dd6fe47730019698f77bcb512dd828fbf48361e9dfaa79a04df2fe050c50",
-        "4448378836320c50909c7770435c0c3bdafb60bb7d255359e468104a59f695fc",
         "60ae0f13e76cc2eaaa108677eefa4ce16b647f6bbe8cf0a1ac9429d82eca7248",
-        "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+        "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
+        "7bb57c93ecc8fd855907179b4d4a9768c9348c1103523b71c7524561284acc81",
+        "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
+        "90afa5e7f7c1f991ff55e633c9126c67c6509e8a3042e97cda37cb766f56f1b5",
         "9a5d0d488459ae80abae2a7be171a2c0d97e4e38a848a7e961957dc906e0603b",
         "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
         "ab7551d5648499118a449f60a81480c4d9dd19bf69c55ce362d8ebcf6e4a17d1",
         "c65eda2afebd7befbe1b33ae24fc26e0b3929577afaec2e28a844dfaccbb5cc9",
-        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-        "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29"
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
       ]
     },
     {
-      "component": "maven:com.aayushatharva.brotli4j:native-linux-aarch64:1.23.0",
-      "version": "1.23.0",
+      "component": "maven:com.aayushatharva.brotli4j:native-linux-aarch64:1.24.0",
+      "version": "1.24.0",
       "type": "native-components",
       "status": "pending",
-      "evidenceSha256": "d014e420a402761f1a1d3136d84b8ca20e1e97af6bf57fd6cf58611b981cf940",
+      "evidenceSha256": "b3bd1fdafda53f6a745d02d636ce06616a7800df246d4fe24e294189387a11b6",
       "reviewer": "",
       "date": "",
       "reason": "",
       "documentSha256": [
-        "4406dd6fe47730019698f77bcb512dd828fbf48361e9dfaa79a04df2fe050c50",
-        "4448378836320c50909c7770435c0c3bdafb60bb7d255359e468104a59f695fc",
         "60ae0f13e76cc2eaaa108677eefa4ce16b647f6bbe8cf0a1ac9429d82eca7248",
-        "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+        "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
+        "7bb57c93ecc8fd855907179b4d4a9768c9348c1103523b71c7524561284acc81",
+        "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
+        "90afa5e7f7c1f991ff55e633c9126c67c6509e8a3042e97cda37cb766f56f1b5",
         "9a5d0d488459ae80abae2a7be171a2c0d97e4e38a848a7e961957dc906e0603b",
         "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
         "ab7551d5648499118a449f60a81480c4d9dd19bf69c55ce362d8ebcf6e4a17d1",
         "c65eda2afebd7befbe1b33ae24fc26e0b3929577afaec2e28a844dfaccbb5cc9",
-        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-        "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29"
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
       ]
     },
     {
-      "component": "maven:com.aayushatharva.brotli4j:native-linux-armv7:1.23.0",
-      "version": "1.23.0",
+      "component": "maven:com.aayushatharva.brotli4j:native-linux-armv7:1.24.0",
+      "version": "1.24.0",
       "type": "license-choice",
       "status": "pending",
-      "evidenceSha256": "a820722e8aaaa495ec717cca1a0a76d190a5ac7169fe1636ee4179eb433719fc",
+      "evidenceSha256": "b60e2761e3dd629696f293a3dcadba576165c3d06658a40084105c78a29cad19",
       "reviewer": "",
       "date": "",
       "reason": "",
       "documentSha256": [
+        "3b8bddc5780e5ec24f7080fcd2f107bf9adb609974946f9f92272af02bea01a6",
         "41ddc515236702359b8e2c9f8db1c49a4d2ba777836265ab5d91337bd87f8a7c",
         "53091e19e45bf0b7b8572d141a2f994232f93147b390b401a8860e6d567adba4",
         "60ae0f13e76cc2eaaa108677eefa4ce16b647f6bbe8cf0a1ac9429d82eca7248",
-        "6b12d633c431acb8c91bbc6da6240702d560a0ffa8a75ac4d26afe74fecbab9f",
-        "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+        "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
+        "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
+        "a4321245b236748cbc207b585302ee992b9d68c3e32d0feeb83d2937dcd4ce69",
         "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
         "ab7551d5648499118a449f60a81480c4d9dd19bf69c55ce362d8ebcf6e4a17d1",
-        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-        "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
-        "e92dcdf86e61a8d6e23103f0d69d1802c0111d69a71f0ffaf339345376afef0f"
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
       ]
     },
     {
-      "component": "maven:com.aayushatharva.brotli4j:native-linux-armv7:1.23.0",
-      "version": "1.23.0",
+      "component": "maven:com.aayushatharva.brotli4j:native-linux-armv7:1.24.0",
+      "version": "1.24.0",
       "type": "native-components",
       "status": "pending",
-      "evidenceSha256": "a820722e8aaaa495ec717cca1a0a76d190a5ac7169fe1636ee4179eb433719fc",
+      "evidenceSha256": "b60e2761e3dd629696f293a3dcadba576165c3d06658a40084105c78a29cad19",
       "reviewer": "",
       "date": "",
       "reason": "",
       "documentSha256": [
+        "3b8bddc5780e5ec24f7080fcd2f107bf9adb609974946f9f92272af02bea01a6",
         "41ddc515236702359b8e2c9f8db1c49a4d2ba777836265ab5d91337bd87f8a7c",
         "53091e19e45bf0b7b8572d141a2f994232f93147b390b401a8860e6d567adba4",
         "60ae0f13e76cc2eaaa108677eefa4ce16b647f6bbe8cf0a1ac9429d82eca7248",
-        "6b12d633c431acb8c91bbc6da6240702d560a0ffa8a75ac4d26afe74fecbab9f",
-        "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+        "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
+        "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
+        "a4321245b236748cbc207b585302ee992b9d68c3e32d0feeb83d2937dcd4ce69",
         "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
         "ab7551d5648499118a449f60a81480c4d9dd19bf69c55ce362d8ebcf6e4a17d1",
-        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-        "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
-        "e92dcdf86e61a8d6e23103f0d69d1802c0111d69a71f0ffaf339345376afef0f"
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
       ]
     },
     {
-      "component": "maven:com.aayushatharva.brotli4j:native-linux-ppc64le:1.23.0",
-      "version": "1.23.0",
+      "component": "maven:com.aayushatharva.brotli4j:native-linux-ppc64le:1.24.0",
+      "version": "1.24.0",
       "type": "license-choice",
       "status": "pending",
-      "evidenceSha256": "96cd07d420acdceac6a3aaeaf9f17d0a256c2948b346a2e74f13fe0dab8e1c9f",
+      "evidenceSha256": "c5080ae836c151ea33323de36e5f6395e8f1df8a295cbd4fe65faf3849615d2c",
       "reviewer": "",
       "date": "",
       "reason": "",
       "documentSha256": [
-        "094b4971accc154d941e5228545cda58abbb6113e3b80cf2998adfaa60908f09",
         "60ae0f13e76cc2eaaa108677eefa4ce16b647f6bbe8cf0a1ac9429d82eca7248",
-        "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+        "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
+        "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
         "9be92c1232bcd454f4be372dc8caf441e091656c3f7ac96ad44777c5b2f7dec8",
         "a07e3606106483307b92864008cd77b2c2c154945c9cd1d595e84d1157ccdc88",
+        "aaa10a1a9c32aab2497cbc650416d1fce6faa8b9f1c9398f0412a5a12ed6ae56",
         "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
         "ab7551d5648499118a449f60a81480c4d9dd19bf69c55ce362d8ebcf6e4a17d1",
-        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-        "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
-        "f366987e4fcfba980c1f651e497c529b4aca71323aaf3a7451c8d1e42ee72a97"
+        "cf9481d4eca4c677df6a21ecfd2c7cfdaa632caa0b12c21280ab3f666ac23356",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
       ]
     },
     {
-      "component": "maven:com.aayushatharva.brotli4j:native-linux-ppc64le:1.23.0",
-      "version": "1.23.0",
+      "component": "maven:com.aayushatharva.brotli4j:native-linux-ppc64le:1.24.0",
+      "version": "1.24.0",
       "type": "native-components",
       "status": "pending",
-      "evidenceSha256": "96cd07d420acdceac6a3aaeaf9f17d0a256c2948b346a2e74f13fe0dab8e1c9f",
+      "evidenceSha256": "c5080ae836c151ea33323de36e5f6395e8f1df8a295cbd4fe65faf3849615d2c",
       "reviewer": "",
       "date": "",
       "reason": "",
       "documentSha256": [
-        "094b4971accc154d941e5228545cda58abbb6113e3b80cf2998adfaa60908f09",
         "60ae0f13e76cc2eaaa108677eefa4ce16b647f6bbe8cf0a1ac9429d82eca7248",
-        "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+        "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
+        "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
         "9be92c1232bcd454f4be372dc8caf441e091656c3f7ac96ad44777c5b2f7dec8",
         "a07e3606106483307b92864008cd77b2c2c154945c9cd1d595e84d1157ccdc88",
+        "aaa10a1a9c32aab2497cbc650416d1fce6faa8b9f1c9398f0412a5a12ed6ae56",
         "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
         "ab7551d5648499118a449f60a81480c4d9dd19bf69c55ce362d8ebcf6e4a17d1",
-        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-        "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
-        "f366987e4fcfba980c1f651e497c529b4aca71323aaf3a7451c8d1e42ee72a97"
+        "cf9481d4eca4c677df6a21ecfd2c7cfdaa632caa0b12c21280ab3f666ac23356",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
       ]
     },
     {
-      "component": "maven:com.aayushatharva.brotli4j:native-linux-riscv64:1.23.0",
-      "version": "1.23.0",
+      "component": "maven:com.aayushatharva.brotli4j:native-linux-riscv64:1.24.0",
+      "version": "1.24.0",
       "type": "license-choice",
       "status": "pending",
-      "evidenceSha256": "9a5187850d22eebc29d38b7f8a2a27cb5e180af1b9b9d5dc6252d80fd309aa37",
+      "evidenceSha256": "44d973a65898fa5720a7685b2f66cdf179badd07f8d9736f515a5b99c74a73ef",
       "reviewer": "",
       "date": "",
       "reason": "",
       "documentSha256": [
-        "5e090c26be872925ee0b65ec6b4d0f7413df3666779a75c58f54705d398b8a4f",
         "60ae0f13e76cc2eaaa108677eefa4ce16b647f6bbe8cf0a1ac9429d82eca7248",
+        "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
         "75fc2ea78e37a747deba3c0869046e4fe0679fcc29032197c9b877f0c6c90b60",
-        "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+        "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
+        "9f869a3c1ccbf7f2fa3553e53beda0c7a0f49e605fbee51071fb53e9efd7013c",
         "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
         "ab7551d5648499118a449f60a81480c4d9dd19bf69c55ce362d8ebcf6e4a17d1",
+        "b874c563afe14679e71638aac237b0c727f1170979d08b6e71e8b62992a913da",
         "c461a623198ddcf26e9e06d46f4d1054a1daae091c661054c2aefc4915a33830",
-        "c9c55076e2fd7c0d3f7eb002f68b15eb91714a5e5999aa14cf0d5befcacbc717",
-        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-        "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29"
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
       ]
     },
     {
-      "component": "maven:com.aayushatharva.brotli4j:native-linux-riscv64:1.23.0",
-      "version": "1.23.0",
+      "component": "maven:com.aayushatharva.brotli4j:native-linux-riscv64:1.24.0",
+      "version": "1.24.0",
       "type": "native-components",
       "status": "pending",
-      "evidenceSha256": "9a5187850d22eebc29d38b7f8a2a27cb5e180af1b9b9d5dc6252d80fd309aa37",
+      "evidenceSha256": "44d973a65898fa5720a7685b2f66cdf179badd07f8d9736f515a5b99c74a73ef",
       "reviewer": "",
       "date": "",
       "reason": "",
       "documentSha256": [
-        "5e090c26be872925ee0b65ec6b4d0f7413df3666779a75c58f54705d398b8a4f",
         "60ae0f13e76cc2eaaa108677eefa4ce16b647f6bbe8cf0a1ac9429d82eca7248",
+        "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
         "75fc2ea78e37a747deba3c0869046e4fe0679fcc29032197c9b877f0c6c90b60",
-        "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+        "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
+        "9f869a3c1ccbf7f2fa3553e53beda0c7a0f49e605fbee51071fb53e9efd7013c",
         "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
         "ab7551d5648499118a449f60a81480c4d9dd19bf69c55ce362d8ebcf6e4a17d1",
+        "b874c563afe14679e71638aac237b0c727f1170979d08b6e71e8b62992a913da",
         "c461a623198ddcf26e9e06d46f4d1054a1daae091c661054c2aefc4915a33830",
-        "c9c55076e2fd7c0d3f7eb002f68b15eb91714a5e5999aa14cf0d5befcacbc717",
-        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-        "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29"
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
       ]
     },
     {
-      "component": "maven:com.aayushatharva.brotli4j:native-linux-s390x:1.23.0",
-      "version": "1.23.0",
+      "component": "maven:com.aayushatharva.brotli4j:native-linux-s390x:1.24.0",
+      "version": "1.24.0",
       "type": "license-choice",
       "status": "pending",
-      "evidenceSha256": "bf7b8636d229a9bc84ab0ceaa19704d1c13991e93a9d047ad4627f52b553d7b4",
+      "evidenceSha256": "fa22e0ac7f78a1a3a51d512bedd59ba16d887d6e48dcfb0d50907189522afd06",
       "reviewer": "",
       "date": "",
       "reason": "",
       "documentSha256": [
         "080b923940cb2f04e8e1979d0e376eea5f3efc15ebe1dce29caac7433506fd7d",
-        "5d52708ef10646984b98c9dac11d133790ee546da1c6c6d2d8c4a8015eb30918",
+        "3d9ad8501f406908ddec6a005fd14aa86f251cce4cd168c19be3b8b12edba3b9",
         "60ae0f13e76cc2eaaa108677eefa4ce16b647f6bbe8cf0a1ac9429d82eca7248",
-        "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
-        "7baccaf2261ee6b6acd45dee7efdc3281c77d0e6fa95feebab190e9c21b015e7",
+        "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
+        "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
+        "98b48c66c5a8c341b3a970a6db48645a1dfeb534519c65fae30c71723c0023df",
         "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
         "ab7551d5648499118a449f60a81480c4d9dd19bf69c55ce362d8ebcf6e4a17d1",
         "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-        "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
         "fb21fcb3e125fa50715293aa01f19365111dfc025a871e28ffba6cb5ff4a62d0"
       ]
     },
     {
-      "component": "maven:com.aayushatharva.brotli4j:native-linux-s390x:1.23.0",
-      "version": "1.23.0",
+      "component": "maven:com.aayushatharva.brotli4j:native-linux-s390x:1.24.0",
+      "version": "1.24.0",
       "type": "native-components",
       "status": "pending",
-      "evidenceSha256": "bf7b8636d229a9bc84ab0ceaa19704d1c13991e93a9d047ad4627f52b553d7b4",
+      "evidenceSha256": "fa22e0ac7f78a1a3a51d512bedd59ba16d887d6e48dcfb0d50907189522afd06",
       "reviewer": "",
       "date": "",
       "reason": "",
       "documentSha256": [
         "080b923940cb2f04e8e1979d0e376eea5f3efc15ebe1dce29caac7433506fd7d",
-        "5d52708ef10646984b98c9dac11d133790ee546da1c6c6d2d8c4a8015eb30918",
+        "3d9ad8501f406908ddec6a005fd14aa86f251cce4cd168c19be3b8b12edba3b9",
         "60ae0f13e76cc2eaaa108677eefa4ce16b647f6bbe8cf0a1ac9429d82eca7248",
-        "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
-        "7baccaf2261ee6b6acd45dee7efdc3281c77d0e6fa95feebab190e9c21b015e7",
+        "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
+        "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
+        "98b48c66c5a8c341b3a970a6db48645a1dfeb534519c65fae30c71723c0023df",
         "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
         "ab7551d5648499118a449f60a81480c4d9dd19bf69c55ce362d8ebcf6e4a17d1",
         "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-        "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
         "fb21fcb3e125fa50715293aa01f19365111dfc025a871e28ffba6cb5ff4a62d0"
       ]
     },
     {
-      "component": "maven:com.aayushatharva.brotli4j:native-linux-x86_64:1.23.0",
-      "version": "1.23.0",
+      "component": "maven:com.aayushatharva.brotli4j:native-linux-x86_64:1.24.0",
+      "version": "1.24.0",
       "type": "license-choice",
       "status": "pending",
-      "evidenceSha256": "c6a6606d8343d03fe55d9e26b6d580ed3963e0529f60f888c8092aa82575e2e5",
+      "evidenceSha256": "1fc56e0315975275ae3956629caab2dc201e2c68c1024fc55db51890ddc520ee",
       "reviewer": "",
       "date": "",
       "reason": "",
       "documentSha256": [
         "149d1ab7a45bebf250de958257f1d35503b2e5595b88e147c2af8f04db739563",
-        "581c9770d3f0b6243aa8351d41256592c5fe77b2c8321508fd4f591aff3fb823",
+        "1836cb11aa85147843356024c4024bf7b114466f9935185088d227f99909d4a6",
+        "54477ab590d14aa72cfc4def9d985966b3385d4ef09fbde1ae19ed60216c63d1",
         "60ae0f13e76cc2eaaa108677eefa4ce16b647f6bbe8cf0a1ac9429d82eca7248",
-        "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
-        "7d49c72349f876b3f995b7878fdeba22b6fbc30491908f6bae7d7d8a0491b4a8",
+        "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
+        "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
         "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
         "ab7551d5648499118a449f60a81480c4d9dd19bf69c55ce362d8ebcf6e4a17d1",
         "c68b65b596c4d50d603166c28fda456db36c385759387594394ed3a3b7d6cf74",
-        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-        "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29"
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
       ]
     },
     {
-      "component": "maven:com.aayushatharva.brotli4j:native-linux-x86_64:1.23.0",
-      "version": "1.23.0",
+      "component": "maven:com.aayushatharva.brotli4j:native-linux-x86_64:1.24.0",
+      "version": "1.24.0",
       "type": "native-components",
       "status": "pending",
-      "evidenceSha256": "c6a6606d8343d03fe55d9e26b6d580ed3963e0529f60f888c8092aa82575e2e5",
+      "evidenceSha256": "1fc56e0315975275ae3956629caab2dc201e2c68c1024fc55db51890ddc520ee",
       "reviewer": "",
       "date": "",
       "reason": "",
       "documentSha256": [
         "149d1ab7a45bebf250de958257f1d35503b2e5595b88e147c2af8f04db739563",
-        "581c9770d3f0b6243aa8351d41256592c5fe77b2c8321508fd4f591aff3fb823",
+        "1836cb11aa85147843356024c4024bf7b114466f9935185088d227f99909d4a6",
+        "54477ab590d14aa72cfc4def9d985966b3385d4ef09fbde1ae19ed60216c63d1",
         "60ae0f13e76cc2eaaa108677eefa4ce16b647f6bbe8cf0a1ac9429d82eca7248",
-        "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
-        "7d49c72349f876b3f995b7878fdeba22b6fbc30491908f6bae7d7d8a0491b4a8",
+        "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
+        "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
         "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
         "ab7551d5648499118a449f60a81480c4d9dd19bf69c55ce362d8ebcf6e4a17d1",
         "c68b65b596c4d50d603166c28fda456db36c385759387594394ed3a3b7d6cf74",
-        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-        "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29"
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
       ]
     },
     {
-      "component": "maven:com.aayushatharva.brotli4j:native-osx-aarch64:1.23.0",
-      "version": "1.23.0",
+      "component": "maven:com.aayushatharva.brotli4j:native-osx-aarch64:1.24.0",
+      "version": "1.24.0",
       "type": "license-choice",
       "status": "pending",
-      "evidenceSha256": "a9356cc6dbc4f499c56d043e3fb13e8ceab72b51ef4b126f690b51f151d8912f",
+      "evidenceSha256": "99c6900e588552cf17b4c66ebd6d72c7f0302070a9a8f3654e4d65e68b754fad",
       "reviewer": "",
       "date": "",
       "reason": "",
       "documentSha256": [
-        "15526a1f36e808ed2740d4d4b43d038e2bd99d3d0fa98ab856e6563027435e92",
         "50ebc8901dabcabeda89e4b43ceb39bd684595bcaef808448db8f5ce6ec6a41b",
         "60ae0f13e76cc2eaaa108677eefa4ce16b647f6bbe8cf0a1ac9429d82eca7248",
-        "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+        "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
+        "6bd67e867c0b92bb52bd022da7404a3b4ccccd0355e610e184dd5b8694b58848",
+        "7553f7f5767e60d3b783b8d70d7886250fc83f53e5cb81f09061f6829d22310b",
         "7a8cc07e98251ccbdfaccefa736fd11ce73a3208bd4ce74e1a53c4dbc1c17c99",
+        "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
         "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
         "ab7551d5648499118a449f60a81480c4d9dd19bf69c55ce362d8ebcf6e4a17d1",
-        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-        "e34dfd745f6eb83ce34318f0734f16a5f73b5b3a1e44e568e95b805d39282b5f",
-        "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29"
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
       ]
     },
     {
-      "component": "maven:com.aayushatharva.brotli4j:native-osx-aarch64:1.23.0",
-      "version": "1.23.0",
+      "component": "maven:com.aayushatharva.brotli4j:native-osx-aarch64:1.24.0",
+      "version": "1.24.0",
       "type": "native-components",
       "status": "pending",
-      "evidenceSha256": "a9356cc6dbc4f499c56d043e3fb13e8ceab72b51ef4b126f690b51f151d8912f",
+      "evidenceSha256": "99c6900e588552cf17b4c66ebd6d72c7f0302070a9a8f3654e4d65e68b754fad",
       "reviewer": "",
       "date": "",
       "reason": "",
       "documentSha256": [
-        "15526a1f36e808ed2740d4d4b43d038e2bd99d3d0fa98ab856e6563027435e92",
         "50ebc8901dabcabeda89e4b43ceb39bd684595bcaef808448db8f5ce6ec6a41b",
         "60ae0f13e76cc2eaaa108677eefa4ce16b647f6bbe8cf0a1ac9429d82eca7248",
-        "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+        "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
+        "6bd67e867c0b92bb52bd022da7404a3b4ccccd0355e610e184dd5b8694b58848",
+        "7553f7f5767e60d3b783b8d70d7886250fc83f53e5cb81f09061f6829d22310b",
         "7a8cc07e98251ccbdfaccefa736fd11ce73a3208bd4ce74e1a53c4dbc1c17c99",
+        "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
         "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
         "ab7551d5648499118a449f60a81480c4d9dd19bf69c55ce362d8ebcf6e4a17d1",
-        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-        "e34dfd745f6eb83ce34318f0734f16a5f73b5b3a1e44e568e95b805d39282b5f",
-        "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29"
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
       ]
     },
     {
-      "component": "maven:com.aayushatharva.brotli4j:native-osx-x86_64:1.23.0",
-      "version": "1.23.0",
+      "component": "maven:com.aayushatharva.brotli4j:native-osx-x86_64:1.24.0",
+      "version": "1.24.0",
       "type": "license-choice",
       "status": "pending",
-      "evidenceSha256": "cfc8b94bcfb1ae650c9b0e71833574a8f44257cac81ea7d91f80b0711efbb0cb",
+      "evidenceSha256": "7ac67a069fa21d7ad7c2dd92eaa1a4593aa709826485814331ca74859101d27b",
       "reviewer": "",
       "date": "",
       "reason": "",
       "documentSha256": [
-        "585d803a2089f13e6f382d886941eb8a4dbffdf8f37995f31ed05eed3984cca9",
+        "11f9b7d94c85227e5a38d48bb698e90705439565a1a3268fa992d078ceea5aed",
+        "4af561fda479d632a3820d5b079c720d4237399f59a66b6694415990dea90860",
         "60ae0f13e76cc2eaaa108677eefa4ce16b647f6bbe8cf0a1ac9429d82eca7248",
-        "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+        "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
+        "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
         "81ad32aac5f2ca46af85503269ced11fe05da740dd328b47acce1d0dffc5d068",
         "8dbee2c30a226ebb5ac8390136345f7efdbdc06afbee63980c8752368a757744",
         "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
         "ab7551d5648499118a449f60a81480c4d9dd19bf69c55ce362d8ebcf6e4a17d1",
-        "bd455d00e68fc3164aba45a90a4723d8cac286825667d4719454ab2a1578df3a",
-        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-        "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29"
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
       ]
     },
     {
-      "component": "maven:com.aayushatharva.brotli4j:native-osx-x86_64:1.23.0",
-      "version": "1.23.0",
+      "component": "maven:com.aayushatharva.brotli4j:native-osx-x86_64:1.24.0",
+      "version": "1.24.0",
       "type": "native-components",
       "status": "pending",
-      "evidenceSha256": "cfc8b94bcfb1ae650c9b0e71833574a8f44257cac81ea7d91f80b0711efbb0cb",
+      "evidenceSha256": "7ac67a069fa21d7ad7c2dd92eaa1a4593aa709826485814331ca74859101d27b",
       "reviewer": "",
       "date": "",
       "reason": "",
       "documentSha256": [
-        "585d803a2089f13e6f382d886941eb8a4dbffdf8f37995f31ed05eed3984cca9",
+        "11f9b7d94c85227e5a38d48bb698e90705439565a1a3268fa992d078ceea5aed",
+        "4af561fda479d632a3820d5b079c720d4237399f59a66b6694415990dea90860",
         "60ae0f13e76cc2eaaa108677eefa4ce16b647f6bbe8cf0a1ac9429d82eca7248",
-        "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+        "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
+        "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
         "81ad32aac5f2ca46af85503269ced11fe05da740dd328b47acce1d0dffc5d068",
         "8dbee2c30a226ebb5ac8390136345f7efdbdc06afbee63980c8752368a757744",
         "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
         "ab7551d5648499118a449f60a81480c4d9dd19bf69c55ce362d8ebcf6e4a17d1",
-        "bd455d00e68fc3164aba45a90a4723d8cac286825667d4719454ab2a1578df3a",
-        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-        "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29"
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
       ]
     },
     {
-      "component": "maven:com.aayushatharva.brotli4j:native-windows-aarch64:1.23.0",
-      "version": "1.23.0",
+      "component": "maven:com.aayushatharva.brotli4j:native-windows-aarch64:1.24.0",
+      "version": "1.24.0",
       "type": "license-choice",
       "status": "pending",
-      "evidenceSha256": "a5e4be41b2ef919d8b60a2ea6e337140d9a28c18b904a2717b4249ea79a1542d",
+      "evidenceSha256": "421423b5e0309ec966e6b38625d806e827cd6473765213876e2ddeb1dab9b76b",
       "reviewer": "",
       "date": "",
       "reason": "",
       "documentSha256": [
         "60ae0f13e76cc2eaaa108677eefa4ce16b647f6bbe8cf0a1ac9429d82eca7248",
-        "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+        "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
+        "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
         "8c793a5680c2292c75ad80af7b32968b498e69bcc064c60a79217211d123200b",
         "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
         "ab7551d5648499118a449f60a81480c4d9dd19bf69c55ce362d8ebcf6e4a17d1",
+        "c47dc1e83b5914758f331fffbfac4238229f4c12fd968dd412a56694b09f6229",
         "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-        "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
-        "e9995eb11ce3f08bb62ae4bf15e496fcbc9daa733d3fc80be380a4fc4d8036a8",
-        "ee536db3a48743673f6f9dde8baee9c2de8053b69275aea62b385f70dce45475",
+        "dc6d06132f9100c23f83ab6d0eb937f1b2426056fc860d5a9415bae1a1735189",
         "f00c8ea57006f59750f01cda395fe04a58ff44a52a651e02a511c622a5cf8c50"
       ]
     },
     {
-      "component": "maven:com.aayushatharva.brotli4j:native-windows-aarch64:1.23.0",
-      "version": "1.23.0",
+      "component": "maven:com.aayushatharva.brotli4j:native-windows-aarch64:1.24.0",
+      "version": "1.24.0",
       "type": "native-components",
       "status": "pending",
-      "evidenceSha256": "a5e4be41b2ef919d8b60a2ea6e337140d9a28c18b904a2717b4249ea79a1542d",
+      "evidenceSha256": "421423b5e0309ec966e6b38625d806e827cd6473765213876e2ddeb1dab9b76b",
       "reviewer": "",
       "date": "",
       "reason": "",
       "documentSha256": [
         "60ae0f13e76cc2eaaa108677eefa4ce16b647f6bbe8cf0a1ac9429d82eca7248",
-        "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
+        "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
+        "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
         "8c793a5680c2292c75ad80af7b32968b498e69bcc064c60a79217211d123200b",
         "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
         "ab7551d5648499118a449f60a81480c4d9dd19bf69c55ce362d8ebcf6e4a17d1",
+        "c47dc1e83b5914758f331fffbfac4238229f4c12fd968dd412a56694b09f6229",
         "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-        "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
-        "e9995eb11ce3f08bb62ae4bf15e496fcbc9daa733d3fc80be380a4fc4d8036a8",
-        "ee536db3a48743673f6f9dde8baee9c2de8053b69275aea62b385f70dce45475",
+        "dc6d06132f9100c23f83ab6d0eb937f1b2426056fc860d5a9415bae1a1735189",
         "f00c8ea57006f59750f01cda395fe04a58ff44a52a651e02a511c622a5cf8c50"
       ]
     },
     {
-      "component": "maven:com.aayushatharva.brotli4j:native-windows-x86_64:1.23.0",
-      "version": "1.23.0",
+      "component": "maven:com.aayushatharva.brotli4j:native-windows-x86_64:1.24.0",
+      "version": "1.24.0",
       "type": "license-choice",
       "status": "pending",
-      "evidenceSha256": "dedfb258da4f7003d07bdb660191d5e7762577429fe742ceaeac7baaf84c0308",
+      "evidenceSha256": "fdb82645311cfc7b5ab01f7394ce1c1782630765a3dc17c651412a6ff25a447d",
       "reviewer": "",
       "date": "",
       "reason": "",
       "documentSha256": [
+        "3f10190aeef60ce9d4714f2ab51a9f4173c647f410c289569a843485183bed4e",
         "60ae0f13e76cc2eaaa108677eefa4ce16b647f6bbe8cf0a1ac9429d82eca7248",
-        "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
-        "8da16fd1ccbb526347c8e67918341d3f9af825b7d2648651e4e096786a06aa97",
+        "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
+        "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
         "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
         "ab7551d5648499118a449f60a81480c4d9dd19bf69c55ce362d8ebcf6e4a17d1",
         "b85add03dc8f7441e6a0bb1a57b8c6566b0d846bcacc5f1031947bc9b2718d5f",
         "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-        "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
-        "f4c21619af52e5f7a02331e15e1f6e78fdeba5d2dbd33953c7d18b0fe2bf2b9a",
+        "df427fc450823a67cd6094506e455438fc1814fc76f3d1a2d5cd0af456eb6bd6",
         "f979c81a67334013a288316a2c4060808fd618b40eb17e50073ed5083f0284b8"
       ]
     },
     {
-      "component": "maven:com.aayushatharva.brotli4j:native-windows-x86_64:1.23.0",
-      "version": "1.23.0",
+      "component": "maven:com.aayushatharva.brotli4j:native-windows-x86_64:1.24.0",
+      "version": "1.24.0",
       "type": "native-components",
       "status": "pending",
-      "evidenceSha256": "dedfb258da4f7003d07bdb660191d5e7762577429fe742ceaeac7baaf84c0308",
+      "evidenceSha256": "fdb82645311cfc7b5ab01f7394ce1c1782630765a3dc17c651412a6ff25a447d",
       "reviewer": "",
       "date": "",
       "reason": "",
       "documentSha256": [
+        "3f10190aeef60ce9d4714f2ab51a9f4173c647f410c289569a843485183bed4e",
         "60ae0f13e76cc2eaaa108677eefa4ce16b647f6bbe8cf0a1ac9429d82eca7248",
-        "792d03d8feff8168edf639899f72b71a37e9cbd9f178e3be397ccef29d3346b0",
-        "8da16fd1ccbb526347c8e67918341d3f9af825b7d2648651e4e096786a06aa97",
+        "67783763c494a7fa337f215c858cb4b05b346318186a11160f6382ac3fb078a0",
+        "7f4f1dfa0bd70d26a1ecee6338595708b0d6f1711c2bb81520d3d4c94634f76f",
         "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe",
         "ab7551d5648499118a449f60a81480c4d9dd19bf69c55ce362d8ebcf6e4a17d1",
         "b85add03dc8f7441e6a0bb1a57b8c6566b0d846bcacc5f1031947bc9b2718d5f",
         "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-        "e5396c28d74a0c27262aeafce391c35a1e420fa15d6eba6a2ab4269f4033cf29",
-        "f4c21619af52e5f7a02331e15e1f6e78fdeba5d2dbd33953c7d18b0fe2bf2b9a",
+        "df427fc450823a67cd6094506e455438fc1814fc76f3d1a2d5cd0af456eb6bd6",
         "f979c81a67334013a288316a2c4060808fd618b40eb17e50073ed5083f0284b8"
       ]
     },
