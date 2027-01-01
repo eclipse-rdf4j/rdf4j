@@ -51,6 +51,54 @@ class LmdbValuesDualAccessTest {
 	private static final String LABEL = "http://www.w3.org/2000/01/rdf-schema#label";
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.dualAccess", value = "true")
+	void sampleAtExactValuesBoundary(@TempDir File directory) throws Exception {
+		var store = new LmdbStore(directory,
+				MappedPostingFixture.config(true).setInlineLiterals(false).setDirectAdjacencyBuildOnStart(false));
+		var repo = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account;
+		try (var writer = repo.getConnection()) {
+			var direct = store.getBackingStore().directAdjacencyStore();
+			account = direct.memoryAccount();
+			seed(writer);
+			var vf = writer.getValueFactory();
+			writer.begin();
+			for (int i = 0; i < 1023; i++) {
+				writer.add(vf.createIRI("urn:hot"), vf.createIRI(LABEL), vf.createLiteral("cold " + i, "en"));
+			}
+			writer.commit();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			for (String tier : List.of("Generated", "Interpreted")) {
+				StringBuilder subjects = new StringBuilder("<urn:hot> <urn:absent> ");
+				for (int i = 0; i <= 2; i++) {
+					String text = "SELECT ?o WHERE { VALUES ?s { " + subjects + " } ?s <" + LABEL
+							+ "> ?o FILTER(CONTAINS(STR(?o),'rareword')) }";
+					var query = (SailTupleQuery) writer.prepareTupleQuery(text);
+					query.setIncludeInferred(false);
+					query.setLmdbResultCacheRequested(false);
+					query.setForcedLmdbExecutionStrategy(tier.equals("Generated") ? "irKernel" : "irKernelInterpreted");
+					long before = LmdbQueryMemoryManager.process().usedBytes();
+					try (var result = query.evaluate()) {
+						assertThat(QueryResults.asList(result)).isEmpty();
+					}
+					var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+					assertThat(work(plan, "nativeIr" + tier + "FillEntriesActual")).as(tier).isPositive();
+					assertThat(work(plan, "nativeIrValueFilterEvaluationsActual")).as(tier + i)
+							.isEqualTo(Math.min(1024, 1023 + i));
+					assertThat(work(plan, "lexicalMembershipProbesActual")).as(tier + i).isEqualTo(i == 2 ? 1 : 0);
+					assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
+					subjects.append("<urn:miss").append(i).append("> ");
+				}
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	@ClearSystemProperty(key = "rdf4j.lmdb.adjacency.dualAccess")
 	void defaultScreensBoundSubjects(@TempDir File directory) throws Exception {
 		verify(directory, true, 0);

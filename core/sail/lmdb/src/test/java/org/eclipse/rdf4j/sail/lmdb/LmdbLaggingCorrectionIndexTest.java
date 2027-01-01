@@ -2238,6 +2238,37 @@ class LmdbLaggingCorrectionIndexTest {
 			assertThat(work(plan, "nativeRowTermDomainEvaluationsActual")).isLessThan(32);
 			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
 		}
+		checkSkewedIr(writer, text, expected, false);
+		var bicycle = new ArrayList<Literal>();
+		for (int i = 0; i < 581; i++) {
+			var hit = VF.createLiteral("bicycle " + i, "en");
+			bicycle.add(hit);
+			bicycle.add(hit);
+		}
+		checkSkewedIr(writer, text.replace("helmet", "bicycle"), bicycle, true);
+	}
+
+	private static void checkSkewedIr(RepositoryConnection writer, String text, List<Literal> expected,
+			boolean directory) {
+		for (String tier : List.of("Generated", "Interpreted")) {
+			var query = (SailTupleQuery) writer.prepareTupleQuery(text);
+			query.setIncludeInferred(false);
+			query.setLmdbResultCacheRequested(false);
+			query.setForcedLmdbExecutionStrategy(tier.equals("Generated") ? "irKernel" : "irKernelInterpreted");
+			long before = LmdbQueryMemoryManager.process().usedBytes();
+			try (var result = query.evaluate()) {
+				assertThat(result.stream().map(entry -> entry.getValue("o")))
+						.containsExactlyInAnyOrderElementsOf(expected);
+			}
+			var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			long checked = work(plan, "nativeIrValueFilterEvaluationsActual");
+			long rejects = work(plan, "lexicalMembershipRowsActual");
+			assertThat(work(plan, "nativeIr" + tier + "FillEntriesActual")).as(tier).isPositive();
+			assertThat(checked).as(tier).isBetween(1L, directory ? 4095L : 2047L);
+			assertThat(rejects).as(tier).isGreaterThan(290_000);
+			assertThat(work(plan, "lexicalDualBoundReadsActual") > 0).as(tier).isEqualTo(directory);
+			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
+		}
 	}
 
 	private static void afterTwoEdits(RepositoryConnection writer, RepositoryConnection reader,
@@ -2403,6 +2434,12 @@ class LmdbLaggingCorrectionIndexTest {
 			direct.eagerFoldingForTest(false);
 			account = direct.memoryAccount();
 			writer.begin();
+			if (scenario == Disruption.FOLD_APPEND || scenario == Disruption.FOLD_REMOVE) {
+				// A selective directory with too many matches to copy after one sample.
+				for (int i = 0; i < 581; i++) {
+					writer.add(OTHER, LABEL, VF.createLiteral("bicycle " + i, "en"));
+				}
+			}
 			writer.add(OTHER, LABEL, STABLE);
 			for (int i = 0; i < 165000; i++) {
 				writer.add(i < POSITIONS * 2 ? VF.createIRI("urn:source:" + i) : OTHER, LABEL, prior(i));

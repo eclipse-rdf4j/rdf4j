@@ -83,6 +83,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	// Keep site zero inline. Even a large UNION can sample at most four filters per worker.
 	private static final int MAX_PAIR_SITES = 4;
 	private static final int CHAIN_POSTING_SAMPLE = 256;
+	private static final int VALUES_POSTING_SAMPLE = 1024;
 	private int pairSites;
 	private int unaryRetrySites;
 	private ExtraSite[] extraSites;
@@ -508,6 +509,20 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		optionalPredicate = 0;
 		if (postingSample > 0) {
 			openMandatoryRows(predicate, optionalRows);
+			// A complete list can cost too much to copy even when probing the directory pays.
+			if (sharedRows == null && valuesDirectory) {
+				var hook = filters[sharedFilterId];
+				if (MembershipFilter.priceValuesDirectory(scratch, predicate, hook.source.filter,
+						hook.argSlots[0], optionalRows, false)) {
+					LmdbNativeExplain.addRuntimeMetric(scratch.telemetryTarget, "lexicalIrDirectoryAttemptsActual", 1);
+					try {
+						sharedExclusions = MembershipFilter.openBoundDirectory(predicate, hook.argSlots[0],
+								hook.source.filter, scratch);
+					} catch (IOException failure) {
+						throw new QueryEvaluationException(failure);
+					}
+				}
+			}
 			return;
 		}
 		var hook = filters[sharedFilterId];
@@ -597,8 +612,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 						&& aggregate.outputs[0].kind == LmdbNativeKernelIr.AGG_COUNT_STAR;
 	}
 
-	// A short VALUES domain may not justify enumerating a global posting. Bind only a directory that can
-	// reject individual incoming IDs. A possible hit always returns to the original expression.
+	// A short VALUES domain may not justify opening a posting up front. Both a complete list
+	// and a bound directory reject misses only. Possible hits still run the original expression.
 	void bindValuesDirectory(LmdbNativeKernelIr.Kernel kernel, LmdbNativeKernelBindings bindings,
 			BoundDomains domains, NativeLmdbQuerySource.NativeAdjacency[] views, RowState row) throws IOException {
 		if (domains.count() != 1 || bindings.keyDomains[0].literal == null
@@ -635,7 +650,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			return;
 		}
 		var request = adjacencyRequests[adjacency];
-		if (!request.bySubject || label < 0 || views[adjacency] == null || views[adjacency].hasDeferredCounts()
+		if (!request.bySubject || label < 0 || views[adjacency] == null
 				|| !(pipeline.get(end - 1) instanceof LmdbNativeKernelIr.FilterValue filter)
 				|| filter.scalar != KernelScalar.Operation.CONTAINS || !filter.probesUnaryMemo()
 				|| filter.args[0].kind != LmdbNativeKernelIr.Operand.COL
@@ -645,6 +660,20 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		var hook = filters[filter.filterId];
 		int probes = domains.length(0);
 		var demand = row.remainingDemand();
+		// The short driver estimates few probes, but one subject can supply a large label run.
+		// Pay for an exhaustive ID screen only after real filter inputs establish that demand.
+		// It needs no stable page coordinates, even across a corrected snapshot.
+		if (probes <= Long.SIZE && end == 2 && !demand.bounded()
+				&& kernel.terminal instanceof LmdbNativeKernelIr.Emit emit && !emit.distinct
+				&& LmdbAdjacencyAggregatePlan.enabled() && hook.source.filter.capabilities().replaySafe()) {
+			bindOptionalFilter(filter, adjacency);
+			postingSample = VALUES_POSTING_SAMPLE;
+			valuesDirectory = true;
+			return;
+		}
+		if (views[adjacency].hasDeferredCounts()) {
+			return;
+		}
 		if (demand.bounded()) {
 			// Only credit a matching prefix when pricing setup. Misses may take us far past LIMIT.
 			// Do not truncate the subject domain or stop the original consumer.
