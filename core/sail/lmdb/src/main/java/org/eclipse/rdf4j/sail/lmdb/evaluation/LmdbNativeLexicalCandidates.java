@@ -3551,6 +3551,12 @@ final class LmdbNativeLexicalCandidates {
 									|| includeOr && scalar.scalarPlan().expression() instanceof Or);
 		}
 
+		private boolean canPullPrefix() {
+			// Positive EXISTS keeps the verified subject set across pulls. A rejected outer
+			// probe can request another witness without restarting the posting.
+			return (probe == Probe.NONE || probe == Probe.EXISTS) && !junction(filter, true);
+		}
+
 		static Start countDriver(FilterPlan input) {
 			return conjunction(input.filter) ? match(input) : null;
 		}
@@ -5891,7 +5897,7 @@ final class LmdbNativeLexicalCandidates {
 		var demand = row.remainingDemand();
 		if (pageMemory != null && joinMemory == null && choice == UnionChoice.NONE
 				&& demand.bounded() && demand.rows() > 0 && demand.rows() <= 256
-				&& (start == null || start.probe() == Probe.NONE && !Start.junction(start.filter(), true))
+				&& (start == null || start.canPullPrefix())
 				&& LmdbLiteralPostingLookup.compactStream(view)) {
 			var stream = openBatches(view, recipe, row, true, null, null);
 			if (!(stream instanceof NativeAdjacency.LexicalPostingBatches posting)) {

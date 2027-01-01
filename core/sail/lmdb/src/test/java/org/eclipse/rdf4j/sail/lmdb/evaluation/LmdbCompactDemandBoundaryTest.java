@@ -255,6 +255,86 @@ class LmdbCompactDemandBoundaryTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "first", "late", "miss", "wrongSubject" })
+	void correlatedWitnessResumesAfterRejectedSubjects(String mode, @TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setInlineLiterals(false)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		try (var db = repo.getConnection(); var generic = oracle.getConnection()) {
+			var vf = generic.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var key = vf.createIRI("urn:key");
+			var active = vf.createIRI("urn:active");
+			var subject = vf.createIRI("urn:subject");
+			boolean first = mode.equals("first");
+			boolean wrong = mode.equals("wrongSubject");
+			for (var c : List.of(db, generic)) {
+				// A successful lexical test on an unrelated subject is not a witness for the outer pattern.
+				if (first || wrong) {
+					c.add(first ? subject : vf.createIRI("urn:unrelated"), label, vf.createLiteral("ford-first", "en"));
+				}
+				c.begin();
+				c.add(subject, key, active);
+				c.add(vf.createIRI("urn:missing"), key, active);
+				for (int i = first || wrong ? 1 : 0; i < 32768; i++) {
+					if (i == 898 && !mode.equals("miss")) {
+						continue;
+					}
+					String prefix = i < 899 ? "for ord" : i < 1500 ? "ord" : i < 2100 ? "for" : "other";
+					c.add(subject, label, vf.createLiteral(prefix + "-" + i, "en"));
+				}
+				c.commit();
+				if (!mode.equals("miss")) {
+					c.add(subject, label, vf.createLiteral("ford-last", "en"));
+				}
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String body = " WHERE { ?s <urn:key> <urn:active> FILTER EXISTS "
+					+ "{ ?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'ford')) } }";
+			var ask = (SailBooleanQuery) db.prepareBooleanQuery("ASK" + body);
+			ask.setIncludeInferred(false);
+			ask.setLmdbResultCacheRequested(false);
+			assertThat(ask.evaluate()).isEqualTo(generic.prepareBooleanQuery("ASK" + body).evaluate());
+			var explain = ask.explain(Explanation.Level.Telemetry);
+			assertThat(explain.toString()).contains("nativeExecutionPath=nestedLoop,");
+			var plan = explain.toGenericPlanNode();
+			long consumed = first ? 1 : 899;
+			assertThat(metric(plan, "lexicalProbeValuesVerifiedActual")).isEqualTo(consumed);
+			assertThat(metric(plan, "lexicalCandidateIdsActual")).isEqualTo(consumed);
+			assertThat(metric(plan, "lexicalCompactPostingCursorsActual")).isOne();
+			for (String filter : List.of(body, body.replace("EXISTS", "NOT EXISTS"))) {
+				for (String slice : List.of("", " OFFSET 1 LIMIT 1")) {
+					String text = "SELECT ?s" + filter + slice;
+					var query = (SailTupleQuery) db.prepareTupleQuery(text);
+					query.setIncludeInferred(false);
+					query.setLmdbResultCacheRequested(false);
+					try (var rows = query.evaluate(); var ref = generic.prepareTupleQuery(text).evaluate()) {
+						var result = rows.stream().map(r -> r.getValue("s")).toList();
+						var expected = ref.stream().map(r -> r.getValue("s")).toList();
+						if (slice.isEmpty() || filter.equals(body) || !mode.equals("miss")) {
+							assertThat(result).as(text).containsExactlyInAnyOrderElementsOf(expected);
+						} else {
+							// Both subjects pass NOT EXISTS, and the slice has no ordering constraint.
+							assertThat(result).hasSize(1).isSubsetOf(subject, vf.createIRI("urn:missing"));
+						}
+					}
+				}
+			}
+		} finally {
+			try {
+				repo.shutDown();
+			} finally {
+				oracle.shutDown();
+			}
+		}
+	}
+
 	private static Long metric(GenericPlanNode node, String name) {
 		Long value = node.getLongMetricActual(name);
 		if (value == null && node.getPlans() != null) {
