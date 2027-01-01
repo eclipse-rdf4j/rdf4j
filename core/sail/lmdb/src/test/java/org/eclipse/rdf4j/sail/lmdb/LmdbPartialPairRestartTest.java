@@ -16,6 +16,7 @@ import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.File;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -36,6 +37,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.RestoreSystemProperties;
@@ -70,6 +72,7 @@ class LmdbPartialPairRestartTest {
 	private enum PostFoldEdit {
 		STANDARD,
 		CONTEXT_MOVE,
+		ORDINARY_PAIR,
 		REINSERT_WITH_TOMBSTONE
 	}
 
@@ -360,12 +363,14 @@ class LmdbPartialPairRestartTest {
 
 	@ParameterizedTest
 	@RestoreSystemProperties
-	@ValueSource(ints = { 30, 160 })
+	@CsvSource({ "30,true", "30,false", "160,true" })
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.dualAccess", value = "true")
 	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "maxReplayBytes", value = "65536")
-	void replaysMixedPredicateFenceOnTheSameMappedPair(int others, @TempDir File directory) throws Exception {
+	void replaysMixedPredicateFenceOnTheSameMappedPair(int others, boolean preview, @TempDir File directory)
+			throws Exception {
 		var config = configuration();
-		build(directory, config, Restart.CANCEL, true);
+		System.setProperty("rdf4j.lmdb.adjacency.previewCorrections", Boolean.toString(preview));
+		build(directory, config, Restart.CANCEL, true, 0, preview ? PostFoldEdit.STANDARD : PostFoldEdit.ORDINARY_PAIR);
 		config.setDirectAdjacencyBuildOnStart(true);
 		System.clearProperty(LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds");
 		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore", "true");
@@ -387,8 +392,17 @@ class LmdbPartialPairRestartTest {
 				var ids = backing.valueStore();
 				long predicate = ids.getId(LABEL);
 				if (pass == 0) {
+					// Only the ordinary pair keeps the earlier additions and cancellation in the journal.
+					assertThat(base.lexicalDiagnostics().contains("+replay")).isEqualTo(!preview);
+					assertThat(incoming(base, predicate).partialPair.count()).isEqualTo(preview ? 3 : 2);
 					direct.eagerFoldingForTest(false);
-					checkMixedCommit(writer, direct, ids, base.baseRevision(), others);
+					try (var old = repo.getConnection()) {
+						old.begin(IsolationLevels.SNAPSHOT);
+						results(old, Restart.CANCEL.expected(2));
+						checkMixedCommit(writer, direct, ids, base.baseRevision(), others, !preview);
+						results(old, Restart.CANCEL.expected(2));
+						old.rollback();
+					}
 					var edit = direct.publishedStateForTest().overlays().generation(0);
 					assertThat(edit.rowCount()).isEqualTo(2 * others + 6);
 					assertThat(edit.previewIncomingRows(predicate).visits()).isEqualTo(3);
@@ -433,10 +447,24 @@ class LmdbPartialPairRestartTest {
 						assertThat(partial.unknown(fresh)).isTrue();
 						assertThat(partial.unknown(ids.getId(replacement(4)))).isTrue();
 						assertThat(partial.unknown(ids.getId(replacement(12)))).isTrue();
-						assertThat(partial.unknown(ids.getId(EXTRA))).isTrue();
-						assertThat(partial.count()).isEqualTo(6);
+						assertThat(partial.unknown(ids.getId(EXTRA))).isEqualTo(preview);
+						assertThat(partial.count()).isEqualTo(preview ? 6 : 5);
 						assertThat(work(plan, "lexicalCandidateIdsActual")).isEqualTo(7);
 						assertThat(work(plan, "lexicalProbeValuesVerifiedActual")).isEqualTo(7);
+						assertThat(LmdbLiteralPostingLookup.exclusions(current, "helmet", false, bytes -> false))
+								.isNull();
+					}
+					if (!preview) {
+						// Five targets in the earlier journal plus sixty more exceed the replay fence.
+						direct.eagerFoldingForTest(false);
+						writer.begin();
+						for (int i = 0; i < 60; i++) {
+							writer.add(ITEM, LABEL, VF.createLiteral("other value " + i), OTHER);
+						}
+						writer.commit();
+						assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+						direct.awaitCommitCleanupForTest();
+						assertThat(ids.allowsAdjacencyCheckpoint()).isTrue();
 					}
 				}
 			} finally {
@@ -445,6 +473,38 @@ class LmdbPartialPairRestartTest {
 			assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
 			assertThat(LmdbSnapshotFileKey.read(image)).isEqualTo(original);
 		}
+		if (!preview) {
+			checkWideJournal(directory, config);
+			assertThat(LmdbSnapshotFileKey.read(image)).isEqualTo(original);
+		}
+	}
+
+	private static void checkWideJournal(File directory, LmdbStoreConfig config) throws Exception {
+		var store = new LmdbStore(directory, config);
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var reader = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			var backing = store.getBackingStore();
+			direct = backing.directAdjacencyStore();
+			var base = direct.publishedStateForTest().base();
+			base.awaitLexicalForTest();
+			assertThat(base.lexicalDiagnostics()).contains("restored+replay");
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			assertThat(reader.hasStatement(owner(4), VF.createIRI("urn:unrelated:0"), replacement(4), false)).isTrue();
+			var plane = incoming(base, backing.valueStore().getId(LABEL));
+			assertThat(plane.partialPair).isNull();
+			assertThat(plane.pairedCorrections).isNull();
+			checkMixedGraphs(reader);
+			var plan = results(reader, STABLE, FIRST, LAST, NEXT, extraEdit(0),
+					VF.createLiteral("new helmet", "en"), VF.createLiteral("new helmet", "en"))
+							.explain(Explanation.Level.Telemetry)
+							.toGenericPlanNode();
+			assertThat(work(plan, "lexicalCandidateIdsActual")).isEqualTo(1L + plane.changes.exceptionCount());
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
 	}
 
 	@Test
@@ -844,7 +904,7 @@ class LmdbPartialPairRestartTest {
 		var store = new LmdbStore(directory, config);
 		var repo = new SailRepository(store);
 		LmdbDirectAdjacencyStore direct;
-		try (var writer = repo.getConnection(); var old = repo.getConnection()) {
+		setup: try (var writer = repo.getConnection(); var old = repo.getConnection()) {
 			var backing = store.getBackingStore();
 			direct = backing.directAdjacencyStore();
 			direct.eagerFoldingForTest(false);
@@ -882,6 +942,11 @@ class LmdbPartialPairRestartTest {
 			direct.consolidatePrefixNowForTest(3);
 			var partial = direct.publishedStateForTest();
 			var preview = incoming(partial.base(), predicate).liveTail;
+			if (edit == PostFoldEdit.ORDINARY_PAIR) {
+				assertThat(preview).isNull();
+				buildCancelledPair(writer, direct, predicate, start, image, original);
+				break setup;
+			}
 			assertThat(preview).isNotNull();
 			assertThat(preview.matches(partial.overlays())).isTrue();
 			old.begin(IsolationLevels.SNAPSHOT);
@@ -1073,6 +1138,36 @@ class LmdbPartialPairRestartTest {
 		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
 	}
 
+	private static void buildCancelledPair(RepositoryConnection writer, LmdbDirectAdjacencyStore direct,
+			long predicate, long start, Path image, Object original) throws Exception {
+		// Without a speculative tail, seal the two ordinary runs before adding and cancelling EXTRA.
+		direct.consolidateNowForTest();
+		assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + 6);
+		assertThat(incoming(direct.publishedStateForTest().base(), predicate).pairedCorrections).isNotNull();
+		awaitSave(direct);
+		var pairImage = LmdbSnapshotFileKey.read(image);
+		assertThat(pairImage).isNotEqualTo(original);
+		writer.begin();
+		writer.add(ITEM, LABEL, EXTRA, OTHER);
+		writer.add(ITEM, LABEL, NEXT, OTHER);
+		writer.add(ITEM, LABEL, extraEdit(0), OTHER);
+		writer.commit();
+		assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+		direct.consolidateNowForTest();
+		awaitSave(direct);
+		assertThat(LmdbSnapshotFileKey.read(image)).isEqualTo(pairImage);
+		writer.begin();
+		writer.remove(ITEM, LABEL, EXTRA, OTHER);
+		writer.commit();
+		assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+		direct.consolidateNowForTest();
+		assertThat(incoming(direct.publishedStateForTest().base(), predicate).partialPair.count()).isEqualTo(3);
+		assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + 8);
+		results(writer, Restart.CANCEL.expected(2));
+		awaitSave(direct);
+		assertThat(LmdbSnapshotFileKey.read(image)).isEqualTo(pairImage);
+	}
+
 	private static void checkReintroducedHit(RepositoryConnection writer, RepositoryConnection old,
 			LmdbDirectAdjacencyStore direct, ValueStore ids, long revision) throws Exception {
 		int unrelated = 31;
@@ -1126,6 +1221,11 @@ class LmdbPartialPairRestartTest {
 
 	private static void checkMixedCommit(RepositoryConnection writer, LmdbDirectAdjacencyStore direct,
 			ValueStore ids, long revision, int others) throws Exception {
+		checkMixedCommit(writer, direct, ids, revision, others, false);
+	}
+
+	private static void checkMixedCommit(RepositoryConnection writer, LmdbDirectAdjacencyStore direct,
+			ValueStore ids, long revision, int others, boolean retainLabels) throws Exception {
 		long predicate = ids.getId(LABEL);
 		long removed = ids.getId(replacement(4));
 		long moved = ids.getId(replacement(12));
@@ -1138,7 +1238,9 @@ class LmdbPartialPairRestartTest {
 			assertThat(before.test(moved)).isTrue();
 			writer.begin();
 			for (int i = 0; i < others; i++) {
-				writer.add(OTHER, VF.createIRI("urn:unrelated:" + i), ITEM);
+				// Keep both the old subject and its label alive across the subsequent replay.
+				writer.add(retainLabels && i == 0 ? owner(4) : OTHER, VF.createIRI("urn:unrelated:" + i),
+						retainLabels && i < 2 ? replacement(4 + 8 * i) : ITEM);
 			}
 			writer.remove(owner(4), LABEL, replacement(4), ITEM);
 			writer.remove(owner(12), LABEL, replacement(12), ITEM);

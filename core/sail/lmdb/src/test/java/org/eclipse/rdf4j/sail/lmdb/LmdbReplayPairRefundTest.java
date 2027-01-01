@@ -24,7 +24,8 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbLexicalChanges.CorrectionPair;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPageSummaries.PartialPair;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.unicodePostings", value = "true")
@@ -32,17 +33,19 @@ class LmdbReplayPairRefundTest {
 	private static final int ROOTS = 2049;
 	private static final int IN = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 
-	@Test
-	void releaseOldFirst() throws Exception {
-		check(true);
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void releaseOldFirst(boolean full) throws Exception {
+		check(true, full);
 	}
 
-	@Test
-	void releaseReplayFirst() throws Exception {
-		check(false);
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void releaseReplayFirst(boolean full) throws Exception {
+		check(false, full);
 	}
 
-	private static void check(boolean oldFirst) throws Exception {
+	private static void check(boolean oldFirst, boolean full) throws Exception {
 		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
 		var owners = account.childBudget(4L << 20);
 		var old = LmdbPageSummaries.create(1, account);
@@ -53,9 +56,13 @@ class LmdbReplayPairRefundTest {
 		source.changes = directory(account);
 		var pair = new CorrectionPair(run(owners, 0), run(owners, 1),
 				new LmdbAdjacencySharedCharge(owners.tryChargeSearch(CorrectionPair.OVERHEAD)));
-		long priorCharge = PartialPair.reservationBytes(1);
-		source.partialPair = new PartialPair(pair, new long[] { id(2) }, 1,
-				new LmdbAdjacencySharedCharge(owners.tryChargeSearch(priorCharge)));
+		long priorCharge = full ? 0 : PartialPair.reservationBytes(1);
+		if (full) {
+			source.pairedCorrections = pair;
+		} else {
+			source.partialPair = new PartialPair(pair, new long[] { id(2) }, 1,
+					new LmdbAdjacencySharedCharge(owners.tryChargeSearch(priorCharge)));
+		}
 		long pairBytes = pair.bytes();
 		assertThat(owners.totalChargedBytes()).isEqualTo(pairBytes + priorCharge);
 		long before = account.totalChargedBytes();
@@ -66,27 +73,31 @@ class LmdbReplayPairRefundTest {
 			var plane = refused.plane(IN);
 			assertThat(plane.changes).isSameAs(source.changes);
 			assertThat(plane.partialPair).isNull();
+			assertThat(plane.pairedCorrections).isNull();
 			assertThat(limited.totalChargedBytes()).isEqualTo(baseBytes);
 			assertThat(limited.refusedCount()).isPositive();
 			assertThat(pair.charge().exclusive()).isTrue();
-			checkHits(source, 3);
+			checkHits(source, full ? 2 : 3);
 		}
 		assertThat(limited.totalChargedBytes()).isZero();
 		assertThat(account.totalChargedBytes()).isEqualTo(before);
 
 		var funded = account.childBudget(baseBytes + nextCharge);
-		PartialPair previous = source.partialPair.retain();
+		LmdbPageSummaries.CorrectionRuns previous = full ? pair.retain() : source.partialPair.retain();
 		PartialPair current;
 		try (old; var replayed = replay(funded, old)) {
 			var target = replayed.plane(IN);
 			assertThat(target.partialPair).isNotNull();
 			assertThat(target.partialPair.indexes()).isSameAs(pair);
-			assertThat(target.partialPair.touched()).isNotSameAs(previous.touched());
+			assertThat(target.pairedCorrections).isNull();
+			if (!full) {
+				assertThat(target.partialPair.touched()).isNotSameAs(source.partialPair.touched());
+			}
 			assertThat(target.partialPair.count()).isEqualTo(2);
 			assertThat(target.partialPair.charge().bytes()).isEqualTo(nextCharge);
 			assertThat(pair.charge().exclusive()).isFalse();
 			assertThat(account.totalChargedBytes()).isEqualTo(before + baseBytes + nextCharge);
-			checkHits(source, 3);
+			checkHits(source, full ? 2 : 3);
 			checkHits(target, 4);
 			current = target.partialPair.retain();
 		}
@@ -97,8 +108,12 @@ class LmdbReplayPairRefundTest {
 			assertThat(funded.totalChargedBytes()).isEqualTo(oldFirst ? nextCharge : 0);
 			assertThat(owners.totalChargedBytes()).isEqualTo(pairBytes + (oldFirst ? 0 : priorCharge));
 			assertThat(pair.charge().exclusive()).isTrue();
-			assertThat(survivor.unknown(id(2))).isTrue();
-			assertThat(survivor.unknown(id(3))).isEqualTo(oldFirst);
+			if (survivor instanceof PartialPair partial) {
+				assertThat(partial.unknown(id(2))).isTrue();
+				assertThat(partial.unknown(id(3))).isEqualTo(oldFirst);
+			} else {
+				assertThat(survivor).isSameAs(pair);
+			}
 			assertThat(pair.first().corrections("abc", false, 4096, null).ids()).containsExactly(id(0));
 			assertThat(pair.second().corrections("abc", false, 4096, null).ids()).containsExactly(id(1));
 		}
@@ -127,7 +142,14 @@ class LmdbReplayPairRefundTest {
 		when(prefix.preservesRowKeys(1L, IN, 130L)).thenReturn(true);
 		when(edit.firstRevision()).thenReturn(1L);
 		when(edit.revision()).thenReturn(1L);
-		when(edit.rowCount()).thenReturn(2L);
+		// A mixed replay must charge all three inspected rows, but ignore the unrelated predicate.
+		boolean mixed = old.plane(IN).pairedCorrections != null;
+		when(edit.rowCount()).thenReturn(mixed ? 3L : 2L);
+		if (mixed) {
+			when(edit.rowPlaneAt(2)).thenReturn(IN);
+			when(edit.rowPredicateAt(2)).thenReturn(258L);
+			when(edit.rowKeyAt(2)).thenReturn(id(4));
+		}
 		for (int i = 0; i < 2; i++) {
 			when(edit.rowPlaneAt(i)).thenReturn(IN);
 			when(edit.rowPredicateAt(i)).thenReturn(130L);
@@ -142,7 +164,10 @@ class LmdbReplayPairRefundTest {
 		var hits = LmdbLexicalChanges.batches(plane, null, 0L, "abc", false, null);
 		long[] ids = new long[5];
 		assertThat(hits.applyAsInt(ids)).isEqualTo(expected);
-		assertThat(ids).startsWith(id(0), id(1), id(2));
+		assertThat(ids).startsWith(id(0), id(1));
+		if (expected >= 3) {
+			assertThat(ids[2]).isEqualTo(id(2));
+		}
 		if (expected == 4) {
 			assertThat(ids[3]).isEqualTo(id(3));
 		}

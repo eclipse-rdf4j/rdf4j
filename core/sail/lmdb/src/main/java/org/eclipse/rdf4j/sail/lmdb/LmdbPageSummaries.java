@@ -3842,13 +3842,15 @@ final class LmdbPageSummaries implements AutoCloseable {
 						&& target.changes != null
 						&& target.correctionIndex == null && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
 						&& !worker.unavailable() && !worker.stopped()) {
-					if (source.pairedCorrections != null) {
+					if (source.pairedCorrections != null
+							&& (!replay || prefix.generation(0).solePredicate(predicate))) {
 						retainPartialPair(source.pairedCorrections, target, predicate, prefix.generation(0));
 					} else if ((replay || prefix.generation(0).revision() == next.baseRevision()
 							&& next.baseRevision() == previous.baseRevision() + 1)
-							&& source.partialPair != null && source.changes != null
+							&& (source.partialPair != null || replay && source.pairedCorrections != null)
+							&& source.changes != null
 							&& LmdbLexicalChanges.postings(source) == LmdbLexicalChanges.postings(target)) {
-						retainExtendedPair(source.partialPair, target, predicate, prefix.generation(0), replay);
+						retainExtendedPair(source, target, predicate, prefix.generation(0), replay);
 					}
 				}
 				if (allowPair && prefix.generationCount() > 1 && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
@@ -3890,18 +3892,23 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	// An authenticated replay or one adjacent head edit can extend the proof. Keep the
 	// original two indexes with one flat set of uncertainties, never a chain of parents.
-	private void retainExtendedPair(PartialPair saved, Plane target, long predicate,
+	private void retainExtendedPair(Plane source, Plane target, long predicate,
 			LmdbAdjacencyDeltaGeneration edit, boolean replay) {
 		if (target.changes.derived() || target.changes.exceptionCount() <= LmdbLexicalChanges.BATCH_SIZE
 				|| target.partialPair != null || target.pairedCorrections != null) {
 			return;
 		}
+		// A mixed journal can start at a complete pair. Only authenticated replay admits
+		// that case, with no prior uncertainties and the same bounded predicate fence.
+		var saved = source.partialPair;
+		int prior = saved == null ? 0 : saved.count();
+		var indexes = saved == null ? source.pairedCorrections : saved.indexes();
 		var range = edit.rowCount() > Long.SIZE ? edit.previewIncomingRows(predicate) : null;
 		int visits = range == null ? (int) edit.rowCount() : range.visits();
-		if (visits <= 0 || visits > Long.SIZE || saved.count() > LmdbLexicalChanges.BATCH_SIZE - visits) {
+		if (visits <= 0 || visits > Long.SIZE || prior > LmdbLexicalChanges.BATCH_SIZE - visits) {
 			return;
 		}
-		int capacity = saved.count() + visits;
+		int capacity = prior + visits;
 		var charge = account.tryChargeSearch(PartialPair.reservationBytes(capacity));
 		if (charge == null) {
 			return;
@@ -3920,17 +3927,17 @@ final class LmdbPageSummaries implements AutoCloseable {
 				if (key <= 0 || count > 0 && touched[count - 1] >= key) {
 					return;
 				}
-				while (previous < saved.count() && saved.touched()[previous] < key) {
+				while (previous < prior && saved.touched()[previous] < key) {
 					if ((previous & 255) == 0 && Thread.currentThread().isInterrupted()) {
 						return;
 					}
 					touched[count++] = saved.touched()[previous++];
 				}
-				if (previous < saved.count() && saved.touched()[previous] == key) {
+				if (previous < prior && saved.touched()[previous] == key) {
 					// Reintroducing an indexed ID after a tombstone can revive a stale hit.
 					// Outside authenticated replay, only coalesce repeats absent from both runs.
-					if (!replay && (saved.indexes().first().rootRank(key) >= 0
-							|| saved.indexes().second().rootRank(key) >= 0)) {
+					if (!replay && (indexes.first().rootRank(key) >= 0
+							|| indexes.second().rootRank(key) >= 0)) {
 						return;
 					}
 					previous++;
@@ -3940,9 +3947,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 			if (count == 0 || Thread.currentThread().isInterrupted()) {
 				return;
 			}
-			System.arraycopy(saved.touched(), previous, touched, count, saved.count() - previous);
-			count += saved.count() - previous;
-			installPartialPair(target, saved.indexes(), touched, count, charge);
+			if (previous < prior) {
+				System.arraycopy(saved.touched(), previous, touched, count, prior - previous);
+				count += prior - previous;
+			}
+			installPartialPair(target, indexes, touched, count, charge);
 		} finally {
 			if (target.partialPair == null) {
 				charge.close();
