@@ -4738,30 +4738,28 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		return OptionalDouble.of((double) quads / keys);
 	}
 
-	private long lexicalCostOrdinal(LmdbAdjacencyReadView view, long predicate) {
-		if (predicateStatistics(view, predicate) == null || !view.fullyApplied()) {
-			return -1;
-		}
-		var state = view.state();
-		if (state.overlays() != null && state.overlays().generationCount() != 0) {
-			return -1;
-		}
-		return state.base().bindPredicate(predicate);
+	// A pending change to a different predicate cannot alter this base's incoming page geometry.
+	// Test the pinned interval and its visible overlays without opening an adjacency cursor.
+	private long lexicalCostOrdinal(LmdbAdjacencyReadView view, long predicate, boolean pinnedSnapshot) {
+		long ordinal = completeBasePredicateOrdinal(view, predicate, false, pinnedSnapshot);
+		return ordinal < 0 || hasApplicableRows(view, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate)
+				? -1
+				: ordinal;
 	}
 
-	double estimatedLiteralPageFraction(LmdbAdjacencyReadView view, long predicate) {
-		long ordinal = lexicalCostOrdinal(view, predicate);
+	double estimatedLiteralPageFraction(LmdbAdjacencyReadView view, long predicate, boolean pinnedSnapshot) {
+		long ordinal = lexicalCostOrdinal(view, predicate, pinnedSnapshot);
 		var plane = ordinal < 0 ? null : view.state().base().eager(ordinal, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
 		return plane == null || plane.pages == 0 ? 0 : (double) plane.literals / plane.pages;
 	}
 
-	boolean hasTrigramMembership(LmdbAdjacencyReadView view, long predicate, long key) {
-		long ordinal = lexicalCostOrdinal(view, predicate);
+	boolean hasTrigramMembership(LmdbAdjacencyReadView view, long predicate, long key, boolean pinnedSnapshot) {
+		long ordinal = lexicalCostOrdinal(view, predicate, pinnedSnapshot);
 		return ordinal >= 0 && view.state().base().hasTrigramMembership(ordinal, key);
 	}
 
-	TrigramWork estimatedTrigramWork(LmdbAdjacencyReadView view, long predicate, long key) {
-		long ordinal = lexicalCostOrdinal(view, predicate);
+	TrigramWork estimatedTrigramWork(LmdbAdjacencyReadView view, long predicate, long key, boolean pinnedSnapshot) {
+		long ordinal = lexicalCostOrdinal(view, predicate, pinnedSnapshot);
 		return ordinal < 0 ? TrigramWork.UNKNOWN : view.state().base().estimatedTrigramWork(ordinal, key);
 	}
 
@@ -4795,18 +4793,19 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				&& !hasApplicableRows(view, plane(false, true), second)) {
 			return count < 0 ? null : new PairCorrection(count, 0);
 		}
-		if (count < 0 && !proofs.equivalent(a, b) || !rows.supportsLatestCursor() || rows.latestRowCount() > 4096) {
+		if (count < 0 && !proofs.equivalent(a, b) || !rows.supportsLatestCursor()) {
 			return null;
 		}
 		try (var left = bindRetainedAdjacency(view, first, a, false, true);
 				var right = bindRetainedAdjacency(view, second, b, false, true)) {
-			return proofs.correctedCount(base.csfBase(), a, b, rows, first, second, left, right, poll);
+			return proofs.correctedCount(base.csfBase(), a, b, rows, first, second, left, right, account, poll);
 		}
 	}
 
-	boolean hasStoredUnitRelationProof(LmdbAdjacencyReadView view, long first, long second, boolean bySubject) {
-		long left = completeBasePredicateOrdinal(view, first, false);
-		long right = completeBasePredicateOrdinal(view, second, false);
+	boolean hasStoredUnitRelationProof(LmdbAdjacencyReadView view, long first, long second, boolean bySubject,
+			boolean pinnedSnapshot) {
+		long left = completeBasePredicateOrdinal(view, first, false, pinnedSnapshot);
+		long right = completeBasePredicateOrdinal(view, second, false, pinnedSnapshot);
 		int plane = plane(bySubject, true);
 		return left >= 0 && right >= 0 && view.base().csfBase() != null
 				&& !hasApplicableRows(view, plane, first) && !hasApplicableRows(view, plane, second)
@@ -4830,13 +4829,13 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	int skippablePostingFrames(LmdbAdjacencyReadView view, long predicate, boolean explicit, String needle,
-			long ids, boolean lower, int minimum) {
+			long ids, boolean lower, int minimum, boolean pinnedSnapshot) {
 		if (!explicit || minimum <= 0 || minimum > Long.SIZE || needle.length() > Long.SIZE) {
 			return 0;
 		}
-		long ordinal = completeBasePredicateOrdinal(view, predicate, false);
+		long ordinal = lexicalCostOrdinal(view, predicate, pinnedSnapshot);
 		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
-		if (ordinal < 0 || hasApplicableRows(view, incoming, predicate)) {
+		if (ordinal < 0) {
 			return 0;
 		}
 		var base = view.base();
@@ -4875,19 +4874,20 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	LexicalSegmentEstimate foldedSegmentEstimate(LmdbAdjacencyReadView view, long predicate, boolean explicit,
-			String needle) {
-		var characters = unchangedCharacters(view, predicate, explicit);
+			String needle, boolean pinnedSnapshot) {
+		var characters = unchangedCharacters(view, predicate, explicit, pinnedSnapshot);
 		return characters == null ? null : characters.foldedSegmentEstimate(needle);
 	}
 
 	LexicalPostingProfile residentSmallPosting(LmdbAdjacencyReadView view, long predicate, boolean explicit,
-			String needle, boolean lower) {
-		var characters = unchangedCharacters(view, predicate, explicit);
+			String needle, boolean lower, boolean pinnedSnapshot) {
+		var characters = unchangedCharacters(view, predicate, explicit, pinnedSnapshot);
 		return characters == null ? null : characters.residentSmallPosting(needle, lower);
 	}
 
-	private LmdbCharacterSummary unchangedCharacters(LmdbAdjacencyReadView view, long predicate, boolean explicit) {
-		long ordinal = completeBasePredicateOrdinal(view, predicate, false);
+	private LmdbCharacterSummary unchangedCharacters(LmdbAdjacencyReadView view, long predicate, boolean explicit,
+			boolean pinnedSnapshot) {
+		long ordinal = completeBasePredicateOrdinal(view, predicate, false, pinnedSnapshot);
 		if (ordinal < 0) {
 			return null;
 		}
@@ -4902,8 +4902,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	LexicalPostingProfile residentResidualPosting(LmdbAdjacencyReadView view, long predicate, boolean explicit,
-			String needle, boolean lower) {
-		long ordinal = completeBasePredicateOrdinal(view, predicate, false);
+			String needle, boolean lower, boolean pinnedSnapshot) {
+		long ordinal = completeBasePredicateOrdinal(view, predicate, false, pinnedSnapshot);
 		if (ordinal < 0) {
 			return null;
 		}
@@ -4931,7 +4931,12 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 
 	LexicalPostingTrial lexicalTrialPrice(LmdbAdjacencyReadView view, long predicate, boolean explicit,
 			String needle, boolean lower) {
-		long ordinal = completeBasePredicateOrdinal(view, predicate, false);
+		return lexicalTrialPrice(view, predicate, explicit, needle, lower, false);
+	}
+
+	LexicalPostingTrial lexicalTrialPrice(LmdbAdjacencyReadView view, long predicate, boolean explicit,
+			String needle, boolean lower, boolean pinnedSnapshot) {
+		long ordinal = completeBasePredicateOrdinal(view, predicate, false, pinnedSnapshot);
 		if (ordinal < 0) {
 			return null;
 		}
@@ -4954,7 +4959,12 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 
 	LexicalPostingProfile lexicalPostings(LmdbAdjacencyReadView view, long predicate, boolean explicit, String needle,
 			boolean lower) {
-		long ordinal = completeBasePredicateOrdinal(view, predicate, false);
+		return lexicalPostings(view, predicate, explicit, needle, lower, false);
+	}
+
+	LexicalPostingProfile lexicalPostings(LmdbAdjacencyReadView view, long predicate, boolean explicit, String needle,
+			boolean lower, boolean pinnedSnapshot) {
+		long ordinal = completeBasePredicateOrdinal(view, predicate, false, pinnedSnapshot);
 		int incoming = plane(false, explicit);
 		if (ordinal < 0) {
 			return null;
@@ -4985,7 +4995,12 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 
 	OptionalLong exactDegreeSquareSum(LmdbAdjacencyReadView view, long predicate, boolean bySubject,
 			boolean explicit) {
-		var statistics = view != null && view.fullyApplied() ? predicateStatistics(view, predicate) : null;
+		return exactDegreeSquareSum(view, predicate, bySubject, explicit, false);
+	}
+
+	OptionalLong exactDegreeSquareSum(LmdbAdjacencyReadView view, long predicate, boolean bySubject,
+			boolean explicit, boolean pinnedSnapshot) {
+		var statistics = predicateStatistics(view, predicate, pinnedSnapshot);
 		return statistics == null ? OptionalLong.empty()
 				: statistics.exactDegreeSquareSum(predicate, plane(bySubject, explicit));
 	}
@@ -5010,7 +5025,12 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 
 	NativeLmdbQuerySource.AccessStatistics planningStatistics(LmdbAdjacencyReadView view, long predicate,
 			boolean bySubject, boolean explicit) {
-		LmdbAdjacencyPlaneStatistics statistics = predicateStatistics(view, predicate);
+		return planningStatistics(view, predicate, bySubject, explicit, false);
+	}
+
+	NativeLmdbQuerySource.AccessStatistics planningStatistics(LmdbAdjacencyReadView view, long predicate,
+			boolean bySubject, boolean explicit, boolean pinnedSnapshot) {
+		LmdbAdjacencyPlaneStatistics statistics = predicateStatistics(view, predicate, pinnedSnapshot);
 		if (statistics == null) {
 			return null;
 		}

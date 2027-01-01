@@ -22,14 +22,17 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
+import org.eclipse.rdf4j.sail.lmdb.csf.CsfPageTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.Handover;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
+@Isolated
 class LmdbSnapshotExtentTest {
 	private int rows;
 	private int predicates;
@@ -134,6 +137,7 @@ class LmdbSnapshotExtentTest {
 		assertThat(account.totalChargedBytes()).isZero();
 		long total;
 		var work = new LmdbSnapshotFiles.Work();
+		long before = CsfPageTestAccess.verifiedOnDemandBytes();
 		try (var restored = files.load(seal, key, 7, LmdbAdjacencyCoverage.full(), 1L << 20,
 				LmdbNodePredicateOptions.OUTGOING, work)) {
 			// This fixture has only the primary and projection CSFs, without lexical slabs.
@@ -141,6 +145,11 @@ class LmdbSnapshotExtentTest {
 			assertThat(work.restore.csfMappedBytes).isEqualTo(total);
 			assertThat(work.restore.deferredCsfBytes).isBetween(1L, total - 1);
 			checkRows(restored);
+			long verified = CsfPageTestAccess.verifiedOnDemandBytes();
+			assertThat(verified - before).isBetween(1L, work.restore.deferredCsfBytes);
+			checkRows(restored);
+			assertThat(CsfPageTestAccess.verifiedOnDemandBytes()).isEqualTo(verified);
+			before = verified;
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 		System.setProperty(property, "false");
@@ -150,6 +159,7 @@ class LmdbSnapshotExtentTest {
 			assertThat(eager.restore.deferredCsfBytes).isZero();
 			assertThat(eager.restore.csfMappedBytes).isEqualTo(total);
 			checkRows(restored);
+			assertThat(CsfPageTestAccess.verifiedOnDemandBytes()).isEqualTo(before);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}

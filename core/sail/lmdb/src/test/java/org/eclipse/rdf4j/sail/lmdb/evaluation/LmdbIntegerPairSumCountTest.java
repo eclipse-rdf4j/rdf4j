@@ -62,6 +62,17 @@ class LmdbIntegerPairSumCountTest {
 			String text = "SELECT ?s (COUNT(*) AS ?c) (SUM(?y) AS ?n) WHERE { ?s <urn:left> ?x ; <urn:right> ?y "
 					+ "FILTER (?y > ?x) } GROUP BY ?s";
 			check(actual, generic, text, 95);
+			String shared = text.replace("WHERE", "(AVG(?y) AS ?mean) WHERE");
+			String global = shared.replace("SELECT ?s ", "SELECT ").replace(" GROUP BY ?s", "");
+			check(actual, generic, global, 95);
+			check(actual, generic, global.replace("SUM(?y)", "SUM(?x)").replace("AVG(?y)", "AVG(?x)"), 95);
+			check(actual, generic, global.replace("AVG(?y)", "AVG(?x)"), 0);
+			check(actual, generic, shared, 95);
+			check(actual, generic, shared.replace("?y > ?x", "?x <= ?y"), 94);
+			check(actual, generic, shared.replace("<urn:left>", "<urn:right>"), 63);
+			check(actual, generic, shared.replace("COUNT(*)", "COUNT(DISTINCT ?s)"), 95);
+			check(actual, generic, shared.replace("AVG(?y)", "AVG(DISTINCT ?y)"), 0);
+			check(actual, generic, shared.replace("AVG(?y)", "AVG(?x)"), 0);
 			check(actual, generic, text.replace("?y > ?x", "?x <= ?y").replace("COUNT(*)", "COUNT(?x)"), 94);
 			check(actual, generic, text.replace("COUNT(*)", "COUNT(DISTINCT ?s)"), 95);
 			check(actual, generic, text.replace("<urn:left>", "<urn:right>"), 63);
@@ -74,6 +85,8 @@ class LmdbIntegerPairSumCountTest {
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			check(actual, generic, text, 0);
+			check(actual, generic, shared, 0);
+			check(actual, generic, global, 0);
 			for (var con : List.of(actual, generic)) {
 				con.begin();
 				con.remove(subject, right, null);
@@ -84,6 +97,9 @@ class LmdbIntegerPairSumCountTest {
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			check(actual, generic, text, 32, 0);
+			check(actual, generic, shared, 32, 0);
+			// Empty global aggregation emits a row of zeros, unlike the grouped query.
+			check(actual, generic, global, 32, 1, false);
 		} finally {
 			repo.shutDown();
 			oracle.shutDown();
@@ -96,13 +112,18 @@ class LmdbIntegerPairSumCountTest {
 
 	private static void check(RepositoryConnection actual, RepositoryConnection generic, String text, int comparisons,
 			int groups) {
+		check(actual, generic, text, comparisons, groups, comparisons > 0 && groups > 0);
+	}
+
+	private static void check(RepositoryConnection actual, RepositoryConnection generic, String text, int comparisons,
+			int groups, boolean wide) {
 		var query = (SailTupleQuery) actual.prepareTupleQuery(text);
 		query.setLmdbResultCacheRequested(false);
 		try (var a = query.evaluate(); var b = generic.prepareTupleQuery(text).evaluate()) {
 			var expected = QueryResults.asList(b);
 			assertThat(QueryResults.asList(a)).as(text).containsExactlyInAnyOrderElementsOf(expected);
 			assertThat(expected).hasSize(groups);
-			if (comparisons > 0 && groups > 0) {
+			if (wide) {
 				assertThat(((Literal) expected.getFirst().getValue("n")).integerValue())
 						.isGreaterThan(BigInteger.valueOf(Long.MAX_VALUE));
 			}

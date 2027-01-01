@@ -153,13 +153,36 @@ final class LmdbAdjacencyReadView implements AutoCloseable {
 		return state == null || pendingWindow == null ? -1 : pendingWindow.rows;
 	}
 
+	/** Charge only tables that may contribute to this operation. Collisions cost work, never coverage. */
+	int pendingRows(long first, long second) {
+		if (pendingRows() < 0) {
+			return -1;
+		}
+		long mask = PendingTable.predicateBit(first) | PendingTable.predicateBit(second);
+		if ((pendingWindow.predicates & mask) == 0) {
+			return 0;
+		}
+		int rows = 0;
+		for (int i = 0; i < pendingWindow.tables; i++) {
+			var table = state.pending()[i];
+			if ((table.predicateMask() & mask) != 0) {
+				rows += (int) table.rowCount();
+			}
+		}
+		return rows;
+	}
+
 	int collectPendingIncomingKeys(long first, long second, long[] keys, int offset) {
-		int rows = pendingRows();
+		int rows = pendingRows(first, second);
 		if (rows < 0 || offset < 0 || rows > keys.length - offset) {
 			throw new IllegalStateException("Missing pending coverage or insufficient correction capacity");
 		}
+		long mask = PendingTable.predicateBit(first) | PendingTable.predicateBit(second);
 		for (int i = 0; i < pendingWindow.tables; i++) {
-			offset = state.pending()[i].collectIncomingKeys(first, second, keys, offset);
+			var table = state.pending()[i];
+			if ((table.predicateMask() & mask) != 0) {
+				offset = table.collectIncomingKeys(first, second, keys, offset);
+			}
 		}
 		return offset;
 	}
@@ -172,14 +195,21 @@ final class LmdbAdjacencyReadView implements AutoCloseable {
 		if (fullyApplied) {
 			return true;
 		}
-		if (!pinnedSnapshot || pendingWindow == null || pendingWindow.rows > PendingTable.MAX_PREDICATE_ROWS) {
+		if (!pinnedSnapshot || pendingWindow == null) {
 			return false;
 		}
-		if ((pendingWindow.predicates & PendingTable.predicateBit(predicate)) != 0) {
+		long mask = PendingTable.predicateBit(predicate);
+		if ((pendingWindow.predicates & mask) != 0) {
+			int remaining = PendingTable.MAX_PREDICATE_ROWS;
 			for (int i = 0; i < pendingWindow.tables; i++) {
-				if (state.pending()[i].touchesPredicate(predicate)) {
+				var table = state.pending()[i];
+				if ((table.predicateMask() & mask) == 0) {
+					continue;
+				}
+				if (table.rowCount() > remaining || table.touchesPredicate(predicate)) {
 					return false;
 				}
+				remaining -= (int) table.rowCount();
 			}
 		}
 		return true;

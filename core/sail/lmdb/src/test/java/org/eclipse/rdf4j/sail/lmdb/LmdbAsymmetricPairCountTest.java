@@ -16,8 +16,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.File;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
@@ -38,6 +46,71 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbAsymmetricPairCountTest {
 	private static final int ROOTS = 8192;
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	@SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "enabled", value = "true")
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "maxReplayBytes", value = "0")
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds", value = "0")
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "requireRestore", value = "false")
+	void retainsWeightedOverlapThroughTwoRestartsAndAnotherFold(@TempDir File directory) throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var seed = new SailRepository(new LmdbStore(directory, LmdbPostingSectionTest.config(false)));
+		try (var writer = seed.getConnection()) {
+			writer.begin();
+			for (int i = 0; i < ROOTS; i++) {
+				var subject = vf.createIRI("urn:s:" + i);
+				var object = vf.createLiteral("object " + i);
+				writer.add(subject, RDF.FIRST, object);
+				writer.add(subject, RDF.REST, object);
+			}
+			writer.commit();
+		} finally {
+			seed.shutDown();
+		}
+		String body = "?s <" + RDF.FIRST + "> ?o . ?s <" + RDF.REST + "> ?o";
+		for (int pass = 0; pass < 3; pass++) {
+			System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore", Boolean.toString(pass > 0));
+			var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true));
+			var repo = new SailRepository(store);
+			LmdbAdjacencyMemoryAccount account;
+			try (var writer = repo.getConnection()) {
+				assertThat(store.awaitDirectAdjacencyReady(45, TimeUnit.SECONDS)).isTrue();
+				var direct = store.getBackingStore().directAdjacencyStore();
+				account = direct.memoryAccount();
+				direct.eagerFoldingForTest(false);
+				var base = direct.publishedStateForTest().base();
+				base.awaitLexicalForTest();
+				awaitSaved(direct);
+				if (pass > 0) {
+					assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+					assertThat(base.lexicalDiagnostics()).contains("lexical=restored").doesNotContain("+replay");
+					assertThat(check(writer, body, ROOTS + (pass == 1 ? 1 : 3), null))
+							.contains("structuralCountFoldedOverlapActual")
+							.doesNotContain("structuralCountRangesActual", "structuralCountEquivalentRelationsActual");
+				}
+				if (pass < 2) {
+					writer.add(vf.createIRI("urn:s:0"), pass == 0 ? RDF.FIRST : RDF.REST,
+							vf.createLiteral("object 0"), vf.createIRI("urn:graph:" + pass));
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+					AdjacencyEngagementTestAccess.foldHead(store);
+					direct.publishedStateForTest().base().awaitLexicalForTest();
+					assertThat(check(writer, body, ROOTS + (pass == 0 ? 1 : 3), "structuralCount(serial)"))
+							.contains("structuralCountFoldedOverlapActual");
+					awaitSaved(direct);
+				}
+			} finally {
+				repo.shutDown();
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	private static void awaitSaved(LmdbDirectAdjacencyStore direct) throws Exception {
+		assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+		assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS)).isTrue();
+	}
 
 	@Test
 	@ResourceLock(Resources.SYSTEM_PROPERTIES)
@@ -218,7 +291,7 @@ class LmdbAsymmetricPairCountTest {
 	}
 
 	@Test
-	void pressuredFoldDeclinesOnlyTheOverlap() {
+	void pressuredFoldDeclinesOnlyTheOverlap() throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
 		var budget = LmdbAdjacencyCsfMemoryBudget.incremental(account);
 		long object = ValueIds.createId(ValueIds.T_LITERAL, 1);
@@ -253,12 +326,153 @@ class LmdbAsymmetricPairCountTest {
 				assertThat(admitted.overlap(1, 0)).isEqualTo(2);
 				assertThat(admitted.retainedBytes()).isPositive();
 				assertThat(account.totalChargedBytes()).isEqualTo(baseline + admitted.retainedBytes());
+				verifyOverlapImage(admitted, after, account);
 			} finally {
 				admitted.release();
 			}
 			assertThat(account.totalChargedBytes()).isEqualTo(baseline);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void verifyOverlapImage(LmdbRelationshipProofs admitted, ImmutablePagedQuadCsfIndex after,
+			LmdbAdjacencyMemoryAccount account) throws IOException {
+		var bytes = new ByteArrayOutputStream();
+		try (var out = new DataOutputStream(bytes)) {
+			admitted.write(out);
+			out.writeInt(12345);
+		}
+		long baseline = account.totalChargedBytes();
+		byte[] image = bytes.toByteArray();
+		for (boolean refuse : new boolean[] { false, true }) {
+			var restored = new LmdbRelationshipProofs(2);
+			if (refuse) {
+				account.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA);
+			}
+			try (var in = new DataInputStream(new ByteArrayInputStream(image))) {
+				restored.read(in, after, account);
+				assertThat(in.readInt()).isEqualTo(12345);
+				assertThat(restored.equivalent(0, 1)).isFalse();
+				assertThat(restored.overlap(1, 0)).isEqualTo(refuse ? -1 : 2);
+				assertThat(restored.retainedBytes()).isEqualTo(refuse ? 0 : admitted.retainedBytes());
+			} finally {
+				account.clearRefusalForTest();
+				restored.release();
+			}
+			assertThat(account.totalChargedBytes()).isEqualTo(baseline);
+			// Reject a reversed key, a self-pair, an unknown ordinal and an impossible product even on refusal.
+			for (long key : new long[] { 1L << 32, 0, 2, 1 }) {
+				var invalid = ByteBuffer.wrap(image.clone());
+				invalid.putLong(image.length - 20, key);
+				if (key == 1) {
+					invalid.putLong(image.length - 12, 3L);
+				}
+				if (refuse) {
+					account.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA);
+				}
+				var rejected = new LmdbRelationshipProofs(2);
+				try (var in = new DataInputStream(new ByteArrayInputStream(invalid.array()))) {
+					assertThatThrownBy(() -> rejected.read(in, after, account)).isInstanceOf(IOException.class);
+					assertThat(rejected.retainedBytes()).isZero();
+					assertThat(rejected.overlap(0, 1)).isNegative();
+				} finally {
+					rejected.release();
+					account.clearRefusalForTest();
+				}
+				assertThat(account.totalChargedBytes()).isEqualTo(baseline);
+			}
+		}
+	}
+
+	@Test
+	void validatesFullWeightedDirectoryOnAdmissionAndRefusal() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var budget = LmdbAdjacencyCsfMemoryBudget.incremental(account);
+		long object = ValueIds.createId(ValueIds.T_LITERAL, 1);
+		long subject = ValueIds.createId(ValueIds.T_URI, 2);
+		// Predicate zero gains a duplicate context. Its 33 peers remain one unit class.
+		int predicates = 34;
+		try (var before = relation(budget, subject, object, false, predicates);
+				var after = relation(budget, subject, object, true, predicates)) {
+			var prior = new LmdbRelationshipProofs(predicates);
+			prior.build(before, account, null, null);
+			var updates = mock(ImmutablePagedQuadCsfIndex.RowUpdateSource.class);
+			when(updates.size()).thenReturn(1);
+			when(updates.partitionAt(0)).thenReturn(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			when(updates.rowAt(0)).thenReturn(object);
+			var folded = new LmdbRelationshipProofs(predicates);
+			long baseline = account.totalChargedBytes();
+			try {
+				folded.build(after, account, prior, updates, before);
+				int missing = -1;
+				for (int peer = 1; peer < predicates; peer++) {
+					if (folded.overlap(0, peer) < 0) {
+						assertThat(missing).isNegative();
+						missing = peer;
+					} else {
+						assertThat(folded.overlap(0, peer)).isEqualTo(2);
+					}
+				}
+				assertThat(missing).isPositive();
+				var bytes = new ByteArrayOutputStream();
+				try (var out = new DataOutputStream(bytes)) {
+					folded.write(out);
+				}
+				byte[] image = bytes.toByteArray();
+				// Format marker, one representative per predicate, then count and key/product records.
+				int countOffset = (1 + predicates) * Integer.BYTES;
+				int start = countOffset + Integer.BYTES;
+				int stride = 2 * Long.BYTES;
+				assertThat(ByteBuffer.wrap(image).getInt(countOffset)).isEqualTo(32);
+				assertThat(image.length).isEqualTo(start + 32 * stride);
+				var duplicate = ByteBuffer.wrap(image.clone());
+				duplicate.putLong(start + 31 * stride, duplicate.getLong(start));
+				// Supply a valid extra pair so that EOF cannot masquerade as a count rejection.
+				var oversized = ByteBuffer.wrap(Arrays.copyOf(image, image.length + stride));
+				oversized.putInt(countOffset, 33);
+				oversized.putLong(image.length, missing);
+				oversized.putLong(image.length + Long.BYTES, 2);
+				byte[] truncated = Arrays.copyOf(image, image.length - 1);
+				for (boolean refuse : new boolean[] { false, true }) {
+					readDirectory(image, folded, predicates, account, after, refuse, true);
+					for (var malformed : new byte[][] { duplicate.array(), oversized.array(), truncated }) {
+						readDirectory(malformed, folded, predicates, account, after, refuse, false);
+					}
+				}
+			} finally {
+				folded.release();
+			}
+			assertThat(account.totalChargedBytes()).isEqualTo(baseline);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void readDirectory(byte[] image, LmdbRelationshipProofs folded, int predicates,
+			LmdbAdjacencyMemoryAccount account, ImmutablePagedQuadCsfIndex after, boolean refuse, boolean valid)
+			throws IOException {
+		long baseline = account.totalChargedBytes();
+		var restored = new LmdbRelationshipProofs(predicates);
+		if (refuse) {
+			account.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA);
+		}
+		try (var in = new DataInputStream(new ByteArrayInputStream(image))) {
+			if (valid) {
+				restored.read(in, after, account);
+				assertThat(in.read()).isEqualTo(-1);
+				assertThat(restored.equivalent(1, 2)).isTrue();
+			} else {
+				assertThatThrownBy(() -> restored.read(in, after, account)).isInstanceOf(IOException.class);
+			}
+			boolean retained = valid && !refuse;
+			assertThat(restored.retainedBytes()).isEqualTo(retained ? folded.retainedBytes() : 0L);
+			for (int peer = 1; peer < predicates; peer++) {
+				assertThat(restored.overlap(peer, 0)).isEqualTo(retained ? folded.overlap(0, peer) : -1L);
+			}
+		} finally {
+			account.clearRefusalForTest();
+			restored.release();
+		}
+		assertThat(account.totalChargedBytes()).isEqualTo(baseline);
 	}
 
 	@Test

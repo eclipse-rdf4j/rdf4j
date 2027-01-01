@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.io.IOException;
 import java.math.BigInteger;
 
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
@@ -23,6 +24,10 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountKernel.Grou
 /** A single ordered comparison between two independent object runs sharing the same subject. */
 record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long leftRows, long rightRows, long keys,
 		Reduction reduction) {
+	// Keep short runs on the sequential merge. Probing the far endpoint can
+	// otherwise cost more than the remaining comparisons, especially on mmap.
+	private static final int ENDPOINT_THRESHOLD = 128;
+
 	private enum Reduction {
 		COUNT,
 		SUM_LOWER,
@@ -39,17 +44,20 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 
 	static LmdbNativeIntegerPairCount prepare(SlotPlan input, AggregateSpec[] aggregates, RowState row, int group) {
 		if (!(input instanceof MultiJoinPlan join) || join.children.length != 2 || join.filters.length != 1
-				|| aggregates.length == 0 || group < 0 && aggregates.length != 1
+				|| aggregates.length == 0
 				|| !(join.children[0] instanceof PatternPlan a) || !(join.children[1] instanceof PatternPlan b)
 				|| !eligible(a) || !eligible(b) || a.s.slot != b.s.slot || a.o.slot == b.o.slot
 				|| group >= 0 && group != a.s.slot
 				|| !LmdbNativeStructuralPlan.cleanInput(row)) {
 			return null;
 		}
+		// One exact numerator suffices for every SUM and AVG on the same mandatory
+		// operand. The denominator counts qualifying pairs, including graph copies.
 		AggregateSpec sum = null;
 		for (var spec : aggregates) {
-			if (spec.kind == AggKind.SUM && !spec.distinct && sum == null
-					&& spec.resultDemand == NativeAggregateResultDemand.FULL_VALUE) {
+			if ((spec.kind == AggKind.SUM || spec.kind == AggKind.AVG) && !spec.distinct
+					&& spec.resultDemand == NativeAggregateResultDemand.FULL_VALUE
+					&& (sum == null || sum.slot == spec.slot)) {
 				sum = spec;
 				continue;
 			}
@@ -61,6 +69,11 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 					|| spec.distinct && (group < 0 || spec.slot != group)) {
 				return null;
 			}
+		}
+		// Keep the existing global count-only dispatch. A shared numerator makes
+		// additional global counts available without a second comparison pass.
+		if (group < 0 && sum == null && aggregates.length != 1) {
+			return null;
 		}
 		var filter = LmdbNativeStructuralPlan.inspect(join.filters[0].filter);
 		int first;
@@ -146,8 +159,21 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 		return new LmdbNativeCostQuote(cost, LmdbNativeCostVector.zero(), 1D, true, true);
 	}
 
-	BigInteger execute(RowState row) throws IOException {
-		return execute(row, null);
+	record Totals(long count, Literal sum) {
+		Literal value(AggKind kind) {
+			return switch (kind) {
+			case COUNT -> AggContext.integerLiteral(count);
+			case SUM -> sum;
+			case AVG -> NativeExactIntegerSum.average(sum, count);
+			default -> throw new IllegalStateException("Unexpected integer pair reduction " + kind);
+			};
+		}
+	}
+
+	Totals aggregate(RowState row) throws IOException {
+		var sum = reduction == Reduction.COUNT ? null : new NativeExactIntegerSum();
+		var count = reduce(row, null, sum);
+		return count == null ? null : new Totals(count.longValueExact(), sum == null ? null : sum.literal());
 	}
 
 	// Every occurrence of the tied value in [start,end) pairs with the same prefix
@@ -172,6 +198,34 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 	}
 
 	BigInteger execute(RowState row, GroupConsumer output) throws IOException {
+		return reduce(row, output, reduction == Reduction.COUNT ? null : new NativeExactIntegerSum());
+	}
+
+	private boolean qualifies(long lower, long upper) {
+		int cmp = ValueIds.compareOrderedIntegers(lower, upper);
+		return cmp < 0 || inclusive && cmp == 0;
+	}
+
+	// Every occurrence in this run has the same number of partners. Equal
+	// endpoints prove numeric uniformity even across different integer subtypes.
+	private long addRun(RowState row, NativeExactIntegerSum sum, NativeAdjacency.KeyRunCursor lower,
+			NativeAdjacency upper, long handle, long first, long last, long size, long partners) {
+		if (ValueIds.compareOrderedIntegers(first, last) == 0) {
+			sum.addProduct(ValueIds.orderedIntegerValue(first), size * partners);
+			return 0;
+		}
+		row.cancellation.check();
+		sum.addProduct(ValueIds.orderedIntegerValue(first), partners);
+		for (long i = 1; i < size - 1; i++) {
+			row.cancellation.poll((int) i);
+			long id = reduction == Reduction.SUM_LOWER ? lower.neighborAt(i) : upper.neighborAt(handle, i);
+			sum.addProduct(ValueIds.orderedIntegerValue(id), partners);
+		}
+		sum.addProduct(ValueIds.orderedIntegerValue(last), partners);
+		return size - 2;
+	}
+
+	private BigInteger reduce(RowState row, GroupConsumer output, NativeExactIntegerSum sum) throws IOException {
 		row.cancellation.check();
 		boolean self = left == right;
 		try (var probe = row.source.newProbe(row.cursorCancellation());
@@ -189,10 +243,13 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 			}
 			// Both totals fit a signed int, so even the unfiltered cross product fits a signed long.
 			long count = 0;
-			var sum = reduction == Reduction.COUNT ? null : new NativeExactIntegerSum();
 			long groups = 0;
 			long comparisons = 0;
 			long pairs = 0;
+			long completeRuns = 0;
+			long emptyRuns = 0;
+			long boundaryReads = 0;
+			long sumInteriorReads = 0;
 			int tick = 0;
 			try (var cursor = x.openKeyRunCursor()) {
 				if (cursor == null) {
@@ -205,13 +262,39 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 						if (n <= 0) {
 							return null;
 						}
+						long previous;
+						if (n >= ENDPOINT_THRESHOLD && cursor.runHandle() > 0) {
+							previous = cursor.neighborInContextSpan(0);
+							long last = cursor.neighborInContextSpan(n - 1);
+							boundaryReads += 2;
+							comparisons++;
+							if (ValueIds.compareOrderedIntegers(previous, last) == 0) {
+								row.cancellation.check();
+								groups++;
+								pairs += n * n;
+								if (!inclusive) {
+									emptyRuns++;
+									continue;
+								}
+								completeRuns++;
+								count += n * n;
+								if (sum != null) {
+									sum.addProduct(ValueIds.orderedIntegerValue(previous), n * n);
+								}
+								if (output != null) {
+									sum = emitGroup(output, cursor.key(), n * n, sum);
+								}
+								continue;
+							}
+						} else {
+							previous = cursor.neighborAt(0);
+						}
 						// Two independent slots range over the same quads. The first position of
 						// each numeric tie is the number of strictly smaller partners for every
 						// occurrence, regardless of datatype or context. Swapping slots is a
 						// bijection, so the inclusive count is the complement of this strict count.
 						long strictlySmaller = 0;
 						long strict = 0;
-						long previous = cursor.neighborAt(0);
 						for (long i = 1; i < n; i++) {
 							row.cancellation.poll(tick++);
 							long current = cursor.neighborAt(i);
@@ -254,15 +337,52 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 					pairs += n * m;
 					long i = 0;
 					long j = 0;
-					long a = cursor.neighborAt(0);
-					long b = y.neighborAt(handle, 0);
+					long a;
+					long b;
+					boolean advanceLower;
+					if (n >= ENDPOINT_THRESHOLD && m >= ENDPOINT_THRESHOLD && cursor.runHandle() > 0) {
+						// The first comparison determines which single far endpoint
+						// could prove the whole product. Avoid filling either run's
+						// ordinary neighbor window until its interior is actually needed.
+						a = cursor.neighborInContextSpan(0);
+						b = y.neighborInContextSpan(handle, 0);
+						boundaryReads += 3;
+						comparisons += 2;
+						advanceLower = qualifies(a, b);
+						if (advanceLower) {
+							long last = cursor.neighborInContextSpan(n - 1);
+							if (qualifies(last, b)) {
+								completeRuns++;
+								count += n * m;
+								if (reduction == Reduction.SUM_LOWER) {
+									sumInteriorReads += addRun(row, sum, cursor, y, handle, a, last, n, m);
+								} else if (reduction == Reduction.SUM_UPPER) {
+									long end = y.neighborInContextSpan(handle, m - 1);
+									boundaryReads++;
+									sumInteriorReads += addRun(row, sum, cursor, y, handle, b, end, m, n);
+								}
+								row.cancellation.check();
+								if (output != null) {
+									sum = emitGroup(output, cursor.key(), n * m, sum);
+								}
+								continue;
+							}
+						} else if (!qualifies(a, y.neighborInContextSpan(handle, m - 1))) {
+							row.cancellation.check();
+							emptyRuns++;
+							continue;
+						}
+					} else {
+						a = cursor.neighborAt(0);
+						b = y.neighborAt(handle, 0);
+						advanceLower = qualifies(a, b);
+						comparisons++;
+					}
 					// Ordered subtypes share a biased numeric axis. Compare values, ignoring the low
 					// datatype bits. Every remaining right-hand quad contributes, including repeated contexts.
 					while (true) {
 						row.cancellation.poll(tick++);
-						comparisons++;
-						int cmp = ValueIds.compareOrderedIntegers(a, b);
-						if (cmp < 0 || inclusive && cmp == 0) {
+						if (advanceLower) {
 							count += m - j;
 							if (reduction == Reduction.SUM_LOWER) {
 								sum.addProduct(ValueIds.orderedIntegerValue(a), m - j);
@@ -281,6 +401,8 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 							}
 							b = y.neighborAt(handle, j);
 						}
+						advanceLower = qualifies(a, b);
+						comparisons++;
 					}
 					// Exhausting the lower run leaves a suffix that pairs with every lower quad.
 					if (reduction == Reduction.SUM_UPPER && j < m) {
@@ -303,10 +425,18 @@ record LmdbNativeIntegerPairCount(long left, long right, boolean inclusive, long
 				}
 			}
 			LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "integerPairRunsActual", groups);
+			LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "integerPairCompleteRunsActual", completeRuns);
+			LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "integerPairEmptyRunsActual", emptyRuns);
+			LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "integerPairBoundaryReadsActual", boundaryReads);
+			LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "integerPairSumInteriorReadsActual",
+					sumInteriorReads);
+			// Only qualifying comparisons replace pair tests. A complete product can also
+			// compare the endpoints of its selected SUM operand for numeric uniformity.
+			LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "integerPairUniformChecksActual",
+					self || reduction == Reduction.COUNT ? 0 : completeRuns);
 			LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "integerPairComparisonsActual", comparisons);
 			LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "integerPairsAvoidedActual", pairs - comparisons);
-			// Grouped execution emitted each aggregate above and returns the total pair count.
-			return output != null || sum == null ? BigInteger.valueOf(count) : sum.integer();
+			return BigInteger.valueOf(count);
 		}
 	}
 }

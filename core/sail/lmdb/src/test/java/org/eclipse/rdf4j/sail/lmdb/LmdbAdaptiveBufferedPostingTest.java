@@ -127,6 +127,17 @@ class LmdbAdaptiveBufferedPostingTest {
 					}))
 							.isEqualTo(~offset);
 				}
+				// Physical row zero is the only match. Selection order puts it after
+				// duplicate misses and leaves an unconsumed suffix on either side.
+				long[] column = { hit, ids[0] };
+				int[] selection = new int[300];
+				for (int i = 12; i < 190; i++) {
+					selection[i] = 1;
+				}
+				assertThat(LmdbLiteralPostingLookup.skipSelected(funded, i -> column[selection[i]], 12, 288, () -> {
+				})).isEqualTo(190);
+				assertThat(LmdbLiteralPostingLookup.skipSelected(funded, i -> column[selection[i]], 190, 288, () -> {
+				})).isEqualTo(~190);
 				var keys = view.lexicalKeys();
 				int cut = 0;
 				for (int page = 0; page < 64; page++) {

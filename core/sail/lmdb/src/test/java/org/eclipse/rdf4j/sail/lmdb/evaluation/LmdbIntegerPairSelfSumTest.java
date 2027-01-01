@@ -71,10 +71,14 @@ class LmdbIntegerPairSelfSumTest {
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			String global = "SELECT (SUM(?y) AS ?n) WHERE { ?s <urn:score> ?x ; <urn:score> ?y FILTER (?x %s ?y) }";
 			String grouped = global.replace("SELECT ", "SELECT ?s ") + " GROUP BY ?s";
+			String measures = "(COUNT(*) AS ?pairs) (AVG(?y) AS ?mean) WHERE";
 			for (String op : List.of("<", "<=", ">", ">=")) {
 				var sum = check(actual, generic, global.formatted(op), 1, 113);
 				assertThat(sum).isGreaterThan(BigInteger.valueOf(Long.MAX_VALUE));
 				check(actual, generic, grouped.formatted(op), op.length() == 1 ? 2 : 3, 113);
+				check(actual, generic, global.formatted(op).replace("WHERE", measures), 1, 113);
+				check(actual, generic, grouped.formatted(op).replace("WHERE", measures),
+						op.length() == 1 ? 2 : 3, 113);
 			}
 			String empty = global.formatted("<").replace("urn:score", "urn:empty");
 			assertThat(check(actual, generic, empty, 1, 31)).isEqualTo(BigInteger.ZERO);
@@ -82,6 +86,7 @@ class LmdbIntegerPairSelfSumTest {
 			// A single 32-by-32 tie overflows the product itself before any additions.
 			assertThat(check(actual, generic, empty.replace("?x < ?y", "?x <= ?y"), 1, 31))
 					.isEqualTo(BigInteger.ONE.shiftLeft(64).negate());
+			check(actual, generic, empty.replace("WHERE", measures).replace("?x < ?y", "?x <= ?y"), 1, 31);
 			check(actual, generic, global.formatted("<").replace("SUM(?y)", "SUM(DISTINCT ?y)"), 1, 0);
 			for (var con : List.of(actual, generic)) {
 				con.add(mixed, score, vf.createLiteral("invalid"));

@@ -485,8 +485,14 @@ final class LmdbLexicalPostingBlock {
 
 	// A complete ordered block has no duplicate IDs. A hit needs no further bound check.
 	boolean containsOrdered(long target) {
+		return orderedSearch(target) > 0;
+	}
+
+	// A positive result is a one-based hit. On a miss retain the complemented
+	// insertion point so a batch can consume a certified gap without a second seek.
+	int orderedSearch(long target) {
 		if (packed) {
-			return searchPacked(target, BATCH_SIZE, true) != 0;
+			return searchPacked(target, BATCH_SIZE, true);
 		}
 		int lo = 0;
 		int hi = BATCH_SIZE;
@@ -494,7 +500,7 @@ final class LmdbLexicalPostingBlock {
 			int mid = (lo + hi) >>> 1;
 			int cmp = Long.compareUnsigned(id(mid), target);
 			if (cmp == 0) {
-				return true;
+				return mid + 1;
 			}
 			if (cmp < 0) {
 				lo = mid + 1;
@@ -502,7 +508,7 @@ final class LmdbLexicalPostingBlock {
 				hi = mid;
 			}
 		}
-		return false;
+		return ~lo;
 	}
 
 	private int searchPacked(long target, int end, boolean exact) {
@@ -523,7 +529,7 @@ final class LmdbLexicalPostingBlock {
 			}
 		}
 		if (lo == 0) {
-			return 0;
+			return exact ? ~0 : 0;
 		}
 		int group = lo - 1;
 		hi = Math.min(end, lo * Long.SIZE);
@@ -541,7 +547,7 @@ final class LmdbLexicalPostingBlock {
 				hi = mid;
 			}
 		}
-		return exact ? 0 : lo;
+		return exact ? ~lo : lo;
 	}
 
 	long id(int index) {

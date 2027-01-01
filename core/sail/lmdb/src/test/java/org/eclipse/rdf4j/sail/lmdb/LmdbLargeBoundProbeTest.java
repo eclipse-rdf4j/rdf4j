@@ -17,9 +17,11 @@ import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.File;
 import java.nio.file.Files;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongPredicate;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Literal;
@@ -102,6 +104,7 @@ class LmdbLargeBoundProbeTest {
 			direct.publishedStateForTest().base().awaitLexicalForTest();
 			var values = store.getBackingStore().valueStore();
 			long upper = values.getId(last);
+			long[] suffix = new long[1024];
 			var telemetry = new LmdbPostingTelemetry();
 			var report = new SingletonSet();
 			report.setRuntimeTelemetryEnabled(true);
@@ -113,6 +116,7 @@ class LmdbLargeBoundProbeTest {
 				assertThat(screen.test(upper)).isFalse();
 				for (int i = 0; i < 1024; i++) {
 					long id = values.getId(vf.createLiteral("late-" + i, "en"));
+					suffix[i] = id;
 					assertThat(Long.compareUnsigned(id, upper)).isPositive();
 					assertThat(screen.test(id)).isTrue();
 				}
@@ -122,6 +126,9 @@ class LmdbLargeBoundProbeTest {
 			assertThat(report.getLongMetricActual("lexicalFoldedTailProbesActual")).isOne();
 			assertThat(report.getLongMetricActual("lexicalFoldedFenceMissesActual")).isEqualTo(1024);
 
+			Arrays.sort(suffix);
+			long predicate = values.getId(label);
+			checkSuffixWindows(direct, predicate, values.getId(vf.createIRI("urn:type")), suffix, upper);
 			direct.eagerFoldingForTest(false);
 			long start = direct.publishedStateForTest().baseRevision();
 			var subject = vf.createIRI("urn:late:1023");
@@ -142,9 +149,11 @@ class LmdbLargeBoundProbeTest {
 					assertThat(screen.test(id)).isFalse();
 					assertThat(screen.test(upper)).isFalse();
 					assertThat(screen.test(values.getId(vf.createLiteral("late-1023", "en")))).isTrue();
+					checkStop(screen, suffix, id);
 				}
 				writer.remove(subject, label, added);
 				assertThat(direct.publishedStateForTest().overlays().generationCount()).isEqualTo(2);
+				checkCurrentStop(direct, predicate, suffix, id);
 				assertSuffix(writer, Suffix.TOUCHED, last);
 				assertSuffix(inserted, Suffix.TOUCHED, last, added);
 				writer.add(subject, label, added);
@@ -154,22 +163,25 @@ class LmdbLargeBoundProbeTest {
 				try (var pin = direct.acquire(start + 3);
 						var view = direct.adjacency(pin, values.getId(label), false, true)) {
 					var edited = (LmdbDirectNativeAdjacency) view;
-					assertThat(edited.postingExceptions(bytes -> true)).isNull();
-					assertThat(edited.postingExceptions(bytes -> false, true)).isNull();
+					assertThat(edited.postingExceptions(bytes -> bytes < 56L)).isNull();
+					assertThat(edited.postingExceptions(bytes -> false)).isNull();
 					// The same key must escape exclusion through insertion, tombstone and reuse.
-					assertThat(edited.postingExceptions(bytes -> bytes <= 32L + 64L * Long.BYTES, true))
-							.containsSubsequence(id, id, id);
+					assertThat(edited.postingExceptions(bytes -> bytes == 56L))
+							.containsExactly(id, id, id);
 				}
 
+				checkCurrentStop(direct, predicate, suffix, id);
 				// Fold through the deletion, leaving the reinsert in the overlay.
 				direct.consolidatePrefixNowForTest(2);
 				assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + 2);
 				assertThat(direct.publishedStateForTest().overlays().generationCount()).isOne();
+				checkCurrentStop(direct, predicate, suffix, id);
 				assertSuffix(writer, Suffix.TOUCHED, last, added);
 				assertSuffix(old, Suffix.BASE, last);
 				assertSuffix(inserted, Suffix.TOUCHED, last, added);
 				direct.consolidateNowForTest();
 				assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + 3);
+				checkCurrentStop(direct, predicate, suffix, id);
 				assertSuffix(writer, Suffix.TOUCHED, last, added);
 				assertSuffix(old, Suffix.BASE, last);
 				assertSuffix(inserted, Suffix.TOUCHED, last, added);
@@ -177,8 +189,10 @@ class LmdbLargeBoundProbeTest {
 				// Install a fresh posting with the new ID as its tail while the old fence remains pinned.
 				assertThat(direct.rebuildNowForTest()).isTrue();
 				direct.publishedStateForTest().base().awaitLexicalForTest();
+				// With a new physical posting, the same stop now comes from its next candidate.
+				checkCurrentStop(direct, predicate, suffix, id);
 				assertSuffix(writer, Suffix.REBUILT, last, added);
-				// Two commits with 66 rows exceed the bounded multi-generation fence.
+				// These two commits have 66 rows but only the deletion affects the requested predicate.
 				writer.remove(subject, label, added);
 				writer.begin();
 				var other = vf.createIRI("urn:unrelated");
@@ -186,6 +200,30 @@ class LmdbLargeBoundProbeTest {
 					writer.add(vf.createIRI("urn:other:" + i), other, vf.createLiteral("other-" + i));
 				}
 				writer.commit();
+				var overlays = direct.publishedStateForTest().overlays();
+				assertThat(overlays.generationCount()).isEqualTo(2);
+				assertThat(overlays.generation(0).rowCount() + overlays.generation(1).rowCount()).isEqualTo(66);
+				try (var pin = direct.acquire(direct.publishedStateForTest().appliedRevision());
+						var view = (LmdbDirectNativeAdjacency) direct.adjacency(pin, predicate, false, true)) {
+					assertThat(view.postingExceptions(bytes -> bytes == 40L)).containsExactly(id);
+					var screen = LmdbLiteralPostingLookup.exclusions(view, "com", true, bytes -> true);
+					assertThat(screen).isNotNull();
+					checkStop(screen, suffix, id);
+				}
+				assertSuffix(writer, Suffix.REBUILT, last);
+
+				// Even a perfect directory needs 65 incoming visits here. The new subjects lack
+				// the company edge, so the joined result and the 1,024 late decoys stay fixed.
+				writer.begin();
+				for (int i = 0; i < 65; i++) {
+					writer.add(vf.createIRI("urn:extra:" + i), label, vf.createLiteral("extra-" + i, "en"));
+				}
+				writer.commit();
+				try (var pin = direct.acquire(direct.publishedStateForTest().appliedRevision());
+						var view = (LmdbDirectNativeAdjacency) direct.adjacency(pin, predicate, false, true)) {
+					assertThat(view.postingExceptions(bytes -> true)).isNull();
+					assertThat(LmdbLiteralPostingLookup.exclusions(view, "com", true, bytes -> true)).isNull();
+				}
 				assertSuffix(writer, Suffix.CHANGED, last);
 				assertSuffix(old, Suffix.BASE, last);
 				inserted.rollback();
@@ -195,6 +233,107 @@ class LmdbLargeBoundProbeTest {
 			repo.shutDown();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void checkSuffixWindows(LmdbDirectAdjacencyStore direct, long predicate, long other,
+			long[] suffix, long upper) throws Exception {
+		var telemetry = new LmdbPostingTelemetry();
+		var report = new SingletonSet();
+		report.setRuntimeTelemetryEnabled(true);
+		try (var pin = direct.acquire(direct.publishedStateForTest().appliedRevision());
+				var view = direct.adjacency(pin, predicate, false, true);
+				var scope = new LmdbRuntimeProperties(null, telemetry).activateSail()) {
+			var screen = LmdbLiteralPostingLookup.exclusions(view, "com", true, bytes -> bytes <= 1024);
+			assertThat(screen).isNotNull();
+			long[] batch = new long[suffix.length * 4];
+			for (int i = 0; i < suffix.length; i++) {
+				batch[4 * i + TripleIndex.OBJ_IDX] = suffix[i];
+			}
+			for (int from = 0; from < suffix.length; from += 256) {
+				assertThat(skip(screen, batch, from, suffix.length)).isEqualTo(from + 256);
+			}
+			telemetry.report(report);
+			assertThat(report.getLongMetricActual("lexicalFoldedFenceMissesActual")).isEqualTo(4);
+			assertThat(report.getLongMetricActual("lexicalFoldedRangeRowsActual")).isEqualTo(1020);
+			assertThat(skip(screen, batch, 7, 70)).isEqualTo(7);
+			assertThat(skip(screen, batch, 7, 71)).isEqualTo(71);
+			var cancelled = new CancellationException();
+			assertThatThrownBy(() -> LmdbLiteralPostingLookup.skipExcluded(screen, batch, 7, 512, () -> {
+				throw cancelled;
+			})).isSameAs(cancelled);
+			assertThat(skip(screen, batch, 7, 512)).isEqualTo(263);
+			int at = 4 * 96 + TripleIndex.OBJ_IDX;
+			batch[at] = suffix[95];
+			assertThat(skip(screen, batch, 0, 256)).isEqualTo(256);
+			for (long invalid : new long[] { 0, -1, suffix[0], upper }) {
+				batch[at] = invalid;
+				assertThat(skip(screen, batch, 0, 256)).as("unproven ID %s", invalid).isEqualTo(96);
+			}
+			assertThat(skip(screen, batch, 96, 256)).isEqualTo(~96);
+			assertThat(LmdbLiteralPostingLookup.sequential(screen, bytes -> false)).isSameAs(screen);
+			var sequential = LmdbLiteralPostingLookup.sequential(screen, bytes -> true);
+			for (long id : suffix) {
+				assertThat(sequential.test(id)).isTrue();
+			}
+			telemetry.report(report);
+			assertThat(report.getLongMetricActual("lexicalFoldedCarriedMissesActual")).isEqualTo(suffix.length - 2);
+			assertThat(sequential.test(upper)).isFalse();
+			assertThat(sequential.test(suffix[0])).isTrue();
+			assertThat(sequential.test(upper)).isFalse();
+			assertThat(sequential.test(suffix[0])).isTrue();
+			assertThat(sequential.test(suffix[1])).isTrue();
+			// A bounded prefix can switch from point calls to the quad buffer
+			// on the same cursor. The invalid row at offset 96 must stop both.
+			assertThat(skip(sequential, batch, 2, 256)).isEqualTo(96);
+			assertThat(skip(sequential, batch, 96, 256)).isEqualTo(~96);
+			var rebound = (LmdbDirectNativeAdjacency) view;
+			rebound.rebind(other, direct.publishedStateForTest().base().bindPredicate(other));
+			assertThatThrownBy(() -> sequential.test(suffix[2])).isInstanceOf(IllegalStateException.class);
+			assertThatThrownBy(() -> skip(sequential, batch, 2, 256)).isInstanceOf(IllegalStateException.class);
+			rebound.rebind(predicate, direct.publishedStateForTest().base().bindPredicate(predicate));
+			// Returning to the original predicate creates a new key domain.
+			assertThatThrownBy(() -> sequential.test(suffix[2])).isInstanceOf(IllegalStateException.class);
+			var fresh = LmdbLiteralPostingLookup.exclusions(rebound, "com", true, bytes -> true);
+			assertThat(fresh).isNotNull();
+			assertThat(LmdbLiteralPostingLookup.sequential(fresh, bytes -> true).test(suffix[2])).isTrue();
+		}
+	}
+
+	private static int skip(LongPredicate screen, long[] batch, int from, int end) {
+		return LmdbLiteralPostingLookup.skipExcluded(screen, batch, from, end, () -> {
+		});
+	}
+
+	private static void checkCurrentStop(LmdbDirectAdjacencyStore direct, long predicate, long[] suffix,
+			long id) throws Exception {
+		try (var pin = direct.acquire(direct.publishedStateForTest().appliedRevision());
+				var view = direct.adjacency(pin, predicate, false, true)) {
+			var screen = LmdbLiteralPostingLookup.exclusions(view, "com", true, bytes -> true);
+			assertThat(screen).isNotNull();
+			checkStop(screen, suffix, id);
+		}
+	}
+
+	private static void checkStop(LongPredicate screen, long[] suffix, long id) {
+		// Even a tombstone is outside the old posting's proof. Start a second window
+		// at that exact row to distinguish an unchecked boundary from a positive probe.
+		assertThat(suffix[0]).isPositive();
+		assertThat(id).isGreaterThan(suffix[95]);
+		long[] batch = new long[256 * 4];
+		for (int i = 0; i < 256; i++) {
+			batch[4 * i + TripleIndex.OBJ_IDX] = i < 96 ? suffix[i] : id;
+		}
+		assertThat(skip(screen, batch, 0, 256)).isEqualTo(96);
+		assertThat(skip(screen, batch, 96, 256)).isEqualTo(~96);
+		var sequential = LmdbLiteralPostingLookup.sequential(screen, bytes -> true);
+		assertThat(skip(sequential, batch, 0, 256)).isEqualTo(96);
+		assertThat(skip(sequential, batch, 96, 256)).isEqualTo(~96);
+		for (int i = 0; i < 96; i++) {
+			assertThat(sequential.test(suffix[i])).isTrue();
+		}
+		assertThat(sequential.test(id)).isFalse();
+		assertThat(sequential.test(suffix[10])).isTrue();
+		assertThat(sequential.test(id)).isFalse();
 	}
 
 	private static Literal seedSuffix(RepositoryConnection writer) {
@@ -265,6 +404,13 @@ class LmdbLargeBoundProbeTest {
 					base.awaitLexicalForTest();
 					assertThat(base.lexicalDiagnostics()).contains("restored+replay");
 				}
+				var values = store.getBackingStore().valueStore();
+				long[] suffix = new long[96];
+				for (int i = 0; i < suffix.length; i++) {
+					suffix[i] = values.getId(vf.createLiteral("late-" + i, "en"));
+				}
+				Arrays.sort(suffix);
+				checkCurrentStop(direct, values.getId(vf.createIRI(LABEL)), suffix, values.getId(added));
 				assertSuffix(writer, Suffix.TOUCHED, last, added);
 			} finally {
 				repo.shutDown();
@@ -296,10 +442,12 @@ class LmdbLargeBoundProbeTest {
 		assertThat(work(root, "lexicalCandidateIdsActual")).isZero();
 		long probes = work(root, "lexicalMembershipProbesActual");
 		long misses = work(root, "lexicalFoldedFenceMissesActual");
+		long carried = work(root, "lexicalFoldedCarriedMissesActual");
 		long tail = work(root, "lexicalFoldedTailProbesActual");
 		if (generation == Suffix.CHANGED) {
 			// Changed keys decline the old fence, then retire the unproductive screen after sampling.
 			assertThat(probes).isEqualTo(64);
+			assertThat(carried).isZero();
 			assertThat(misses).isZero();
 			assertThat(tail).isZero();
 			assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).isEqualTo(1024 + expected.length);
@@ -310,9 +458,12 @@ class LmdbLargeBoundProbeTest {
 			}
 			if (generation != Suffix.REBUILT) {
 				assertThat(tail).isLessThanOrEqualTo(1);
-				assertThat(misses).isGreaterThanOrEqualTo(probes - expected.length);
+				assertThat(misses + carried).isGreaterThanOrEqualTo(probes - expected.length);
+				assertThat(carried).isPositive();
+				assertThat(misses).isPositive().isLessThan(probes);
 			} else {
-				assertThat(tail).isGreaterThan(900);
+				assertThat(tail + carried).isGreaterThan(900);
+				assertThat(tail).isPositive();
 				assertThat(misses).isZero();
 			}
 		}
@@ -385,8 +536,9 @@ class LmdbLargeBoundProbeTest {
 			// "Com", "Com-no-yes" and the true hit require the original filter.
 			assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).as("long joined residuals")
 					.isLessThanOrEqualTo(5);
+			long ranges = work(root, "lexicalFoldedRangeRowsActual");
 			assertThat(work(root, "lexicalFoldedFenceMissesActual")
-					+ work(root, "lexicalFoldedBlockProbesActual")).isEqualTo(1024);
+					+ work(root, "lexicalFoldedBlockProbesActual") + ranges).isEqualTo(1024);
 			assertThat(work(root, "lexicalFoldedTailProbesActual")).isPositive();
 			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(reserved);
 		} finally {
@@ -602,8 +754,16 @@ class LmdbLargeBoundProbeTest {
 			}
 			var root = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 			assertThat(work(root, "lexicalCandidateIdsActual")).isZero();
-			assertThat(work(root, "lexicalFoldedFenceMissesActual")).isEqualTo(disjoint);
-			assertThat(work(root, "lexicalFoldedBlockProbesActual")).isEqualTo(1024 - disjoint);
+			long fences = work(root, "lexicalFoldedFenceMissesActual");
+			long blocks = work(root, "lexicalFoldedBlockProbesActual");
+			long ranges = work(root, "lexicalFoldedRangeRowsActual");
+			// A single physical lookup accounts for the first rejection of each window.
+			// Subsequent skips may cross from a disjoint fence into a block's interior.
+			assertThat(fences + blocks + ranges).isEqualTo(1024);
+			assertThat(fences).isBetween(1L, disjoint);
+			assertThat(blocks).isBetween(0L, 1024 - disjoint);
+			assertThat(ranges).isPositive();
+			assertThat(fences + blocks).isLessThan(1024);
 			assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).as("joined residuals")
 					.isLessThanOrEqualTo(mixed ? 3 : 2);
 			if (mixed) {
@@ -612,6 +772,29 @@ class LmdbLargeBoundProbeTest {
 					checkJoinedLimit(writer, strategy, " LIMIT 1", false);
 					checkJoinedLimit(writer, strategy, " LIMIT 3", false);
 					checkJoinedLimit(writer, strategy, " LIMIT 3", true);
+				}
+			} else {
+				direct.eagerFoldingForTest(false);
+				var hit = vf.createLiteral("Com", "en");
+				long id = values.getId(hit);
+				long decoy = values.getId(vf.createLiteral("co-om-cm-0", "en"));
+				try (var pin = direct.acquire(facts.baseRevision());
+						var before = direct.adjacency(pin, predicate, false, true)) {
+					writer.add(vf.createIRI("urn:a"), vf.createIRI(LABEL), hit, vf.createIRI("urn:otherGraph"));
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					try (var current = direct.acquire(direct.publishedStateForTest().appliedRevision());
+							var updated = (LmdbDirectNativeAdjacency) direct.adjacency(current, predicate, false,
+									true)) {
+						assertThat(updated.basePostingKeysVisible()).isTrue();
+						assertThat(updated.baseWeightsVisible()).isFalse();
+						assertThat(updated.lexicalKeys()).isNull();
+						assertThat(before.size(before.find(id))).isOne();
+						assertThat(updated.size(updated.find(id))).isEqualTo(2);
+						var screen = LmdbLiteralPostingLookup.exclusions(updated, "com", true, bytes -> true);
+						assertThat(screen).isNotNull();
+						assertThat(screen.test(id)).isFalse();
+						assertThat(screen.test(decoy)).isTrue();
+					}
 				}
 			}
 			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(reserved);
@@ -645,7 +828,8 @@ class LmdbLargeBoundProbeTest {
 		}
 		var plan = select.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 		long calls = work(plan, "nativeRowTermDomainEvaluationsActual");
-		long probes = work(plan, "lexicalFoldedFenceMissesActual") + work(plan, "lexicalFoldedBlockProbesActual");
+		long probes = work(plan, "lexicalFoldedFenceMissesActual") + work(plan, "lexicalFoldedBlockProbesActual")
+				+ work(plan, "lexicalFoldedRangeRowsActual") + work(plan, "lexicalFoldedCarriedMissesActual");
 		assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(reserved);
 		if (firstOnly) {
 			assertThat(calls).as(strategy + suffix).isOne();

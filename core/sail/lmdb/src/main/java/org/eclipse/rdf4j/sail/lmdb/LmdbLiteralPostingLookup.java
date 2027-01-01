@@ -12,10 +12,12 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.Arrays;
+import java.util.function.IntToLongFunction;
 import java.util.function.LongPredicate;
 import java.util.function.LongUnaryOperator;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 
 /** Internal bridge for the evaluator. Keep the optional physical shortcut outside the adjacency SPI. */
@@ -53,19 +55,27 @@ public final class LmdbLiteralPostingLookup {
 		var owner = LmdbLexicalChanges.postings(facts);
 		boolean physical = owner != null && !owner.hasCompactPostings() && facts.foldedRanks == null;
 		long[] touched;
-		if (local.basePostingKeysVisible()) {
+		boolean keysVisible = local.basePostingKeysVisible();
+		if (keysVisible) {
 			touched = null;
 		} else if (local instanceof LmdbDirectNativeAdjacency direct && dualAccessEnabled()
-				&& (physical || changes != null && (facts.pairedCorrections != null || facts.partialPair != null))) {
-			// Regular postings use physical IDs. A complete exception list lets us test
-			// unchanged IDs against the pinned base without assuming visible rank stability.
-			touched = changes == null ? direct.postingExceptions(reserve, true) : direct.postingExceptions(reserve);
+				&& (physical || owner != null && owner.hasCompactPostings()
+						|| changes != null && (facts.pairedCorrections != null || facts.partialPair != null))) {
+			// Both owners can look up an original ID without using a visible row number.
+			// Require a complete directory of touched IDs, including tombstones.
+			// Live touches must take precedence over every sealed correction.
+			// The same revision and visit bounds apply on either side of a fold.
+			touched = direct.postingExceptions(reserve);
 			if (touched == null) {
 				return null;
 			}
 		} else {
 			return null;
 		}
+		// A weight-only generation may hide row handles without changing a single
+		// physical key. This grants no right to reuse base degrees or graph bindings.
+		boolean physicalKeys = keysVisible && (local instanceof LmdbDirectNativeAdjacency
+				|| local.lexicalKeys() == keys);
 		LongPredicate screen;
 		if (changes != null) {
 			// A sealed correction may recycle an old ID. Only the unmodified IDs can be screened.
@@ -80,7 +90,7 @@ public final class LmdbLiteralPostingLookup {
 				// Corrected enumeration and bound probes use the same original physical IDs.
 				// The exception directory below covers edits independently of their count or new rank.
 				boolean mixed = !large && facts.mixedWeightsProven && facts.known == facts.pages
-						&& local.lexicalKeys() == keys && facts.pages == keys.pageCount();
+						&& physicalKeys && facts.pages == keys.pageCount();
 				if (!large && !mixed && !changes.boundedLiteralExceptions()) {
 					return null;
 				}
@@ -94,7 +104,7 @@ public final class LmdbLiteralPostingLookup {
 			screen = facts.characters.compactPostings().exclusions(needle, lower);
 		} else if (dualAccessEnabled() && facts.foldedRanks == null
 				&& facts.known == facts.pages && facts.literals == facts.pages
-				&& (touched != null || local.lexicalKeys() == keys) && facts.pages == keys.pageCount()
+				&& (touched != null || physicalKeys) && facts.pages == keys.pageCount()
 				&& facts.characters.covers(local.base.csfBase().quadCount(local.summaryOrdinal(), local.plane))) {
 			screen = facts.characters.foldedExclusions(needle, lower, reserve, false);
 		} else {
@@ -119,25 +129,135 @@ public final class LmdbLiteralPostingLookup {
 		var partial = facts.partialPair;
 		var pair = partial == null ? facts.pairedCorrections : partial.indexes();
 		LongPredicate edits = fenced == null ? null : pairedMisses(pair, needle, lower, reserve);
-		long predicate = local.summaryPredicate();
-		LongPredicate checked = id -> {
+		var checked = new ScopedScreen(local, keys, local.summaryPredicate(), screen, touched, changes, fenced, edits,
+				partial);
+		if (screen instanceof LmdbCompactLiteralPostings.GapScreen
+				&& owner.hasCompactPostings() && dualAccessEnabled() && (touched != null || local.lexicalKeys() == keys)
+				&& facts.pages == keys.pageCount()
+				&& (changes != null || facts.known == facts.pages && facts.literals == facts.pages)) {
+			return owner.compactPostings().buffered(new LmdbCompactLiteralPostings.GapScreen() {
+				@Override
+				public long gap(long id, boolean range) {
+					return checked.reject(id, range);
+				}
+
+				@Override
+				public void checkBinding() {
+					checked.checkBinding();
+				}
+			}, reserve, changes, touched);
+		}
+		return checked;
+	}
+
+	// Apply exactly the same scope and correction rules to point and batch access.
+	// Only a compact screen may supply ranks to Buffered. Physical gaps are clipped
+	// here, in ID order, before the join can consume any part of the range.
+	private record ScopedScreen(LmdbObjectSummaryAdjacency local, KeyDomain keys, long predicate,
+			LongPredicate screen, long[] touched, LmdbLexicalChanges changes, LongPredicate fenced,
+			LongPredicate edits, LmdbPageSummaries.PartialPair partial) implements LongPredicate {
+		@Override
+		public boolean test(long id) {
+			return reject(id, false) != 0;
+		}
+
+		private void checkBinding() {
 			if (local.postingGapKeys() != keys || local.summaryPredicate() != predicate) {
 				throw new IllegalStateException("Posting screen used after predicate rebind");
 			}
-			if (touched != null && Arrays.binarySearch(touched, id) >= 0) {
-				return false;
+		}
+
+		private long reject(long id, boolean range) {
+			checkBinding();
+			int at = touched == null ? -1 : Arrays.binarySearch(touched, id);
+			if (at >= 0) {
+				return 0;
 			}
 			if (changes != null && (fenced == null ? changes.contains(id) : fenced.test(id))) {
-				return edits != null && (partial == null || !partial.unknown(id)) && edits.test(id);
+				return edits != null && (partial == null || !partial.unknown(id)) && edits.test(id) ? -1 : 0;
 			}
-			return screen.test(id);
-		};
-		if (touched == null && owner.hasCompactPostings() && dualAccessEnabled() && local.lexicalKeys() == keys
-				&& facts.pages == keys.pageCount()
-				&& (changes != null || facts.known == facts.pages && facts.literals == facts.pages)) {
-			return owner.compactPostings().buffered(checked, reserve, needle, lower, changes);
+			if (screen instanceof LmdbCompactLiteralPostings.GapScreen compact) {
+				return compact.gap(id, range);
+			}
+			if (!(screen instanceof LmdbTrigramIndex.PhysicalScreen ordered)) {
+				return screen.test(id) ? -1 : 0;
+			}
+			long stop = ordered.excludedUntil(id, range);
+			if (stop <= 0) {
+				return stop;
+			}
+			return clipGap(id, stop, touched, changes, at);
 		}
-		return checked;
+	}
+
+	/**
+	 * Adapt a cursor-owned posting to scalar calls from the IR and factorized readers. A refusal retains the point
+	 * probe. A compact owner requires its own rank check on each input.
+	 */
+	public static LongPredicate sequential(LongPredicate screen, LongPredicate reserve) {
+		if (screen instanceof LmdbCompactLiteralPostings.Buffered compact) {
+			compact.enableSequential(reserve);
+			return compact;
+		}
+		if (!(screen instanceof ScopedScreen scoped) || !(scoped.screen instanceof LmdbTrigramIndex.PhysicalScreen)
+				|| !reserve.test(64L)) {
+			return screen;
+		}
+		return new PhysicalWindow(scoped, LmdbRuntimeProperties.active().postingTelemetry);
+	}
+
+	private static final class PhysicalWindow implements LongPredicate {
+		private final ScopedScreen scoped;
+		private final LmdbPostingTelemetry telemetry;
+		private long previous;
+		private long limit;
+
+		private PhysicalWindow(ScopedScreen scoped, LmdbPostingTelemetry telemetry) {
+			this.scoped = scoped;
+			this.telemetry = telemetry;
+		}
+
+		@Override
+		public boolean test(long id) {
+			// The last rejection and its successor certify only this positive, increasing
+			// interval. Never carry a bound over a rewind, an edit, or a possible hit.
+			if (id >= previous && id < limit) {
+				scoped.checkBinding();
+				previous = id;
+				if (telemetry != null) {
+					telemetry.carriedMiss();
+				}
+				return true;
+			}
+			boolean ordered = previous > 0 && id > previous;
+			limit = 0;
+			if (id <= 0) {
+				previous = 0;
+				return false;
+			}
+			long gap = scoped.reject(id, ordered);
+			previous = id;
+			if (gap > id) {
+				limit = gap;
+			}
+			return gap != 0;
+		}
+	}
+
+	// Call only after an exact rejection in the original owner. Both directories
+	// use physical IDs, even when the candidate fence came from a compact rank.
+	static long clipGap(long first, long stop, long[] touched, LmdbLexicalChanges changes) {
+		return clipGap(first, stop, touched, changes, touched == null ? -1 : Arrays.binarySearch(touched, first));
+	}
+
+	private static long clipGap(long first, long stop, long[] touched, LmdbLexicalChanges changes, int at) {
+		if (at >= 0) {
+			return first;
+		}
+		if (touched != null && ~at < touched.length) {
+			stop = Math.min(stop, touched[~at]);
+		}
+		return changes == null ? stop : Math.min(stop, changes.firstExceptionAtOrAfter(first));
 	}
 
 	// The caller fences touched and unknown IDs before testing either correction owner.
@@ -176,6 +296,45 @@ public final class LmdbLiteralPostingLookup {
 
 	/** Return the first unchecked position or ~from for a checked survivor in a pinned join buffer. */
 	public static int skipExcluded(LongPredicate screen, long[] batch, int from, int end, Runnable poll) {
+		return skipSelected(screen, i -> batch[(i << 2) + TripleIndex.OBJ_IDX], from, end, poll);
+	}
+
+	/** Read only the unconsumed selection. The caller owns order, lifetime and residual verification. */
+	public static int skipSelected(LongPredicate screen, IntToLongFunction batch, int from, int end, Runnable poll) {
+		// A bounded join can acquire its directory after the scalar prefix.
+		// Recheck the first buffered ID on the same pin, independently of the
+		// adapter's previous ID. An earlier scalar fence cannot authorize a batch.
+		if (screen instanceof PhysicalWindow window) {
+			screen = window.scoped;
+		}
+		if (screen instanceof ScopedScreen scoped && scoped.screen instanceof LmdbTrigramIndex.PhysicalScreen
+				&& end - from >= 64) {
+			long first = batch.applyAsLong(from);
+			long stop = first > 0 ? scoped.reject(first, true) : 0;
+			if (stop == 0) {
+				return ~from;
+			}
+			if (stop <= first) {
+				return from + 1;
+			}
+			poll.run();
+			long previous = first;
+			int next = from + 1;
+			int limit = from + Math.min(256, end - from);
+			while (next < limit) {
+				long id = batch.applyAsLong(next);
+				if (id < previous || id >= stop) {
+					break;
+				}
+				previous = id;
+				next++;
+			}
+			var telemetry = LmdbRuntimeProperties.active().postingTelemetry;
+			if (telemetry != null && next > from + 1) {
+				telemetry.foldedRange(next - from - 1);
+			}
+			return next;
+		}
 		return screen instanceof LmdbCompactLiteralPostings.Buffered buffered
 				? buffered.skip(batch, from, end, poll)
 				: from;

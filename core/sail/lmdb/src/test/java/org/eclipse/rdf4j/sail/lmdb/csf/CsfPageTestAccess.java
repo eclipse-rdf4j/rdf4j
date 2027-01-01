@@ -17,6 +17,10 @@ public final class CsfPageTestAccess {
 	private CsfPageTestAccess() {
 	}
 
+	public static long verifiedOnDemandBytes() {
+		return CsfCheckpoint.Region.VERIFIED_ON_DEMAND_BYTES.get();
+	}
+
 	public static long decodes() {
 		return CompactCsfPageReader.DECODES.sum();
 	}

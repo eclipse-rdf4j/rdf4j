@@ -536,8 +536,11 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 					hook.source.filter, scratch);
 			if (sharedExclusions != null && scratch.remainingDemand().bounded()) {
 				optionalScatter = new MembershipFilter.Scatter();
-			} else if (sharedExclusions != null && negatedWitness) {
-				sharedExclusions.tinyPosting(scratch, predicate, hook.source.filter);
+			} else if (sharedExclusions != null) {
+				if (negatedWitness) {
+					sharedExclusions.tinyPosting(scratch, predicate, hook.source.filter);
+				}
+				sharedExclusions.enableSequentialAccess();
 			}
 		} catch (IOException failure) {
 			throw new QueryEvaluationException(failure);
@@ -791,6 +794,14 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 						&& aggregate.outputs[0].kind == LmdbNativeKernelIr.AGG_COUNT_STAR;
 	}
 
+	// A static close never produces a new column. Its operands must already
+	// belong to this occurrence, regardless of which endpoint is the subject.
+	private static boolean valuesGuardOperand(LmdbNativeKernelIr.Operand operand, int key, int label) {
+		return operand.kind == LmdbNativeKernelIr.Operand.CONST
+				|| operand.kind == LmdbNativeKernelIr.Operand.COL && operand.index >= 0
+						&& (operand.index == key || operand.index == label);
+	}
+
 	// A short VALUES domain may not justify opening a posting up front. Both a complete list
 	// and a bound directory reject misses only. Possible hits still run the original expression.
 	void bindValuesDirectory(LmdbNativeKernelIr.Kernel kernel, LmdbNativeKernelBindings bindings,
@@ -810,30 +821,50 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				&& pipeline.get(end - 1) instanceof LmdbNativeKernelIr.BindAlias) {
 			end--;
 		}
-		int adjacency;
-		int label;
-		if (end == 2 && pipeline.getFirst() instanceof LmdbNativeKernelIr.SipDomainProbe join
+		if (end < 2) {
+			return;
+		}
+		// Only the domain and a single static outgoing probe may produce columns.
+		// Bound checks can multiply or discard rows but do not overwrite either
+		// operand. Leave every check, including its context multiplicity, in place.
+		int key;
+		int adjacency = -1;
+		int label = -1;
+		if (pipeline.getFirst() instanceof LmdbNativeKernelIr.SipDomainProbe join && join.domain == 0
 				&& !join.ctxActive() && join.valueCol != join.keyCol) {
+			key = join.keyCol;
 			adjacency = join.probeAdjacency;
 			label = join.valueCol;
-		} else if (end == 4 && pipeline.getFirst() instanceof LmdbNativeKernelIr.EnumerateDomain domain
-				&& pipeline.get(1) instanceof LmdbNativeKernelIr.ProbeClose close && !close.dynamic
-				&& close.key.kind == LmdbNativeKernelIr.Operand.COL && close.key.index == domain.col
-				&& close.target.kind == LmdbNativeKernelIr.Operand.CONST
-				&& pipeline.get(2) instanceof LmdbNativeKernelIr.Probe probe && !probe.ctxActive()
-				&& probe.key.kind == LmdbNativeKernelIr.Operand.COL && probe.key.index == domain.col
-				&& probe.valueCol != domain.col) {
-			adjacency = probe.adjacency;
-			label = probe.valueCol;
+		} else if (pipeline.getFirst() instanceof LmdbNativeKernelIr.EnumerateDomain domain && domain.domain == 0) {
+			key = domain.col;
 		} else {
 			return;
 		}
+		int guards = 0;
+		LmdbNativeKernelIr.FilterValue filter = null;
+		for (int i = 1; i < end; i++) {
+			var node = pipeline.get(i);
+			if (node instanceof LmdbNativeKernelIr.ProbeClose close && !close.dynamic
+					&& valuesGuardOperand(close.key, key, label) && valuesGuardOperand(close.target, key, label)) {
+				guards++;
+			} else if (adjacency < 0 && node instanceof LmdbNativeKernelIr.Probe probe && !probe.ctxActive()
+					&& probe.key.kind == LmdbNativeKernelIr.Operand.COL && probe.key.index == key
+					&& probe.valueCol != key) {
+				adjacency = probe.adjacency;
+				label = probe.valueCol;
+			} else if (label >= 0 && filter == null && node instanceof LmdbNativeKernelIr.FilterValue unary
+					&& unary.scalar == KernelScalar.Operation.CONTAINS && unary.probesUnaryMemo()
+					&& unary.args[0].kind == LmdbNativeKernelIr.Operand.COL && unary.args[0].index == label) {
+				filter = unary;
+			} else {
+				return;
+			}
+		}
+		if (filter == null || adjacency < 0 || views[adjacency] == null) {
+			return;
+		}
 		var request = adjacencyRequests[adjacency];
-		if (!request.bySubject || label < 0 || views[adjacency] == null
-				|| !(pipeline.get(end - 1) instanceof LmdbNativeKernelIr.FilterValue filter)
-				|| filter.scalar != KernelScalar.Operation.CONTAINS || !filter.probesUnaryMemo()
-				|| filter.args[0].kind != LmdbNativeKernelIr.Operand.COL
-				|| filter.args[0].index != label) {
+		if (!request.bySubject) {
 			return;
 		}
 		var hook = filters[filter.filterId];
@@ -892,6 +923,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				screen.close();
 				return;
 			}
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIrDirectoryGuardsActual", guards);
 			sharedFilterId = filter.filterId;
 			valuesDirectory = true;
 		}
@@ -1468,6 +1500,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			// in its own pinned predicate domain, never reuse the outgoing rank.
 			sharedExclusions = MembershipFilter.openExclusions(second.predicate,
 					hook.argSlots[0], hook.source.filter, row);
+			if (sharedExclusions != null) {
+				sharedExclusions.enableSequentialAccess();
+			}
 			sharedFilterId = filter.filterId;
 		}
 	}
@@ -1775,7 +1810,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			return null;
 		}
 		LmdbNativePagePredicate predicate;
-		String negative = null;
+		LmdbNativeStringMatcher.Recipe negative = null;
 		int sumOfTrue = -1;
 		boolean reduceLengths = false;
 		NativeLexicalOps scan = null;
@@ -2130,7 +2165,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		if (sharedExclusions != null && sharedFilterId == filterId) {
 			boolean reject = sharedExclusions.rejects(scratch, id);
 			if ((optionalScatter != null && optionalScatter.retire(id, reject))
-					|| (valuesDirectory ? sharedExclusions.unproductive() : sharedExclusions.sparseRejections())) {
+					|| (valuesDirectory ? sharedExclusions.retireDirectory(scratch)
+							: sharedExclusions.sparseRejections())) {
 				optionalScatter = null;
 				var retired = sharedExclusions;
 				sharedExclusions = null;

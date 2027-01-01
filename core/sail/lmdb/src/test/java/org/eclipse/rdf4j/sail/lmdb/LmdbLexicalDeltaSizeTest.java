@@ -28,6 +28,45 @@ class LmdbLexicalDeltaSizeTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
+	void lazyReaderPreservesForegroundCapacity(boolean delta, @TempDir Path root) throws Exception {
+		var config = new LmdbStoreConfig().setInlineLiterals(false);
+		var dir = root.toFile();
+		var store = new ValueStore(dir, StoreProperties.forDictionary(dir), config, false, null,
+				LmdbStoreFormat.forNewStore(config), false);
+		try {
+			store.startTransaction(true);
+			long id = store.storeValue(store.createLiteral("dictionary-backed lexical record", "en"));
+			store.commit();
+			var manager = store.getTxnManager();
+			int initial = manager.availableReadTxnSlots(TxnManager.POOL_SIZE, 0);
+			try (var snapshot = delta ? store.tryDeltaSnapshot() : store.tryLexicalBuildSnapshot();
+					var pressure = manager.reserveReadTxnPinnedFamily(initial - 2)) {
+				assertThat(snapshot.availableWorkers()).isOne();
+				try (var worker = snapshot.openWorker(() -> false);
+						var competing = manager.reserveReadTxn(false)) {
+					// Admission was valid before a second reader arrived, but no native read has started yet.
+					assertThat(worker.accept(id, 1)).isFalse();
+					assertThat(worker.unavailable()).isTrue();
+					assertThat(manager.availableReadTxnSlots(TxnManager.POOL_SIZE, 0)).isOne();
+				}
+				try (var worker = snapshot.openWorker(() -> false)) {
+					assertThat(worker.accept(id, 1)).isTrue();
+					assertThat(manager.availableReadTxnSlots(TxnManager.POOL_SIZE, 0)).isOne();
+					try (var foreground = manager.createReadTxn()) {
+						assertThat(foreground.isNativeActive()).isTrue();
+						assertThat(manager.availableReadTxnSlots(TxnManager.POOL_SIZE, 0)).isZero();
+					}
+				}
+				assertThat(manager.availableReadTxnSlots(TxnManager.POOL_SIZE, 0)).isEqualTo(2);
+			}
+			assertThat(manager.availableReadTxnSlots(TxnManager.POOL_SIZE, 0)).isEqualTo(initial);
+		} finally {
+			store.close();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	void oversizeDeltaSkipsPayloadAndPreservesBoundaries(boolean compressed, @TempDir Path root) throws Exception {
 		var config = new LmdbStoreConfig().setInlineLiterals(true).setValueOverlayEnabled(compressed);
 		var dir = root.toFile();

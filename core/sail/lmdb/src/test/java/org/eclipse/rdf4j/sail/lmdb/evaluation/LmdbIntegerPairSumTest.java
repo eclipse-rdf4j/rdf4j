@@ -76,6 +76,8 @@ class LmdbIntegerPairSumTest {
 			check(actual, generic, template.formatted("DISTINCT ?x", "?x < ?y"), 0);
 			check(actual, generic, template.formatted("?y", "?x < ?y"), 34);
 			check(actual, generic, template.formatted("?x", "?y < ?x"), 33);
+			checkLiteral(actual, generic, strict.replace("SUM(", "AVG("), 34);
+			checkLiteral(actual, generic, template.formatted("?y", "?y < ?x").replace("SUM(", "AVG("), 33);
 			for (var con : List.of(actual, generic)) {
 				con.add(subject, left, vf.createLiteral("invalid"));
 			}
@@ -118,6 +120,8 @@ class LmdbIntegerPairSumTest {
 			String strict = template.formatted("?y > ?x");
 			var sum = check(actual, generic, strict, 95);
 			assertThat(sum).isLessThan(BigInteger.valueOf(Long.MIN_VALUE));
+			checkLiteral(actual, generic, strict.replace("SUM(", "AVG("), 95);
+			checkLiteral(actual, generic, strict.replace("SUM(?y)", "AVG(DISTINCT ?y)"), 0);
 			check(actual, generic, template.formatted("?x <= ?y"), 94);
 			check(actual, generic, strict.replace("SUM(?y)", "SUM(DISTINCT ?y)"), 0);
 			for (var con : List.of(actual, generic)) {
@@ -125,6 +129,7 @@ class LmdbIntegerPairSumTest {
 			}
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			check(actual, generic, strict, 0);
+			checkLiteral(actual, generic, strict.replace("SUM(", "AVG("), 0);
 		} finally {
 			repo.shutDown();
 			oracle.shutDown();
@@ -132,6 +137,11 @@ class LmdbIntegerPairSumTest {
 	}
 
 	private static BigInteger check(RepositoryConnection actual, RepositoryConnection generic, String text,
+			int comparisons) {
+		return checkLiteral(actual, generic, text, comparisons).integerValue();
+	}
+
+	private static Literal checkLiteral(RepositoryConnection actual, RepositoryConnection generic, String text,
 			int comparisons) {
 		var query = (SailTupleQuery) actual.prepareTupleQuery(text);
 		query.setLmdbResultCacheRequested(false);
@@ -147,7 +157,7 @@ class LmdbIntegerPairSumTest {
 			} else {
 				assertThat(plan).as(text).doesNotContain("integerPairRunsActual");
 			}
-			return ((Literal) expected.getFirst().getValue("n")).integerValue();
+			return (Literal) expected.getFirst().getValue("n");
 		}
 	}
 }

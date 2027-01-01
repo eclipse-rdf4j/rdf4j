@@ -17,6 +17,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -238,7 +239,18 @@ class LmdbIntegerPairLifecycleTest {
 		checkLongMerge(false, true, true);
 	}
 
+	@Test
+	void separatedHandlesUseOnlyThreeBoundaryReadsAndCheckCancellationBeforeOutput() throws IOException {
+		checkLongMerge(false, true, false, true);
+		checkLongMerge(true, true, false, true);
+	}
+
 	private static void checkLongMerge(boolean cancel, boolean grouped, boolean self) throws IOException {
+		checkLongMerge(cancel, grouped, self, false);
+	}
+
+	private static void checkLongMerge(boolean cancel, boolean grouped, boolean self, boolean addressed)
+			throws IOException {
 		var source = mock(NativeLmdbQuerySource.class);
 		var probe = mock(NativeProbe.class);
 		var x = mock(NativeAdjacency.class);
@@ -272,6 +284,19 @@ class LmdbIntegerPairLifecycleTest {
 		when(y.find(3)).thenReturn(4L);
 		when(y.size(4)).thenReturn(rightRows);
 		when(y.neighborAt(4, 0)).thenReturn(ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS + 4096));
+		if (addressed) {
+			when(cursor.runHandle()).thenReturn(1L);
+			when(cursor.neighborInContextSpan(0)).thenReturn(ValueIds.createId(ValueIds.T_ORD_INT,
+					ValueIds.ORDERED_BIAS));
+			when(cursor.neighborInContextSpan(4095)).thenAnswer(call -> {
+				if (cancel) {
+					row.cancellation.requestCancellation();
+				}
+				return ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS + 4095);
+			});
+			when(y.neighborInContextSpan(4, 0)).thenReturn(ValueIds.createId(ValueIds.T_ORD_LONG,
+					ValueIds.ORDERED_BIAS + 4096));
+		}
 		var reads = new AtomicInteger();
 		when(cursor.neighborAt(anyLong())).thenAnswer(call -> {
 			if (reads.incrementAndGet() == 2 && cancel) {
@@ -288,13 +313,27 @@ class LmdbIntegerPairLifecycleTest {
 		} : null;
 		if (cancel) {
 			assertThatThrownBy(() -> pair.execute(row, output)).isInstanceOf(KernelQueryCancelledException.class);
-			assertThat(reads.get()).isBetween(2, 2 + NativeCancellationToken.POLL_INTERVAL);
+			if (!addressed) {
+				assertThat(reads.get()).isBetween(2, 2 + NativeCancellationToken.POLL_INTERVAL);
+			}
 			assertThat(emitted.get()).isZero();
 		} else {
 			long expected = self ? 4096L * 4095 / 2 : 4096L * rightRows;
 			assertThat(pair.execute(row, output).longValueExact()).isEqualTo(expected);
 			assertThat(emitted.get()).isEqualTo(expected);
-			assertThat(reads.get()).isEqualTo(4096);
+			if (!addressed) {
+				assertThat(reads.get()).isEqualTo(4096);
+			}
+		}
+		if (addressed) {
+			assertThat(reads.get()).isZero();
+			verify(cursor).neighborInContextSpan(0);
+			verify(cursor).neighborInContextSpan(4095);
+			verify(cursor, times(2)).neighborInContextSpan(anyLong());
+			verify(y).neighborInContextSpan(4, 0);
+			verify(y).neighborInContextSpan(anyLong(), anyLong());
+			verify(y, never()).neighborAt(anyLong(), anyLong());
+			verify(x, never()).neighborAt(anyLong(), anyLong());
 		}
 		verify(cursor).close();
 		verify(x).close();

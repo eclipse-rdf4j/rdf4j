@@ -150,6 +150,10 @@ class LmdbIntegerPairCountTest {
 			String mixed = subjects.replace("WHERE", "(COUNT(?x) AS ?pairs) WHERE");
 			for (String counted : List.of(subjects, mixed, mixed + " HAVING (COUNT(DISTINCT ?s) = 1)",
 					text.replace("WHERE", "(SUM(?x) AS ?sum) WHERE"),
+					text.replace("COUNT(*)", "AVG(?x)"),
+					text.replace("WHERE", "(AVG(?y) AS ?mean) WHERE"),
+					global.replace("COUNT(*)", "AVG(?x)"),
+					global.replace("COUNT(*)", "AVG(?y)"),
 					mixed + " ORDER BY DESC(?pairs) LIMIT 1", text.replace("COUNT(*)", "COUNT(?x)"),
 					text.replace("COUNT(*)", "COUNT(?s)").replace("WHERE", "(COUNT(?y) AS ?objects) WHERE")
 							+ " HAVING (COUNT(*) > 1150)",

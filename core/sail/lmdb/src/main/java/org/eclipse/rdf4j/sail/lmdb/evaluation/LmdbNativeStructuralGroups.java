@@ -356,11 +356,13 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 		var cells = new NativeResultCell[1 + owner.aggregates.length];
 		cells[0] = NativeResultCell.term(owner.source.lazyValue(group, owner.layout.positionMask(owner.groupSlots[0])));
 		var factory = SimpleValueFactory.getInstance();
+		var totals = sum == null ? null
+				: new LmdbNativeIntegerPairCount.Totals(count.longValueExact(), factory.createLiteral(sum));
 		NativeResultCell value = null;
 		for (int i = 0; i < owner.aggregates.length; i++) {
 			var spec = owner.aggregates[i];
-			if (spec.kind == AggKind.SUM) {
-				cells[i + 1] = NativeResultCell.term(factory.createLiteral(sum));
+			if (spec.kind == AggKind.SUM || spec.kind == AggKind.AVG) {
+				cells[i + 1] = NativeResultCell.term(totals.value(spec.kind));
 			} else if (spec.distinct) {
 				cells[i + 1] = NativeResultCell.term(factory.createLiteral(BigInteger.ONE));
 			} else {

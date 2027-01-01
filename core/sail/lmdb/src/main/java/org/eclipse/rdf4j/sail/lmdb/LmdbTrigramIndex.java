@@ -1920,6 +1920,23 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		return segmentExclusions(driver);
 	}
 
+	// A physical gap never represents compact ranks. A scalar rejection returns
+	// -1, a possible match zero, and a range rejection a positive exclusive fence.
+	interface PhysicalScreen extends LongPredicate {
+		long excludedUntil(long id, boolean range);
+
+		@Override
+		default boolean test(long id) {
+			return excludedUntil(id, false) != 0;
+		}
+	}
+
+	private static long positiveFence(long next) {
+		// Negative IDs follow all positive IDs in unsigned posting order. The
+		// buffered consumer stops before nonpositive IDs and the signed maximum.
+		return next > 0 ? next : Long.MAX_VALUE;
+	}
+
 	// Each folded window is necessary, but neither proves a match. Avoid probing a
 	// much broader peer or two likely redundant lists. Equal fences only decline
 	// this optional screen and never certify membership.
@@ -1934,12 +1951,19 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return null;
 		}
 		var first = segmentExclusions(driver);
-		return reserve.test(320L + Long.BYTES * (long) peer.sealed.count) ? first.or(segmentExclusions(peer)) : first;
+		if (!reserve.test(320L + Long.BYTES * (long) peer.sealed.count)) {
+			return first;
+		}
+		var second = segmentExclusions(peer);
+		return (PhysicalScreen) (id, range) -> {
+			long gap = first.excludedUntil(id, range);
+			return gap != 0 ? gap : second.excludedUntil(id, range);
+		};
 	}
 
 	// Worker tails break logical frame alignment. Check each physical run and its two neighbours
 	// before borrowing independent block directories, with one bounded reservation for all of them.
-	private static LongPredicate splicedExclusions(Posting driver, LongPredicate reserve) {
+	private static PhysicalScreen splicedExclusions(Posting driver, LongPredicate reserve) {
 		int count = 0;
 		int blocks = 0;
 		for (var part = driver; part != null; part = part.older) {
@@ -1956,14 +1980,14 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (!reserve.test(256L + 256L * count + Long.BYTES * (long) blocks)) {
 			return null;
 		}
-		var probes = new LongPredicate[count];
+		var probes = new PhysicalScreen[count];
 		long[] last = new long[count];
 		for (var part = driver; part != null; part = part.older) {
 			LmdbLexicalIdSort.checkpoint();
 			last[--count] = part.id(part.size - 1);
 			probes[count] = segmentExclusions(part, last[count]);
 		}
-		return id -> {
+		return (id, range) -> {
 			int low = 0;
 			int high = last.length - 1;
 			while (low < high) {
@@ -1974,16 +1998,16 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					high = mid;
 				}
 			}
-			return probes[low].test(id);
+			return probes[low].excludedUntil(id, range);
 		};
 	}
 
-	private static LongPredicate segmentExclusions(Posting driver) {
+	private static PhysicalScreen segmentExclusions(Posting driver) {
 		// The order proof already visited this heap tail. Keep its upper fence for the pinned cursor.
 		return segmentExclusions(driver, driver.id(driver.size - 1));
 	}
 
-	private static LongPredicate segmentExclusions(Posting driver, long last) {
+	private static PhysicalScreen segmentExclusions(Posting driver, long last) {
 		var blocks = new LmdbLexicalPostingBlock[driver.sealed == null ? 0 : driver.sealed.count];
 		for (var block = driver.sealed; block != null; block = block.previous) {
 			if (Thread.currentThread().isInterrupted()) {
@@ -1992,7 +2016,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			blocks[block.count - 1] = block;
 		}
 		var telemetry = LmdbRuntimeProperties.active().postingTelemetry;
-		return id -> {
+		return (id, range) -> {
 			int low = 0;
 			int high = blocks.length;
 			while (low < high) {
@@ -2010,10 +2034,21 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				telemetry.foldedProbe(excluded, block == null);
 			}
 			if (excluded) {
-				return true;
+				if (!range) {
+					return -1;
+				}
+				if (block != null) {
+					return positiveFence(block.base);
+				}
+				return Long.compareUnsigned(id, last) > 0 ? Long.MAX_VALUE : positiveFence(driver.id(0));
 			}
 			if (block != null) {
-				return !block.containsOrdered(id);
+				int hit = block.orderedSearch(id);
+				if (hit > 0) {
+					return 0;
+				}
+				// Block selection proved id <= block.last, so the insertion is inside.
+				return range ? positiveFence(block.id(~hit)) : -1;
 			}
 			low = 0;
 			high = driver.size;
@@ -2021,7 +2056,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				int mid = (low + high) >>> 1;
 				int cmp = Long.compareUnsigned(driver.id(mid), id);
 				if (cmp == 0) {
-					return false;
+					return 0;
 				}
 				if (cmp < 0) {
 					low = mid + 1;
@@ -2029,7 +2064,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					high = mid;
 				}
 			}
-			return true;
+			return range ? positiveFence(driver.id(low)) : -1;
 		};
 	}
 

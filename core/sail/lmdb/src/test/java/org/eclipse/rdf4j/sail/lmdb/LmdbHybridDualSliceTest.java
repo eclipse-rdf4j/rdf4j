@@ -118,7 +118,7 @@ class LmdbHybridDualSliceTest {
 				}
 				assertTrue(owner.seal());
 				owner.indexGroups(base.keyDomain(0, PLANE_INCOMING_EXPLICIT));
-				var screen = owner.buffered(owner.exclusions("abc", true), bytes -> true, "abc", true, null);
+				var screen = owner.buffered(owner.exclusions("abc", true), bytes -> true, null);
 
 				long[] batch = new long[256 * 4];
 				for (int first : new int[] { 0, 21000, 870, 1000 }) {
@@ -138,7 +138,11 @@ class LmdbHybridDualSliceTest {
 				telemetry.report(node);
 				assertTrue(node.getLongMetricActual("lexicalDualBoundReadsActual") > 0);
 				assertEquals(6L, node.getLongMetricActual("lexicalDualBoundReadsActual"));
-				assertEquals(4L, node.getLongMetricActual("lexicalDualEnumeratedActual"));
+				// Only the two windows below the first posting consume a successor.
+				assertEquals(2L, node.getLongMetricActual("lexicalDualEnumeratedActual"));
+				assertEquals(1L, node.getLongMetricActual("lexicalDualPointGroupsActual"));
+				assertEquals(1L, node.getLongMetricActual("lexicalDualRangeGroupsActual"));
+				assertEquals(639L, node.getLongMetricActual("lexicalDualRangeRowsActual"));
 				for (int i = 0; i < 256; i++) {
 					batch[(i << 2) + TripleIndex.OBJ_IDX] = compactId((5000 + i) * stride);
 				}
@@ -147,7 +151,7 @@ class LmdbHybridDualSliceTest {
 				assertFalse(screen.test(compactId(5001 * stride)));
 				telemetry.report(node);
 				assertEquals(8L, node.getLongMetricActual("lexicalDualBoundReadsActual"));
-				assertEquals(6L, node.getLongMetricActual("lexicalDualEnumeratedActual"));
+				assertEquals(3L, node.getLongMetricActual("lexicalDualEnumeratedActual"));
 			}
 			assertEquals(0, account.totalChargedBytes());
 		}
@@ -182,6 +186,41 @@ class LmdbHybridDualSliceTest {
 			assertEquals(1L, node.getLongMetricActual("lexicalDualEmptyGroupsActual"));
 			assertEquals(0L, node.getLongMetricActual("lexicalDualBoundReadsActual"));
 			assertEquals(1L, node.getLongMetricActual("lexicalDualEnumeratedActual"));
+
+			// The empty tail group must never borrow an offset from the next feature.
+			// A window starting in the preceding group stops at the real cut.
+			var buffered = owner.buffered(screen, bytes -> true, null);
+			long[] window = new long[256 * 4];
+			for (int i = 0; i < 256; i++) {
+				window[(i << 2) + TripleIndex.OBJ_IDX] = compactId(GROUP - 128 + i);
+			}
+			assertEquals(128, LmdbLiteralPostingLookup.skipExcluded(buffered, window, 0, 256, () -> {
+			}));
+			assertEquals(256, LmdbLiteralPostingLookup.skipExcluded(buffered, window, 128, 256, () -> {
+			}));
+			telemetry.report(node);
+			assertEquals(2L, node.getLongMetricActual("lexicalDualAbsentGroupsActual"));
+			assertEquals(3L, node.getLongMetricActual("lexicalDualRangeGroupsActual"));
+			assertEquals(254L, node.getLongMetricActual("lexicalDualRangeRowsActual"));
+			assertEquals(129L, node.getLongMetricActual("lexicalDualEmptyGroupsActual"));
+			assertEquals(0L, node.getLongMetricActual("lexicalDualBoundReadsActual"));
+			assertEquals(1L, node.getLongMetricActual("lexicalDualEnumeratedActual"));
+			assertEquals(127L, node.getLongMetricActual("lexicalDualEmptyRangeRowsActual"));
+
+			// Neither an ordinary gap nor a certified empty tail may cross an
+			// overlay change. A repeated identity is a single exclusive fence.
+			long first = compactId(GROUP - 64);
+			long second = compactId(GROUP + 96);
+			long[] touched = { first, first, second };
+			var live = owner.buffered((id, range) -> id == first || id == second ? 0 : screen.gap(id, range),
+					bytes -> true, null, touched);
+			assertEquals(64, LmdbLiteralPostingLookup.skipExcluded(live, window, 0, 256, () -> {
+			}));
+			assertEquals(~64, LmdbLiteralPostingLookup.skipExcluded(live, window, 64, 256, () -> {
+			}));
+			assertEquals(224, LmdbLiteralPostingLookup.skipExcluded(live, window, 128, 256, () -> {
+			}));
+			assertFalse(live.test(second));
 		}
 		assertEquals(0, account.totalChargedBytes());
 	}
@@ -208,7 +247,7 @@ class LmdbHybridDualSliceTest {
 				}
 				assertTrue(owner.seal());
 				owner.indexGroups(base.keyDomain(0, PLANE_INCOMING_EXPLICIT));
-				var screen = owner.buffered(owner.exclusions("abc", true), bytes -> true, "abc", true, null);
+				var screen = owner.buffered(owner.exclusions("abc", true), bytes -> true, null);
 
 				long[] batch = new long[384 * 4];
 				for (int i = 0; i < 384; i++) {
@@ -223,6 +262,8 @@ class LmdbHybridDualSliceTest {
 				node.setRuntimeTelemetryEnabled(true);
 				telemetry.report(node);
 				assertEquals(16L, node.getLongMetricActual("lexicalDualDirectRanksActual"));
+				assertEquals(2L, node.getLongMetricActual("lexicalDualBoundReadsActual"));
+				assertEquals(510L, node.getLongMetricActual("lexicalDualRangeRowsActual"));
 
 				for (int i = 0; i < 256; i++) {
 					batch[(i << 2) + TripleIndex.OBJ_IDX] = compactId((i < 173 ? i : 511) * stride);
@@ -230,6 +271,37 @@ class LmdbHybridDualSliceTest {
 				assertEquals(173, LmdbLiteralPostingLookup.skipExcluded(screen, batch, 0, 256, () -> {
 				}));
 				assertFalse(screen.test(compactId(511 * stride)));
+				var refused = LmdbLiteralPostingLookup.sequential(screen, bytes -> false);
+				assertTrue(refused.test(compactId(stride)));
+				assertFalse(refused.test(compactId(511 * stride)));
+				var scalar = LmdbLiteralPostingLookup.sequential(screen, bytes -> true);
+				for (int i : new int[] { 1, 2, 3, 3, 2, 509, 510 }) {
+					assertTrue(scalar.test(compactId(i * stride)));
+				}
+				assertFalse(scalar.test(compactId(511 * stride)));
+				telemetry.report(node);
+				assertEquals(3L, node.getLongMetricActual("lexicalDualCarriedMissesActual"));
+				assertTrue(scalar.test(compactId(512 * stride)));
+				assertTrue(scalar.test(compactId(513 * stride)));
+				assertFalse(scalar.test(compactId(514 * stride) ^ 2L));
+				telemetry.report(node);
+				assertEquals(4L, node.getLongMetricActual("lexicalDualCarriedMissesActual"));
+
+				// A corrected singleton can answer entirely from the retained rank,
+				// without ever looking up a regional slice.
+				var singleton = new LmdbPostingTelemetry();
+				try (var ignored = new LmdbRuntimeProperties(null, singleton).activate()) {
+					var whole = owner.buffered(owner.exclusions("abc", true, true), bytes -> true, null);
+					var point = LmdbLiteralPostingLookup.sequential(whole, bytes -> true);
+					for (int i = 1; i <= 3; i++) {
+						assertTrue(point.test(compactId(i * stride)));
+					}
+					assertFalse(point.test(compactId(511 * stride)));
+					var report = new SingletonSet();
+					report.setRuntimeTelemetryEnabled(true);
+					singleton.report(report);
+					assertEquals(1L, report.getLongMetricActual("lexicalDualCarriedMissesActual"));
+				}
 			}
 			assertEquals(0, account.totalChargedBytes());
 		}
@@ -277,6 +349,29 @@ class LmdbHybridDualSliceTest {
 				assertEquals(roots, node.getLongMetricActual("lexicalDualBoundReadsActual"));
 				assertEquals(roots, node.getLongMetricActual("lexicalDualEmptyGroupsActual"));
 				assertEquals(2L * roots, node.getLongMetricActual("lexicalDualDirectRanksActual"));
+				// Descending requests and the ascending return both visit each
+				// posting exactly. One initial search suffices in this single slice.
+				assertEquals(1L, node.getLongMetricActual("lexicalDualRankSeeksActual"));
+				assertEquals(roots - 1L, node.getLongMetricActual("lexicalDualRankStepsActual"));
+				for (int i = 0; i < roots; i++) {
+					assertEquals(i % 32 != 0, screen.test(compactId(i * stride)));
+				}
+				telemetry.report(node);
+				assertEquals(1L, node.getLongMetricActual("lexicalDualRankSeeksActual"));
+				assertEquals(2L * roots - 1, node.getLongMetricActual("lexicalDualRankStepsActual"));
+
+				// Odd steps permute the power-of-two population. Rewinds, jumps,
+				// repeated requests and invalid tags must not inherit a previous miss.
+				for (int i = 0; i < roots; i++) {
+					int rank = (i * 4051) & (roots - 1);
+					long id = compactId(rank * stride);
+					assertEquals(rank % 32 != 0, screen.test(id));
+					assertFalse(screen.test(id + 2));
+					assertEquals(rank % 32 != 0, screen.test(id));
+				}
+				telemetry.report(node);
+				assertTrue(node.getLongMetricActual("lexicalDualRankSeeksActual") > 1);
+				assertEquals(4L * roots, node.getLongMetricActual("lexicalDualBoundReadsActual"));
 			}
 			assertEquals(0, account.totalChargedBytes());
 		}
@@ -389,6 +484,16 @@ class LmdbHybridDualSliceTest {
 				assertEquals(i % 32 != 0, excludes.test(compactId(i)));
 			}
 			assertFalse(excludes.test(compactId(roots)));
+			// Keep two independent readers on the same owner and alternate the
+			// short final slice with the preceding slice in both directions.
+			var other = owner.exclusions("xyz", false);
+			assertNotNull(other);
+			for (int rank : new int[] { GROUP, GROUP - 1, GROUP + 1, GROUP - 32, GROUP + 96,
+					GROUP + 127, GROUP + 95, 0, 1, GROUP - 2, GROUP, GROUP + 32 }) {
+				int mirrored = roots - 1 - rank;
+				assertEquals(rank % 32 != 0, excludes.test(compactId(rank)));
+				assertEquals(mirrored % 32 != 0, other.test(compactId(mirrored)));
+			}
 			owner.indexGroups(keys);
 			assertEquals(indexed, account.totalChargedBytes());
 		}

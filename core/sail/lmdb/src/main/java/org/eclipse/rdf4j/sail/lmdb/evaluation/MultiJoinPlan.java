@@ -1753,6 +1753,7 @@ final class JoinCursor implements FactorizedRowCursor {
 	int patternBatchCapacityRows;
 	int patternBatchRows;
 	int patternBatchPosition;
+	long patternBatchVersion;
 	long nextPostingObject;
 	int patternScalarRows;
 	boolean patternBatchRefused;
@@ -1958,6 +1959,7 @@ final class JoinCursor implements FactorizedRowCursor {
 						seekPostingObject();
 					}
 					patternBatchRows = patternCursor.fill(patternBatch, patternBatchCapacityRows);
+					patternBatchVersion++;
 					patternBatchPosition = 0;
 					if (patternBatchRows == 0) {
 						return false;

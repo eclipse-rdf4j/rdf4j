@@ -17,6 +17,7 @@ import java.lang.foreign.ValueLayout;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.concurrent.CancellationException;
+import java.util.function.IntToLongFunction;
 import java.util.function.LongPredicate;
 import java.util.function.ToIntFunction;
 
@@ -184,11 +185,31 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		}
 	}
 
-	LongPredicate exclusions(String needle, boolean lower) {
+	// Zero retains a possible match. Minus one rejects just this ID. Otherwise the low
+	// 63 bits certify [rank, fence) before overlay exceptions. The sign bit
+	// marks a directory rejection for telemetry only.
+	interface GapScreen extends LongPredicate {
+		long gap(long id, boolean range);
+
+		default void checkBinding() {
+			// Immutable owner screens have no mutable predicate binding.
+		}
+
+		@Override
+		default boolean test(long id) {
+			return gap(id, false) != 0;
+		}
+	}
+
+	private static long interval(int rank, int fence) {
+		return ((long) rank << 32) | fence;
+	}
+
+	GapScreen exclusions(String needle, boolean lower) {
 		return exclusions(needle, lower, false);
 	}
 
-	LongPredicate exclusions(String needle, boolean lower, boolean allowWholeFeature) {
+	GapScreen exclusions(String needle, boolean lower, boolean allowWholeFeature) {
 		var directory = slices;
 		// After a corrected snapshot is restored the live page cuts need not match these ranks.
 		// Search the original packed feature directly. The caller guards all changed identities.
@@ -201,63 +222,108 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		}
 		int shift = strideShift();
 		var telemetry = LmdbRuntimeProperties.active().postingTelemetry;
-		// An absent feature may have an insertion point beyond the last directory entry.
-		if (driver.groups == 0 || driver.size == 0) {
-			return id -> {
-				if (boundRank(id, shift, telemetry) < 0) {
-					return false;
-				}
-				if (telemetry != null) {
-					telemetry.emptyGroup();
-				}
-				return true;
-			};
-		}
 		// A single bound probe retains the complete driver, even with group cuts. A corrected
 		// owner can reuse its one global rank regardless of which shard contains it.
 		int soleRank = !singleGroup && allowWholeFeature && driver.size == 1 ? rankAt(driver.start) : -1;
 		if (soleRank >= 0 && telemetry != null) {
 			telemetry.slice(packed, driver.start, driver.start + 1, 1);
 		}
-		return new LongPredicate() {
+		return new GapScreen() {
 			private int hits;
+			private int previousEnd = -1;
+			private int previousRank;
+			private int position;
+			private int successor;
+
+			// Each nonempty slice of this driver has a unique exclusive end.
+			// Retain its exact lower bound, including the virtual end sentinel.
+			// Only consult it after ID, correction and group checks.
+			private int locate(int start, int end, int rank, int fence) {
+				boolean seek = true;
+				if (previousEnd == end) {
+					if (rank == previousRank - 1) {
+						// Sealing removes duplicate ranks. Only the immediate
+						// predecessor can match a one-rank backward step.
+						if (position > start && rankAt(position - 1) == rank) {
+							position--;
+							successor = rank;
+						}
+						seek = false;
+					} else if (rank >= previousRank) {
+						if (successor < rank) {
+							position++;
+							successor = position == end ? fence : rankAt(position);
+						}
+						// A jump beyond the next entry needs a new lower bound.
+						seek = successor < rank;
+						if (seek) {
+							start = position + 1;
+						}
+					}
+				}
+				if (seek) {
+					position = rankLowerBound(start, end, rank);
+					successor = position == end ? fence : rankAt(position);
+				}
+				previousEnd = end;
+				previousRank = rank;
+				if (telemetry != null) {
+					telemetry.positionRank(seek);
+				}
+				return successor;
+			}
 
 			@Override
-			public boolean test(long id) {
+			public long gap(long id, boolean range) {
 				int rank = boundRank(id, shift, telemetry);
 				if (rank < 0) {
-					return false;
+					return 0;
 				}
-				long bit = directory == null ? 1 : 1L << directory.group(rank);
-				if ((driver.groups & bit) == 0) {
+				int group = directory == null ? 0 : directory.group(rank);
+				long bit = 1L << group;
+				int fence = directory == null ? roots : directory.ranks[group + 1];
+				// An absent feature may have an insertion point beyond the last directory entry.
+				if (driver.size == 0 || (driver.groups & bit) == 0) {
 					if (telemetry != null) {
 						telemetry.emptyGroup();
+						telemetry.region(packed, bit, true, 0);
 					}
-					return true;
+					return interval(rank, fence) | Long.MIN_VALUE;
 				}
 				int start = directory == null ? driver.start : directory.firstOffset(driver.feature, bit);
 				int end = directory == null ? start + driver.size : directory.endOffset(driver.feature, bit);
-				if (soleRank >= 0 ? rank != soleRank : missing(rank, start, end, telemetry)) {
-					return true;
+				int next = soleRank;
+				if (soleRank < 0) {
+					if (telemetry != null) {
+						telemetry.slice(packed, start, end, 0);
+						telemetry.region(packed, bit, false, 0);
+					}
+					next = locate(start, end, rank, fence);
+					if (range && telemetry != null && position < end && next != rank) {
+						telemetry.slice(packed, start, end, 1);
+					}
+				}
+				if (next != rank) {
+					return interval(rank, next < rank ? fence : next);
 				}
 				int peer = driver.peerFeature;
 				if (peer < 0) {
-					return false;
+					return 0;
 				}
 				// Sample the second, fourth and every eighth driver hit. After a useful
 				// rejection stay dense until the next possible match. Skips retain the residual.
 				int seen = ++hits;
 				if (seen != 2 && seen != 4 && (seen & 7) != 0) {
-					return false;
+					return 0;
 				}
 				int other = directory == null ? (int) packed[peer] : directory.firstOffset(peer, bit);
 				int limit = directory != null ? directory.endOffset(peer, bit)
 						: peer + 1 == features ? used : (int) packed[peer + 1];
 				if (limit - other <= 8L * (end - start) && missing(rank, other, limit, telemetry)) {
 					hits = 1;
-					return true;
+					return -1;
 				}
-				return false;
+				return 0;
 			}
 		};
 	}
@@ -270,114 +336,137 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		return at == end || rankAt(at) != rank;
 	}
 
-	LongPredicate buffered(LongPredicate checked, LongPredicate reserve, String needle, boolean lower,
+	LongPredicate buffered(GapScreen checked, LongPredicate reserve,
 			LmdbLexicalChanges changes) {
+		return buffered(checked, reserve, changes, null);
+	}
+
+	LongPredicate buffered(GapScreen checked, LongPredicate reserve,
+			LmdbLexicalChanges changes, long[] touched) {
 		int shift = strideShift();
 		// Restored corrections have no reusable group cuts. The sealed owner still
 		// provides exact ranks for bounded walks over a packed whole feature.
-		boolean whole = slices == null && packed != null && !singleGroup
-				&& changes != null && changes.exceptionCount() > LmdbLexicalChanges.BATCH_SIZE;
-		return whole || slices != null && (shift >= 0 || changes != null)
-				? new Buffered(checked, reserve, needle, lower, shift, changes)
+		boolean corrected = changes != null || touched != null;
+		boolean whole = slices == null && packed != null && !singleGroup && corrected;
+		// The ordered walker checks each subsequent ID against its exact owner rank
+		// when a stride is unavailable, including before the first correction.
+		return whole || slices != null
+				? new Buffered(checked, reserve, shift, changes, touched)
 				: checked;
 	}
 
 	// The scalar screen guards the pinned predicate. Use only original owner ranks.
 	// A correction is a hard stop even when an ID is still present in that owner.
 	final class Buffered implements LongPredicate {
-		private final LongPredicate checked;
+		private final GapScreen checked;
 		private final LongPredicate reserve;
-		private final String needle;
-		private final boolean lower;
 		private final int shift;
 		private final LmdbLexicalChanges changes;
-		private Probe driver;
+		private final long[] touched;
+		private RankWindow window;
+		private boolean admitted;
 		private boolean declined;
 
-		private Buffered(LongPredicate checked, LongPredicate reserve, String needle, boolean lower, int shift,
-				LmdbLexicalChanges changes) {
+		private Buffered(GapScreen checked, LongPredicate reserve, int shift, LmdbLexicalChanges changes,
+				long[] touched) {
 			this.checked = checked;
 			this.reserve = reserve;
-			this.needle = needle;
-			this.lower = lower;
 			this.shift = shift;
 			this.changes = changes;
+			this.touched = touched;
 		}
 
 		@Override
 		public boolean test(long id) {
-			return checked.test(id);
+			return window == null ? checked.test(id) : window.reject(id);
 		}
 
-		int skip(long[] batch, int from, int end, Runnable poll) {
+		void enableSequential(LongPredicate admission) {
+			if (window == null && admission.test(64L)) {
+				window = new RankWindow();
+			}
+		}
+
+		private long clippedStop(long first, int rankLimit) {
+			long stop = rankLimit < roots ? ids[rankLimit] : Long.MAX_VALUE;
+			return LmdbLiteralPostingLookup.clipGap(first, stop, touched, changes);
+		}
+
+		// A numeric gap alone cannot certify membership in a compact owner. Consume
+		// duplicates and exact successors only, even when the IDs appear affine.
+		private final class RankWindow {
+			private final LmdbPostingTelemetry telemetry = LmdbRuntimeProperties.active().postingTelemetry;
+			private long previous;
+			private long limit;
+			private int rank;
+			private int fence;
+
+			boolean reject(long id) {
+				if (id > 0 && id >= previous && id < limit
+						&& (id == previous || rank + 1 < fence && ids[rank + 1] == id)) {
+					checked.checkBinding();
+					if (id != previous) {
+						rank++;
+						previous = id;
+					}
+					if (telemetry != null) {
+						telemetry.dualCarriedMiss();
+					}
+					return true;
+				}
+				boolean ordered = previous > 0 && id > previous;
+				limit = 0;
+				previous = id;
+				if (id <= 0) {
+					return false;
+				}
+				long gap = checked.gap(id, ordered);
+				if (ordered && gap != 0 && gap != -1) {
+					rank = (int) ((gap & Long.MAX_VALUE) >>> 32);
+					fence = (int) gap;
+					limit = clippedStop(id, fence);
+				}
+				return gap != 0;
+			}
+		}
+
+		int skip(IntToLongFunction batch, int from, int end, Runnable poll) {
 			int count = Math.min(end - from, 256);
 			if (declined || count < 64) {
 				return from;
 			}
-			long first = batch[(from << 2) + TripleIndex.OBJ_IDX];
-			if (first <= 0 || !test(first)) {
+			long first = batch.applyAsLong(from);
+			long gap = first <= 0 ? 0 : checked.gap(first, true);
+			if (gap == 0) {
 				return ~from;
 			}
-			if (driver == null) {
-				if (reserve.test(256L)) {
-					driver = probe(needle, lower, true);
-				}
-				if (driver == null || driver.feature < 0 || driver.groups == 0) {
+			if (gap == -1) {
+				return from + 1;
+			}
+			if (!admitted) {
+				if (!reserve.test(256L)) {
 					declined = true;
 					return from + 1;
 				}
+				admitted = true;
 			}
-			int rank = boundRank(first, shift, null);
-			if (rank < 0) {
-				return from + 1;
-			}
-			int group = slices == null ? 0 : slices.group(rank);
-			long bit = 1L << group;
-			if ((driver.groups & bit) == 0) {
-				return from + 1;
-			}
-			int start = slices == null ? driver.start : slices.firstOffset(driver.feature, bit);
-			int limit = slices == null ? start + driver.size : slices.endOffset(driver.feature, bit);
-			int rankLimit = slices == null ? roots : slices.ranks[group + 1];
 			poll.run();
-			// Stop before the first possible survivor. A LIMIT must not cause a
-			// second mapping pass over the suffix of a partially consumed batch.
+			// The scalar lookup already located the next possible hit. No second
+			// feature selection, owner lookup or binary search is required.
+			int rank = (int) ((gap & Long.MAX_VALUE) >>> 32);
+			int firstRank = rank;
+			int rankLimit = (int) gap;
 			var telemetry = LmdbRuntimeProperties.active().postingTelemetry;
-			long stop;
-			if (limit - start > count / 8) {
-				// Even a dense posting can leave a whole request window outside its bounds.
-				int firstPosting = rankAt(start);
-				if (telemetry != null) {
-					telemetry.slice(packed, start, limit, rank < firstPosting ? 1 : 2);
-				}
-				if (rank < firstPosting) {
-					stop = ids[firstPosting];
-				} else if (rank > rankAt(limit - 1)) {
-					stop = Long.MAX_VALUE;
-				} else {
-					return from + 1;
-				}
-			} else {
-				int at = rankLowerBound(start, limit, rank);
-				if (telemetry != null) {
-					telemetry.slice(packed, start, limit, 0);
-					if (at < limit) {
-						telemetry.slice(packed, start, limit, 1);
-					}
-				}
-				stop = at < limit ? ids[rankAt(at)] : Long.MAX_VALUE;
-			}
-			if (changes != null) {
-				stop = Math.min(stop, changes.firstExceptionAtOrAfter(first));
-			}
+			long stop = clippedStop(first, rankLimit);
 			long previous = first;
-			for (int i = 1; i < count; i++) {
-				long id = batch[((from + i) << 2) + TripleIndex.OBJ_IDX];
+			int i = 1;
+			for (; i < count; i++) {
+				long id = batch.applyAsLong(from + i);
 				if (id < previous) {
 					return from + 1;
 				}
 				if (id >= stop) {
-					return from + i;
+					break;
 				}
 				if (id == previous) {
 					continue;
@@ -385,17 +474,23 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				if (shift < 0) {
 					// Do not repeat a whole-owner binary search for every irregular ID.
 					if (++rank >= rankLimit || ids[rank] != id) {
-						return from + i;
+						break;
 					}
 				} else {
 					int current = boundRank(id, shift, telemetry);
 					if (current < rank || current >= rankLimit) {
-						return from + i;
+						break;
 					}
 				}
 				previous = id;
 			}
-			return from + count;
+			if (i > 1 && telemetry != null) {
+				if (gap < 0) {
+					telemetry.emptyGroupRows(i - 1);
+				}
+				telemetry.region(packed, slices == null ? 1L : 1L << slices.group(firstRank), false, i - 1);
+			}
+			return from + i;
 		}
 	}
 

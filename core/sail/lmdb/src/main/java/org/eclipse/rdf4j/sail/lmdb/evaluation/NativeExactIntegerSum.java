@@ -60,7 +60,11 @@ final class NativeExactIntegerSum {
 	}
 
 	Literal average(long count) {
+		return average(literal(), count);
+	}
+
+	static Literal average(Literal total, long count) {
 		return count == 0L ? AggContext.INTEGER_ZERO
-				: MathUtil.compute(literal(), AggContext.integerLiteral(count), MathOp.DIVIDE);
+				: MathUtil.compute(total, AggContext.integerLiteral(count), MathOp.DIVIDE);
 	}
 }

@@ -26,6 +26,7 @@ import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junitpioneer.jupiter.DefaultLocale;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated
@@ -40,6 +41,64 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.parallel.minWorkEstimate", value = "0")
 @SetSystemProperty(key = "rdf4j.lmdb.irAggregateParallel.enabled", value = "true")
 class LmdbNegativeEdgeCountTest {
+	@Test
+	@DefaultLocale("en")
+	void foldedComplementsRetainWeightsAndCheckOriginalEdges(@TempDir File directory) throws Exception {
+		var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true)
+				.setInlineLiterals(false)
+				.setAsyncValueCleanup(false)
+				.setDirectAdjacencyBuildOnStart(false));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var vf = SimpleValueFactory.getInstance();
+		var p = vf.createIRI("urn:folded");
+		try (var actual = repo.getConnection(); var ref = oracle.getConnection()) {
+			for (var c : List.of(actual, ref)) {
+				c.begin();
+				for (int i = 0; i < 4097; i++) {
+					c.add(vf.createIRI("urn:s:" + i), p, vf.createLiteral("value " + i));
+				}
+				c.add(vf.createIRI("urn:a"), p, vf.createLiteral("HeLMET strap", "en"));
+				c.add(vf.createIRI("urn:b"), p, vf.createLiteral("HeLMET strap", "en"));
+				c.add(vf.createIRI("urn:c"), p, vf.createLiteral("BIKE HELMET"));
+				c.add(vf.createIRI("urn:d"), p, vf.createLiteral("a Helmet is useful"));
+				c.add(vf.createIRI("urn:e"), p, vf.createLiteral("helme ... met"));
+				c.add(vf.createIRI("urn:number"), p, vf.createLiteral(42));
+				c.commit();
+			}
+			var direct = store.getBackingStore().directAdjacencyStore();
+			String query = "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:folded> ?o "
+					+ "FILTER(!%s(LCASE(STR(?o)), 'helmet')) }";
+			for (boolean mixed : List.of(false, true)) {
+				if (mixed) {
+					for (var c : List.of(actual, ref)) {
+						c.add(vf.createIRI("urn:error"), p, vf.createBNode("blank"));
+					}
+				}
+				assertThat(direct.rebuildNowForTest()).isTrue();
+				direct.awaitCompactionForTest();
+				direct.publishedStateForTest().base().awaitLexicalForTest();
+				for (String tier : List.of("", "irAggregate", "irAggregateInterpreted", "irAggregateParallel",
+						"irAggregateParallelInterpreted")) {
+					int verified = mixed ? 0 : 4;
+					int weight = mixed ? 0 : 4103;
+					checkCount(actual, ref, query.formatted("CONTAINS"), tier, 4099, verified, weight);
+					checkCount(actual, ref, query.formatted("STRSTARTS"), tier, 4101, verified, weight);
+					checkCount(actual, ref, query.formatted("STRENDS"), tier, 4102, verified, weight);
+					// LCASE on the integer itself raises an error. Negation must not count it.
+					checkCount(actual, ref, query.formatted("CONTAINS").replace("STR(?o)", "?o"),
+							tier, 4098, 0, 0);
+				}
+			}
+		} finally {
+			try {
+				repo.shutDown();
+			} finally {
+				oracle.shutDown();
+			}
+		}
+	}
+
 	@Test
 	void verifiesSubstringSupersetBeforeSubtractingWeights(@TempDir File directory) throws Exception {
 		var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true)

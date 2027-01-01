@@ -1281,7 +1281,7 @@ public final class LmdbNativeExpressionCompiler {
 		return new StoredString(direct.slot(), true, direct.recipe(), composed.operation());
 	}
 
-	private static StoredString directString(ValueExpr input, LmdbNativeSlotResolver slots, Kind predicate,
+	static StoredString directString(ValueExpr input, LmdbNativeSlotResolver slots, Kind predicate,
 			String needle) {
 		ValueExpr operand = input;
 		CaseMode caseMode = CaseMode.NONE;

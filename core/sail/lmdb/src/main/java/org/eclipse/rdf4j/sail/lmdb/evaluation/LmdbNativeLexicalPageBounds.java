@@ -28,7 +28,6 @@ import org.eclipse.rdf4j.query.QueryExecutionPolicy.LangTagCase;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Lang;
 import org.eclipse.rdf4j.query.algebra.Not;
-import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
@@ -415,7 +414,7 @@ final class LmdbNativeLexicalPageBounds {
 	// a blank node is an error, so a failed positive FILTER would not imply that its negation passes.
 	// A prefix or suffix is also a substring. Both count paths recheck the original filter
 	// before subtracting any candidate weight, including hits in the middle of a term.
-	static String negativeNeedle(NativeBooleanFilter source, int slot) {
+	static LmdbNativeStringMatcher.Recipe negativeNeedle(NativeBooleanFilter source, int slot) {
 		var filter = LmdbNativeStructuralPlan.inspect(source);
 		if (filter instanceof FragmentTruthFilter fragment) {
 			filter = fragment.exactFilter();
@@ -429,23 +428,34 @@ final class LmdbNativeLexicalPageBounds {
 				|| !(FN.CONTAINS.stringValue().equals(call.getURI())
 						|| FN.STARTS_WITH.stringValue().equals(call.getURI())
 						|| FN.ENDS_WITH.stringValue().equals(call.getURI()))
-				|| call.getArgs().size() != 2
-				|| LmdbNativeFunctionLibrary.entry(call) == null || !(call.getArgs().getFirst() instanceof Str str)
-				|| !(str.getArg() instanceof Var var) || var.hasValue()
-				|| plan.frozenSlotResolver().slot(var.getName()) != slot) {
+				|| call.getArgs().size() != 2 || LmdbNativeFunctionLibrary.entry(call) == null) {
 			return null;
 		}
 		String needle = LmdbNativeScalarExpressionCompiler.simpleStringConstant(call.getArgs().get(1));
 		var operation = needle == null ? null : NativeLexicalOps.contains(needle);
-		return operation != null && operation.hasMandatoryTriples() ? needle : null;
+		if (operation == null || !operation.hasMandatoryTriples()) {
+			return null;
+		}
+		// Only STR gives a defined simple string on every literal, including
+		// numeric and language-tagged inputs. A composed expression may fail.
+		var input = LmdbNativeExpressionCompiler.directString(call.getArgs().getFirst(),
+				plan.frozenSlotResolver(), LmdbNativeStringMatcher.Kind.CONTAINS, needle);
+		if (input == null || !input.lexical() || input.slot() != slot) {
+			return null;
+		}
+		var recipe = input.recipe();
+		return recipe == null || recipe.mode() == LmdbNativeStringMatcher.CaseMode.UPPER
+				|| !recipe.supportsDefaultLocale() ? null : recipe;
 	}
 
 	private static BigInteger negativeCount(FilterPlan input, int slot, PatternPlan pattern, RowState row)
 			throws IOException {
-		String needle = negativeNeedle(input.filter, slot);
-		if (needle == null) {
+		var recipe = negativeNeedle(input.filter, slot);
+		if (recipe == null) {
 			return null;
 		}
+		String needle = recipe.needle();
+		boolean lower = recipe.mode() == LmdbNativeStringMatcher.CaseMode.LOWER;
 		long bytes = 65536L + 4096L + LmdbNativeLexicalCandidates.WORKSPACE_BYTES;
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes)) {
 			if (memory == null) {
@@ -460,73 +470,141 @@ final class LmdbNativeLexicalPageBounds {
 				if (weight <= 0 || view.objectKindCount(1 << ValueIds.TERM_KIND_LITERAL, false) != weight) {
 					return null;
 				}
-				long[] candidates = view.lexicalCandidates(needle, false);
+				var total = new NegativeTotal(weight);
+				long[] candidates = view.lexicalCandidates(needle, lower);
 				if (candidates != null) {
-					return subtractMatches(input, slot, row, view, weight, candidates, null, candidates.length);
+					return total.subtract(input, slot, row, view, candidates, null, candidates.length, false)
+							? total.result(row, weight)
+							: total.discard(row);
 				}
-				// A folded correction may include tombstones. Only consume a complete, bounded set
-				// resolved on this immutable binding. Live changes retain the ordinary fallback.
 				if (view.hasDeferredCounts()) {
 					return null;
 				}
+				// Price against distinct roots. A missing quote allows bounded exploration, never
+				// a proof of completeness. Only exhaustion of the pinned cursor proves that.
+				long keys = view.keyCount();
+				long limit = keys / 8;
+				var metadata = row.source.accessMetadata();
+				var profile = limit <= 4096 || metadata == null || metadata.scope() == null ? null
+						: metadata.lexicalPostings(pattern.p.constant, needle, lower);
+				boolean stream = limit > 4096 && (profile == null
+						|| profile.maximumIds() <= limit && profile.minimumReads() <= keys);
 				try (var extra = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
-						.reserveIfAvailable(3L * (32L + 4096L * Long.BYTES))) {
+						.reserveIfAvailable((stream ? 2L : 3L) * (32L + 4096L * Long.BYTES))) {
 					if (extra == null) {
 						return null;
 					}
-					var batches = view.lexicalCandidateBatches(needle, false, row.cancellation::check);
-					if (!(batches instanceof NativeAdjacency.ResolvedLexicalBatches resolved)
-							|| batches instanceof NativeAdjacency.LexicalPostingBatches) {
+					var batches = view.lexicalCandidateBatches(needle, lower, row.cancellation::check);
+					var resolved = batches instanceof NativeAdjacency.ResolvedLexicalBatches r ? r : null;
+					if (batches == null || !stream
+							&& (resolved == null || batches instanceof NativeAdjacency.LexicalPostingBatches)) {
 						return null;
 					}
 					long[] ids = new long[4096];
 					long[] handles = new long[4096];
-					int count = resolved.readResolved(ids, handles);
-					if (count < 0 || count > ids.length || !resolved.hasResolvedHandles()
-							|| count > 0 && resolved.applyAsInt(new long[4096]) != 0) {
-						return null;
+					while (true) {
+						row.cancellation.check();
+						int count = resolved == null ? batches.applyAsInt(ids) : resolved.readResolved(ids, handles);
+						if (count == 0) {
+							return total.result(row, weight);
+						}
+						if (count < 0 || count > ids.length) {
+							return total.discard(row);
+						}
+						total.candidateIds += count;
+						if (stream && count > limit) {
+							return total.discard(row);
+						}
+						boolean known = resolved != null && resolved.hasResolvedHandles();
+						// Preserve the single resolved batch shortcut even for a dense folded list.
+						if (!stream) {
+							if (!known) {
+								return total.discard(row);
+							}
+							int tail = batches.applyAsInt(new long[4096]);
+							if (tail != 0) {
+								if (tail > 0 && tail <= ids.length) {
+									total.candidateIds += tail;
+								}
+								return total.discard(row);
+							}
+						}
+						if (!total.subtract(input, slot, row, view, ids, known ? handles : null, count, true)) {
+							return total.discard(row);
+						}
+						if (!stream) {
+							return total.result(row, weight);
+						}
+						limit -= count;
 					}
-					return subtractMatches(input, slot, row, view, weight, ids, handles, count);
 				}
 			}
 		}
 	}
 
-	private static BigInteger subtractMatches(FilterPlan input, int slot, RowState row, NativeAdjacency view,
-			long weight, long[] candidates, long[] handles, int count) throws IOException {
-		long total = weight;
-		int verified = 0;
-		for (int i = 0; i < count; i++) {
-			row.cancellation.check();
-			long id = candidates[i];
-			long handle = handles == null ? view.find(id) : handles[i];
-			if (handles != null && handle == NativeAdjacency.NOT_FOUND) {
-				continue;
-			}
-			if (handle <= 0) {
-				return null;
-			}
-			verified++;
-			int mark = row.mark();
-			try {
-				if (!row.bind(slot, id)) {
-					return null;
-				}
-				if (!input.filter.accept(row)) {
-					long amount = view.size(handle);
-					if (amount <= 0 || amount > total) {
-						return null;
-					}
-					total -= amount;
-				}
-			} finally {
-				row.rollback(mark);
-			}
+	/** Each streamed ID occurs once, including across batch boundaries. Only visible matches subtract weight. */
+	private static final class NegativeTotal {
+		private long remaining;
+		private long candidateIds;
+		private long verified;
+		private long batches;
+
+		NegativeTotal(long weight) {
+			remaining = weight;
 		}
-		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "negativeLiteralWeightActual", weight);
-		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "negativeLiteralVerificationsActual",
-				verified);
-		return BigInteger.valueOf(total);
+
+		boolean subtract(FilterPlan input, int slot, RowState row, NativeAdjacency view, long[] candidates,
+				long[] handles, int count, boolean stream) throws IOException {
+			if (!stream) {
+				candidateIds = count;
+			}
+			batches++;
+			for (int i = 0; i < count; i++) {
+				row.cancellation.check();
+				long id = candidates[i];
+				long handle = handles == null ? view.find(id) : handles[i];
+				if (stream && handle == NativeAdjacency.NOT_FOUND) {
+					continue;
+				}
+				if (handle <= 0) {
+					return false;
+				}
+				int mark = row.mark();
+				try {
+					if (!row.bind(slot, id)) {
+						return false;
+					}
+					verified++;
+					if (!input.filter.accept(row)) {
+						long amount = view.size(handle);
+						if (amount <= 0 || amount > remaining) {
+							return false;
+						}
+						remaining -= amount;
+					}
+				} finally {
+					row.rollback(mark);
+				}
+			}
+			return true;
+		}
+
+		BigInteger discard(RowState row) {
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "negativeLiteralAbandonedAttemptsActual", 1);
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "negativeLiteralDiscardedIdsActual", candidateIds);
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "negativeLiteralDiscardedVerificationsActual",
+					verified);
+			return null;
+		}
+
+		BigInteger result(RowState row, long weight) {
+			row.cancellation.check();
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "negativeLiteralWeightActual", weight);
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "negativeLiteralCandidateIdsActual", candidateIds);
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "negativeLiteralVerificationsActual", verified);
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "negativeLiteralBatchesActual", batches);
+			return BigInteger.valueOf(remaining);
+		}
 	}
 
 	private static long countCandidates(RowState row, NativeAdjacency view, LmdbNativeStructuralFilter filter,

@@ -1806,19 +1806,37 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 					}
 				}
 			}
+			// Automatic execution already attempted the bounded selection before arbitration. A refusal
+			// must not repeat that work. Keep the same operation available for previews and forcing.
+			var sparseUnion = forcedExecutionStrategy != null || LmdbNativeStrategyPreview.active()
+					? LmdbSparseUnionCount.prepare(plan, row.source)
+					: null;
+			if (sparseUnion != null) {
+				String tag = LmdbNativeStructuralCount.SERIAL;
+				var quote = sparseUnion.quote();
+				arbiter.offer(tag, () -> estimatedProposal(() -> {
+					var count = sparseUnion.execute(row);
+					if (count == null && structural != null) {
+						count = structural.execute(row, 1, tag);
+					}
+					return structuralResult(count, row, metrics, tag);
+				}, tag, LmdbNativeWork.exact(sparseUnion.keys())).withProducerWork(quote, quote));
+			}
 			if (structural != null) {
-				offerStructuralCount(arbiter, row, metrics, structural, 1);
+				if (sparseUnion == null) {
+					offerStructuralCount(arbiter, row, metrics, structural, 1);
+				}
 				int workers = structural.workers(row);
 				if (workers > 1 && LmdbNativePackedFtree.parallelGroupsEnabled()) {
 					offerStructuralCount(arbiter, row, metrics, structural, workers);
 				}
-			} else if (groupSlots.length == 0) {
+			} else if (groupSlots.length == 0 && sparseUnion == null) {
 				var pair = LmdbNativeIntegerPairCount.prepare(arg, aggregates, row);
 				if (pair != null) {
 					String tag = LmdbNativeStructuralCount.SERIAL;
 					var quote = pair.quote();
 					arbiter.offer(tag,
-							() -> estimatedProposal(() -> structuralResult(pair.execute(row), row, metrics, tag),
+							() -> estimatedProposal(() -> pairResult(pair.aggregate(row), row, metrics, tag),
 									tag, LmdbNativeWork.exact(pair.work())).withProducerWork(quote, quote));
 				}
 				var path = LmdbNativeStructuralPathCount.prepare(arg, aggregates, row);
@@ -2307,7 +2325,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		});
 	}
 
-	// Limit the early proof to sparse diagonals and two-branch counts.
+	// Limit the early proof to sparse diagonals, pairs and mandatory-root UNION counts.
 	private BigInteger trySparseCount(RowState row) throws IOException {
 		if (forcedExecutionStrategy != null || havingCondition != null || groupSlots.length != 0
 				|| aggregates.length != 1 || aggregates[0].kind != AggKind.COUNT || aggregates[0].distinct
@@ -2315,7 +2333,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			return null;
 		}
 		if (!(arg instanceof JoinPlan || arg instanceof LeftJoinPlan || arg instanceof MinusPlan
-				|| arg instanceof MergeOrderedJoinPlan
+				|| arg instanceof UnionPlan || arg instanceof MergeOrderedJoinPlan
 				|| arg instanceof FilterPlan filter && filter.arg instanceof PatternPlan
 				|| arg instanceof MultiJoinPlan multi && multi.children.length <= 2)
 				|| requiresSerialDispatch() || requiresOpaqueEncounterOrder()) {
@@ -2332,9 +2350,16 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			}
 		}
 		var plan = LmdbNativeStructuralPlan.tryCreate(arg, groupSlots, aggregates, row);
+		if (arg instanceof UnionPlan && (plan == null || plan.leaves().size() != 3)) {
+			return null;
+		}
 		if (plan != null && plan.leaves().size() == 1) {
 			var total = LmdbNativeStructuralCount.degreeSquare(row, plan.leaves(), plan.expression());
 			return total != null ? total : LmdbSparseDiagonalCount.tryCount(plan, row);
+		}
+		if (plan != null && plan.leaves().size() == 3 && SlotPlan.encounterOrderReplaySafe(arg)) {
+			var union = LmdbSparseUnionCount.prepare(plan, row.source);
+			return union == null ? null : union.execute(row);
 		}
 		if (plan == null || plan.leaves().size() != 2) {
 			return null;
@@ -2683,12 +2708,29 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		if (count == null) {
 			return null;
 		}
+		QueryBindingSet result = new QueryBindingSet(1);
+		result.addBinding(aggregates[0].name, SimpleValueFactory.getInstance().createLiteral(count));
+		return structuralBindings(result, row, metrics, tag);
+	}
+
+	private List<BindingSet> pairResult(LmdbNativeIntegerPairCount.Totals totals, RowState row,
+			LmdbNativeAttemptMetrics metrics, String tag) {
+		if (totals == null) {
+			return null;
+		}
+		QueryBindingSet result = new QueryBindingSet(aggregates.length);
+		for (var spec : aggregates) {
+			result.addBinding(spec.name, totals.value(spec.kind));
+		}
+		return structuralBindings(result, row, metrics, tag);
+	}
+
+	private List<BindingSet> structuralBindings(QueryBindingSet result, RowState row, LmdbNativeAttemptMetrics metrics,
+			String tag) {
 		if (row.runtimePlan != null) {
 			row.runtimePlan.activate(tag, new SlotPlan[0]);
 		}
 		metrics.deferStrategy(explainTarget, tag);
-		QueryBindingSet result = new QueryBindingSet(1);
-		result.addBinding(aggregates[0].name, SimpleValueFactory.getInstance().createLiteral(count));
 		return List.of(result);
 	}
 

@@ -63,7 +63,7 @@ final class LmdbPendingLexicalWeights {
 		} else if (!facts.canCorrectLexicalWeights()) {
 			return -1;
 		}
-		int limit = view.pendingRows();
+		int limit = view.pendingRows(predicate, predicate);
 		var overlays = view.state().overlays();
 		if (limit <= 0 || limit > MAX_ROWS || overlays != null && overlays.generationCount() > MAX_ROWS) {
 			return -1;

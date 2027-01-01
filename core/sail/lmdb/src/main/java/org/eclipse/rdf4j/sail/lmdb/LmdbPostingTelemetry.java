@@ -24,15 +24,38 @@ final class LmdbPostingTelemetry {
 	private final Map<String, Counts> families = new HashMap<>();
 	private long carriedRanks;
 	private long dualOwner;
+	private long regionOwner;
+	private long pointGroups;
+	private long rangeGroups;
+	private long absentGroups;
+	private long rangeRows;
 	private int dualOffset;
 	private int dualSize;
 	private long dualEnumerated;
 	private long dualBoundReads;
 	private long dualEmptyGroups;
+	private long dualEmptyRangeRows;
 	private long dualDirectRanks;
+	private long dualRankSeeks;
+	private long dualRankSteps;
 	private long foldedFenceMisses;
 	private long foldedBlockProbes;
 	private long foldedTailProbes;
+	private long foldedRangeRows;
+	private long foldedCarriedMisses;
+	private long dualCarriedMisses;
+
+	synchronized void dualCarriedMiss() {
+		dualCarriedMisses++;
+	}
+
+	synchronized void carriedMiss() {
+		foldedCarriedMisses++;
+	}
+
+	synchronized void foldedRange(int additional) {
+		foldedRangeRows += additional;
+	}
 
 	synchronized void foldedProbe(boolean excludedByFence, boolean tail) {
 		if (excludedByFence) {
@@ -58,8 +81,43 @@ final class LmdbPostingTelemetry {
 		}
 	}
 
+	// Attribute only the first compact owner's local cuts. Never combine ordinals
+	// from different owners. The identity token is diagnostic and cannot pin storage.
+	synchronized void region(long[] owner, long bit, boolean absent, int skipped) {
+		long token = 1L + Integer.toUnsignedLong(System.identityHashCode(owner));
+		if (regionOwner == 0) {
+			regionOwner = token;
+		}
+		// Totals cover all owners. Only the group bitsets are owner-relative.
+		rangeRows += skipped;
+		if (token == regionOwner) {
+			if (skipped > 0) {
+				rangeGroups |= bit;
+			} else if (absent) {
+				absentGroups |= bit;
+			} else {
+				pointGroups |= bit;
+			}
+		}
+	}
+
+	// Driver positioning only. Count separate from rank translation, peer checks
+	// and logical slice visits. Empty groups do not position a driver.
+	synchronized void positionRank(boolean seek) {
+		if (seek) {
+			dualRankSeeks++;
+		} else {
+			dualRankSteps++;
+		}
+	}
+
 	synchronized void directRank() {
 		dualDirectRanks++;
+	}
+
+	synchronized void emptyGroupRows(int additional) {
+		dualEmptyGroups += additional;
+		dualEmptyRangeRows += additional;
 	}
 
 	synchronized void emptyGroup() {
@@ -124,6 +182,18 @@ final class LmdbPostingTelemetry {
 			target.setLongMetricActual("lexicalFoldedFenceMissesActual", foldedFenceMisses);
 			target.setLongMetricActual("lexicalFoldedBlockProbesActual", foldedBlockProbes);
 			target.setLongMetricActual("lexicalFoldedTailProbesActual", foldedTailProbes);
+			target.setLongMetricActual("lexicalFoldedRangeRowsActual", foldedRangeRows);
+			target.setLongMetricActual("lexicalFoldedCarriedMissesActual", foldedCarriedMisses);
+		}
+		if (dualCarriedMisses != 0 || regionOwner != 0) {
+			target.setLongMetricActual("lexicalDualCarriedMissesActual", dualCarriedMisses);
+		}
+		if (regionOwner != 0) {
+			target.setLongMetricActual("lexicalDualRegionOwnerActual", regionOwner);
+			target.setLongMetricActual("lexicalDualPointGroupsActual", pointGroups);
+			target.setLongMetricActual("lexicalDualRangeGroupsActual", rangeGroups);
+			target.setLongMetricActual("lexicalDualAbsentGroupsActual", absentGroups);
+			target.setLongMetricActual("lexicalDualRangeRowsActual", rangeRows);
 		}
 		if (dualOwner != 0 || dualEmptyGroups > 0) {
 			target.setLongMetricActual("lexicalDualOwnerActual", dualOwner);
@@ -132,7 +202,10 @@ final class LmdbPostingTelemetry {
 			target.setLongMetricActual("lexicalDualEnumeratedActual", dualEnumerated);
 			target.setLongMetricActual("lexicalDualBoundReadsActual", dualBoundReads);
 			target.setLongMetricActual("lexicalDualEmptyGroupsActual", dualEmptyGroups);
+			target.setLongMetricActual("lexicalDualEmptyRangeRowsActual", dualEmptyRangeRows);
 			target.setLongMetricActual("lexicalDualDirectRanksActual", dualDirectRanks);
+			target.setLongMetricActual("lexicalDualRankSeeksActual", dualRankSeeks);
+			target.setLongMetricActual("lexicalDualRankStepsActual", dualRankSteps);
 		}
 		if (carriedRanks > 0) {
 			target.setLongMetricActual("lexicalFoldedCarriedRanksActual", carriedRanks);

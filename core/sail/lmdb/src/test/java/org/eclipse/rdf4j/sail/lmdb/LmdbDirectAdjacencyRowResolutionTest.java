@@ -238,6 +238,10 @@ class LmdbDirectAdjacencyRowResolutionTest {
 
 	@Test
 	void predicateProofAndCorrectionBudgetAreIndependent() {
+		long collision = PREDICATE + 1;
+		while (PendingTable.predicateBit(collision) != PendingTable.predicateBit(PREDICATE)) {
+			collision++;
+		}
 		var first = pendingIncoming(1, PREDICATE, 64);
 		try (var gap = pendingView(3, first, pending(3));
 				var atLimit = pendingView(1, first);
@@ -245,9 +249,32 @@ class LmdbDirectAdjacencyRowResolutionTest {
 			assertThat(gap.pendingRows()).isNegative();
 			assertThat(gap.completeForPredicate(PREDICATE + 1, true)).isFalse();
 			assertThat(atLimit.completeForPredicate(PREDICATE + 1, true)).isTrue();
-			assertThat(above.completeForPredicate(PREDICATE + 1, true)).isFalse();
+			assertThat(atLimit.completeForPredicate(collision, true)).isTrue();
+			assertThat(above.completeForPredicate(collision, true)).isFalse();
+			assertThat(above.completeForPredicate(PREDICATE + 1, true)).isTrue();
 			assertThat(above.pendingRows()).isEqualTo(65);
 			assertThat(above.collectPendingIncomingKeys(PREDICATE, PREDICATE, new long[65], 0)).isEqualTo(64);
+		}
+	}
+
+	@Test
+	void largeDisjointTablesDoNotConsumeCorrectionCapacity() {
+		long other = PREDICATE + 1;
+		long third = PREDICATE + 2;
+		var noise = pendingIncoming(1, PREDICATE, 8192);
+		var relevant = pendingIncoming(2, other, 2);
+		var later = pendingIncoming(3, third, 128);
+		try (var view = pendingView(2, noise, relevant, later)) {
+			assertThat(view.pendingRows()).isEqualTo(8194);
+			assertThat(view.pendingRows(other, third)).isEqualTo(2);
+			assertThat(view.pendingRows(PREDICATE, other)).isEqualTo(8194);
+			assertThat(view.pendingRows(third, third)).isZero();
+			assertThat(view.completeForPredicate(other, true)).isFalse();
+			assertThat(view.completeForPredicate(third, true)).isTrue();
+			assertThat(view.completeForPredicate(third, false)).isFalse();
+			long[] keys = new long[2];
+			assertThat(view.collectPendingIncomingKeys(other, third, keys, 0)).isEqualTo(2);
+			assertThat(keys).containsExactly(KEY + 2, KEY + 3);
 		}
 	}
 

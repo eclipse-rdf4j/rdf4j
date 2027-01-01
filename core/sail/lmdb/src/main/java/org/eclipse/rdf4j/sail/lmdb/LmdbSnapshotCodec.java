@@ -341,7 +341,7 @@ final class LmdbSnapshotCodec {
 					owner = null;
 					boolean success = false;
 					try {
-						result.relationships().read(in, csf);
+						var overlaps = result.relationships().readDeferred(in, csf);
 						if (in.readBoolean()) {
 							// Keep the plane directory's heap promise live while nested posting allocations
 							// consult the shared lexical reserve. The table owns its own adjacency charges.
@@ -353,6 +353,9 @@ final class LmdbSnapshotCodec {
 							}
 						}
 						check(in.read() == -1 && in.payload().position() == in.payload().size());
+						if (overlaps != null) {
+							overlaps.admit(account);
+						}
 						result.lexicalFinished("restored");
 						success = true;
 						return result;

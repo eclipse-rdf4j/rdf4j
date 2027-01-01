@@ -19,12 +19,15 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.function.IntPredicate;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.csf.CsfPageTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -63,12 +66,37 @@ class LmdbMappedGroupedPostingPriceTest {
 				long predicate = backing.valueStore().getId(VF.createIRI("urn:label"));
 				String needle = "β-helmet";
 				try (var pin = direct.acquire(direct.publishedStateForTest().appliedRevision())) {
+					long verified = CsfPageTestAccess.verifiedOnDemandBytes();
+					long binds = CsfPageTestAccess.decodes();
 					var ordinary = direct.lexicalPostings(pin, predicate, true, needle, false);
 					var trial = direct.lexicalTrialPrice(pin, predicate, true, needle, false);
 					assertThat(trial).isNotNull();
 					assertThat(trial.profile().maximumIds()).isEqualTo(513);
+					assertThat(CsfPageTestAccess.decodes()).isEqualTo(binds);
+					assertThat(CsfPageTestAccess.verifiedOnDemandBytes()).isEqualTo(verified);
 					check(db, generic, true, needle, 1, 513, 0);
 					assertThat(direct.lexicalPostings(pin, predicate, true, needle, false)).isEqualTo(ordinary);
+					direct.pauseApplierForTest(true);
+					try {
+						db.add(VF.createIRI("urn:s:other"), VF.createIRI("urn:unrelated"), VF.createLiteral("other"));
+						assertThat(direct.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
+						var source = backing.getExplicitSailSource();
+						try (var old = source.dataset(IsolationLevels.SNAPSHOT)) {
+							db.add(VF.createIRI("urn:s:new"), VF.createIRI("urn:label"), VF.createLiteral(needle));
+							assertThat(direct.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
+							var metadata = ((NativeLmdbQuerySource) old).accessMetadata();
+							assertThat(metadata.lexicalTrialPrice(predicate, needle, false).profile())
+									.isEqualTo(trial.profile());
+							assertThat(metadata.lexicalPostings(predicate, needle, false)).isEqualTo(ordinary);
+							try (var fresh = source.dataset(IsolationLevels.SNAPSHOT)) {
+								var latest = ((NativeLmdbQuerySource) fresh).accessMetadata();
+								assertThat(latest.lexicalTrialPrice(predicate, needle, false)).isNull();
+								assertThat(latest.lexicalPostings(predicate, needle, false)).isNull();
+							}
+						}
+					} finally {
+						direct.pauseApplierForTest(false);
+					}
 				}
 			} finally {
 				repository.shutDown();

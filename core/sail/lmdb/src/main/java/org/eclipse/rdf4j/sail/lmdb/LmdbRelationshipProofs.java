@@ -42,10 +42,12 @@ final class LmdbRelationshipProofs {
 	// search only loses optional proofs. Keep unmatched predicates available to later peers.
 	private static final int MAX_CANDIDATES = 8;
 	private static final int MAX_OVERLAPS = 32;
+	private static final long OVERLAP_BYTES = 32L + MAX_OVERLAPS * 16L;
+	private static final int WEIGHTED_OVERLAPS_V1 = -1;
 	private static final int MAX_CORRECTION_ROWS = 512;
 	private static final int MAX_SEEK_DEGREE = 256;
 	private final int[] representatives;
-	// Not persisted. A new base owns its own totals and never retains the source index.
+	// A new base owns its own totals and never retains the source index.
 	private long[] overlaps;
 	private Charge retained;
 
@@ -93,29 +95,97 @@ final class LmdbRelationshipProofs {
 	// changed incoming key just once, even when both predicates changed in several transactions.
 	PairCorrection correctedCount(ImmutablePagedQuadCsfIndex csf, long ordinal, long other,
 			LmdbAdjacencyOverlaySet rows,
-			long first, long second, LmdbDirectNativeAdjacency left, LmdbDirectNativeAdjacency right, Runnable poll) {
+			long first, long second, LmdbDirectNativeAdjacency left, LmdbDirectNativeAdjacency right,
+			LmdbAdjacencyMemoryAccount account, Runnable poll) {
+		if (rows.latestRowCount() <= 4096) {
+			return correctedCount(csf, ordinal, other, rows, first, second, left, right, poll, null,
+					rows.latestRowCount());
+		}
+		try (var scratch = account.tryCharge(MemoryKind.BUILD_COUNTERS, 4096L + MAX_CORRECTION_ROWS * Long.BYTES)) {
+			if (scratch == null) {
+				return null;
+			}
+			long[] keys = new long[MAX_CORRECTION_ROWS];
+			int size = scopedKeys(rows, first, second, keys, keys.length, poll);
+			if (size < 0) {
+				return null;
+			}
+			Arrays.sort(keys, 0, size);
+			return correctedCount(csf, ordinal, other, rows, first, second, left, right, poll, keys, size);
+		}
+	}
+
+	// Only gather identities here. Products use the original base and final visible rows, never
+	// intermediate weights. Spans include tombstones and may contain unrelated predicates.
+	private static int scopedKeys(LmdbAdjacencyOverlaySet rows, long first, long second, long[] keys, int limit,
+			Runnable poll) {
+		if (rows.generationCount() > MAX_CORRECTION_ROWS) {
+			return -1;
+		}
+		int size = 0;
+		int remaining = MAX_CORRECTION_ROWS;
+		for (int i = 0; i < rows.generationCount(); i++) {
+			poll.run();
+			var generation = rows.generation(i);
+			for (int side = 0; side < 2; side++) {
+				long predicate = side == 0 ? first : second;
+				var range = generation.incomingCorrectionRows(predicate);
+				if (range == null) {
+					continue;
+				}
+				int visits = range.visits();
+				if (visits > remaining) {
+					return -1;
+				}
+				remaining -= visits;
+				for (int j = 0; j < visits; j++) {
+					int row = range.rowAt(j);
+					if (generation.rowPlaneAt(row) == PLANE_INCOMING_EXPLICIT
+							&& generation.rowPredicateAt(row) == predicate) {
+						if (size == limit) {
+							return -1;
+						}
+						keys[size++] = generation.rowKeyAt(row);
+					}
+				}
+			}
+		}
+		return size;
+	}
+
+	private PairCorrection correctedCount(ImmutablePagedQuadCsfIndex csf, long ordinal, long other,
+			LmdbAdjacencyOverlaySet rows, long first, long second, LmdbDirectNativeAdjacency left,
+			LmdbDirectNativeAdjacency right, Runnable poll, long[] keys, int size) {
 		boolean unit = equivalent(ordinal, other);
 		long unchanged = unit ? csf.quadCount(ordinal, PLANE_INCOMING_EXPLICIT) : overlap(ordinal, other);
 		long added = 0;
 		int roots = 0;
 		var budget = new Budget(poll);
-		var cursor = rows.latestCursor();
+		var cursor = keys == null ? rows.latestCursor() : null;
 		try (var old = new BaseRows(poll)) {
-			for (int i = 0; i < rows.latestRowCount(); i++) {
+			for (int i = 0; i < size; i++) {
 				if ((i & 63) == 0) {
 					poll.run();
 				}
-				var entry = cursor.next();
-				var generation = entry.generation();
-				int row = entry.rowIndex();
-				if (generation.rowPlaneAt(row) != PLANE_INCOMING_EXPLICIT) {
-					continue;
-				}
-				long predicate = generation.rowPredicateAt(row);
-				long key = generation.rowKeyAt(row);
-				if (predicate != first && (predicate != second
-						|| rows.findLatest(key, PLANE_INCOMING_EXPLICIT, first) != null)) {
-					continue;
+				long key;
+				if (keys != null) {
+					key = keys[i];
+					if (i != 0 && key == keys[i - 1]) {
+						continue;
+					}
+				} else {
+					var entry = cursor.next();
+					var generation = entry.generation();
+					int row = entry.rowIndex();
+					if (generation.rowPlaneAt(row) != PLANE_INCOMING_EXPLICIT) {
+						continue;
+					}
+					long predicate = generation.rowPredicateAt(row);
+					key = generation.rowKeyAt(row);
+					if (predicate != first && (predicate != second
+							|| rows.findLatest(key, PLANE_INCOMING_EXPLICIT, first) != null)) {
+						continue;
+					}
 				}
 				roots++;
 				long oldCount = old.product(csf, ordinal, other, key, unit, budget);
@@ -154,12 +224,13 @@ final class LmdbRelationshipProofs {
 			return null;
 		}
 		var rows = view.state().overlays();
-		int pending = view.pendingRows();
+		int pending = view.pendingRows(first, second);
 		long applied = rows == null ? 0 : rows.latestRowCount();
-		if (pending < 0 || applied > MAX_CORRECTION_ROWS - pending || rows != null && !rows.supportsLatestCursor()) {
+		if (pending < 0 || pending > MAX_CORRECTION_ROWS || rows != null && !rows.supportsLatestCursor()) {
 			return null;
 		}
-		long limit = applied + pending;
+		boolean scoped = applied > MAX_CORRECTION_ROWS - pending;
+		long limit = scoped ? MAX_CORRECTION_ROWS : applied + pending;
 		var base = view.base();
 		long a = base.bindPredicate(first);
 		long b = base.bindPredicate(second);
@@ -180,7 +251,12 @@ final class LmdbRelationshipProofs {
 			}
 			long[] keys = new long[(int) limit];
 			int size = 0;
-			if (rows != null) {
+			if (scoped) {
+				size = scopedKeys(rows, first, second, keys, keys.length - pending, poll);
+				if (size < 0) {
+					return null;
+				}
+			} else if (rows != null) {
 				var cursor = rows.latestCursor();
 				for (int i = 0; i < rows.latestRowCount(); i++) {
 					var entry = cursor.next();
@@ -520,7 +596,7 @@ final class LmdbRelationshipProofs {
 				return true;
 			}
 			if (retained == null) {
-				retained = account.tryCharge(MemoryKind.JAVA_METADATA, 32L + MAX_OVERLAPS * 16L);
+				retained = account.tryCharge(MemoryKind.JAVA_METADATA, OVERLAP_BYTES);
 				if (retained == null) {
 					return false;
 				}
@@ -787,14 +863,41 @@ final class LmdbRelationshipProofs {
 	}
 
 	void write(DataOutput out) throws IOException {
+		// A negative first representative cannot be mistaken for a unit relation. Unweighted
+		// images (including empty catalogues) have no extra bytes.
+		if (overlaps != null) {
+			out.writeInt(WEIGHTED_OVERLAPS_V1);
+		}
 		for (int representative : representatives) {
 			out.writeInt(representative);
 		}
+		if (overlaps != null) {
+			int end = 0;
+			while (end < overlaps.length && overlaps[end] != 0) {
+				end += 2;
+			}
+			out.writeInt(end / 2);
+			for (int i = 0; i < end; i++) {
+				out.writeLong(overlaps[i]);
+			}
+		}
 	}
 
-	void read(DataInput in, ImmutablePagedQuadCsfIndex csf) throws IOException {
+	void read(DataInput in, ImmutablePagedQuadCsfIndex csf, LmdbAdjacencyMemoryAccount account) throws IOException {
+		var decoded = readDeferred(in, csf);
+		if (decoded != null) {
+			decoded.admit(account);
+		}
+	}
+
+	DecodedOverlaps readDeferred(DataInput in, ImmutablePagedQuadCsfIndex csf) throws IOException {
+		boolean weighted = false;
 		for (int p = 0; p < representatives.length; p++) {
 			int id = in.readInt();
+			if (p == 0 && id == WEIGHTED_OVERLAPS_V1) {
+				weighted = true;
+				id = in.readInt();
+			}
 			LmdbSnapshotCodec.check(id >= 0 && id <= representatives.length);
 			representatives[p] = id;
 		}
@@ -804,6 +907,49 @@ final class LmdbRelationshipProofs {
 				long size = csf.quadCount(p, PLANE_INCOMING_EXPLICIT);
 				LmdbSnapshotCodec.check(representatives[id - 1] == id && size > 0
 						&& size == csf.quadCount(id - 1, PLANE_INCOMING_EXPLICIT));
+			}
+		}
+		return weighted ? readOverlaps(in, csf) : null;
+	}
+
+	private DecodedOverlaps readOverlaps(DataInput in, ImmutablePagedQuadCsfIndex csf) throws IOException {
+		int count = in.readInt();
+		LmdbSnapshotCodec.check(count > 0 && count <= MAX_OVERLAPS);
+		// At most 64 longs of descriptor scratch. Validate in fold priority order even if
+		// the optional table will not fit after reading the mandatory page summaries.
+		var decoded = new DecodedOverlaps();
+		for (int i = 0; i < count; i++) {
+			long key = in.readLong();
+			long total = in.readLong();
+			int a = (int) (key >>> 32);
+			int b = (int) key;
+			LmdbSnapshotCodec.check(a >= 0 && a < b && b < representatives.length && !equivalent(a, b));
+			for (int j = 0; j < i; j++) {
+				LmdbSnapshotCodec.check(decoded.entries[j * 2] != key);
+			}
+			long left = csf.quadCount(a, PLANE_INCOMING_EXPLICIT);
+			long right = csf.quadCount(b, PLANE_INCOMING_EXPLICIT);
+			LmdbSnapshotCodec.check(total >= 0 && (left == 0 ? total == 0
+					: right > Long.MAX_VALUE / left || total <= left * right));
+			decoded.entries[i * 2] = key;
+			decoded.entries[i * 2 + 1] = total;
+		}
+		return decoded;
+	}
+
+	final class DecodedOverlaps {
+		private final long[] entries = new long[MAX_OVERLAPS * 2];
+
+		private DecodedOverlaps() {
+		}
+
+		void admit(LmdbAdjacencyMemoryAccount account) {
+			if (retained != null) {
+				throw new IllegalStateException("Relationship overlap directory already installed");
+			}
+			retained = account.tryCharge(MemoryKind.JAVA_METADATA, OVERLAP_BYTES);
+			if (retained != null) {
+				overlaps = entries;
 			}
 		}
 	}

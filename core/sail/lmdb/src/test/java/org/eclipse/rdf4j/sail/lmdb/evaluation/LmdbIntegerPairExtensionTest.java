@@ -20,6 +20,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
+import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
@@ -31,6 +32,81 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class LmdbIntegerPairExtensionTest {
+	@Test
+	void resolvesSeparatedRunsAndHonorsNumericTies(@TempDir File directory) {
+		var vf = SimpleValueFactory.getInstance();
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var left = vf.createIRI("urn:left");
+		var right = vf.createIRI("urn:right");
+		var constant = vf.createIRI("urn:constant");
+		try (var actual = repo.getConnection(); var generic = oracle.getConnection()) {
+			for (var con : List.of(actual, generic)) {
+				con.begin();
+				// Two disjoint orientations, two touching endpoints with different RDF
+				// datatypes and one overlapping pair. Double each right-hand weight.
+				for (int start : new int[] { 128, -128, 127, -127, 64 }) {
+					var subject = vf.createIRI("urn:s:" + start);
+					for (int i = 0; i < 128; i++) {
+						con.add(subject, left, vf.createLiteral(i));
+						var value = vf.createLiteral((long) start + i);
+						con.add(subject, right, value);
+						con.add(subject, right, value, vf.createIRI("urn:g"));
+					}
+				}
+				for (int i = 0; i < 128; i++) {
+					con.add(vf.createIRI("urn:tied"), constant, vf.createLiteral(-3), vf.createIRI("urn:g:" + i));
+				}
+				con.commit();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String query = "SELECT ?s (COUNT(*) AS ?n) (SUM(%s) AS ?total) (AVG(%s) AS ?mean) WHERE { "
+					+ "?s <urn:left> ?x ; <urn:right> ?y FILTER (?x %s ?y) } GROUP BY ?s";
+			for (String op : List.of("<", "<=", ">", ">=")) {
+				boolean strict = op.length() == 1;
+				String count = "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:left> ?x ; <urn:right> ?y "
+						+ "FILTER (?x " + op + " ?y) }";
+				long complete = strict ? 1 : 2;
+				long empty = strict ? 2 : 1;
+				checkBounds(actual, generic, count, complete, empty, 2, 15, 0, 0);
+				for (String slot : List.of("?x", "?y")) {
+					String text = query.formatted(slot, slot, op);
+					boolean upper = slot.equals(op.startsWith("<") ? "?y" : "?x");
+					long interior = (slot.equals("?y") ? 256 : 128) - 2;
+					checkBounds(actual, generic, text, complete, empty, 2, 15 + (upper ? complete : 0),
+							complete, complete * interior);
+					checkBounds(actual, generic, text.replace("urn:left", "urn:constant")
+							.replace("urn:right", "urn:constant"), strict ? 0 : 1, strict ? 1 : 0, 0, 2, 0, 0);
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+	}
+
+	private static void checkBounds(RepositoryConnection actual, RepositoryConnection generic, String text,
+			long complete, long empty, long merged, long boundaryReads, long uniformChecks, long interiorReads) {
+		var query = (SailTupleQuery) actual.prepareTupleQuery(text);
+		query.setLmdbResultCacheRequested(false);
+		try (var result = query.evaluate(); var reference = generic.prepareTupleQuery(text).evaluate()) {
+			assertThat(QueryResults.asList(result)).as(text)
+					.containsExactlyInAnyOrderElementsOf(QueryResults.asList(reference));
+		}
+		var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+		assertThat(metric(plan, "integerPairRunsActual")).as(text).isEqualTo(complete + empty + merged);
+		assertThat(metric(plan, "integerPairCompleteRunsActual")).as(text).isEqualTo(complete);
+		assertThat(metric(plan, "integerPairEmptyRunsActual")).as(text).isEqualTo(empty);
+		assertThat(metric(plan, "integerPairUniformChecksActual")).as(text).isEqualTo(uniformChecks);
+		assertThat(metric(plan, "integerPairBoundaryReadsActual")).as(text).isEqualTo(boundaryReads);
+		assertThat(metric(plan, "integerPairSumInteriorReadsActual")).as(text).isEqualTo(interiorReads);
+	}
+
 	@Test
 	void mergesAsymmetricWeightedRunsWhenPairWorkJustifiesBothScans(@TempDir File directory) {
 		var vf = SimpleValueFactory.getInstance();

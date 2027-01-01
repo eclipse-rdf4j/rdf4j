@@ -217,6 +217,7 @@ final class LmdbNativeLexicalCandidates {
 		private int postingSize = -1;
 		private boolean postingAttempted;
 		private LongPredicate exclusions;
+		private long bufferedSurvivor;
 		private long previous;
 		private int outcome;
 
@@ -324,8 +325,17 @@ final class LmdbNativeLexicalCandidates {
 			}
 			if (screen != null) {
 				screen.directoryCountdown = 0;
+				screen.enableSequentialAccess();
 			}
 			return screen;
+		}
+
+		// Keep the point window cursor-local. A later buffered phase can borrow
+		// its original typed screen without inheriting the last scalar decision.
+		void enableSequentialAccess() {
+			if (exclusions != null) {
+				exclusions = LmdbLiteralPostingLookup.sequential(exclusions, memory::tryGrowIfAvailable);
+			}
 		}
 
 		// Unlike a whole batch, this view is also useful after a sustained run of OPTIONAL probes.
@@ -433,21 +443,82 @@ final class LmdbNativeLexicalCandidates {
 			return null;
 		}
 
+		// Price a fresh directory separately from an already admitted one. These
+		// coefficients never authorize a rejection or certify a cardinality.
+		enum DirectoryCost {
+			VALUES(Feature.ADJACENCY_PROBE),
+			MEMBERSHIP(Feature.MEMBERSHIP_TEST);
+
+			private final double open;
+			private final double point;
+			private final double residual;
+			private final double scan;
+
+			DirectoryCost(Feature feature) {
+				var prior = LmdbNativeStaticPrior.DEFAULT;
+				open = prior.coefficient(Feature.OPEN);
+				point = prior.coefficient(feature);
+				residual = prior.coefficient(Feature.INTERPRETED_ROW);
+				scan = prior.coefficient(Feature.SCANNED_ROW);
+			}
+
+			boolean canOpen(int requests) {
+				return requests > 0 && open + requests * point < requests * residual;
+			}
+
+			boolean preferPoints(int requests, long candidates, long keys) {
+				return candidates >= 0 && candidates < keys && canOpen(requests)
+						&& open + requests * point < requests * residual * (1D - (double) candidates / keys);
+			}
+
+			// VALUES consumers sample actual distinct inputs and retire an ineffective
+			// screen after SAMPLE probes. Require room for a full follow-up window
+			// and price that initial vote even if the first requests all survive.
+			boolean canSampleRegion(int requests, long candidates, long keys) {
+				if (this != VALUES || requests < SAMPLE + EXCLUSION_SAMPLE || candidates < 0 || candidates >= keys) {
+					return false;
+				}
+				double avoided = (requests - SAMPLE) * residual * (1D - (double) candidates / keys);
+				return open + SAMPLE * point + requests * scan < avoided;
+			}
+
+			// The first point lookup is common to both paths. Count one boundary
+			// check per visited position, with no sorting or output restoration.
+			boolean continueRanges(int rejected) {
+				return rejected > 1 && rejected * scan < (rejected - 1) * point;
+			}
+
+			int resumeProbe(long previousFill, long currentFill, int scheduled) {
+				return previousFill == currentFill ? scheduled : 0;
+			}
+
+			// This schedules a probe only. Never advance the consumer past a possible hit.
+			int nextRangeProbe(int from, int stop, int end) {
+				if (stop == from) {
+					return end;
+				}
+				if (stop > from && continueRanges(stop - from)) {
+					return stop;
+				}
+				return from + Math.min(SAMPLE, end - from);
+			}
+		}
+
 		// Each supplied subject estimates one probe. A delayed posting can already handle small
 		// complete lists in factorized execution. The serial VALUES hook has no such alternative.
 		static boolean priceValuesDirectory(RowState row, long predicate, NativeBooleanFilter filter, int slot,
 				int probes, boolean delayedPosting) {
 			return pricedDirectory(row, predicate, filter, slot, probes, delayedPosting,
-					Feature.ADJACENCY_PROBE) != null;
+					DirectoryCost.VALUES) != null;
 		}
 
 		static Recipe witnessDirectory(RowState row, long predicate, NativeBooleanFilter filter, int slot,
 				int misses) {
 			if (!dualAccessEnabled() || !Start.reorderable(row) || Start.junction(filter, true)
 					|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
-				return null;
+				return declineDirectory(row, "lexicalDirectoryScopeDeclinesActual");
 			}
-			return pricedDirectory(row, predicate, filter, slot, misses, false, Feature.MEMBERSHIP_TEST);
+			return pricedDirectory(row, predicate, filter, slot, misses, false, DirectoryCost.MEMBERSHIP);
 		}
 
 		// A bounded prefix already paid for the cursor. When page masks fail to reject
@@ -458,37 +529,57 @@ final class LmdbNativeLexicalCandidates {
 					|| Start.junction(filter, true) || view.hasDeferredCounts()) {
 				return false;
 			}
-			var recipe = pricedDirectory(row, predicate, filter, slot, joinedRows, false, Feature.MEMBERSHIP_TEST);
+			var recipe = pricedDirectory(row, predicate, filter, slot, joinedRows, false, DirectoryCost.MEMBERSHIP);
 			if (recipe == null) {
 				return false;
 			}
 			exclusions = LmdbLiteralPostingLookup.exclusions(view, recipe.needle(), recipe.mode() == CaseMode.LOWER,
 					memory::tryGrowIfAvailable);
-			return exclusions != null;
+			if (exclusions != null) {
+				enableSequentialAccess();
+				return true;
+			}
+			return false;
 		}
 
 		private static Recipe pricedDirectory(RowState row, long predicate, NativeBooleanFilter filter, int slot,
-				int probes, boolean delayedPosting, Feature probeCost) {
-			var prior = LmdbNativeStaticPrior.DEFAULT;
-			double setup = prior.coefficient(Feature.OPEN) + probes * prior.coefficient(probeCost);
-			double residual = probes * prior.coefficient(Feature.INTERPRETED_ROW);
-			if (setup >= residual) {
-				return null;
+				int probes, boolean delayedPosting, DirectoryCost cost) {
+			if (!cost.canOpen(probes)) {
+				return declineDirectory(row, "lexicalDirectorySetupDeclinesActual");
 			}
 			var choices = LmdbNativeLexicalCandidates.anchors(filter, slot);
 			var recipe = choices == null ? null : choices.soleRecipe();
 			var metadata = row.source.accessMetadata();
 			if (recipe == null || recipe.kind() != Kind.CONTAINS || !recipe.supportsDefaultLocale()
 					|| metadata == null || metadata.scope() == null) {
-				return null;
+				return declineDirectory(row, "lexicalDirectoryScopeDeclinesActual");
 			}
 			var profile = metadata.lexicalPostings(predicate, recipe.needle(),
 					recipe.mode() == CaseMode.LOWER);
-			if (profile == null || delayedPosting && (profile.independentDriver() || profile.minimumReads() <= 0)) {
-				return null;
+			if (profile == null) {
+				return declineDirectory(row, "lexicalDirectoryUnknownDeclinesActual");
+			}
+			if (delayedPosting && (profile.independentDriver() || profile.minimumReads() <= 0)) {
+				return declineDirectory(row, "lexicalDirectoryAlternativeDeclinesActual");
 			}
 			long keys = row.source.adjacencyKeyDomainCardinality(predicate, false).orElse(0);
-			return keys > 0 && setup < residual * (1D - (double) profile.maximumIds() / keys) ? recipe : null;
+			if (keys <= 0 || profile.maximumIds() < 0) {
+				return declineDirectory(row, "lexicalDirectoryUnknownDeclinesActual");
+			}
+			if (!cost.preferPoints(probes, profile.maximumIds(), keys)) {
+				if (!profile.independentDriver() || row.remainingDemand().bounded()
+						|| !cost.canSampleRegion(probes, profile.maximumIds(), keys)) {
+					return declineDirectory(row, "lexicalDirectoryPriceDeclinesActual");
+				}
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalDirectoryRegionalTrialsActual", 1);
+			}
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalDirectoryOffersActual", 1);
+			return recipe;
+		}
+
+		private static Recipe declineDirectory(RowState row, String reason) {
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, reason, 1);
+			return null;
 		}
 
 		static boolean dualAccessEnabled() {
@@ -506,7 +597,12 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		int decision(RowState row) {
-			return decision(row, row.slots[slot]);
+			long id = row.slots[slot];
+			// Binding may skip quads for graph or shared-slot constraints. A stale
+			// hint can never reject a row or make the original FILTER unnecessary.
+			boolean checked = id > 0 && id == bufferedSurvivor && exclusions != null;
+			bufferedSurvivor = 0;
+			return decision(row, id, checked);
 		}
 
 		// A tiny driver can still produce a wide batch of labels. Price the small posting
@@ -612,6 +708,63 @@ final class LmdbNativeLexicalCandidates {
 			}
 		}
 
+		// The join may come back after every alternating hit. Allocate at most
+		// one adapter per membership cursor and never pin a producer past a call.
+		private RegionalAccess regional;
+
+		private RegionalAccess regionalAccess(JoinCursor join) {
+			if (regional == null) {
+				regional = new RegionalAccess();
+			}
+			if (join == null) {
+				regional.nextProbe = 0;
+			} else {
+				regional.nextProbe = DirectoryCost.MEMBERSHIP.resumeProbe(regional.fill, join.patternBatchVersion,
+						regional.nextProbe);
+				regional.fill = join.patternBatchVersion;
+			}
+			return regional;
+		}
+
+		private final class RegionalAccess implements IntToLongFunction, Runnable {
+			private int nextProbe;
+			private long fill;
+			private long[] quads;
+			private NativeBatch selection;
+			private RowState current;
+
+			@Override
+			public long applyAsLong(int i) {
+				return quads != null ? quads[(i << 2) + TripleIndex.OBJ_IDX]
+						: selection.get(slot, selection.selection[i]);
+			}
+
+			@Override
+			public void run() {
+				current.cursorCancellation().checkpointNow();
+			}
+
+			// A refusal consumes nothing. An isolated miss consumes only that row.
+			// The first possible match still needs the original expression.
+			int advance(RowState row, long[] buffer, NativeBatch batch, int from, int end) {
+				if (from < nextProbe || end - from < SAMPLE) {
+					return from;
+				}
+				current = row;
+				quads = buffer;
+				selection = batch;
+				try {
+					int stop = LmdbLiteralPostingLookup.skipSelected(exclusions, this, from, end, this);
+					nextProbe = DirectoryCost.MEMBERSHIP.nextRangeProbe(from, stop, end);
+					return stop;
+				} finally {
+					current = null;
+					quads = null;
+					selection = null;
+				}
+			}
+		}
+
 		// Only the current, non-replayed producer may discard buffered quads. The first
 		// possible object still needs normal binding, context checks and residual evaluation.
 		void skipBufferedMisses(JoinCursor join) {
@@ -622,19 +775,28 @@ final class LmdbNativeLexicalCandidates {
 			int start = join.patternBatchPosition;
 			int end = join.patternBatchRows;
 			long[] batch = join.patternBatchMemory.values();
-			int next = exclusions != null && end - start >= 64
-					? LmdbLiteralPostingLookup.skipExcluded(exclusions, batch, start, end,
-							join.row.cursorCancellation()::checkpointNow)
-					: start;
-			if (next < 0) {
-				return;
-			}
+			int next = start;
+			var access = exclusions != null && end - start >= SAMPLE ? regionalAccess(join) : null;
 			while (next < end) {
+				if (access != null) {
+					int stop = access.advance(join.row, batch, null, next, end);
+					if (stop < 0) {
+						break;
+					}
+					if (stop > next) {
+						next = stop;
+						continue;
+					}
+				}
 				long id = batch[(next << 2) + TripleIndex.OBJ_IDX];
 				if (exclusions != null ? id <= 0 || !exclusions.test(id) : !outsidePosting(id, postingSize)) {
 					break;
 				}
 				next++;
+			}
+			if (exclusions != null && next < end) {
+				// Both the scalar and range loops stop on a checked possible match.
+				bufferedSurvivor = batch[(next << 2) + TripleIndex.OBJ_IDX];
 			}
 			if (next > start) {
 				join.row.cursorCancellation().checkpointNow();
@@ -665,6 +827,10 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		private int decision(RowState row, long id) {
+			return decision(row, id, false);
+		}
+
+		private int decision(RowState row, long id, boolean directoryChecked) {
 			if (id <= 0) {
 				return 0;
 			}
@@ -687,7 +853,10 @@ final class LmdbNativeLexicalCandidates {
 					directoryCountdown--;
 					return 0;
 				}
-				int result = exclusions != null && exclusions.test(id) ? -1
+				if (directoryChecked) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalBufferedSurvivorsReusedActual", 1);
+				}
+				int result = !directoryChecked && exclusions != null && exclusions.test(id) ? -1
 						: exclusions != null && view.hasDeferredCounts() ? 0
 								: index >= 0 ? mask.probe(view, id) : outsidePosting(id, postingSize) ? -1 : 0;
 				if (exclusionsOnly && result > 0) {
@@ -752,11 +921,23 @@ final class LmdbNativeLexicalCandidates {
 		boolean exclude(NativeBatch batch, RowState row, NativeBooleanFilter filter) {
 			int kept = 0;
 			boolean retire = false;
+			// Read through the live selection, never through the physical row order.
+			// Compaction only writes below the next unresolved position.
+			var access = exclusions != null && batch.selectedCount >= SAMPLE && directoryCountdown < 0
+					? regionalAccess(null)
+					: null;
 			for (int i = 0; i < batch.selectedCount; i++) {
 				row.cancellation.poll(i);
-				int physical = batch.selection[i];
-				if (!rejects(row, batch.get(slot, physical))) {
-					batch.selection[kept++] = physical;
+				int stop = access == null ? i : access.advance(row, null, batch, i, batch.selectedCount);
+				if (stop > i) {
+					samples += stop - i;
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingBatchSkipsActual", stop - i);
+					i = stop - 1;
+				} else {
+					int physical = batch.selection[i];
+					if (decision(row, batch.get(slot, physical), stop < 0) >= 0) {
+						batch.selection[kept++] = physical;
+					}
 				}
 				if (sparseRejections()) {
 					int remaining = batch.selectedCount - i - 1;
@@ -769,6 +950,17 @@ final class LmdbNativeLexicalCandidates {
 			if (kept < batch.selectedCount) {
 				filter.recordPageOutcome(false, batch.selectedCount - kept);
 				batch.selectedCount = kept;
+			}
+			return retire;
+		}
+
+		boolean retireDirectory(RowState row) {
+			boolean firstVote = !productiveExclusions && samples >= SAMPLE;
+			boolean retire = unproductive();
+			if (firstVote && exclusions != null) {
+				String metric = retire ? "lexicalDirectorySampleRetirementsActual"
+						: "lexicalDirectorySampleContinuationsActual";
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, metric, 1);
 			}
 			return retire;
 		}

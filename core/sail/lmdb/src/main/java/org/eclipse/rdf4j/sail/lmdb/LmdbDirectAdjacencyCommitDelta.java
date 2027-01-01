@@ -1320,12 +1320,10 @@ final class LmdbDirectAdjacencyCommitDelta {
 			long predicates = 0;
 			for (int i = 0; i < size; i++) {
 				mask |= 1 << planes[i];
-				if (size <= MAX_PREDICATE_ROWS) {
-					predicates |= predicateBit(rawPredicates[i]);
-				}
+				predicates |= predicateBit(rawPredicates[i]);
 			}
-			// Outside the exact lookup budget every predicate remains possible.
-			this.predicateMask = size <= MAX_PREDICATE_ROWS ? predicates : -1L;
+			// An absent bit proves disjointness regardless of the transaction size.
+			this.predicateMask = predicates;
 			this.planeMask = mask;
 			this.minRawKey = size == 0 ? 0 : rawKeys[0];
 			this.maxRawKey = size == 0 ? 0 : rawKeys[size - 1];
@@ -1365,7 +1363,7 @@ final class LmdbDirectAdjacencyCommitDelta {
 			return 1L << ((predicate * 0x9E3779B97F4A7C15L) >>> 58);
 		}
 
-		// Only called for short pending intervals. A set bit still requires an exact identity check.
+		// A set bit still requires an exact identity check.
 		long predicateMask() {
 			return predicateMask;
 		}

@@ -13526,7 +13526,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private Txn tryRetainReader() throws IOException {
 			ValueReadScope scope = new ValueReadScope(null);
 			try {
-				Txn reader = txnManager.tryCreateRetainedReadTxnUnderReadLock(scope::open);
+				Txn reader = txnManager.tryCreateLexicalReadTxnUnderReadLock(scope::open);
 				if (reader == null) {
 					logger.info("Stopping eager lexical worker because no dictionary reader is available");
 					return null;

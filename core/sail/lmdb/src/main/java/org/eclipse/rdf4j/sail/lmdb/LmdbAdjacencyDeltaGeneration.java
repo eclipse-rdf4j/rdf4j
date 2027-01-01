@@ -673,6 +673,17 @@ final class LmdbAdjacencyDeltaGeneration {
 		return rowKeys.length <= 256 || touchedPredicates.length == 1 ? null : previewIncomingRows(predicate);
 	}
 
+	// Unlike an unavailable preview, null here proves there is no relevant row.
+	// The fallback span includes tombstones. Callers budget visits before walking
+	// it and check the plane and predicate of each row before using the key.
+	IncomingRows incomingCorrectionRows(long predicate) {
+		if (!hasRows(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate)) {
+			return null;
+		}
+		var positions = previewIncomingRows(predicate);
+		return positions != null ? positions : new IncomingRows(0, -1, -1, rowKeys.length - 1, true);
+	}
+
 	IncomingRows previewIncomingRows(long predicate) {
 		int count = touchedPredicates.length;
 		if (predicateBounds.length == 2 * count) {

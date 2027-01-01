@@ -647,7 +647,8 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	// Only the kernel's single-channel count proof invokes reducedWeight, including on clipped pages.
 	private Negative negative;
 
-	void negative(String needle, NativeBooleanFilter filter, int slot, KernelRuntime.MemoryAccount memory) {
+	void negative(LmdbNativeStringMatcher.Recipe needle, NativeBooleanFilter filter, int slot,
+			KernelRuntime.MemoryAccount memory) {
 		negative = new Negative(needle, filter, slot);
 		candidateMemory = memory;
 	}
@@ -656,20 +657,30 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		private static final long BYTES = LmdbNativeLexicalCandidates.WORKSPACE_BYTES + 65536L;
 		private final NativeBooleanFilter filter;
 		private final int slot;
-		private String needle;
+		private LmdbNativeStringMatcher.Recipe needle;
 		private LmdbNativeLexicalCandidates.PageCandidates possible;
+		private int[] rawMask;
+		private NativeFoldedProbe lowerMask;
+		private long maskPages;
+		private long maskWeight;
+		private long maskStart;
+		private long maskEnd;
+		private long maskReused;
 		private long verified;
 		private long pages;
 
-		Negative(String needle, NativeBooleanFilter filter, int slot) {
+		Negative(LmdbNativeStringMatcher.Recipe needle, NativeBooleanFilter filter, int slot) {
 			this.needle = needle;
 			this.filter = filter;
 			this.slot = slot;
 		}
 
 		private void open() {
-			String key = needle;
+			var key = needle;
 			needle = null;
+			if (!key.supportsDefaultLocale()) {
+				return;
+			}
 			// Borrow the pinned parent for its all-literal proof and complete superset only.
 			// Fragment weights always come from the current worker's own page cursor.
 			var plane = view instanceof LmdbNativeKernelPartitions.PageWindowView window
@@ -681,21 +692,74 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 				return;
 			}
 			try {
-				long[] ids = plane.lexicalCandidates(key, false);
+				long[] ids = plane.lexicalCandidates(key.needle(),
+						key.mode() == LmdbNativeStringMatcher.CaseMode.LOWER);
 				if (ids != null) {
 					possible = LmdbNativeLexicalCandidates.PageCandidates.objects(ids);
 				}
 			} finally {
 				candidateMemory.release(possible == null ? BYTES : BYTES - possible.retainedBytes());
 			}
+			// Do not drain a predicate-wide stream per worker. When no small set is
+			// available, a missing mandatory feature proves the negative on this page.
+			// Use a private probe so the ordinary positive skip hooks cannot discard it.
+			if (possible != null || plane.hasDeferredCounts() || !candidateMemory.tryReserve(NativeFoldedProbe.BYTES)) {
+				return;
+			}
+			try {
+				if (key.mode() == LmdbNativeStringMatcher.CaseMode.LOWER) {
+					lowerMask = NativeFoldedProbe.compile(key);
+				} else {
+					rawMask = NativeLexicalProbe.compile(NativeLexicalOps.contains(key.needle()));
+				}
+			} finally {
+				if (lowerMask == null && rawMask == null) {
+					candidateMemory.release(NativeFoldedProbe.BYTES);
+				}
+			}
 		}
 
-		long weight(AdjacencyPageCursor page) {
+		private boolean absent(long ordinal) {
+			if (rawMask == null && lowerMask == null || ordinal < 0) {
+				return false;
+			}
+			if (ordinal >= maskStart && ordinal < maskEnd) {
+				maskReused++;
+				return true;
+			}
+			int span = view.lexicalGroupSpan(ordinal);
+			if (span < 1 || span > NativeAdjacency.LEXICAL_GROUP_PAGES) {
+				span = 1;
+			}
+			int gap = rawMask != null ? view.lexicalMaskGap(ordinal, rawMask, span)
+					: lowerMask.gap(view, ordinal, span);
+			if (gap <= 0 || gap > span) {
+				return false;
+			}
+			// A shifted group or an intervening correction can truncate the proof.
+			maskStart = ordinal;
+			maskEnd = ordinal + gap;
+			return true;
+		}
+
+		long weight(long pageOrdinal, AdjacencyPageCursor page) {
 			if (needle != null) {
 				open();
 			}
 			if (possible == null) {
-				return -1;
+				// PageWindowView translates the worker-local ordinal. The weight must
+				// come from the clipped cursor even if a whole group is certified.
+				if (!absent(pageOrdinal)) {
+					return -1;
+				}
+				long amount = page.quadCount();
+				if (amount <= 0) {
+					return -1;
+				}
+				filter.recordPageOutcome(true, amount);
+				maskPages++;
+				maskWeight += amount;
+				return amount;
 			}
 			int rows = page.rowCount();
 			long[] bits = possible.select(page, rows);
@@ -731,6 +795,14 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		}
 
 		void close() {
+			if (rawMask != null || lowerMask != null) {
+				rawMask = null;
+				lowerMask = null;
+				candidateMemory.release(NativeFoldedProbe.BYTES);
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "negativeIrMaskPagesActual", maskPages);
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "negativeIrMaskWeightActual", maskWeight);
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "negativeIrMaskReusedPagesActual", maskReused);
+			}
 			if (possible != null) {
 				candidateMemory.release(possible.retainedBytes());
 				possible = null;
@@ -743,7 +815,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	@Override
 	public long reducedWeight(long pageOrdinal, AdjacencyPageCursor page) {
 		if (negative != null) {
-			return negative.weight(page);
+			return negative.weight(pageOrdinal, page);
 		}
 		boolean folded = foldedRecipe != null && mask != null && page.rowCount() > 0
 				&& page.rowCount() <= mask.length * Long.SIZE;

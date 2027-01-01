@@ -31,6 +31,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbSnapshotInput;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.ProtectedReservation;
@@ -539,6 +540,9 @@ final class CsfCheckpoint {
 
 	/** A single bounded, independently unmapped extent. One reference for the loader plus one per live shard. */
 	static final class Region implements ImmutablePagedQuadCsfIndex.MemoryReservation {
+		// Increment once per successfully authenticated deferred body. No instrumentation
+		// on already verified page accesses. This measures verification, not OS faults.
+		static final AtomicLong VERIFIED_ON_DEMAND_BYTES = new AtomicLong();
 		private final AtomicInteger references = new AtomicInteger(1);
 		private final ImmutablePagedQuadCsfIndex.MemoryReservation reservation;
 		private Arena arena;
@@ -594,6 +598,7 @@ final class CsfCheckpoint {
 			}
 			try {
 				verify(work.body, work.expected, digest(), null, false);
+				VERIFIED_ON_DEMAND_BYTES.addAndGet(work.body.byteSize());
 				pending = null;
 			} catch (InterruptedIOException interrupted) {
 				throw new UncheckedIOException(interrupted);

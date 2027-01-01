@@ -44,6 +44,79 @@ class LmdbNegativeCountOverflowTest {
 	private static final int HITS = 4097;
 
 	@Test
+	void drainsSelectiveComplementThroughTheTailAndFold(@TempDir File directory) throws Exception {
+		var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true)
+				.setInlineLiterals(false)
+				.setAsyncValueCleanup(false)
+				.setDirectAdjacencyBuildOnStart(false));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		LmdbDirectAdjacencyStore direct;
+		int misses = 65536;
+		try (var writer = repo.getConnection(); var pinned = repo.getConnection(); var ref = oracle.getConnection()) {
+			direct = store.getBackingStore().directAdjacencyStore();
+			direct.eagerFoldingForTest(false);
+			for (var db : List.of(writer, ref)) {
+				db.begin();
+				for (int i = 0; i < misses; i++) {
+					db.add(VF.createIRI("urn:f:" + i), LABEL, VF.createLiteral("other " + i));
+				}
+				for (int i = 0; i < HITS; i++) {
+					db.add(VF.createIRI("urn:s:" + i), LABEL, VF.createLiteral("helmet " + i));
+				}
+				db.add(VF.createIRI("urn:repeat"), LABEL, VF.createLiteral("helmet 4096"));
+				db.add(VF.createIRI("urn:decoy"), LABEL, VF.createLiteral("helme ... met"));
+				db.commit();
+			}
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			pinned.begin(IsolationLevels.SNAPSHOT);
+			int before = count(ref);
+			assertThat(before).isEqualTo(misses + 1);
+			selective(pinned, before, misses + HITS + 2);
+			for (var db : List.of(writer, ref)) {
+				db.begin();
+				db.remove(VF.createIRI("urn:s:0"), LABEL, VF.createLiteral("helmet 0"));
+				db.add(VF.createIRI("urn:s:0"), LABEL, VF.createLiteral("helmet replacement"));
+				db.add(VF.createIRI("urn:repeat"), LABEL, VF.createLiteral("helmet replacement"));
+				db.add(VF.createIRI("urn:new"), LABEL, VF.createLiteral("outside"));
+				db.commit();
+			}
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			int after = count(ref);
+			assertThat(after).isEqualTo(before + 1);
+			assertThat(count(writer)).isEqualTo(after);
+			direct.consolidateNowForTest();
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			selective(writer, after, misses + HITS + 4);
+			selective(pinned, before, misses + HITS + 2);
+			pinned.rollback();
+		} finally {
+			try {
+				repo.shutDown();
+			} finally {
+				oracle.shutDown();
+			}
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+	}
+
+	private static void selective(RepositoryConnection reader, int expected, long weight) {
+		long baseline = LmdbQueryMemoryManager.process().usedBytes();
+		assertThat(count(reader)).isEqualTo(expected);
+		var plan = query(reader).explain(Explanation.Level.Telemetry).toGenericPlanNode();
+		assertThat(work(plan, "negativeLiteralWeightActual")).isEqualTo(weight);
+		assertThat(work(plan, "negativeLiteralDiscardedIdsActual")).isZero();
+		assertThat(work(plan, "negativeLiteralCandidateIdsActual")).isGreaterThanOrEqualTo(
+				work(plan, "negativeLiteralVerificationsActual"));
+		assertThat(work(plan, "negativeLiteralDiscardedVerificationsActual")).isZero();
+		assertThat(work(plan, "negativeLiteralBatchesActual")).isGreaterThanOrEqualTo(2);
+		assertThat(work(plan, "negativeLiteralVerificationsActual")).isBetween((long) HITS, HITS + 2L);
+		assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(baseline);
+	}
+
+	@Test
 	void keepsFullCountWhenLiveAndFoldedMembershipExceedOneBatch(@TempDir File directory) throws Exception {
 		var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true)
 				.setInlineLiterals(false)
@@ -86,11 +159,12 @@ class LmdbNegativeCountOverflowTest {
 			assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start);
 			int after = count(ref);
 			assertThat(after).isEqualTo(HITS + 1);
-			fallback(writer, after);
+			assertThat(fallback(writer, after)).isZero();
 			direct.consolidateNowForTest();
 			assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + 1);
 			direct.publishedStateForTest().base().awaitLexicalForTest();
 			long predicate = store.getBackingStore().valueStore().getId(LABEL);
+			long firstTwo = 0;
 			try (var pin = direct.acquire(start + 1); var view = direct.adjacency(pin, predicate, false, true)) {
 				assertThat(view.lexicalCandidates("helmet", false)).isNull();
 				var batches = view.lexicalCandidateBatches("helmet", false, null);
@@ -101,7 +175,11 @@ class LmdbNegativeCountOverflowTest {
 				var seen = new HashSet<Long>();
 				int count;
 				int visible = 0;
+				int nonempty = 0;
 				while ((count = resolved.readResolved(ids, handles)) > 0) {
+					if (++nonempty <= 2) {
+						firstTwo += count;
+					}
 					assertThat(resolved.hasResolvedHandles()).isTrue();
 					for (int i = 0; i < count; i++) {
 						assertThat(seen.add(ids[i])).isTrue();
@@ -111,9 +189,12 @@ class LmdbNegativeCountOverflowTest {
 					}
 				}
 				assertThat(count).isZero();
+				assertThat(nonempty).isGreaterThanOrEqualTo(2);
 				assertThat(visible).isGreaterThanOrEqualTo(HITS);
 			}
-			fallback(writer, after);
+			// A cursor may return short batches. Decline at the first nonempty tail,
+			// without draining the remaining IDs or verifying any values.
+			assertThat(fallback(writer, after)).isEqualTo(firstTwo);
 			assertThat(count(pinned)).isEqualTo(before);
 			pinned.rollback();
 		} finally {
@@ -126,13 +207,15 @@ class LmdbNegativeCountOverflowTest {
 		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
 	}
 
-	private static void fallback(RepositoryConnection reader, int expected) {
+	private static long fallback(RepositoryConnection reader, int expected) {
 		assertThat(count(reader)).isEqualTo(expected);
 		var plan = query(reader).explain(Explanation.Level.Telemetry).toGenericPlanNode();
 		assertThat(work(plan, "negativeLiteralWeightActual")).isZero();
+		assertThat(work(plan, "negativeLiteralDiscardedVerificationsActual")).isZero();
 		assertThat(work(plan, "negativeLiteralVerificationsActual")).isZero();
 		assertThat(work(plan, "nativeRowTermDomainEvaluationsActual")
 				+ work(plan, "nativeIrValueFilterEvaluationsActual")).isPositive();
+		return work(plan, "negativeLiteralDiscardedIdsActual");
 	}
 
 	private static int count(RepositoryConnection reader) {

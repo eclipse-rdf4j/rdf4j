@@ -146,7 +146,10 @@ final class LmdbBoundPosting implements AutoCloseable {
 					memory::tryGrowIfAvailable);
 			cancellation.checkpointNow();
 			if (excludes != null) {
-				return new LmdbBoundPosting(memory, null, pattern.o.slot, new Directory(probe, view, excludes));
+				// The witness still checks every survivor in the original graph scope.
+				// Carry physical misses only for this borrowed incoming view.
+				var sequential = LmdbLiteralPostingLookup.sequential(excludes, memory::tryGrowIfAvailable);
+				return new LmdbBoundPosting(memory, null, pattern.o.slot, new Directory(probe, view, sequential));
 			}
 		} catch (IOException | RuntimeException | Error failure) {
 			KernelRuntime.rethrowCloseFailureIfNotPrimary(release(view, probe, failure), failure);

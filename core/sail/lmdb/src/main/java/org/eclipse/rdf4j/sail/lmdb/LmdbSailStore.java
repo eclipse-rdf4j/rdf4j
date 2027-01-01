@@ -14763,7 +14763,7 @@ class LmdbSailStore implements SailStore {
 	}
 
 	private AccessStatistics accessStatistics(ReadView readView, LmdbAdjacencyReadView adjacencyView,
-			boolean explicit, boolean hasStatements, StorageRequest request) {
+			boolean explicit, boolean hasStatements, StorageRequest request, boolean pinnedSnapshot) {
 		NativeLmdbQuerySource.checkpointCancellation();
 		if (!hasStatements) {
 			return new AccessStatistics(OptionalLong.of(0L), OptionalLong.of(0L), OptionalDouble.empty(),
@@ -14784,7 +14784,8 @@ class LmdbSailStore implements SailStore {
 		}
 		boolean bySubject = request.bySubject();
 		if (adjacencyView != null) {
-			AccessStatistics exact = directAdjacency.planningStatistics(adjacencyView, predicate, bySubject, explicit);
+			AccessStatistics exact = directAdjacency.planningStatistics(adjacencyView, predicate, bySubject, explicit,
+					pinnedSnapshot);
 			if (exact != null) {
 				return exact;
 			}
@@ -14806,11 +14807,11 @@ class LmdbSailStore implements SailStore {
 	}
 
 	private AccessCapabilities accessCapabilities(Txn txn, LmdbAdjacencyReadView view, boolean explicit,
-			boolean pinnedWorker, boolean allowRowPath, StorageRequest request) {
+			boolean pinnedSnapshot, boolean allowRowPath, StorageRequest request) {
 		NativeLmdbQuerySource.checkpointCancellation();
 		boolean wholePlane = unrestrictedQuads(request) && request.order() == null;
 		boolean complete = wholePlane && view != null
-				&& directAdjacency.offersCompleteProbe(view, request.predicate(), pinnedWorker);
+				&& directAdjacency.offersCompleteProbe(view, request.predicate(), pinnedSnapshot);
 		long key = request.bySubject() ? request.subject() : request.object();
 		long neighbor = request.bySubject() ? request.object() : request.subject();
 		boolean knownKey = complete || allowRowPath && view != null && unrestrictedQuads(request)
@@ -14818,7 +14819,8 @@ class LmdbSailStore implements SailStore {
 				&& directAdjacency.definiteDirectIndexName(view, request.order(), request.subject(),
 						request.predicate(), request.object(), request.context(), explicit) != null;
 		boolean aggregate = allowRowPath && wholePlane && view != null && request.subject() < 0
-				&& request.object() < 0 && directAdjacency.canExactPredicateCount(view, request.predicate());
+				&& request.object() < 0
+				&& directAdjacency.canExactPredicateCount(view, request.predicate(), pinnedSnapshot);
 		boolean applyRange = request.order() == null && request.range() != null
 				&& rangeApplies(request.range(), request.subject(), request.predicate(), request.object(),
 						request.context());
@@ -14841,14 +14843,16 @@ class LmdbSailStore implements SailStore {
 				: new DegreeFact(degree, OptionalDouble.empty(), AccessEvidence.SNAPSHOT_EXACT);
 	}
 
-	private OptionalLong accessDegreeSquareSum(LmdbAdjacencyReadView view, boolean explicit, StorageRequest request) {
+	private OptionalLong accessDegreeSquareSum(LmdbAdjacencyReadView view, boolean explicit, StorageRequest request,
+			boolean pinnedSnapshot) {
 		NativeLmdbQuerySource.checkpointCancellation();
 		if (view == null || request.graphScope() != GraphScope.QUADS || request.range() != null
 				|| request.subject() != LmdbValue.UNKNOWN_ID || request.object() != LmdbValue.UNKNOWN_ID
 				|| request.context() != LmdbValue.UNKNOWN_ID) {
 			return OptionalLong.empty();
 		}
-		return directAdjacency.exactDegreeSquareSum(view, request.predicate(), request.bySubject(), explicit);
+		return directAdjacency.exactDegreeSquareSum(view, request.predicate(), request.bySubject(), explicit,
+				pinnedSnapshot);
 	}
 
 	private Optional<DegreeSynopsis> accessDegreeSynopsis(LmdbAdjacencyReadView view, boolean explicit,
@@ -15406,54 +15410,67 @@ class LmdbSailStore implements SailStore {
 
 		@Override
 		public LexicalSegmentEstimate foldedSegmentEstimate(long predicate, String needle) {
-			return scope() == null ? null
-					: directAdjacency.foldedSegmentEstimate(exactAdjacencyView(false), predicate, explicit, needle);
+			var view = scope() == null ? null : exactAdjacencyView(false);
+			return view == null ? null
+					: directAdjacency.foldedSegmentEstimate(view, predicate, explicit, needle,
+							pinnedReadOnlySnapshot(view));
 		}
 
 		@Override
 		public LexicalPostingTrial lexicalTrialPrice(long predicate, String needle, boolean lower) {
-			return scope() == null ? null
-					: directAdjacency.lexicalTrialPrice(exactAdjacencyView(false), predicate, explicit, needle, lower);
+			var view = scope() == null ? null : exactAdjacencyView(false);
+			return view == null ? null
+					: directAdjacency.lexicalTrialPrice(view, predicate, explicit, needle, lower,
+							pinnedReadOnlySnapshot(view));
 		}
 
 		@Override
 		public LexicalPostingProfile residentSmallPosting(long predicate, String needle, boolean lower) {
-			return scope() == null ? null
-					: directAdjacency.residentSmallPosting(exactAdjacencyView(false), predicate, explicit, needle,
-							lower);
+			var view = scope() == null ? null : exactAdjacencyView(false);
+			return view == null ? null
+					: directAdjacency.residentSmallPosting(view, predicate, explicit, needle, lower,
+							pinnedReadOnlySnapshot(view));
 		}
 
 		@Override
 		public LexicalPostingProfile residentResidualPosting(long predicate, String needle, boolean lower) {
-			return scope() == null ? null
-					: directAdjacency.residentResidualPosting(exactAdjacencyView(false), predicate, explicit, needle,
-							lower);
+			var view = scope() == null ? null : exactAdjacencyView(false);
+			return view == null ? null
+					: directAdjacency.residentResidualPosting(view, predicate, explicit, needle, lower,
+							pinnedReadOnlySnapshot(view));
 		}
 
 		@Override
 		public LexicalPostingProfile lexicalPostings(long predicate, String needle, boolean lower) {
-			return scope() == null ? null
-					: directAdjacency.lexicalPostings(exactAdjacencyView(false), predicate, explicit, needle, lower);
+			var view = scope() == null ? null : exactAdjacencyView(false);
+			return view == null ? null
+					: directAdjacency.lexicalPostings(view, predicate, explicit, needle, lower,
+							pinnedReadOnlySnapshot(view));
 		}
 
 		@Override
 		public int skippablePostingFrames(long predicate, String needle, long ids, boolean lower, int minimum) {
-			return scope() == null ? 0
-					: directAdjacency.skippablePostingFrames(exactAdjacencyView(false),
-							predicate, explicit, needle, ids, lower, minimum);
+			var view = scope() == null ? null : exactAdjacencyView(false);
+			return view == null ? 0
+					: directAdjacency.skippablePostingFrames(view,
+							predicate, explicit, needle, ids, lower, minimum, pinnedReadOnlySnapshot(view));
 		}
 
 		@Override
 		public OptionalLong exactDegreeSquareSum(StorageRequest request) {
-			return scope() == null ? OptionalLong.empty()
-					: accessDegreeSquareSum(exactAdjacencyView(false), explicit, request);
+			var view = scope() == null ? null : exactAdjacencyView(false);
+			return view == null ? OptionalLong.empty()
+					: accessDegreeSquareSum(view, explicit, request, pinnedReadOnlySnapshot(view));
 		}
 
 		@Override
 		public AccessStatistics statistics(StorageRequest request) {
-			return scope() == null ? AccessMetadata.UNAVAILABLE.statistics(request)
-					: accessStatistics(lease.readView, exactAdjacencyView(false), explicit, hasStatementsInSource(),
-							request);
+			if (scope() == null) {
+				return AccessMetadata.UNAVAILABLE.statistics(request);
+			}
+			var view = exactAdjacencyView(false);
+			return accessStatistics(lease.readView, view, explicit, hasStatementsInSource(), request,
+					view != null && pinnedReadOnlySnapshot(view));
 		}
 
 		@Override
@@ -16471,14 +16488,19 @@ class LmdbSailStore implements SailStore {
 			if (!explicit || directAdjacency == null || !hasStatementsInSource()) {
 				return 0;
 			}
-			return directAdjacency.estimatedLiteralPageFraction(exactAdjacencyView(false), predicate);
+			var view = exactAdjacencyView(false);
+			return view == null ? 0
+					: directAdjacency.estimatedLiteralPageFraction(view, predicate,
+							pinnedReadOnlySnapshot(view));
 		}
 
 		@Override
 		public boolean hasTrigramMembership(long predicate, long key) {
 			checkOpen();
-			return explicit && directAdjacency != null && hasStatementsInSource()
-					&& directAdjacency.hasTrigramMembership(exactAdjacencyView(false), predicate, key);
+			var view = explicit && directAdjacency != null && hasStatementsInSource() ? exactAdjacencyView(false)
+					: null;
+			return view != null && directAdjacency.hasTrigramMembership(view, predicate, key,
+					pinnedReadOnlySnapshot(view));
 		}
 
 		@Override
@@ -16487,7 +16509,9 @@ class LmdbSailStore implements SailStore {
 			if (!explicit || directAdjacency == null || !hasStatementsInSource()) {
 				return TrigramWork.UNKNOWN;
 			}
-			return directAdjacency.estimatedTrigramWork(exactAdjacencyView(false), predicate, key);
+			var view = exactAdjacencyView(false);
+			return view == null ? TrigramWork.UNKNOWN
+					: directAdjacency.estimatedTrigramWork(view, predicate, key, pinnedReadOnlySnapshot(view));
 		}
 
 		@Override
@@ -16501,8 +16525,11 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public boolean hasStoredUnitRelationProof(long first, long second, boolean bySubject) {
 			checkOpen();
-			return explicit && hasStatementsInSource() && directAdjacency != null
-					&& directAdjacency.hasStoredUnitRelationProof(exactAdjacencyView(true), first, second, bySubject);
+			var view = explicit && hasStatementsInSource() && directAdjacency != null
+					? exactAdjacencyView(true)
+					: null;
+			return view != null && directAdjacency.hasStoredUnitRelationProof(view, first, second, bySubject,
+					pinnedReadOnlySnapshot(view));
 		}
 
 		@Override
@@ -18671,35 +18698,40 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public LexicalSegmentEstimate foldedSegmentEstimate(long predicate, String needle) {
 			return withNativeSourceRead(() -> directEligible()
-					? directAdjacency.foldedSegmentEstimate(adjacencyView, predicate, explicit, needle)
+					? directAdjacency.foldedSegmentEstimate(adjacencyView, predicate, explicit, needle,
+							pinnedReadOnlySnapshot())
 					: null);
 		}
 
 		@Override
 		public LexicalPostingTrial lexicalTrialPrice(long predicate, String needle, boolean lower) {
 			return withNativeSourceRead(() -> directEligible()
-					? directAdjacency.lexicalTrialPrice(adjacencyView, predicate, explicit, needle, lower)
+					? directAdjacency.lexicalTrialPrice(adjacencyView, predicate, explicit, needle, lower,
+							pinnedReadOnlySnapshot())
 					: null);
 		}
 
 		@Override
 		public LexicalPostingProfile residentSmallPosting(long predicate, String needle, boolean lower) {
 			return withNativeSourceRead(() -> directEligible()
-					? directAdjacency.residentSmallPosting(adjacencyView, predicate, explicit, needle, lower)
+					? directAdjacency.residentSmallPosting(adjacencyView, predicate, explicit, needle, lower,
+							pinnedReadOnlySnapshot())
 					: null);
 		}
 
 		@Override
 		public LexicalPostingProfile residentResidualPosting(long predicate, String needle, boolean lower) {
 			return withNativeSourceRead(() -> directEligible()
-					? directAdjacency.residentResidualPosting(adjacencyView, predicate, explicit, needle, lower)
+					? directAdjacency.residentResidualPosting(adjacencyView, predicate, explicit, needle, lower,
+							pinnedReadOnlySnapshot())
 					: null);
 		}
 
 		@Override
 		public LexicalPostingProfile lexicalPostings(long predicate, String needle, boolean lower) {
 			return withNativeSourceRead(() -> directEligible()
-					? directAdjacency.lexicalPostings(adjacencyView, predicate, explicit, needle, lower)
+					? directAdjacency.lexicalPostings(adjacencyView, predicate, explicit, needle, lower,
+							pinnedReadOnlySnapshot())
 					: null);
 		}
 
@@ -18707,26 +18739,32 @@ class LmdbSailStore implements SailStore {
 		public int skippablePostingFrames(long predicate, String needle, long ids, boolean lower, int minimum) {
 			return withNativeSourceRead(() -> directEligible()
 					? directAdjacency.skippablePostingFrames(adjacencyView, predicate, explicit, needle, ids, lower,
-							minimum)
+							minimum, pinnedReadOnlySnapshot())
 					: 0);
 		}
 
 		@Override
 		public OptionalLong exactDegreeSquareSum(StorageRequest request) {
-			return withNativeSourceRead(
-					() -> accessDegreeSquareSum(directEligible() ? adjacencyView : null, explicit, request));
+			return withNativeSourceRead(() -> directEligible()
+					? accessDegreeSquareSum(adjacencyView, explicit, request, pinnedReadOnlySnapshot())
+					: OptionalLong.empty());
 		}
 
 		@Override
 		public AccessStatistics statistics(StorageRequest request) {
-			return withNativeSourceRead(() -> accessStatistics(readView, directEligible() ? adjacencyView : null,
-					explicit, hasStatementsInSource(), request));
+			return withNativeSourceRead(() -> {
+				var view = directEligible() ? adjacencyView : null;
+				return accessStatistics(readView, view, explicit, hasStatementsInSource(), request,
+						view != null && pinnedReadOnlySnapshot());
+			});
 		}
 
 		@Override
 		public AccessCapabilities capabilities(StorageRequest request) {
-			return withNativeSourceRead(() -> accessCapabilities(txn, directEligible() ? adjacencyView : null,
-					explicit, false, true, request));
+			return withNativeSourceRead(() -> {
+				var view = directEligible() ? adjacencyView : null;
+				return accessCapabilities(txn, view, explicit, view != null && pinnedReadOnlySnapshot(), true, request);
+			});
 		}
 
 		@Override
@@ -18762,20 +18800,20 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public double estimatedLiteralPageFraction(long predicate) {
 			return withNativeSourceRead(() -> explicit && hasStatementsInSource() && directEligible()
-					? directAdjacency.estimatedLiteralPageFraction(adjacencyView, predicate)
+					? directAdjacency.estimatedLiteralPageFraction(adjacencyView, predicate, pinnedReadOnlySnapshot())
 					: 0D);
 		}
 
 		@Override
 		public boolean hasTrigramMembership(long predicate, long key) {
 			return withNativeSourceRead(() -> explicit && hasStatementsInSource() && directEligible()
-					&& directAdjacency.hasTrigramMembership(adjacencyView, predicate, key));
+					&& directAdjacency.hasTrigramMembership(adjacencyView, predicate, key, pinnedReadOnlySnapshot()));
 		}
 
 		@Override
 		public TrigramWork estimatedTrigramWork(long predicate, long key) {
 			return withNativeSourceRead(() -> explicit && hasStatementsInSource() && directEligible()
-					? directAdjacency.estimatedTrigramWork(adjacencyView, predicate, key)
+					? directAdjacency.estimatedTrigramWork(adjacencyView, predicate, key, pinnedReadOnlySnapshot())
 					: TrigramWork.UNKNOWN);
 		}
 
@@ -18818,7 +18856,8 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public boolean hasStoredUnitRelationProof(long first, long second, boolean bySubject) {
 			return withNativeSourceRead(() -> explicit && hasStatementsInSource() && directEligible()
-					&& directAdjacency.hasStoredUnitRelationProof(adjacencyView, first, second, bySubject));
+					&& directAdjacency.hasStoredUnitRelationProof(adjacencyView, first, second, bySubject,
+							pinnedReadOnlySnapshot()));
 		}
 
 		@Override

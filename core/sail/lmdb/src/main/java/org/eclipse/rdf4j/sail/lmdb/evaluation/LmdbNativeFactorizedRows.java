@@ -1350,6 +1350,9 @@ final class LmdbNativeFactorizedRows {
 			NativeBooleanFilter filter = prefixOnlyTailFilters[0];
 			if (!delayedAttempted && MembershipFilter.ready(row, delayedRows)) {
 				delayedMembership = MembershipFilter.openJoined(delayedProducer, filter, row, delayedRows);
+				if (delayedMembership != null) {
+					delayedMembership.enableSequentialAccess();
+				}
 				delayedAttempted = true;
 			}
 			if (delayedMembership != null) {
@@ -1779,6 +1782,8 @@ final class LmdbNativeFactorizedRows {
 							openGraphPosting(row);
 						} else if (row.remainingDemand().bounded()) {
 							scatter = new MembershipFilter.Scatter();
+						} else {
+							coldMembership.enableSequentialAccess();
 						}
 					}
 				}
@@ -2439,7 +2444,7 @@ final class LmdbNativeFactorizedRows {
 				}
 				if (ok && coldMembership != null) {
 					int decision = coldMembership.decision(row);
-					if (scatter == null ? coldMembership.unproductive()
+					if (scatter == null ? coldMembership.retireDirectory(row)
 							: scatter.retire(row.slots[pattern.o.slot], decision != 0)
 									|| coldMembership.sparseRejections()) {
 						var retired = coldMembership;

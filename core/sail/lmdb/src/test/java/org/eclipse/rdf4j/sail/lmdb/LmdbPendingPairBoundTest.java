@@ -33,11 +33,210 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbPendingPairBoundTest {
 	private static final int DEGREE = 16385;
 	private static final String QUERY = "SELECT (COUNT(*) AS ?n) WHERE { ?s <" + SKOS.PREF_LABEL + "> ?o . ?s <"
 			+ RDFS.LABEL + "> ?o }";
+
+	@Test
+	void scopesAppliedAndPendingCorrectionsToBothPredicates(@TempDir File directory) throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var object = vf.createLiteral("object 0");
+		var subject = vf.createIRI("urn:s:0");
+		var graph = vf.createIRI("urn:g");
+		var seed = new SailRepository(new LmdbStore(directory, LmdbPostingSectionTest.config(false)));
+		try (var c = seed.getConnection()) {
+			c.begin();
+			for (int i = 0; i < DEGREE; i++) {
+				var s = vf.createIRI("urn:s:" + i);
+				var o = vf.createLiteral("object " + i);
+				c.add(s, SKOS.PREF_LABEL, o);
+				c.add(s, RDFS.LABEL, o);
+			}
+			c.commit();
+		} finally {
+			seed.shutDown();
+		}
+		var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true));
+		var repo = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account;
+		try (var writer = repo.getConnection(); var old = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(store.awaitQueryWarmup(Duration.ofSeconds(30))).isTrue();
+			var direct = store.getBackingStore().directAdjacencyStore();
+			account = direct.memoryAccount();
+			direct.eagerFoldingForTest(false);
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			old.begin(IsolationLevels.SNAPSHOT);
+			check(old, DEGREE, 0);
+			var backing = store.getBackingStore();
+			long label = backing.valueStore().getId(RDFS.LABEL);
+			long preferred = backing.valueStore().getId(SKOS.PREF_LABEL);
+			var source = backing.getExplicitSailSource();
+			direct.pauseApplierForTest(true);
+			try {
+				writer.add(subject, SKOS.ALT_LABEL, vf.createLiteral("unrelated"));
+				assertThat(direct.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
+				try (var dataset = source.dataset(IsolationLevels.SNAPSHOT)) {
+					var pinned = (NativeLmdbQuerySource) dataset;
+					writer.begin();
+					for (int i = 0; i < 3000; i++) {
+						writer.add(vf.createIRI("urn:s:" + i), SKOS.ALT_LABEL, vf.createLiteral("noise " + i));
+					}
+					writer.add(subject, RDFS.LABEL, object, graph);
+					writer.commit();
+					assertThat(direct.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
+					try (var current = source.dataset(IsolationLevels.SNAPSHOT)) {
+						var changed = (NativeLmdbQuerySource) current;
+						for (boolean direction : new boolean[] { true, false }) {
+							assertThat(pinned.hasStoredUnitRelationProof(label, preferred, direction)).isTrue();
+							assertThat(changed.hasStoredUnitRelationProof(label, preferred, direction)).isFalse();
+						}
+					}
+				}
+			} finally {
+				direct.pauseApplierForTest(false);
+			}
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(direct.publishedStateForTest().overlays().latestRowCount()).isGreaterThan(4096);
+			check(writer, DEGREE + 1, 1);
+			direct.pauseApplierForTest(true);
+			try {
+				writer.add(subject, SKOS.PREF_LABEL, object, graph);
+				assertThat(direct.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
+				check(writer, DEGREE + 3, 1);
+				check(old, DEGREE, 0);
+			} finally {
+				direct.pauseApplierForTest(false);
+			}
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			check(writer, DEGREE + 3, 1);
+			writer.remove(subject, RDFS.LABEL, object);
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			check(writer, DEGREE - 1, 1);
+			check(old, DEGREE, 0);
+			old.rollback();
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "false")
+	void boundsScopedVisitsAndReservesPendingRows(@TempDir File directory) throws Exception {
+		for (int visits : new int[] { 512, 513 }) {
+			scopedBoundary(new File(directory, "visits-" + visits), visits);
+		}
+	}
+
+	private static void scopedBoundary(File directory, int visits) throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var graph = vf.createIRI("urn:g");
+		var seed = new SailRepository(new LmdbStore(directory, LmdbPostingSectionTest.config(false)));
+		try (var writer = seed.getConnection()) {
+			writer.begin();
+			for (int i = 0; i < DEGREE; i++) {
+				// A second object on subject 255 adds just one incoming row to the larger edit.
+				var subject = vf.createIRI("urn:s:" + (i == 256 ? 255 : i));
+				var object = vf.createLiteral("object " + i);
+				writer.add(subject, RDFS.LABEL, object);
+				writer.add(subject, SKOS.PREF_LABEL, object);
+			}
+			writer.commit();
+		} finally {
+			seed.shutDown();
+		}
+		var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true));
+		var repo = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account;
+		try (var writer = repo.getConnection(); var pin = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(store.awaitQueryWarmup(Duration.ofSeconds(30))).isTrue();
+			var direct = store.getBackingStore().directAdjacencyStore();
+			direct.eagerFoldingForTest(false);
+			account = direct.memoryAccount();
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			// Force the scoped path. The unrelated generation must not consume any visits.
+			writer.begin();
+			for (int i = 0; i < 2100; i++) {
+				writer.add(vf.createIRI("urn:s:" + i), SKOS.ALT_LABEL, vf.createLiteral("noise " + i));
+			}
+			writer.commit();
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			int changed = visits - 256;
+			writer.begin();
+			for (int i = 0; i < changed; i++) {
+				writer.add(vf.createIRI("urn:s:" + Math.min(i, 255)), RDFS.LABEL, vf.createLiteral("object " + i),
+						graph);
+			}
+			writer.commit();
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			var rows = direct.publishedStateForTest().overlays();
+			assertThat(rows.latestRowCount()).isGreaterThan(4096);
+			assertThat(rows.generationCount()).isEqualTo(2);
+			// A single predicate with previews disabled has no sparse offsets. Both directions cost visits.
+			assertThat(rows.generation(1).rowCount()).isEqualTo(visits);
+			int expected = DEGREE + changed;
+			int corrected = visits == 512 ? changed : 0;
+			assertCorrection(store, expected, corrected);
+			check(writer, expected, corrected);
+			if (visits == 512) {
+				direct.pauseApplierForTest(true);
+				try {
+					// 256 applied incoming keys and 256 pending rows fit exactly. Repeated keys
+					// must still be charged before deduplication and contribute 2 * 2 once each.
+					writer.begin();
+					for (int i = 0; i < 128; i++) {
+						writer.add(vf.createIRI("urn:s:" + i), SKOS.PREF_LABEL, vf.createLiteral("object " + i), graph);
+					}
+					writer.commit();
+					assertThat(direct.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
+					assertThat(direct.publishedStateForTest().pending()[0].rowCount()).isEqualTo(256);
+					assertCorrection(store, expected + 256, changed);
+					pin.begin(IsolationLevels.SNAPSHOT);
+					check(pin, expected + 256, changed);
+					writer.add(vf.createIRI("urn:s:128"), SKOS.PREF_LABEL, vf.createLiteral("object 128"), graph);
+					assertThat(direct.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
+					assertCorrection(store, expected + 258, 0);
+					check(writer, expected + 258, 0);
+					check(pin, expected + 256, changed);
+					pin.rollback();
+				} finally {
+					direct.pauseApplierForTest(false);
+				}
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void assertCorrection(LmdbStore store, int expected, int roots) throws Exception {
+		var backing = store.getBackingStore();
+		var account = backing.directAdjacencyStore().memoryAccount();
+		try (var ds = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
+			var source = (NativeLmdbQuerySource) ds;
+			long first = source.idOf(SKOS.PREF_LABEL);
+			long second = source.idOf(RDFS.LABEL);
+			long baseline = account.totalChargedBytes();
+			var result = source.correctedPairCount(first, second, () -> {
+			});
+			if (roots == 0) {
+				assertThat(result).isNull();
+			} else {
+				assertThat(result).isNotNull();
+				assertThat(result.roots()).isEqualTo(roots);
+				assertThat(result.count()).isEqualTo(expected);
+			}
+			assertThat(account.totalChargedBytes()).isEqualTo(baseline);
+		}
+	}
 
 	@Test
 	void declinesOldHubBeforeDecodingWhileRepeatedSmallKeysStayExact(@TempDir File directory) throws Exception {

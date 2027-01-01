@@ -134,8 +134,8 @@ class LmdbLargeCorrectionBoundTest {
 					System.clearProperty("rdf4j.lmdb.adjacency.dualAccess");
 				}
 			}
-			check(db, reference, true);
-			check(db, reference, false);
+			check(db, reference, true, owner.hasCompactPostings());
+			check(db, reference, false, owner.hasCompactPostings());
 		} finally {
 			repo.shutDown();
 			oracle.shutDown();
@@ -143,7 +143,8 @@ class LmdbLargeCorrectionBoundTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
-	private static void check(RepositoryConnection db, RepositoryConnection reference, boolean graph) {
+	private static void check(RepositoryConnection db, RepositoryConnection reference, boolean graph,
+			boolean compact) {
 		String pattern = "?s <" + LABEL + "> ?o";
 		String query = "SELECT ?s ?o " + (graph ? "?g " : "") + "WHERE { VALUES ?s { <urn:a> <urn:a> <urn:b> } "
 				+ "?s <urn:country> <urn:no> . " + (graph ? "GRAPH ?g { " + pattern + " }" : pattern)
@@ -165,6 +166,18 @@ class LmdbLargeCorrectionBoundTest {
 				+ work(root, "lexicalFoldedTailProbesActual");
 		long evaluations = work(root, "nativeRowTermDomainEvaluationsActual");
 		assertThat(evaluations).isEqualTo(3);
-		assertThat(reads).isEqualTo(graph ? 0 : 1024);
+		long skipped = work(root, "lexicalFoldedRangeRowsActual");
+		// An empty slice counts every rejected row, including those covered by its first lookup.
+		long emptyRange = work(root, "lexicalDualEmptyRangeRowsActual");
+		assertThat(emptyRange).isBetween(0L, work(root, "lexicalDualEmptyGroupsActual"));
+		long interior = work(root, "lexicalDualRangeRowsActual") - emptyRange;
+		assertThat(interior).isNotNegative();
+		assertThat(reads + skipped + interior).isEqualTo(graph ? 0 : 1024);
+		if (graph || compact) {
+			assertThat(skipped).isZero();
+		} else {
+			assertThat(reads).isBetween(1L, 1023L);
+			assertThat(skipped).isPositive();
+		}
 	}
 }

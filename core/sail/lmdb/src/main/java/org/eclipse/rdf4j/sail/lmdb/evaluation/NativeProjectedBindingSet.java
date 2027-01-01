@@ -634,19 +634,25 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 			if (ids[bucket] == id && masks[bucket] == mask && values[bucket] != null) {
 				return values[bucket];
 			}
-			return ids[bucket + 1] == id && masks[bucket + 1] == mask ? values[bucket + 1] : null;
+			int second = bucket + 1;
+			if (ids[second] != id || masks[second] != mask || values[second] == null) {
+				return null;
+			}
+			// A frequent term can alternate with one-off values in the same bucket. Protect it
+			// from the next insertion without writing on misses or first-lane hits.
+			Value value = values[second];
+			place(bucket, id, mask, value);
+			return value;
 		}
 
 		void put(long id, int mask, Value value) {
 			if (++stored > values.length && values.length < MAX_CAPACITY) {
 				grow();
 			}
-			place(id, mask, value);
+			place(bucket(id, mask, shift), id, mask, value);
 		}
 
-		/** Keep the last two distinct insertions in each bucket without writing on a hit. */
-		private void place(long id, int mask, Value value) {
-			int bucket = bucket(id, mask, shift);
+		private void place(int bucket, long id, int mask, Value value) {
 			if (values[bucket] != null && (ids[bucket] != id || masks[bucket] != mask)) {
 				ids[bucket + 1] = ids[bucket];
 				masks[bucket + 1] = masks[bucket];
@@ -667,7 +673,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 			for (int i = oldValues.length - 1; i >= 0; i--) {
 				Value value = oldValues[i];
 				if (value != null) {
-					place(oldIds[i], oldMasks[i], value);
+					place(bucket(oldIds[i], oldMasks[i], shift), oldIds[i], oldMasks[i], value);
 				}
 			}
 		}

@@ -44,6 +44,66 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.irAggregateParallel.enabled", value = "true")
 class LmdbNegativeIrWeightTest {
 	@Test
+	void acceptsOnlyCertifiedNegativeGroupsBeyondTheSmallPostingLimit(@TempDir File directory) throws Exception {
+		var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true)
+				.setInlineLiterals(false)
+				.setAsyncValueCleanup(false)
+				.setDirectAdjacencyBuildOnStart(false));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var vf = SimpleValueFactory.getInstance();
+		var label = vf.createIRI("urn:label");
+		int misses = 65536;
+		long baseline = LmdbQueryMemoryManager.process().usedBytes();
+		try (var actual = repo.getConnection(); var ref = oracle.getConnection()) {
+			for (var db : List.of(actual, ref)) {
+				// Fill an entire group with short strings. Commit separately so that the
+				// dictionary cannot interleave these IDs with the possible matches.
+				db.begin();
+				for (int i = 0; i < misses; i++) {
+					db.add(vf.createIRI("urn:short:" + i), label, vf.createLiteral(Integer.toString(i)));
+				}
+				db.add(vf.createIRI("urn:duplicate"), label, vf.createLiteral("0"));
+				db.commit();
+				db.begin();
+				for (int i = 0; i < 256; i++) {
+					db.add(vf.createIRI("urn:hit:" + i), label, vf.createLiteral("helmet " + i));
+				}
+				db.add(vf.createIRI("urn:upper"), label, vf.createLiteral("HELMET", "en"));
+				db.add(vf.createIRI("urn:decoy"), label, vf.createLiteral("helme ... met"));
+				db.commit();
+			}
+			var direct = store.getBackingStore().directAdjacencyStore();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			String text = query("*", "?s <urn:label> ?o");
+			for (var tier : List.of("irAggregate", "irAggregateInterpreted",
+					"irAggregateParallel", "irAggregateParallelInterpreted")) {
+				for (boolean lower : List.of(false, true)) {
+					String expression = lower ? text.replace("STR(?o)", "LCASE(STR(?o))") : text;
+					var result = check(actual, ref, expression, tier, misses + (lower ? 2 : 3));
+					long accepted = work(result, "negativeIrMaskWeightActual");
+					assertThat(accepted).as(tier + expression)
+							.isPositive()
+							.isLessThanOrEqualTo(
+									misses + (lower ? 2L : 3L));
+					assertThat(work(result, "negativeIrMaskPagesActual")).as(tier).isPositive();
+					if (tier.equals("irAggregate") || tier.equals("irAggregateInterpreted")) {
+						assertThat(work(result, "negativeIrMaskReusedPagesActual")).as(tier).isPositive();
+					}
+					assertThat(work(result, "negativeIrPagesActual")).as(tier).isZero();
+					assertThat(work(result, "negativeLiteralWeightActual")).as(tier).isZero();
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+		assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(baseline);
+	}
+
+	@Test
 	void reducesNegativeWeightsInBothKernels(@TempDir File directory) throws Exception {
 		var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true)
 				.setInlineLiterals(false)

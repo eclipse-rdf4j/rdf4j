@@ -20,12 +20,88 @@ import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.GraphScope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @SetSystemProperty(key = LmdbDirectAdjacencyStore.PLANNER_STATS_PROPERTY, value = "true")
 class LmdbPendingFanOutTest {
+	@Test
+	void lexicalQuotesFollowThePinnedIncomingPlane(@TempDir File directory) throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var label = vf.createIRI("urn:label");
+		var unrelated = vf.createIRI("urn:other");
+		var subject = vf.createIRI("urn:subject");
+		var seed = new SailRepository(new LmdbStore(directory, LmdbPostingSectionTest.config(false)));
+		try (var writer = seed.getConnection()) {
+			writer.begin();
+			for (int i = 0; i < 1024; i++) {
+				writer.add(subject, label, vf.createLiteral("entry " + i, "en"));
+			}
+			writer.add(subject, unrelated, subject);
+			writer.commit();
+		} finally {
+			seed.shutDown();
+		}
+		var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true));
+		var repo = new SailRepository(store);
+		try (var writer = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			direct.eagerFoldingForTest(false);
+			var base = direct.publishedStateForTest().base();
+			base.awaitLexicalForTest();
+			long predicate = backing.valueStore().getId(label);
+			long ordinal = base.bindPredicate(predicate);
+			int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			long key = 17;
+			var domain = base.keyDomain(ordinal, incoming);
+			for (long page = 0; page < domain.pageCount(); page++) {
+				int rows = domain.pageUniqueRows(page);
+				base.publishTrigramMatches(ordinal, incoming, page, key, new long[(rows + 63) >>> 6], rows);
+			}
+			assertThat(base.estimatedTrigramWork(ordinal, key).covered()).isEqualTo(1D);
+			assertThat(base.hasTrigramMembership(ordinal, key)).isTrue();
+			writer.add(subject, unrelated, vf.createIRI("urn:applied"));
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(direct.publishedStateForTest().overlays()).isNotNull();
+			var source = backing.getExplicitSailSource();
+			try (var applied = source.dataset(IsolationLevels.SNAPSHOT)) {
+				checkLexicalQuote((NativeLmdbQuerySource) applied, predicate, key, true);
+			}
+			direct.pauseApplierForTest(true);
+			try {
+				writer.add(subject, unrelated, vf.createIRI("urn:pending"));
+				assertThat(direct.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
+				try (var pinned = source.dataset(IsolationLevels.SNAPSHOT)) {
+					writer.add(subject, label, vf.createLiteral("changed", "en"));
+					assertThat(direct.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
+					checkLexicalQuote((NativeLmdbQuerySource) pinned, predicate, key, true);
+					try (var changed = source.dataset(IsolationLevels.SNAPSHOT)) {
+						checkLexicalQuote((NativeLmdbQuerySource) changed, predicate, key, false);
+					}
+				}
+			} finally {
+				direct.pauseApplierForTest(false);
+			}
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			try (var changed = source.dataset(IsolationLevels.SNAPSHOT)) {
+				checkLexicalQuote((NativeLmdbQuerySource) changed, predicate, key, false);
+			}
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	private static void checkLexicalQuote(NativeLmdbQuerySource source, long predicate, long key, boolean known) {
+		assertThat(source.estimatedLiteralPageFraction(predicate)).isEqualTo(known ? 1D : 0D);
+		assertThat(source.hasTrigramMembership(predicate, key)).isEqualTo(known);
+		assertThat(source.estimatedTrigramWork(predicate, key).covered()).isEqualTo(known ? 1D : 0D);
+	}
+
 	@Test
 	void latePlanningUsesOnlyThePinnedPredicate(@TempDir File directory) throws Exception {
 		var vf = SimpleValueFactory.getInstance();
@@ -73,6 +149,18 @@ class LmdbPendingFanOutTest {
 					assertThat(pinned.meanFanOut(graph, false)).hasValue(1D);
 					assertThat(pinned.meanFanOut(graph, true)).hasValue(2D);
 					assertThat(pinned.distinctFanOutKeys(graph, false)).hasValue(2D);
+					var metadata = pinned.accessMetadata();
+					var request = new StorageRequest(-1, graph, -1, -1, true, GraphScope.QUADS, null, null);
+					var stats = metadata.statistics(request);
+					assertThat(stats.evidence()).isEqualTo(NativeLmdbQuerySource.AccessEvidence.SNAPSHOT_EXACT);
+					assertThat(stats.rows()).hasValue(2);
+					assertThat(stats.distinctKeys()).hasValue(1);
+					assertThat(metadata.capabilities(request).allKeys()).isTrue();
+					assertThat(metadata.exactDegreeSquareSum(request)).hasValue(4);
+					var edited = new StorageRequest(-1, changed, -1, -1, true, GraphScope.QUADS, null, null);
+					assertThat(metadata.statistics(edited).rows()).isEmpty();
+					assertThat(metadata.capabilities(edited).allKeys()).isFalse();
+					assertThat(metadata.exactDegreeSquareSum(edited)).isEmpty();
 					// Neither the applied prefix nor the current mutable samples cover this pending predicate.
 					assertThat(pinned.meanFanOut(changed, true)).isEmpty();
 					assertThat(pinned.distinctFanOutKeys(changed, true)).isEmpty();

@@ -78,9 +78,19 @@ class LmdbPostingBlockDecoderTest {
 					assertThat(group[i % 64]).isEqualTo(id);
 					assertThat(reader.id(block, i)).isEqualTo(id);
 					assertThat(block.id(i)).isEqualTo(id);
+					assertThat(block.orderedSearch(id)).isEqualTo(i + 1);
+					assertThat(block.orderedSearch(id - 1)).isEqualTo(~i);
+					assertThat(block.orderedSearch(id + 1)).isEqualTo(~(i + 1));
 					assertThat(block.packedUpperBound(id, i)).isEqualTo(i);
 					assertThat(block.packedUpperBound(id, i + 1)).isEqualTo(i + 1);
 				}
+			}
+			var physical = (LmdbTrigramIndex.PhysicalScreen) reject;
+			for (int i = 0; i < ids.length; i++) {
+				assertThat(physical.excludedUntil(ids[i], true)).isZero();
+				assertThat(physical.excludedUntil(ids[i] - 1, true)).isEqualTo(ids[i]);
+				assertThat(physical.excludedUntil(ids[i] + 1, true))
+						.isEqualTo(i + 1 == ids.length ? Long.MAX_VALUE : ids[i + 1]);
 			}
 			for (long id : ids) {
 				assertThat(reject.test(id)).isFalse();

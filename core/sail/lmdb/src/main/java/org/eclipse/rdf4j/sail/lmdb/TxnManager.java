@@ -637,18 +637,27 @@ final class TxnManager {
 	 * results to distinguish that outcome. This operation never consumes the reserved priority reader.
 	 */
 	<T> T tryDoWith(Transaction<T> transaction, ReaderStartScopeFactory scopeFactory) throws IOException {
-		Semaphore permit = tryAcquireReaderPermit();
+		Semaphore permit = tryAcquireReaderPermit(false, false);
 		return permit == null ? null : doWithScoped(transaction, scopeFactory, permit);
 	}
 
 	/** Retains an ordinary current reader; the caller must close it. Never borrows the priority slot. */
 	Txn tryCreateRetainedReadTxnUnderReadLock(ReaderStartScopeFactory scopeFactory) throws IOException {
-		Semaphore permit = tryAcquireReaderPermit(true);
+		Semaphore permit = tryAcquireReaderPermit(true, false);
 		if (permit == null) {
 			return null;
 		}
 		// Admission is nonblocking; the caller already owns its decode's native read barrier.
 		return startScopedReadTxn(false, permit, null, Function.identity(), scopeFactory);
+	}
+
+	/** Optional lexical work must leave room for a foreground reader, including on lazy lease renewal. */
+	Txn tryCreateLexicalReadTxnUnderReadLock(ReaderStartScopeFactory scopeFactory) throws IOException {
+		if (hasQueuedOrdinaryReaders()) {
+			return null;
+		}
+		Semaphore permit = tryAcquireReaderPermit(true, true);
+		return permit == null ? null : startScopedReadTxn(false, permit, null, Function.identity(), scopeFactory);
 	}
 
 	@FunctionalInterface
@@ -989,18 +998,18 @@ final class TxnManager {
 		return acquireReaderPermits(1, priority);
 	}
 
-	private Semaphore tryAcquireReaderPermit() throws IOException {
-		return tryAcquireReaderPermit(false);
-	}
-
-	private Semaphore tryAcquireReaderPermit(boolean underReadLock)
+	private Semaphore tryAcquireReaderPermit(boolean underReadLock, boolean preserveForeground)
 			throws IOException {
 		checkNotClosed();
+		// Test and take both permits atomically. Only one can transfer to the native reader.
+		int required = preserveForeground ? 2 : 1;
 		boolean acquired = false;
 		boolean keepPermit = false;
 		try {
-			acquired = readerSlots.tryAcquire(1, 0, TimeUnit.NANOSECONDS);
-			if (!acquired) {
+			acquired = readerSlots.tryAcquire(required, 0, TimeUnit.NANOSECONDS);
+			if (acquired && preserveForeground) {
+				readerSlots.release();
+			} else if (!acquired && !preserveForeground) {
 				reclaimIdleReaders(1, underReadLock);
 				acquired = readerSlots.tryAcquire(1, 0, TimeUnit.NANOSECONDS);
 			}
