@@ -15,6 +15,8 @@ import java.lang.reflect.Field;
 import java.nio.ByteOrder;
 import java.util.Objects;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbIoTrace;
+
 import sun.misc.Unsafe;
 
 /**
@@ -28,6 +30,9 @@ final class UnsafeAccess {
 	static final Unsafe UNSAFE;
 	static final long BYTE_ARRAY_BASE;
 	static final boolean LITTLE_ENDIAN = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
+	// Keep per-lane tracing out of ordinary vector decoding. Page binds, extent
+	// checks and the first header of each bulk decode remain available separately.
+	private static final boolean SCALARS = Boolean.getBoolean("rdf4j.lmdb.ioTraceScalars");
 
 	static {
 		try {
@@ -83,11 +88,16 @@ final class UnsafeAccess {
 	}
 
 	static byte getByte(long address) {
-		return UNSAFE.getByte(address);
+		long start = SCALARS ? LmdbIoTrace.begin(address) : 0;
+		byte value = UNSAFE.getByte(address);
+		if (start != 0) {
+			LmdbIoTrace.mapped("csfPayload", start, address, Byte.BYTES);
+		}
+		return value;
 	}
 
 	static int getUnsignedByte(long address) {
-		return UNSAFE.getByte(address) & 0xff;
+		return getByte(address) & 0xff;
 	}
 
 	/** Bounds-free byte-array load for internally validated packed directories. */
@@ -100,7 +110,15 @@ final class UnsafeAccess {
 	}
 
 	static short getShortLE(long address) {
+		return getShortLE(address, SCALARS ? "csfPayload" : null);
+	}
+
+	private static short getShortLE(long address, String role) {
+		long start = role == null ? 0 : LmdbIoTrace.begin(address);
 		short value = UNSAFE.getShort(address);
+		if (start != 0) {
+			LmdbIoTrace.mapped(role, start, address, Short.BYTES);
+		}
 		return LITTLE_ENDIAN ? value : Short.reverseBytes(value);
 	}
 
@@ -108,12 +126,44 @@ final class UnsafeAccess {
 		return Short.toUnsignedInt(getShortLE(address));
 	}
 
+	static int headerUnsignedShortLE(long address) {
+		return Short.toUnsignedInt(getShortLE(address, SCALARS ? "csfHeader" : null));
+	}
+
+	static int pageFlagsLE(long address) {
+		return Short.toUnsignedInt(getShortLE(address, "csfHeader"));
+	}
+
+	static int headerIntLE(long address) {
+		return getIntLE(address, SCALARS ? "csfHeader" : null);
+	}
+
+	static long headerLongLE(long address) {
+		return getLongLE(address, SCALARS ? "csfHeader" : null);
+	}
+
+	static int directoryIntLE(long address) {
+		return getIntLE(address, SCALARS ? "csfDirectory" : null);
+	}
+
+	static long directoryLongLE(long address) {
+		return getLongLE(address, SCALARS ? "csfDirectory" : null);
+	}
+
 	static void putShortLE(long address, short value) {
 		UNSAFE.putShort(address, LITTLE_ENDIAN ? value : Short.reverseBytes(value));
 	}
 
 	static int getIntLE(long address) {
+		return getIntLE(address, SCALARS ? "csfPayload" : null);
+	}
+
+	static int getIntLE(long address, String role) {
+		long start = role == null ? 0 : LmdbIoTrace.begin(address);
 		int value = UNSAFE.getInt(address);
+		if (start != 0) {
+			LmdbIoTrace.mapped(role, start, address, Integer.BYTES);
+		}
 		return LITTLE_ENDIAN ? value : Integer.reverseBytes(value);
 	}
 
@@ -126,7 +176,15 @@ final class UnsafeAccess {
 	}
 
 	static long getLongLE(long address) {
+		return getLongLE(address, SCALARS ? "csfPayload" : null);
+	}
+
+	static long getLongLE(long address, String role) {
+		long start = role == null ? 0 : LmdbIoTrace.begin(address);
 		long value = UNSAFE.getLong(address);
+		if (start != 0) {
+			LmdbIoTrace.mapped(role, start, address, Long.BYTES);
+		}
 		return LITTLE_ENDIAN ? value : Long.reverseBytes(value);
 	}
 

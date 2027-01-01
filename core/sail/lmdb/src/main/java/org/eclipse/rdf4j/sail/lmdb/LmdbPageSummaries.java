@@ -44,6 +44,15 @@ import org.slf4j.LoggerFactory;
  * entry is unknown. A rewrite can also retain root facts when every weight and page boundary is preserved.
  */
 final class LmdbPageSummaries implements AutoCloseable {
+	// Restored summary words live on the heap even when their posting slabs are mapped.
+	// Keep short-circuit order so a rejected high byte never charges the second mask.
+	private static long summaryWord(long[] words, int index, String role) {
+		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.begin() : 0;
+		long result = words[index];
+		LmdbIoTrace.end(role, start, Long.BYTES);
+		return result;
+	}
+
 	private static final Logger logger = LoggerFactory.getLogger(LmdbPageSummaries.class);
 
 	// Negative tags cannot alias owner slots. A rank table follows all mandatory posting allocations.
@@ -1988,7 +1997,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 		private boolean excludesHash(int page, int hash) {
 			int bit = hash >>> 1;
-			return (bits[base(page) + (bit >>> 6)] & (1L << bit)) == 0;
+			return (summaryWord(bits, base(page) + (bit >>> 6), "groupMaskHeap") & (1L << bit)) == 0;
 		}
 
 		@Override
@@ -2179,8 +2188,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 			} else {
 				return 0;
 			}
+			long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.begin() : 0;
 			int absent = (slices[page] & 255)
 					| ((slices[pages + (page >>> 1)] >>> ((page & 1) * 4)) & 15) << 8;
+			LmdbIoTrace.end("pageMaskHeap", start, 2);
 			return (absentBands << 12) | absent;
 		}
 
@@ -2249,8 +2260,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 			for (int i = 1; i <= NativeLexicalProbe.scalarCount(probe); i++) {
 				int high = probe[i] & 255;
 				int hash = probe[i] >>> 8 & 4095;
-				if ((data[offset + 1 + (high >>> 6)] & (1L << high)) == 0
-						|| (data[offset + 5 + (hash >>> 6)] & (1L << hash)) == 0) {
+				if ((summaryWord(data, offset + 1 + (high >>> 6), "shardMaskHeap") & (1L << high)) == 0
+						|| (summaryWord(data, offset + 5 + (hash >>> 6), "shardMaskHeap") & (1L << hash)) == 0) {
 					return ShardResult.SCALAR;
 				}
 			}
@@ -2258,7 +2269,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				int first = shard * ScalarPairs.WORDS;
 				for (int i = 1 + NativeLexicalProbe.scalarCount(probe); i < probe.length; i++) {
 					int bit = probe[i];
-					if ((groups.pairs.bits[first + (bit >>> 6)] & (1L << bit)) == 0) {
+					if ((summaryWord(groups.pairs.bits, first + (bit >>> 6), "shardMaskHeap") & (1L << bit)) == 0) {
 						int word = bit >>> 6;
 						if (word >= NativeLexicalProbe.TRIGRAM_WORD) {
 							return ShardResult.TRIGRAM;
@@ -2676,12 +2687,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 
 		private int groupLongest() {
-			return (int) data[summary() + 4];
+			return (int) summaryWord(data, summary() + 4, "groupLengthHeap");
 		}
 
 		private int pageLongest(int page) {
 			int at = offset(page);
-			return literal(at) ? (int) data[at + 4] : Integer.MAX_VALUE;
+			return literal(at) ? (int) summaryWord(data, at + 4, "pageLengthHeap") : Integer.MAX_VALUE;
 		}
 
 		// The group header already reserves twelve words for a literal block. Only the first

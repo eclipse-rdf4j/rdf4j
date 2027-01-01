@@ -31,6 +31,22 @@ class LmdbPostingBlockDecoderTest {
 		}
 		var block = LmdbLexicalPostingBlock.seal(account, ids, null, true);
 		try {
+			try (var trace = LmdbIoTrace.open()) {
+				assertThat(block.id(0)).isEqualTo(ids[0]);
+				var metrics = trace.metrics();
+				if (LmdbIoTrace.SCALARS) {
+					// One descriptor, one base, one encoded word.
+					assertThat(metrics.get("ioPostingPayloadNativeCallsActual")).isEqualTo(3);
+					assertThat(metrics.get("ioPostingPayloadNativeBytesActual")).isEqualTo(20);
+				} else {
+					assertThat(metrics).doesNotContainKey("ioPostingPayloadNativeCallsActual");
+				}
+				long[] group = new long[64];
+				new LmdbLexicalPostingBlock.Reader().readGroup(block, 0, group);
+				assertThat(group).containsExactly(Arrays.copyOf(ids, 64));
+				assertThat(trace.metrics().get("ioPostingPayloadNativeMappedActual")).isZero();
+				assertThat(trace.metrics().get("ioPostingPayloadNativeBytesActual")).isPositive();
+			}
 			assertThat(block.packedUpperBound(-1L, ids.length)).isEqualTo(ids.length);
 			assertThat(block.packedUpperBound(-1L, 0)).isZero();
 			for (int end : new int[] { -1, 4097, Integer.MAX_VALUE }) {

@@ -15,16 +15,23 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.eclipse.rdf4j.sail.lmdb.DictionaryReadAhead.PAGE_SIZE;
 import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
 import java.io.File;
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongFunction;
 
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.impl.Utf8BindingSet.Term;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeProjectedBindingSet.PackedResults;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -41,6 +48,38 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
 class LmdbDictionaryReadTelemetryTest {
 	private static final long PAGE = PAGE_SIZE;
+
+	@Test
+	void ordinaryLookupTracksBorrowedOverlapAndLogicalDemandWithoutClaimingWorkerReads() {
+		var clock = new AtomicLong(1);
+		var trace = new LmdbDictionaryReadTelemetry(clock::get);
+		var coordinator = new DictionaryReadAhead.Coordinator((start, end) -> true);
+		hint(coordinator, trace, 1);
+		var ordinary = trace.ordinary(coordinator, 1, 1, 3);
+		clock.set(20);
+		long first = trace.startLookup();
+		clock.set(30);
+		long second = trace.startLookup();
+		clock.set(40);
+		trace.finishLookup(LmdbDictionaryReadTelemetry.Lookup.Borrowed, second, false);
+		clock.set(2_000_020);
+		trace.finishLookup(LmdbDictionaryReadTelemetry.Lookup.Ordinary, first, true);
+		ordinary.demandOther(3 * PAGE, 100, first);
+		ordinary.demandOther(4 * PAGE, 100, first + 1);
+		ordinary.demandOther(4 * PAGE, 100, first + 2);
+		assertThat(finish(trace)).containsEntry("dictionaryLookupPeakActual", 2L)
+				.containsEntry("dictionaryLookupActiveActual", 0L)
+				.containsEntry("dictionaryOrdinaryLookupNanosActual", 2_000_000L)
+				.containsEntry("dictionaryBorrowedLookupMissesActual", 1L)
+				.containsEntry("dictionaryLookupAtLeast1MillisActual", 1L)
+				.containsEntry("dictionaryOtherRecordsActual", 3L)
+				.containsEntry("dictionaryNativeRecordsActual", 0L)
+				.containsEntry("dictionaryAdviceUsefulPagesActual", 2L)
+				.containsEntry("dictionaryUniqueDemandPagesActual", 2L)
+				.containsEntry("dictionaryUniqueHintedPagesActual", 4L)
+				.containsEntry("dictionaryFirstDemandAdvisedPagesActual", 2L)
+				.containsEntry("dictionaryUniqueUsefulPagesActual", 2L);
+	}
 
 	@Test
 	void onlySuccessfulClippedAdviceCreditsTheFirstLaterDemand() {
@@ -157,6 +196,93 @@ class LmdbDictionaryReadTelemetryTest {
 	}
 
 	@Test
+	void statementLookupAndCursorStepsAreDistinct(@TempDir File directory) throws Exception {
+		try (var triples = new TripleStore(directory, new LmdbStoreConfig("spoc,posc"), null)) {
+			triples.startTransaction();
+			triples.storeTriple(1, 2, 3, 1, true);
+			triples.storeTriple(4, 2, 5, 1, true);
+			triples.commit();
+			try (var txn = triples.getTxnManager().createReadTxn(); var io = LmdbIoTrace.open()) {
+				try (var probe = triples.getTriples(txn, 1, 2, 3, 1, true)) {
+					assertThat(probe.next()).isNotNull();
+					assertThat(probe.next()).isNull();
+				}
+				try (var rows = triples.getTriples(txn, -1, 2, -1, -1, true)) {
+					assertThat(rows.next()).isNotNull();
+					assertThat(rows.next()).isNotNull();
+					assertThat(rows.next()).isNull();
+				}
+				var metrics = io.metrics();
+				assertThat(metrics.get("ioStatementLookupCallsActual")).isOne();
+				assertThat(metrics.get("ioStatementSeekCallsActual")).isPositive();
+				assertThat(metrics.get("ioStatementAdvanceCallsActual")).isPositive();
+			}
+		}
+	}
+
+	@Test
+	void utf8ExportDistinguishesNamespaceAndLocalReuse(@TempDir File directory) throws Exception {
+		var config = new LmdbStoreConfig().setInlineLiterals(false).setValueOverlayEnabled(false).setValueCacheSize(0);
+		var store = new ValueStore(directory, config);
+		try {
+			store.startTransaction(true);
+			long id = store.storeValue(store.createIRI("urn:export:one"));
+			store.commit();
+			try (var reservation = store.reserveReadSnapshot();
+					var snapshot = reservation.start();
+					var io = LmdbIoTrace.open()) {
+				var page = mock(PackedResults.class);
+				doAnswer(call -> {
+					LongFunction<Term> lookup = call.getArgument(2);
+					var first = lookup.apply(id);
+					assertThat(first).isNotNull();
+					assertThat(lookup.apply(id)).isSameAs(first);
+					return 2;
+				}).when(page).captureTerms(eq(0), eq(2), any());
+				var projection = new ValueStore.Utf8Projection();
+				projection.beginPull();
+				assertThat(projection.capture(snapshot, page, 0, 2)).isEqualTo(2);
+				assertThat(finish(io.dictionary())).containsEntry("dictionaryExportRecordsActual", 1L)
+						.containsEntry("dictionaryExportNamespacesActual", 1L)
+						.containsEntry("dictionaryExportCacheHitsActual", 1L);
+				assertThat(io.metrics()).containsEntry("ioDictionaryExportCallsActual", 2L);
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
+	void ordinaryAndBorrowedNativeLookupsHaveSeparateCounters(@TempDir File directory) throws Exception {
+		var config = new LmdbStoreConfig().setInlineLiterals(false).setValueOverlayEnabled(false);
+		var store = new ValueStore(new File(directory, "values"), config);
+		try {
+			store.startTransaction(true);
+			long id = store.storeValue(store.createLiteral("ordinary dictionary payload"));
+			store.commit();
+			try (var io = LmdbIoTrace.open()) {
+				int size = store.withData(id, (address, length) -> {
+					int nested = store.withData(id, (other, count) -> count);
+					assertThat(nested).isEqualTo(length);
+					return length;
+				});
+				assertThat(store.getData(id)).hasSize(size);
+				assertThat(io.metrics()).containsEntry("ioDictionaryLookupCallsActual", 3L)
+						.containsEntry("ioDictionaryCallbackCallsActual", 2L)
+						.containsEntry("ioDictionaryCopyBytesActual", (long) size);
+				assertThat(finish(io.dictionary())).containsEntry("dictionaryOrdinaryLookupsActual", 1L)
+						.containsEntry("dictionaryBorrowedLookupsActual", 1L)
+						.containsEntry("dictionaryGetDataLookupsActual", 1L)
+						.containsEntry("dictionaryOtherRecordsActual", 3L)
+						.containsEntry("dictionaryLookupActiveActual", 0L);
+			}
+			assertThat(LmdbIoTrace.current()).isNull();
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
 	void failedBatchCountsOnlyVisitedRecordsAndRestoresTheCallingThread(@TempDir File directory) throws Exception {
 		var config = new LmdbStoreConfig().setInlineLiterals(false).setValueOverlayEnabled(false);
 		var trace = new LmdbDictionaryReadTelemetry();
@@ -190,7 +316,11 @@ class LmdbDictionaryReadTelemetryTest {
 			assertThat(finish(trace)).containsEntry("dictionaryReadersActual", 1L)
 					.containsEntry("dictionaryReadersClosedActual", 1L)
 					.containsEntry("dictionaryNativeRecordsActual", 8L)
-					.containsEntry("dictionaryBatchRecordsActual", 7L);
+					.containsEntry("dictionaryBatchRecordsActual", 7L)
+					.containsEntry("dictionaryBatchLookupsActual", 7L)
+					.containsEntry("dictionaryWorkerLookupsActual", 1L)
+					.containsEntry("dictionaryKnownNextActual", 6L)
+					.containsEntry("dictionaryLookupActiveActual", 0L);
 		} finally {
 			store.close();
 		}

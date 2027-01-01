@@ -75,7 +75,7 @@ final class CompactCsfPageFormat {
 	}
 
 	static int vectorOffset(long address, int field) {
-		return UnsafeAccess.getUnsignedShortLE(address + field) & ~7;
+		return UnsafeAccess.headerUnsignedShortLE(address + field) & ~7;
 	}
 
 	static final int NO_PAGE = -1;

@@ -897,7 +897,7 @@ final class CsfShard {
 	// Restore-only root validation reads just the independently authenticated prefix.
 	private long routingHeader(int localPage) {
 		checkPage(localPage);
-		long pageAddress = UnsafeAccess.getLongLE(entry(localPage) + PAGE_ADDRESS_AT);
+		long pageAddress = UnsafeAccess.getLongLE(entry(localPage) + PAGE_ADDRESS_AT, "csfDirectory");
 		if (pageAddress == 0) {
 			throw new IllegalStateException("CSF shard page address is null");
 		}
@@ -952,29 +952,29 @@ final class CsfShard {
 
 	int findRow(int localPage, long row) {
 		long pageAddress = validatedPageAddress(localPage);
-		int rows = UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ROW_COUNT_AT);
+		int rows = UnsafeAccess.headerIntLE(pageAddress + CompactCsfPageFormat.ROW_COUNT_AT);
 		var domain = domainFor(pageAddress);
 		if (domain != null) {
 			return CsfPayloadLocator.find(domain, pageAddress, rows, row);
 		}
 		long rowIds = pageAddress
 				+ CompactCsfPageFormat.vectorOffset(pageAddress, CompactCsfPageFormat.ROW_IDS_OFFSET_AT);
-		int descriptor = UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ACCELERATOR_DESCRIPTOR_AT);
+		int descriptor = UnsafeAccess.headerIntLE(pageAddress + CompactCsfPageFormat.ACCELERATOR_DESCRIPTOR_AT);
 		int bits = routingRadixBits(pageAddress, descriptor);
 		if (bits == 0) {
 			return PackedLongVector.nativeBinarySearchUnsigned(rowIds, rows, row);
 		}
 		long radix = CsfPayloadLocator.payloadBase(pageAddress)
-				+ UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ACCELERATOR_OFFSET_AT);
+				+ UnsafeAccess.headerIntLE(pageAddress + CompactCsfPageFormat.ACCELERATOR_OFFSET_AT);
 		return PackedLongVector.nativeBinarySearchUnsigned(rowIds, rows, row, radix, bits);
 	}
 
 	long pageFirstRow(int localPage) {
-		return UnsafeAccess.getLongLE(entry(localPage) + FIRST_ROW_AT);
+		return UnsafeAccess.directoryLongLE(entry(localPage) + FIRST_ROW_AT);
 	}
 
 	long pageFirstRowOrdinal(int localPage) {
-		return UnsafeAccess.getLongLE(entry(localPage) + FIRST_ROW_ORDINAL_AT);
+		return UnsafeAccess.directoryLongLE(entry(localPage) + FIRST_ROW_ORDINAL_AT);
 	}
 
 	static long packPageRanks(long firstQuad, int heads) {
@@ -995,7 +995,7 @@ final class CsfShard {
 
 	long pageFirstQuadOrdinal(int localPage) {
 		checkPage(localPage);
-		return firstQuad(UnsafeAccess.getLongLE(entry(localPage) + PAGE_RANKS_AT));
+		return firstQuad(UnsafeAccess.directoryLongLE(entry(localPage) + PAGE_RANKS_AT));
 	}
 
 	/** Transpose temporary build statistics once, directly into the final shard allocation. */
@@ -1018,9 +1018,9 @@ final class CsfShard {
 
 		void publish(int page, long source, long first, byte[] stats, int offset) {
 			CompactCsfPageReader.validatePage(source);
-			int flags = UnsafeAccess.getUnsignedShortLE(source + CompactCsfPageFormat.FLAGS_AT);
-			int rows = UnsafeAccess.getIntLE(source + CompactCsfPageFormat.ROW_COUNT_AT);
-			int quads = UnsafeAccess.getIntLE(source + CompactCsfPageFormat.QUAD_COUNT_AT);
+			int flags = UnsafeAccess.headerUnsignedShortLE(source + CompactCsfPageFormat.FLAGS_AT);
+			int rows = UnsafeAccess.headerIntLE(source + CompactCsfPageFormat.ROW_COUNT_AT);
+			int quads = UnsafeAccess.headerIntLE(source + CompactCsfPageFormat.QUAD_COUNT_AT);
 			CompactCsfPageStatistics.validate(stats, offset, flags, rows, quads);
 			if (first != LeBytes.getLong(stats, offset + CompactCsfPageStatistics.FIRST_ROW_AT)) {
 				throw new IllegalStateException("CSF page fence differs from its summary");
@@ -1028,12 +1028,12 @@ final class CsfShard {
 			putInt(page, 0, flags);
 			putInt(page, CompactCsfPageFormat.ROW_COUNT_AT, rows);
 			putInt(page, CompactCsfPageFormat.FIBER_COUNT_AT,
-					UnsafeAccess.getIntLE(source + CompactCsfPageFormat.FIBER_COUNT_AT));
+					UnsafeAccess.headerIntLE(source + CompactCsfPageFormat.FIBER_COUNT_AT));
 			putInt(page, CompactCsfPageFormat.QUAD_COUNT_AT, quads);
 			putLong(page, CompactCsfPageFormat.COMMON_CONTEXT_AT,
-					UnsafeAccess.getLongLE(source + CompactCsfPageFormat.COMMON_CONTEXT_AT));
-			putInt(page, PAGE_CAPACITY, UnsafeAccess.getIntLE(source + CompactCsfPageFormat.CAPACITY_AT));
-			putInt(page, PAGE_USED, UnsafeAccess.getIntLE(source + CompactCsfPageFormat.USED_AT));
+					UnsafeAccess.headerLongLE(source + CompactCsfPageFormat.COMMON_CONTEXT_AT));
+			putInt(page, PAGE_CAPACITY, UnsafeAccess.headerIntLE(source + CompactCsfPageFormat.CAPACITY_AT));
+			putInt(page, PAGE_USED, UnsafeAccess.headerIntLE(source + CompactCsfPageFormat.USED_AT));
 			putInt(page, MIN_ROW_DEGREE, LeBytes.getInt(stats, offset + CompactCsfPageStatistics.MIN_ROW_DEGREE_AT));
 			putInt(page, MAX_ROW_DEGREE, LeBytes.getInt(stats, offset + CompactCsfPageStatistics.MAX_ROW_DEGREE_AT));
 			// The six staging longs from last root through maximum value keep their relative order.
@@ -1076,11 +1076,11 @@ final class CsfShard {
 	}
 
 	int summaryInt(int page, int field) {
-		return UnsafeAccess.getIntLE(intColumn(page, field));
+		return UnsafeAccess.directoryIntLE(intColumn(page, field));
 	}
 
 	long summaryLong(int page, int field) {
-		return UnsafeAccess.getLongLE(longColumn(page, field));
+		return UnsafeAccess.directoryLongLE(longColumn(page, field));
 	}
 
 	long summaryValue(int page, boolean minimum) {
@@ -1153,7 +1153,7 @@ final class CsfShard {
 	}
 
 	int pageUniqueRows(int localPage) {
-		return heads(UnsafeAccess.getLongLE(entry(localPage) + PAGE_RANKS_AT));
+		return heads(UnsafeAccess.directoryLongLE(entry(localPage) + PAGE_RANKS_AT));
 	}
 
 	/** Reject gaps from the directory before binding the predecessor's payload header. */

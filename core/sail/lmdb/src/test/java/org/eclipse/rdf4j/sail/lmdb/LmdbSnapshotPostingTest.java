@@ -905,6 +905,48 @@ class LmdbSnapshotPostingTest {
 		checkNative(true);
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.featureFirstPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.lazyVerification", value = "true")
+	void tracesActualSlabDemandAndReverificationOnNewMapping() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		byte[] descriptor = postingSection(account, true);
+		long bytes = Files.size(root.resolve("payload"));
+		long previous = -1;
+		for (int pass = 0; pass < 2; pass++) {
+			try (var index = new LmdbLexicalAnchors(account)) {
+				try (var trace = LmdbIoTrace.open()) {
+					restoreSection(descriptor, account, null, index);
+					assertThat(trace.metrics()).doesNotContainKeys("ioPostingVerifyDeferredCallsActual",
+							"ioPostingPayloadCallsActual");
+				}
+				try (var trace = LmdbIoTrace.open(1)) {
+					assertThat(drain(index.candidates("abcde", null))).hasSize(4201);
+					var metrics = trace.metrics();
+					assertThat(metrics.get("ioPostingVerifyDeferredBytesActual")).isEqualTo(bytes);
+					assertThat(metrics.get("ioPostingPayloadMappedActual")).isPositive();
+					assertThat(metrics.get("ioPostingPayloadUnclassifiedActual")).isZero();
+					long generation = trace.samples()
+							.stream()
+							.filter(sample -> sample.role().equals("postingPayload"))
+							.findFirst()
+							.orElseThrow()
+							.generation();
+					assertThat(generation).isPositive().isNotEqualTo(previous);
+					previous = generation;
+				}
+				try (var trace = LmdbIoTrace.open()) {
+					assertThat(drain(index.candidates("abcde", null))).hasSize(4201);
+					assertThat(trace.metrics()).doesNotContainKey("ioPostingVerifyDeferredCallsActual");
+					assertThat(trace.metrics().get("ioPostingPayloadMappedActual")).isPositive();
+				}
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
 	private void checkNative(boolean featureFirst) throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
 		var expected = new HashSet<Long>();

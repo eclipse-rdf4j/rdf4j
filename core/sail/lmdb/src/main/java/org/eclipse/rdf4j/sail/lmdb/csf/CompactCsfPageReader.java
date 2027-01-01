@@ -151,11 +151,11 @@ class CompactCsfPageReader {
 		}
 		this.soughtRow = -1;
 		this.address = address;
-		this.flags = UnsafeAccess.getUnsignedShortLE(address + CompactCsfPageFormat.FLAGS_AT);
-		this.usedBytes = UnsafeAccess.getIntLE(address + CompactCsfPageFormat.USED_AT);
-		this.rowCount = UnsafeAccess.getIntLE(address + CompactCsfPageFormat.ROW_COUNT_AT);
-		this.fiberCount = UnsafeAccess.getIntLE(address + CompactCsfPageFormat.FIBER_COUNT_AT);
-		this.quadCount = UnsafeAccess.getIntLE(address + CompactCsfPageFormat.QUAD_COUNT_AT);
+		this.flags = UnsafeAccess.pageFlagsLE(address + CompactCsfPageFormat.FLAGS_AT);
+		this.usedBytes = UnsafeAccess.headerIntLE(address + CompactCsfPageFormat.USED_AT);
+		this.rowCount = UnsafeAccess.headerIntLE(address + CompactCsfPageFormat.ROW_COUNT_AT);
+		this.fiberCount = UnsafeAccess.headerIntLE(address + CompactCsfPageFormat.FIBER_COUNT_AT);
+		this.quadCount = UnsafeAccess.headerIntLE(address + CompactCsfPageFormat.QUAD_COUNT_AT);
 		this.rowIdsOffset = vectorOffset(CompactCsfPageFormat.ROW_IDS_OFFSET_AT);
 		this.rowFiberStartsOffset = vectorOffset(CompactCsfPageFormat.ROW_FIBER_STARTS_OFFSET_AT);
 		this.rowQuadCountsOffset = vectorOffset(CompactCsfPageFormat.ROW_QUAD_COUNTS_OFFSET_AT);
@@ -165,8 +165,8 @@ class CompactCsfPageReader {
 		this.contextCountsOffset = vectorOffset(CompactCsfPageFormat.CONTEXT_COUNTS_OFFSET_AT);
 		this.firstContextsOffset = vectorOffset(CompactCsfPageFormat.FIRST_CONTEXTS_OFFSET_AT);
 		this.contextTailsOffset = vectorOffset(CompactCsfPageFormat.CONTEXT_TAILS_OFFSET_AT);
-		int descriptor = UnsafeAccess.getIntLE(address + CompactCsfPageFormat.ACCELERATOR_DESCRIPTOR_AT);
-		int offset = UnsafeAccess.getIntLE(address + CompactCsfPageFormat.ACCELERATOR_OFFSET_AT);
+		int descriptor = UnsafeAccess.headerIntLE(address + CompactCsfPageFormat.ACCELERATOR_DESCRIPTOR_AT);
+		int offset = UnsafeAccess.headerIntLE(address + CompactCsfPageFormat.ACCELERATOR_OFFSET_AT);
 		this.acceleratorState = descriptor == 0 ? 0 : descriptor << Short.SIZE | offset;
 	}
 
@@ -306,7 +306,7 @@ class CompactCsfPageReader {
 	}
 
 	int capacity() {
-		return UnsafeAccess.getIntLE(address + CompactCsfPageFormat.CAPACITY_AT);
+		return UnsafeAccess.headerIntLE(address + CompactCsfPageFormat.CAPACITY_AT);
 	}
 
 	int usedBytes() {
@@ -333,7 +333,7 @@ class CompactCsfPageReader {
 		if (!hasCommonContext()) {
 			throw new IllegalStateException("page does not have a common context");
 		}
-		return UnsafeAccess.getLongLE(address + CompactCsfPageFormat.COMMON_CONTEXT_AT);
+		return UnsafeAccess.headerLongLE(address + CompactCsfPageFormat.COMMON_CONTEXT_AT);
 	}
 
 	long lastNeighbor() {
@@ -351,7 +351,7 @@ class CompactCsfPageReader {
 	 * object. This is the random-access primitive behind immutable key-domain probes.
 	 */
 	static long trustedRowAt(long pageAddress, int rowIndex) {
-		int rows = UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ROW_COUNT_AT);
+		int rows = UnsafeAccess.headerIntLE(pageAddress + CompactCsfPageFormat.ROW_COUNT_AT);
 		if (rowIndex < 0 || rowIndex >= rows) {
 			throw new IllegalArgumentException("row index out of range: " + rowIndex + " of " + rows);
 		}
@@ -361,11 +361,11 @@ class CompactCsfPageReader {
 
 	/** Reads only row-size metadata, preserving source-slice ordinals without binding pair payload columns. */
 	static int trustedRowQuadCount(long pageAddress, int rowIndex) {
-		int rows = UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ROW_COUNT_AT);
+		int rows = UnsafeAccess.headerIntLE(pageAddress + CompactCsfPageFormat.ROW_COUNT_AT);
 		if (rows == 1) {
-			return UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.QUAD_COUNT_AT);
+			return UnsafeAccess.headerIntLE(pageAddress + CompactCsfPageFormat.QUAD_COUNT_AT);
 		}
-		int flags = UnsafeAccess.getUnsignedShortLE(pageAddress + CompactCsfPageFormat.FLAGS_AT);
+		int flags = UnsafeAccess.headerUnsignedShortLE(pageAddress + CompactCsfPageFormat.FLAGS_AT);
 		if ((flags & CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR) == 0) {
 			long counts = pageAddress
 					+ CompactCsfPageFormat.vectorOffset(pageAddress, CompactCsfPageFormat.ROW_QUAD_COUNTS_OFFSET_AT);
@@ -385,7 +385,7 @@ class CompactCsfPageReader {
 			return CsfDegreeBlock.count(starts, rows, rowIndex);
 		}
 		long from = PackedLongVector.nativeGet(starts, rowIndex);
-		long to = rowIndex + 1 == rows ? UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.FIBER_COUNT_AT)
+		long to = rowIndex + 1 == rows ? UnsafeAccess.headerIntLE(pageAddress + CompactCsfPageFormat.FIBER_COUNT_AT)
 				: PackedLongVector.nativeGet(starts, rowIndex + 1);
 		return Math.toIntExact(to - from);
 	}
@@ -482,14 +482,14 @@ class CompactCsfPageReader {
 
 	/** Reads the degree section of a validated page without binding neighbor or context columns. */
 	static int trustedQuadsBeforeRow(long header, int rowIndex) {
-		int rows = UnsafeAccess.getIntLE(header + CompactCsfPageFormat.ROW_COUNT_AT);
+		int rows = UnsafeAccess.headerIntLE(header + CompactCsfPageFormat.ROW_COUNT_AT);
 		if (rowIndex < 0 || rowIndex >= rows) {
 			throw new IllegalArgumentException("row index out of range: " + rowIndex + " of " + rows);
 		}
 		if (rowIndex == 0) {
 			return 0;
 		}
-		int flags = UnsafeAccess.getUnsignedShortLE(header + CompactCsfPageFormat.FLAGS_AT);
+		int flags = UnsafeAccess.headerUnsignedShortLE(header + CompactCsfPageFormat.FLAGS_AT);
 		boolean fibers = hasFlag(flags, CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR);
 		if (fibers && hasFlag(flags, CompactCsfPageFormat.FLAG_ROW_NEIGHBOR_ONE)) {
 			return rowIndex;
@@ -511,7 +511,7 @@ class CompactCsfPageReader {
 			}
 			return quads;
 		}
-		int quads = UnsafeAccess.getIntLE(header + CompactCsfPageFormat.QUAD_COUNT_AT);
+		int quads = UnsafeAccess.headerIntLE(header + CompactCsfPageFormat.QUAD_COUNT_AT);
 		for (int row = rowIndex; row < rows; row++) {
 			quads -= Math.toIntExact(PackedLongVector.nativeGet(vector, row));
 		}
@@ -728,7 +728,7 @@ class CompactCsfPageReader {
 			throw new IllegalArgumentException("local context out of range: " + localContext + " of " + count);
 		}
 		long context = flag(CompactCsfPageFormat.FLAG_COMMON_CONTEXT)
-				? UnsafeAccess.getLongLE(address + CompactCsfPageFormat.COMMON_CONTEXT_AT)
+				? UnsafeAccess.headerLongLE(address + CompactCsfPageFormat.COMMON_CONTEXT_AT)
 				: PackedLongVector.nativeGet(firstContextsAddress(), fiberOrdinal);
 		return localContext == 0 ? context
 				: context + contextTailSum(contextStart(fiberOrdinal) - fiberOrdinal, localContext);
@@ -811,7 +811,7 @@ class CompactCsfPageReader {
 			int contextTailStart = fiberContextStart - fiber;
 			if (contextTarget != null) {
 				currentContext = flag(CompactCsfPageFormat.FLAG_COMMON_CONTEXT)
-						? UnsafeAccess.getLongLE(address + CompactCsfPageFormat.COMMON_CONTEXT_AT)
+						? UnsafeAccess.headerLongLE(address + CompactCsfPageFormat.COMMON_CONTEXT_AT)
 						: PackedLongVector.nativeGet(firstContextsAddress(), fiber);
 			}
 			// Only a requested context column needs the delta prefix before the first output.
@@ -864,7 +864,7 @@ class CompactCsfPageReader {
 		}
 		if (contextTarget != null) {
 			if (flag(CompactCsfPageFormat.FLAG_COMMON_CONTEXT)) {
-				long commonContext = UnsafeAccess.getLongLE(address + CompactCsfPageFormat.COMMON_CONTEXT_AT);
+				long commonContext = UnsafeAccess.headerLongLE(address + CompactCsfPageFormat.COMMON_CONTEXT_AT);
 				Arrays.fill(contextTarget, contextOffset, contextOffset + length, commonContext);
 			} else {
 				PackedLongVector.nativeCopy(firstContextsAddress(), fiberCount, firstFiber, length, contextTarget,
@@ -917,7 +917,7 @@ class CompactCsfPageReader {
 			}
 			if (cmp == 0 && context != 0) {
 				long actual = flag(CompactCsfPageFormat.FLAG_COMMON_CONTEXT)
-						? UnsafeAccess.getLongLE(address + CompactCsfPageFormat.COMMON_CONTEXT_AT)
+						? UnsafeAccess.headerLongLE(address + CompactCsfPageFormat.COMMON_CONTEXT_AT)
 						: PackedLongVector.nativeGet(firstContextsAddress(), start + i);
 				if (Long.compareUnsigned(actual, context) < 0) {
 					continue;
@@ -971,7 +971,7 @@ class CompactCsfPageReader {
 			}
 			int startContext = Math.max(0, fromOrdinal - ordinal);
 			long currentContext = flag(CompactCsfPageFormat.FLAG_COMMON_CONTEXT)
-					? UnsafeAccess.getLongLE(address + CompactCsfPageFormat.COMMON_CONTEXT_AT)
+					? UnsafeAccess.headerLongLE(address + CompactCsfPageFormat.COMMON_CONTEXT_AT)
 					: PackedLongVector.nativeGet(firstContextsAddress(), fiber);
 			int contextTailStart = contexts == 1 ? 0 : contextStart(rowFiberStart) + ordinal - fiber;
 			for (int c = 0; c < contexts; c++) {
@@ -1005,7 +1005,7 @@ class CompactCsfPageReader {
 				&& flag(CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR)) {
 			if (contextValue) {
 				return flag(CompactCsfPageFormat.FLAG_COMMON_CONTEXT)
-						? UnsafeAccess.getLongLE(address + CompactCsfPageFormat.COMMON_CONTEXT_AT)
+						? UnsafeAccess.headerLongLE(address + CompactCsfPageFormat.COMMON_CONTEXT_AT)
 						: PackedLongVector.nativeGet(firstContextsAddress(), start + targetOrdinal);
 			}
 			long firstNeighbor = PackedLongVector.nativeGet(firstNeighborsAddress(), rowIndex);

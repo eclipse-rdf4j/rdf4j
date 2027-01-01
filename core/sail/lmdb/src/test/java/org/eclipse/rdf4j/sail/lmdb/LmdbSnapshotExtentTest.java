@@ -144,10 +144,25 @@ class LmdbSnapshotExtentTest {
 			total = Files.size(root.resolve("adjacency.snapshot")) - LmdbSnapshotFiles.HEADER;
 			assertThat(work.restore.csfMappedBytes).isEqualTo(total);
 			assertThat(work.restore.deferredCsfBytes).isBetween(1L, total - 1);
-			checkRows(restored);
+			long traced;
+			try (var trace = LmdbIoTrace.open()) {
+				checkRows(restored);
+				var metrics = trace.metrics();
+				assertThat(metrics.get("ioCsfDirectoryMappedActual")).isPositive();
+				if (LmdbIoTrace.SCALARS) {
+					assertThat(metrics.get("ioCsfHeaderMappedActual")).isPositive();
+					assertThat(metrics.get("ioCsfPayloadMappedActual")).isPositive();
+				}
+				traced = metrics.get("ioCsfVerifyDeferredBytesActual");
+			}
 			long verified = CsfPageTestAccess.verifiedOnDemandBytes();
 			assertThat(verified - before).isBetween(1L, work.restore.deferredCsfBytes);
-			checkRows(restored);
+			assertThat(traced).isEqualTo(verified - before);
+			try (var trace = LmdbIoTrace.open()) {
+				checkRows(restored);
+				assertThat(trace.metrics()).doesNotContainKey("ioCsfVerifyDeferredCallsActual");
+				assertThat(trace.metrics().get("ioCsfDirectoryMappedActual")).isPositive();
+			}
 			assertThat(CsfPageTestAccess.verifiedOnDemandBytes()).isEqualTo(verified);
 			before = verified;
 		}

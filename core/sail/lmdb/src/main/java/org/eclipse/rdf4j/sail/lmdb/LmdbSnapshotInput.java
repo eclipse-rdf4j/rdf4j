@@ -186,11 +186,14 @@ public final class LmdbSnapshotInput extends DataInputStream {
 
 		void requireVerified() {
 			if (!verified) {
-				verify();
+				verify(LmdbIoTrace.begin());
 			}
 		}
 
-		private synchronized void verify() {
+		private synchronized void verify(long entered) {
+			if (entered != 0) {
+				LmdbIoTrace.end("postingVerifyWait", entered, 0);
+			}
 			if (verified) {
 				return;
 			}
@@ -201,7 +204,7 @@ public final class LmdbSnapshotInput extends DataInputStream {
 				LmdbSnapshotCodec.check(!awaitingTrailer);
 				var aggregate = section == null ? null : LmdbSnapshotCodec.sha256();
 				for (var piece : pieces) {
-					checkExtent(piece.extent, piece.expected, aggregate);
+					checkExtent(piece.extent, piece.expected, aggregate, "postingVerifyDeferred");
 				}
 				if (aggregate != null) {
 					LmdbSnapshotCodec.check(MessageDigest.isEqual(section, aggregate.digest()));
@@ -264,14 +267,20 @@ public final class LmdbSnapshotInput extends DataInputStream {
 	}
 
 	MemorySegment map(Arena arena, int size, ProtectedReservation protection) throws IOException {
-		return mapping(arena, size, protection, false).data();
+		return mapping(arena, size, protection, false, false).data();
 	}
 
 	Mapping mapPosting(Arena arena, int size, ProtectedReservation protection) throws IOException {
-		return mapping(arena, size, protection, lazy && protection == null);
+		return mapping(arena, size, protection, lazy && protection == null, false);
 	}
 
-	private Mapping mapping(Arena arena, int size, ProtectedReservation protection, boolean defer) throws IOException {
+	// Only the slab owner can retire a mapping after the last reader and any sibling verifier.
+	Mapping mapSlab(Arena arena, int size, ProtectedReservation protection) throws IOException {
+		return mapping(arena, size, protection, lazy && protection == null, true);
+	}
+
+	private Mapping mapping(Arena arena, int size, ProtectedReservation protection, boolean defer, boolean owned)
+			throws IOException {
 		LmdbSnapshotCodec.checkCancelled();
 		LmdbSnapshotCodec.check(size > 0 && size == readInt());
 		byte[] expected = new byte[32];
@@ -281,6 +290,23 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		LmdbSnapshotCodec.check(offset % 16384 == 0 && length <= payload.size() - offset);
 		long start = System.nanoTime();
 		var extent = payload.map(FileChannel.MapMode.READ_ONLY, offset, length, arena);
+		LmdbIoTrace.register("postingPayload", extent.address(), length, offset);
+		boolean transferred = false;
+		try {
+			var result = finishMapping(extent, expected, size, protection, defer, start);
+			payload.position(offset + length);
+			transferred = owned;
+			return result;
+		} finally {
+			if (!transferred) {
+				LmdbIoTrace.unregister(extent.address());
+			}
+		}
+	}
+
+	private Mapping finishMapping(MemorySegment extent, byte[] expected, int size, ProtectedReservation protection,
+			boolean defer, long start) throws IOException {
+		long length = extent.byteSize();
 		Verification gate = null;
 		if (defer) {
 			gate = pending == null ? new Verification() : pending;
@@ -291,23 +317,27 @@ public final class LmdbSnapshotInput extends DataInputStream {
 			gate.pieces.add(new Verification.Piece(extent, expected));
 			restore.deferredLexicalBytes += length;
 		} else {
-			checkExtent(extent, expected, sectionDigest);
+			checkExtent(extent, expected, sectionDigest, "postingVerify");
 			restore.lexicalVerifyNanos += System.nanoTime() - start;
 		}
 		restore.lexicalMappedBytes += length;
 		if (protection != null) {
 			protection.protect(extent);
 		}
-		payload.position(offset + length);
 		return new Mapping(extent.asSlice(0, size), gate);
 	}
 
-	private static void checkExtent(MemorySegment extent, byte[] expected, MessageDigest aggregate) throws IOException {
+	private static void checkExtent(MemorySegment extent, byte[] expected, MessageDigest aggregate, String role)
+			throws IOException {
 		var digest = LmdbSnapshotCodec.sha256();
 		for (long i = 0; i < extent.byteSize(); i += 1 << 20) {
 			LmdbSnapshotCodec.checkCancelled();
 			var chunk = extent.asSlice(i, Math.min(1 << 20, extent.byteSize() - i));
+			long hash = LmdbIoTrace.begin(chunk.address());
 			digest.update(chunk.asByteBuffer());
+			if (hash != 0) {
+				LmdbIoTrace.mapped(role, hash, chunk.address(), chunk.byteSize());
+			}
 			if (aggregate != null) {
 				aggregate.update(chunk.asByteBuffer());
 			}

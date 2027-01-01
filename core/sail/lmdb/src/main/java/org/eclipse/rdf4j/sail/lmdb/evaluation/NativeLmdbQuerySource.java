@@ -46,6 +46,7 @@ import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDictionaryReadTelemetry;
+import org.eclipse.rdf4j.sail.lmdb.LmdbIoTrace;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
@@ -74,6 +75,13 @@ public interface NativeLmdbQuerySource {
 	/** Poll the current native evaluation and speculative probe from an LMDB source operation. */
 	static void checkpointCancellation() {
 		NativeCancellationToken.checkpoint();
+	}
+
+	/** Active execution only. Compiled plans never own measurements. */
+	@InternalUseOnly
+	static LmdbIoTrace currentIoTrace() {
+		var active = SyntheticValueSource.activeEvaluation();
+		return active == null ? null : active.executionContext().ioTrace();
 	}
 
 	/** Attribute an ordinary (unretained) withData call only inside the matching evaluation's active scope. */

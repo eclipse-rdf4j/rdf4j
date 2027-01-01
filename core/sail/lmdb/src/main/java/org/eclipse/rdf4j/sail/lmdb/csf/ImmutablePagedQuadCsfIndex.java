@@ -5353,18 +5353,18 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			this.pageLastRow = shard.pageLastRow(localPage);
 			this.partition = partition;
 			this.globalPage = globalPage;
-			this.rowCount = UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ROW_COUNT_AT);
+			this.rowCount = UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ROW_COUNT_AT, "csfHeader");
 			int rowIdsOffset = CompactCsfPageFormat.vectorOffset(pageAddress, CompactCsfPageFormat.ROW_IDS_OFFSET_AT);
 			this.rowIdsAddress = pageAddress + rowIdsOffset;
 			this.pageRoots = shard.domainFor(pageAddress);
-			int descriptor = UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ACCELERATOR_DESCRIPTOR_AT);
+			int descriptor = UnsafeAccess.headerIntLE(pageAddress + CompactCsfPageFormat.ACCELERATOR_DESCRIPTOR_AT);
 			this.rowRadixBits = pageRoots == null ? shard.routingRadixBits(pageAddress, descriptor) : 0;
 			this.rowRadixAddress = rowRadixBits == 0 ? 0
 					: CsfPayloadLocator.payloadBase(pageAddress)
-							+ UnsafeAccess.getIntLE(pageAddress + CompactCsfPageFormat.ACCELERATOR_OFFSET_AT);
-			int flags = UnsafeAccess.getUnsignedShortLE(pageAddress + CompactCsfPageFormat.FLAGS_AT);
+							+ UnsafeAccess.headerIntLE(pageAddress + CompactCsfPageFormat.ACCELERATOR_OFFSET_AT);
+			int flags = UnsafeAccess.headerUnsignedShortLE(pageAddress + CompactCsfPageFormat.FLAGS_AT);
 			this.commonContext = (flags & CompactCsfPageFormat.FLAG_COMMON_CONTEXT) == 0 ? -1L
-					: UnsafeAccess.getLongLE(pageAddress + CompactCsfPageFormat.COMMON_CONTEXT_AT);
+					: UnsafeAccess.headerLongLE(pageAddress + CompactCsfPageFormat.COMMON_CONTEXT_AT);
 			this.reusablePage = (flags & CompactCsfPageFormat.FLAG_CONTINUATION) == 0;
 			this.pageLookups = 0;
 			PackedLongVector.NativeSearchState state = searchState;

@@ -33,6 +33,7 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbIoTrace;
 import org.eclipse.rdf4j.sail.lmdb.LmdbSnapshotInput;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.ProtectedReservation;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.RoutingBudget;
@@ -546,6 +547,7 @@ final class CsfCheckpoint {
 		private final AtomicInteger references = new AtomicInteger(1);
 		private final ImmutablePagedQuadCsfIndex.MemoryReservation reservation;
 		private Arena arena;
+		private long mappedBase;
 		private ProtectedReservation protection;
 		private boolean split;
 		private volatile Pending pending;
@@ -584,11 +586,14 @@ final class CsfCheckpoint {
 		// Every caller owns a shard pin. A failed or interrupted check must never publish a page address.
 		void requireBody() {
 			if (pending != null) {
-				verifyPending();
+				verifyPending(LmdbIoTrace.begin());
 			}
 		}
 
-		private synchronized void verifyPending() {
+		private synchronized void verifyPending(long entered) {
+			if (entered != 0) {
+				LmdbIoTrace.end("csfVerifyWait", entered, 0);
+			}
 			var work = pending;
 			if (work == null) {
 				return;
@@ -616,9 +621,18 @@ final class CsfCheckpoint {
 				checkCancelled();
 				var chunk = extent.asSlice(start, Math.min(bytes - start, 1 << 20));
 				if (preload) {
+					long load = LmdbIoTrace.begin(chunk.address());
 					chunk.load();
+					if (load != 0) {
+						LmdbIoTrace.mapped("csfLoad", load, chunk.address(), chunk.byteSize());
+					}
 				}
+				long hash = LmdbIoTrace.begin(chunk.address());
 				digest.update(chunk.asByteBuffer());
+				if (hash != 0) {
+					LmdbIoTrace.mapped(preload ? "csfVerify" : "csfVerifyDeferred", hash, chunk.address(),
+							chunk.byteSize());
+				}
 				if (descriptor instanceof LmdbSnapshotInput input) {
 					input.hashProjectionChunk(chunk);
 				}
@@ -634,6 +648,8 @@ final class CsfCheckpoint {
 			arena = Arena.ofShared();
 			long position = channel.position();
 			MemorySegment extent = channel.map(FileChannel.MapMode.READ_ONLY, position, bytes, arena);
+			mappedBase = extent.address();
+			LmdbIoTrace.register("csfPayload", mappedBase, bytes, position);
 			channel.position(position + bytes);
 			return extent;
 		}
@@ -655,6 +671,9 @@ final class CsfCheckpoint {
 					}
 				} finally {
 					if (arena != null) {
+						if (mappedBase != 0) {
+							LmdbIoTrace.unregister(mappedBase);
+						}
 						arena.close();
 					}
 					reservation.close();

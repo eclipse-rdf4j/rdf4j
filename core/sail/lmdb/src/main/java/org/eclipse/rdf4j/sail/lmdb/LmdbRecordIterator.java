@@ -269,7 +269,7 @@ class LmdbRecordIterator implements RecordIterator {
 					// already hold; a successful lookup means the key equals the probe and quad already holds
 					// the matching values, making next() JNI-free after snapshot validation
 					LmdbUtil.setMDBValData(keyData, minKeyBuf);
-					int rc = mdb_get(txn, dbi, keyData, valueData);
+					int rc = exactLookup(txn);
 					if (rc == MDB_SUCCESS) {
 						sourceRowsScannedActual++;
 						sourceRowsMatchedActual++;
@@ -992,7 +992,7 @@ class LmdbRecordIterator implements RecordIterator {
 				this.dbi = newDbi;
 				if (exactKeySearch) {
 					LmdbUtil.setMDBValData(keyData, minKeyBuf);
-					int rc = mdb_get(txn, dbi, keyData, valueData);
+					int rc = exactLookup(txn);
 					if (rc == MDB_SUCCESS) {
 						sourceRowsScannedActual++;
 						sourceRowsMatchedActual++;
@@ -1057,6 +1057,18 @@ class LmdbRecordIterator implements RecordIterator {
 		}
 	}
 
+	// These timings include the tree search. Do not assign it to the returned key's page.
+	private int exactLookup(long txn) {
+		long start = LmdbIoTrace.begin();
+		try {
+			return mdb_get(txn, dbi, keyData, valueData);
+		} finally {
+			if (start != 0) {
+				LmdbIoTrace.end("statementLookup", start, 0);
+			}
+		}
+	}
+
 	/** Charge each physical cursor step, including seeks and empty results. */
 	private int readCandidate(int operation) {
 		if ((++cancellationTick & 63) == 0) {
@@ -1065,7 +1077,14 @@ class LmdbRecordIterator implements RecordIterator {
 		if (cancellation != null) {
 			cancellation.poll();
 		}
-		return mdb_cursor_get(cursor, keyData, valueData, operation);
+		long start = LmdbIoTrace.begin();
+		try {
+			return mdb_cursor_get(cursor, keyData, valueData, operation);
+		} finally {
+			if (start != 0) {
+				LmdbIoTrace.end(operation == MDB_NEXT ? "statementAdvance" : "statementSeek", start, 0);
+			}
+		}
 	}
 
 	private void finish() {

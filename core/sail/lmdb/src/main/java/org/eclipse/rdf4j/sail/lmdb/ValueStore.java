@@ -158,6 +158,7 @@ import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.base.SailSource;
 import org.eclipse.rdf4j.sail.base.StatementInput;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDictionaryReadTelemetry.Event;
+import org.eclipse.rdf4j.sail.lmdb.LmdbDictionaryReadTelemetry.Lookup;
 import org.eclipse.rdf4j.sail.lmdb.LmdbUtil.Transaction;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Mode;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
@@ -6376,6 +6377,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				if (overlay != null) {
 					byte[] hit = overlay.get(id);
 					if (hit != null) {
+						dictionaryEvent(Event.OverlayBypasses);
 						return hit;
 					}
 				}
@@ -6383,11 +6385,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			MDBVal key = MDBVal.calloc(stack);
 			LmdbUtil.setMDBValData(key, id2data(idBuffer(stack), id).flip());
 			MDBVal value = MDBVal.calloc(stack);
-			if (mdb_get(txn, dbi, key, value) != MDB_SUCCESS) {
+			if (lookupData(txn, key, value, Lookup.GetData) != MDB_SUCCESS) {
 				return null;
 			}
 			byte[] bytes = new byte[Math.toIntExact(LmdbUtil.mdbValSize(value))];
-			LmdbUtil.copyMemoryToByteArray(LmdbUtil.mdbValDataAddress(value), bytes, bytes.length);
+			copyPayload(LmdbUtil.mdbValDataAddress(value), bytes);
 			return bytes;
 		});
 	}
@@ -6415,18 +6417,20 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		Objects.requireNonNull(visitor);
 		return readTransaction(env, (stack, txn) -> {
 			try (ValueOverlayRegistry.SnapshotLease overlay = borrowValueOverlay(txn)) {
-				if (overlay != null && overlay.visitRecord(id, visitor))
+				if (overlay != null && overlay.visitRecord(id, visitor)) {
+					dictionaryEvent(Event.OverlayBypasses);
 					return true;
+				}
 			}
 			MDBVal key = MDBVal.calloc(stack);
 			LmdbUtil.setMDBValData(key, id2data(idBuffer(stack), id).flip());
 			MDBVal value = MDBVal.calloc(stack);
-			int rc = mdb_get(txn, dbi, key, value);
+			int rc = lookupData(txn, key, value, Lookup.Visit);
 			if (rc == MDB_NOTFOUND)
 				return false;
 			E(rc);
 			byte[] bytes = new byte[Math.toIntExact(LmdbUtil.mdbValSize(value))];
-			LmdbUtil.copyMemoryToByteArray(LmdbUtil.mdbValDataAddress(value), bytes, bytes.length);
+			copyPayload(LmdbUtil.mdbValDataAddress(value), bytes);
 			return org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordVisitor.visitOwnedBytes(bytes, visitor);
 		});
 	}
@@ -7049,7 +7053,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 
 		boolean find(ValueStore store, long cursor, ByteBuffer buffer, MDBVal key, MDBVal data, long id,
-				LexicalScanWork work)
+				LexicalScanWork work, LmdbDictionaryReadTelemetry.Reader trace)
 				throws IOException {
 			long from = previous;
 			// An error, including a failed key encoding, must not leave a reusable position.
@@ -7057,7 +7061,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			if (from >= 0 && id > from) {
 				if (increasing >= 2) {
 					long before = advances;
-					if (advance(cursor, key, data, id)) {
+					if (advance(cursor, key, data, id, trace)) {
 						if (work != null) {
 							work.hits++;
 						}
@@ -7091,17 +7095,31 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			}
 			seeks++;
 			LmdbUtil.setMDBValData(key, store.id2data(buffer.clear(), id).flip());
-			if (E(mdb_cursor_get(cursor, key, data, MDB_SET)) != MDB_SUCCESS) {
+			if (E(step(cursor, key, data, MDB_SET, trace)) != MDB_SUCCESS) {
 				return false;
 			}
 			previous = id;
 			return true;
 		}
 
-		private boolean advance(long cursor, MDBVal key, MDBVal data, long id) throws IOException {
+		private int step(long cursor, MDBVal key, MDBVal data, int operation,
+				LmdbDictionaryReadTelemetry.Reader trace) {
+			if (trace == null) {
+				return mdb_cursor_get(cursor, key, data, operation);
+			}
+			long start = trace.now();
+			try {
+				return mdb_cursor_get(cursor, key, data, operation);
+			} finally {
+				trace.step(start, operation == MDB_SET);
+			}
+		}
+
+		private boolean advance(long cursor, MDBVal key, MDBVal data, long id, LmdbDictionaryReadTelemetry.Reader trace)
+				throws IOException {
 			for (int step = 0; step < MAX_STEPS; step++) {
 				advances++;
-				if (E(mdb_cursor_get(cursor, key, data, MDB_NEXT)) != MDB_SUCCESS) {
+				if (E(step(cursor, key, data, MDB_NEXT, trace)) != MDB_SUCCESS) {
 					return false;
 				}
 				long address = LmdbUtil.mdbValDataAddress(key);
@@ -7229,7 +7247,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					E(mdb_cursor_open(txn, store.dbi, handle));
 					long cursor = handle.get(0);
 					try {
-						return capture.applyAsInt(new Reader(store, stack, cursor));
+						Reader reader = new Reader(store, stack, cursor, txn);
+						try {
+							return capture.applyAsInt(reader);
+						} finally {
+							if (reader.trace != null) {
+								reader.trace.publishSteps();
+							}
+						}
 					} finally {
 						mdb_cursor_close(cursor);
 					}
@@ -7243,6 +7268,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			private final ValueStore store;
 			private final long cursor;
 			private final DictionaryScan scan = new DictionaryScan();
+			private final LmdbDictionaryReadTelemetry.Reader trace;
 			private final ByteBuffer buffer;
 			private final MDBVal key;
 			private final MDBVal value;
@@ -7261,7 +7287,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			private Term recentLarge;
 			private Term priorLarge;
 
-			Reader(ValueStore store, MemoryStack stack, long cursor) {
+			Reader(ValueStore store, MemoryStack stack, long cursor, long txn) {
+				var io = LmdbIoTrace.current();
+				trace = io == null || txn == store.writeTxn ? null
+						: io.dictionary()
+								.ordinary(store.dictionaryHints, store.nativeMapGeneration, mdb_txn_id(txn),
+										Thread.currentThread().threadId());
 				this.store = store;
 				this.cursor = cursor;
 				buffer = store.idBuffer(stack);
@@ -7276,24 +7307,24 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				int slot = (int) ((id * 0x9e3779b97f4a7c15L) >>> (64 - Integer.numberOfTrailingZeros(SLOTS)));
 				if (ids[slot] == id && terms[slot] != null) {
 					reused[slot >>> 6] |= 1L << slot;
-					return terms[slot];
+					return cached(terms[slot]);
 				}
 				if (id == conflictId && conflict != null) {
 					if (!skipped) {
-						return conflict;
+						return cached(conflict);
 					}
 					long bit = 1L << slot;
 					if ((reused[slot >>> 6] & bit) != 0) {
 						reused[slot >>> 6] &= ~bit;
-						return conflict;
+						return cached(conflict);
 					}
 				}
 				if (recentLarge != null) {
 					if (recentLargeId == id) {
-						return recentLarge;
+						return cached(recentLarge);
 					}
 					if (priorLarge != null && priorLargeId == id) {
-						return priorLarge;
+						return cached(priorLarge);
 					}
 				}
 				Term term = lookup(id, slot);
@@ -7328,6 +7359,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				return term;
 			}
 
+			private Term cached(Term value) {
+				if (trace != null) {
+					trace.count(Event.ExportCacheHits);
+				}
+				return value;
+			}
+
 			private Term lookup(long id, int localSlot) {
 				int slot = -1;
 				// Avoid cloning an entire one-pass export into the shared cache. Keep sampling by hashed ID
@@ -7343,6 +7381,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 							break;
 						}
 						if (entry.id == id) {
+							if (trace != null) {
+								trace.count(Event.ExportSharedHits);
+							}
 							sharedCredits = Math.min(SLOTS, sharedCredits + 8);
 							return entry.size() <= remaining
 									? new Term(entry.type, entry.bytes.clone(), entry.language)
@@ -7353,7 +7394,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 						sharedCredits--;
 					}
 				}
-				int length = record(id);
+				int length = record(id, Lookup.Export);
 				if (length < 0 || length > remaining) {
 					return null;
 				}
@@ -7373,15 +7414,31 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			}
 
 			/** Borrow the record only inside the snapshot transaction, without allocating a buffer per miss. */
-			private int record(long id) {
+			private int record(long id, Lookup path) {
+				long start = trace == null ? 0 : trace.owner().startLookup();
+				long timed = LmdbIoTrace.begin();
+				boolean found = false;
 				try {
-					if (!scan.find(store, cursor, buffer, key, value, id, null)) {
-						return -1;
-					}
+					found = scan.find(store, cursor, buffer, key, value, id, null, trace);
 				} catch (IOException e) {
 					throw new SailException(e);
+				} finally {
+					long stop = trace == null ? 0 : trace.now();
+					if (timed != 0) {
+						LmdbIoTrace.end("dictionaryExport", timed, 0);
+					}
+					if (trace != null) {
+						trace.owner().finishLookup(path, timed != 0 ? timed : start, found, stop);
+					}
+				}
+				if (!found) {
+					return -1;
 				}
 				int length = LmdbUtil.mdbValSize(value);
+				if (trace != null) {
+					trace.count(path == Lookup.Namespace ? Event.ExportNamespaces : Event.ExportRecords);
+					trace.demandOther(LmdbUtil.mdbValDataAddress(value), length, start);
+				}
 				if (length == 0) {
 					throw new BufferUnderflowException();
 				}
@@ -7416,17 +7473,23 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				// Interleaved subject and object columns often alternate between a few different namespaces.
 				for (int i = 0; i < NAMESPACES; i++) {
 					if (namespaceIds[i] == id && namespaces[i] != null) {
+						if (trace != null) {
+							trace.count(Event.ExportNamespaceHits);
+						}
 						return namespaces[i];
 					}
 				}
 				if (namespaceTable != null) {
 					byte[] cached = namespaceTable.get(id);
 					if (cached != null) {
+						if (trace != null) {
+							trace.count(Event.ExportNamespaceHits);
+						}
 						return rememberNamespace(id, cached);
 					}
 				}
 				// Reading the namespace replaces the MDBVal, but the transaction still owns the local name.
-				int length = record(id);
+				int length = record(id, Lookup.Namespace);
 				if (length < 0 || length - 1 > MAX_CACHED_BYTES) {
 					return null;
 				}
@@ -7527,7 +7590,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 			private byte[] copy(long data, int length) {
 				byte[] bytes = new byte[length];
-				LmdbUtil.copyMemoryToByteArray(data, bytes, length);
+				copyPayload(data, bytes);
 				return bytes;
 			}
 		}
@@ -7551,7 +7614,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			MDBVal key = MDBVal.calloc(stack);
 			LmdbUtil.setMDBValData(key, id2data(idBuffer(stack), id).flip());
 			MDBVal value = MDBVal.calloc(stack);
-			int rc = mdb_get(txn, dbi, key, value);
+			int rc = lookupData(txn, key, value, Lookup.Datatype);
 			if (rc == MDB_NOTFOUND)
 				return -1L;
 			E(rc);
@@ -7587,7 +7650,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 						} else {
 							idBytes.clear();
 							LmdbUtil.setMDBValData(keyData, id2data(idBytes, id).flip());
-							int rc = mdb_get(txn, dbi, keyData, valueData);
+							int rc = lookupData(txn, keyData, valueData, Lookup.DatatypeBatch);
 							if (rc != MDB_NOTFOUND) {
 								E(rc);
 								long address = LmdbUtil.mdbValDataAddress(valueData);
@@ -7633,7 +7696,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				telemetry.unretained();
 			}
 		}
-		return readTransaction(context, env, (stack, txn) -> readData(stack, txn, id, reader, overlayReader, null));
+		// readTransaction itself installs a borrowed context. Classify the caller before entering it.
+		Lookup path = context.borrowedTxn != 0 ? Lookup.Borrowed : Lookup.Ordinary;
+		return readTransaction(context, env,
+				(stack, txn) -> readData(stack, txn, id, reader, overlayReader, null, path));
 	}
 
 	/**
@@ -7657,6 +7723,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private <T> T readData(MemoryStack stack, long txn, long id, ValueDataReader<T> reader,
 			Function<ValueStoreRecordVisitor.Record, T> overlayReader, WorkerDictionaryReader worker)
 			throws IOException {
+		return readData(stack, txn, id, reader, overlayReader, worker, Lookup.Recovery);
+	}
+
+	private <T> T readData(MemoryStack stack, long txn, long id, ValueDataReader<T> reader,
+			Function<ValueStoreRecordVisitor.Record, T> overlayReader, WorkerDictionaryReader worker, Lookup path)
+			throws IOException {
 		if (overlayReader != null) {
 			try (ValueOverlayRegistry.SnapshotLease overlay = borrowValueOverlay(txn)) {
 				if (overlay != null) {
@@ -7667,6 +7739,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 						if (overlay.visitRecord(id, visitor)) {
 							if (worker != null && worker.trace != null) {
 								worker.trace.count(Event.OverlayRecords);
+							} else if (worker == null) {
+								dictionaryEvent(Event.OverlayBypasses);
 							}
 							return visitor.result;
 						}
@@ -7683,10 +7757,67 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		MDBVal keyData = MDBVal.calloc(stack);
 		LmdbUtil.setMDBValData(keyData, id2data(idBuffer(stack), id).flip());
 		MDBVal valueData = MDBVal.calloc(stack);
-		if (mdb_get(txn, dbi, keyData, valueData) == MDB_SUCCESS) {
-			return reader.read(LmdbUtil.mdbValDataAddress(valueData), LmdbUtil.mdbValSize(valueData));
+		if (lookupData(txn, keyData, valueData, path) == MDB_SUCCESS) {
+			return readPayload(reader, LmdbUtil.mdbValDataAddress(valueData), LmdbUtil.mdbValSize(valueData));
 		}
 		return null;
+	}
+
+	private static void dictionaryEvent(Event event) {
+		var io = LmdbIoTrace.current();
+		if (io != null) {
+			io.dictionary().add(event, 1);
+		}
+	}
+
+	// The native tree lookup begins before a payload address exists. Its elapsed time is not
+	// attributed to a payload page. Only the subsequent synchronous copy has a known touched span.
+	private int lookupData(long txn, MDBVal key, MDBVal value, Lookup path) {
+		var io = LmdbIoTrace.current();
+		if (io == null) {
+			return mdb_get(txn, dbi, key, value);
+		}
+		var trace = io.dictionary();
+		long start = trace.startLookup();
+		long timed = LmdbIoTrace.begin();
+		boolean found = false;
+		try {
+			int rc = mdb_get(txn, dbi, key, value);
+			found = rc == MDB_SUCCESS;
+			return rc;
+		} finally {
+			long stop = trace.now();
+			LmdbIoTrace.end("dictionaryLookup", timed, 0);
+			trace.finishLookup(path, timed != 0 ? timed : start, found, stop);
+			if (found && txn != writeTxn) {
+				trace.ordinary(dictionaryHints, nativeMapGeneration, mdb_txn_id(txn),
+						Thread.currentThread().threadId())
+						.demandOther(LmdbUtil.mdbValDataAddress(value), LmdbUtil.mdbValSize(value), start);
+			}
+		}
+	}
+
+	private static void copyPayload(long address, byte[] target) {
+		long start = LmdbIoTrace.begin(address);
+		try {
+			LmdbUtil.copyMemoryToByteArray(address, target, target.length);
+		} finally {
+			if (start != 0) {
+				LmdbIoTrace.mapped("dictionaryCopy", start, address, target.length);
+			}
+		}
+	}
+
+	private static <T> T readPayload(ValueDataReader<T> reader, long address, int length) throws IOException {
+		long start = LmdbIoTrace.begin();
+		try {
+			return reader.read(address, length);
+		} finally {
+			if (start != 0) {
+				// The callback may consume a prefix only, recurse, or perform unrelated downstream work.
+				LmdbIoTrace.end("dictionaryCallback", start, length);
+			}
+		}
 	}
 
 	private static final class OverlayRecordVisitor<T> implements ValueStoreRecordVisitor.Visitor {
@@ -7709,9 +7840,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			MDBVal keyData = MDBVal.malloc(stack);
 			keyData.mv_data(id2data(idBuffer(stack), id).flip());
 			MDBVal valueData = MDBVal.malloc(stack);
-			if (mdb_get(txn, dbi, keyData, valueData) == MDB_SUCCESS) {
-				byte[] valueBytes = new byte[valueData.mv_data().remaining()];
-				valueData.mv_data().get(valueBytes);
+			if (lookupData(txn, keyData, valueData, Lookup.Snapshot) == MDB_SUCCESS) {
+				byte[] valueBytes = new byte[LmdbUtil.mdbValSize(valueData)];
+				copyPayload(LmdbUtil.mdbValDataAddress(valueData), valueBytes);
 				return valueBytes;
 			}
 			return null;
@@ -8323,7 +8454,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 		MDBVal key = MDBVal.malloc(stack).mv_data(id2data(idBuffer(stack), id).flip());
 		MDBVal data = MDBVal.malloc(stack);
-		if (E(mdb_get(txn, dbi, key, data)) == MDB_NOTFOUND) {
+		if (E(lookupData(txn, key, data, Lookup.Identity)) == MDB_NOTFOUND) {
 			return RawIdState.MISSING;
 		}
 		ByteBuffer record = data.mv_data();
@@ -8868,6 +8999,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		// Try to get from cache
 		LmdbValue cached = cachedPayload(id, valueRevision);
 		if (cached != null) {
+			dictionaryEvent(Event.PayloadCacheHits);
 			value.setFromInitializedValue(cached);
 			return true;
 		}
@@ -9084,6 +9216,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		ValueStoreRevision valueRevision = value.getValueStoreRevision();
 		int positionMask = valueRevision == null ? ValuePosition.NONE : valueRevision.getPositionMask();
 		if (ValueIds.isInlined(id)) {
+			dictionaryEvent(Event.BatchInline);
 			Literal unpacked = format.unpackLiteral(id, this);
 			((LmdbLiteral) value).setLabel(unpacked.getLabel());
 			((LmdbLiteral) value).setDatatype(Values.coreDatatypeOfInlined(id));
@@ -9095,6 +9228,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		ensureAssociationReadable(valueRevision);
 		LmdbValue cached = cachedPayload(id, valueRevision);
 		if (cached != null && sameRevision(cached.getValueStoreRevision(), expectedRevision)) {
+			dictionaryEvent(Event.BatchCached);
 			value.setFromInitializedValue(cached);
 			finishBatchDecode(value, id, valueRevision, resolvedRevision != null);
 			return true;
@@ -9112,14 +9246,23 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		if (data == null) {
 			keyBuffer.clear();
 			LmdbUtil.setMDBValData(keyData, id2data(keyBuffer, id).flip());
-			if (mdb_get(txn, dbi, keyData, valueData) != MDB_SUCCESS) {
+			if (lookupData(txn, keyData, valueData, Lookup.BatchDecode) != MDB_SUCCESS) {
 				return false;
 			}
 			int length = Math.toIntExact(LmdbUtil.mdbValSize(valueData));
 			data = new byte[length];
-			LmdbUtil.copyMemoryToByteArray(LmdbUtil.mdbValDataAddress(valueData), data, length);
+			copyPayload(LmdbUtil.mdbValDataAddress(valueData), data);
+		} else {
+			dictionaryEvent(Event.OverlayBypasses);
 		}
-		data2value(id, data, value, valueRevision);
+		long started = LmdbIoTrace.begin();
+		try {
+			data2value(id, data, value, valueRevision);
+		} finally {
+			if (started != 0) {
+				LmdbIoTrace.end("dictionaryBatchDecode", started, data.length);
+			}
+		}
 		finishBatchDecode(value, id, valueRevision, resolvedRevision != null);
 		return true;
 	}
@@ -13907,7 +14050,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				}
 				try {
 					return withBorrowedReadContext(context, reader.get(), revision, true, (stack, txn) -> {
+						// The complete ID batch is already available at this boundary.
+						long ready = trace == null ? 0 : trace.now();
 						for (int i = 0; i < count; i++) {
+							if (trace != null && i != 0) {
+								trace.count(Event.KnownNext);
+								trace.owner().add(Event.KnownNextNanos, trace.now() - ready);
+							}
 							reads++;
 							if (!readNative(ids[i], visitor, true)) {
 								return false;
@@ -13996,8 +14145,23 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					}
 				}
 			}
-			long started = trace == null ? 0 : trace.now();
-			if (!scan.find(ValueStore.this, cursor.handle, encodedKey, key, data, id, lexicalWork)) {
+			long started = trace == null ? 0 : trace.owner().startLookup();
+			long timed = build == null ? LmdbIoTrace.begin() : 0;
+			boolean found = false;
+			try {
+				found = scan.find(ValueStore.this, cursor.handle, encodedKey, key, data, id, lexicalWork, trace);
+			} finally {
+				long stop = trace == null ? 0 : trace.now();
+				if (timed != 0) {
+					LmdbIoTrace.end("dictionaryLookup", timed, 0);
+				}
+				if (trace != null) {
+					trace.owner()
+							.finishLookup(batch ? Lookup.Batch : Lookup.Worker,
+									timed != 0 ? timed : started, found, stop);
+				}
+			}
+			if (!found) {
 				if (trace != null) {
 					trace.count(Event.MissingRecords);
 				}
@@ -14013,7 +14177,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					if (trace != null) {
 						trace.count(Event.AdvicePressure);
 					}
-					return consumer.read(address, length);
+					return build == null ? readPayload(consumer, address, length) : consumer.read(address, length);
 				}
 				if (ahead.needsBound()) {
 					// The last key is only a second point known to lie inside this same mapping. It need not be
@@ -14026,7 +14190,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				}
 				ahead.advise(dictionaryHints, trace);
 			}
-			return consumer.read(address, length);
+			return build == null ? readPayload(consumer, address, length) : consumer.read(address, length);
 		}
 
 		/** Caller holds the lease's transaction monitor. */

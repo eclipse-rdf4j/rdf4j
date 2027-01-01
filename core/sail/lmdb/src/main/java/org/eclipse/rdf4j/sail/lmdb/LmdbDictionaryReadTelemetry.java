@@ -21,16 +21,64 @@ import org.eclipse.rdf4j.sail.base.SailClosable;
 
 /**
  * One optional observer per native Telemetry evaluation. A page is useful at most once per successful advice, on the
- * first subsequent retained record overlapping it. These are payload spans, not fault, residency or IO measurements.
- * Useful / advised is a conservative observed precision. Pending slots lost to reuse, collision or snapshot changes are
- * censored separately from slots still unused at close.
+ * first subsequent observed record overlapping it. These are logical payload spans. A consumer may touch only a prefix.
+ * Use unique useful / unique hinted for observed precision and first demand advised / unique demand for coverage only
+ * with nonzero denominators. Scope changes, dropped observations and censored slots limit those ratios. Neither
+ * observation establishes physical IO, fault or residency.
  */
 @InternalUseOnly
 public final class LmdbDictionaryReadTelemetry {
 	private static final int CAPACITY = 4096;
 	private static final int PAGE = DictionaryReadAhead.PAGE_SIZE;
 
+	enum Lookup {
+		Ordinary,
+		Borrowed,
+		Recovery,
+		GetData,
+		Snapshot,
+		Visit,
+		Datatype,
+		DatatypeBatch,
+		Worker,
+		Batch,
+		Export,
+		Namespace,
+		BatchDecode,
+		Identity
+	}
+
 	enum Event {
+		SeekNanos,
+		AdvanceNanos,
+		PayloadCacheHits,
+		OverlayBypasses,
+		BatchInline,
+		BatchCached,
+		OtherRecords,
+		OtherBytes,
+		LookupActive,
+		LookupPeak,
+		LookupUnder10Micros,
+		LookupUnder100Micros,
+		LookupUnder1Millis,
+		LookupAtLeast1Millis,
+		LookupMaxNanos,
+		KnownNext,
+		KnownNextNanos,
+		NextPageWithoutAdvice,
+		UniqueDemandPages,
+		UniqueHintedPages,
+		UniqueUsefulPages,
+		FirstDemandAdvisedPages,
+		HintedAfterDemandPages,
+		PageTrackingDropped,
+		PageScopeChanges,
+		ExportCacheHits,
+		ExportNamespaceHits,
+		ExportSharedHits,
+		ExportRecords,
+		ExportNamespaces,
 		Readers,
 		ReadersClosed,
 		ReaderBypasses,
@@ -82,8 +130,18 @@ public final class LmdbDictionaryReadTelemetry {
 	}
 
 	private final long[] counts = new long[Event.values().length];
+	private final long[] lookups = new long[Lookup.values().length];
+	private final long[] nanos = new long[lookups.length];
+	private final long[] misses = new long[lookups.length];
+	private final Reader[] ordinary = new Reader[64];
 	private final LongSupplier clock;
 	private final long salt = ThreadLocalRandom.current().nextLong();
+	private long[] distinct;
+	private byte[] history;
+	private int tracked;
+	private static final int ADVISED = 1;
+	private static final int DEMANDED = 2;
+	private static final int USEFUL = 4;
 	private long[] pages;
 	private long[] issued;
 	private long[] workers;
@@ -121,7 +179,52 @@ public final class LmdbDictionaryReadTelemetry {
 		return new Reader(coordinator, worker);
 	}
 
-	private synchronized void add(Event event, long count) {
+	// Retain no cursor, transaction, Thread or native address. Colliding worker slots simply lose locality.
+	synchronized Reader ordinary(DictionaryReadAhead.Coordinator coordinator, long generation, long transaction,
+			long worker) {
+		int slot = (int) worker & (ordinary.length - 1);
+		Reader reader = ordinary[slot];
+		if (reader == null || reader.worker != worker || reader.store != coordinator) {
+			reader = ordinary[slot] = new Reader(coordinator, worker);
+			reader.lease(generation, transaction);
+		} else if (reader.generation != generation || reader.transaction != transaction) {
+			reader.lease(generation, transaction);
+		}
+		return reader;
+	}
+
+	synchronized long startLookup() {
+		long active = ++counts[Event.LookupActive.ordinal()];
+		counts[Event.LookupPeak.ordinal()] = Math.max(counts[Event.LookupPeak.ordinal()], active);
+		return clock.getAsLong();
+	}
+
+	long now() {
+		return clock.getAsLong();
+	}
+
+	void finishLookup(Lookup path, long start, boolean found) {
+		finishLookup(path, start, found, now());
+	}
+
+	void finishLookup(Lookup path, long start, boolean found, long stop) {
+		long elapsed = stop - start;
+		synchronized (this) {
+			counts[Event.LookupActive.ordinal()]--;
+			lookups[path.ordinal()]++;
+			nanos[path.ordinal()] += elapsed;
+			if (!found) {
+				misses[path.ordinal()]++;
+			}
+			counts[Event.LookupMaxNanos.ordinal()] = Math.max(counts[Event.LookupMaxNanos.ordinal()], elapsed);
+			Event bucket = elapsed < 10_000 ? Event.LookupUnder10Micros
+					: elapsed < 100_000 ? Event.LookupUnder100Micros
+							: elapsed < 1_000_000 ? Event.LookupUnder1Millis : Event.LookupAtLeast1Millis;
+			counts[bucket.ordinal()]++;
+		}
+	}
+
+	synchronized void add(Event event, long count) {
 		counts[event.ordinal()] += count;
 	}
 
@@ -132,11 +235,21 @@ public final class LmdbDictionaryReadTelemetry {
 			return;
 		}
 		finished = true;
-		pages = issued = workers = null;
+		pages = issued = workers = distinct = null;
+		Arrays.fill(ordinary, null);
+		history = null;
 		store = null;
 		counts[Event.AdviceUnusedPages.ordinal()] = pending;
 		counts[Event.AdviceBytes.ordinal()] = counts[Event.AdvicePages.ordinal()] * PAGE;
 		counts[Event.AdviceUsefulBytes.ordinal()] = counts[Event.AdviceUsefulPages.ordinal()] * PAGE;
+		for (Lookup path : Lookup.values()) {
+			int index = path.ordinal();
+			if (lookups[index] != 0) {
+				sink.accept("dictionary" + path + "LookupsActual", lookups[index]);
+				sink.accept("dictionary" + path + "LookupNanosActual", nanos[index]);
+				sink.accept("dictionary" + path + "LookupMissesActual", misses[index]);
+			}
+		}
 		for (Event event : Event.values()) {
 			sink.accept("dictionary" + event.name() + "Actual", counts[event.ordinal()]);
 		}
@@ -157,11 +270,58 @@ public final class LmdbDictionaryReadTelemetry {
 				pending = 0;
 				Arrays.fill(workers, 0);
 			}
+			if (store != null) {
+				counts[Event.PageScopeChanges.ordinal()]++;
+				if (history != null) {
+					Arrays.fill(history, (byte) 0);
+					tracked = 0;
+				}
+			}
 			store = reader.store;
 			generation = reader.generation;
 			transaction = reader.transaction;
 		}
 		return true;
+	}
+
+	// Exact distinct counts within an uninterrupted mapping/transaction until the fixed table fills.
+	// After that, preserve existing entries and disclose every untracked observation.
+	private void pageHistory(long page, boolean advice, boolean useful) {
+		if (distinct == null) {
+			distinct = new long[2 * CAPACITY];
+			history = new byte[distinct.length];
+		}
+		long key = token(page);
+		int shift = Long.SIZE - Integer.numberOfTrailingZeros(distinct.length);
+		int slot = (int) ((key * 0x9e3779b97f4a7c15L) >>> shift);
+		while (history[slot] != 0 && distinct[slot] != key) {
+			slot = (slot + 1) & (distinct.length - 1);
+		}
+		int flags = history[slot];
+		if (flags == 0) {
+			if (tracked == CAPACITY) {
+				counts[Event.PageTrackingDropped.ordinal()]++;
+				return;
+			}
+			distinct[slot] = key;
+			tracked++;
+		}
+		if (advice && (flags & ADVISED) == 0) {
+			counts[Event.UniqueHintedPages.ordinal()]++;
+			if ((flags & DEMANDED) != 0) {
+				counts[Event.HintedAfterDemandPages.ordinal()]++;
+			}
+		}
+		if (!advice && (flags & DEMANDED) == 0) {
+			counts[Event.UniqueDemandPages.ordinal()]++;
+			if (useful) {
+				counts[Event.FirstDemandAdvisedPages.ordinal()]++;
+			}
+		}
+		if (useful && (flags & USEFUL) == 0) {
+			counts[Event.UniqueUsefulPages.ordinal()]++;
+		}
+		history[slot] = (byte) (flags | (advice ? ADVISED : DEMANDED) | (useful ? USEFUL : 0));
 	}
 
 	final class Reader {
@@ -187,7 +347,26 @@ public final class LmdbDictionaryReadTelemetry {
 			add(event, 1);
 		}
 
+		private long seekNanos;
+		private long advanceNanos;
+
+		void step(long start, boolean seek) {
+			long elapsed = now() - start;
+			if (seek) {
+				seekNanos += elapsed;
+			} else {
+				advanceNanos += elapsed;
+			}
+		}
+
+		void publishSteps() {
+			add(Event.SeekNanos, seekNanos);
+			add(Event.AdvanceNanos, advanceNanos);
+			seekNanos = advanceNanos = 0;
+		}
+
 		void scan(long seeks, long advances) {
+			publishSteps();
 			add(Event.Seeks, seeks);
 			add(Event.Advances, advances);
 			count(Event.ReadersClosed);
@@ -227,6 +406,7 @@ public final class LmdbDictionaryReadTelemetry {
 					} else {
 						pending++;
 					}
+					pageHistory(page, true, false);
 					pages[slot] = token(page);
 					issued[slot] = now;
 					workers[slot] = worker;
@@ -238,7 +418,19 @@ public final class LmdbDictionaryReadTelemetry {
 			return clock.getAsLong();
 		}
 
+		LmdbDictionaryReadTelemetry owner() {
+			return LmdbDictionaryReadTelemetry.this;
+		}
+
 		void demand(long address, int length, long started, boolean batch) {
+			demand(address, length, started, batch, true);
+		}
+
+		void demandOther(long address, int length, long started) {
+			demand(address, length, started, false, false);
+		}
+
+		private void demand(long address, int length, long started, boolean batch, boolean retained) {
 			long page = address / PAGE;
 			long last = page + ((address & (PAGE - 1)) + Math.max(0L, length - 1L)) / PAGE;
 			// The evaluation-local offset cancels in the page delta, including on signed wraparound.
@@ -255,19 +447,27 @@ public final class LmdbDictionaryReadTelemetry {
 					return;
 				}
 				counts[locality.ordinal()]++;
-				counts[Event.NativeRecords.ordinal()]++;
-				counts[Event.NativeBytes.ordinal()] += length;
+				counts[(retained ? Event.NativeRecords : Event.OtherRecords).ordinal()]++;
+				counts[(retained ? Event.NativeBytes : Event.OtherBytes).ordinal()] += length;
 				counts[Event.PayloadPages.ordinal()] += last - page + 1;
 				if (batch) {
 					counts[Event.BatchRecords.ordinal()]++;
 				}
 				// Even for a very large value, visit each slot at most once.
-				for (long p = page; pending > 0 && p <= last && p - page < CAPACITY; p++) {
+				if (last - page >= CAPACITY) {
+					counts[Event.PageTrackingDropped.ordinal()] += last - page + 1 - CAPACITY;
+				}
+				for (long p = page; p <= last && p - page < CAPACITY; p++) {
 					int slot = (int) p & (CAPACITY - 1);
-					if (workers[slot] == 0 || pages[slot] - salt < page || pages[slot] - salt > last) {
+					boolean hinted = pending > 0 && workers[slot] != 0 && pages[slot] == token(p);
+					long lead = hinted ? started - issued[slot] : -1;
+					pageHistory(p, false, lead >= 0);
+					if (!hinted) {
+						if (p == page && locality == Event.NextPage) {
+							counts[Event.NextPageWithoutAdvice.ordinal()]++;
+						}
 						continue;
 					}
-					long lead = started - issued[slot];
 					if (lead < 0) {
 						// The lookup was already in flight. Never credit a later reread of this page.
 						counts[Event.AdviceConcurrentPages.ordinal()]++;

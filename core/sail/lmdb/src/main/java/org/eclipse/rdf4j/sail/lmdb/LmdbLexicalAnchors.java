@@ -1237,7 +1237,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		int read(int index) {
 			if (nativeOffsets != null) {
 				// One padding byte precedes the first 24-bit entry.
-				return nativeOffsets.verifiedData().get(Segment.ENTRY, 3L * index) & 0xffffff;
+				return read24(nativeOffsets.verifiedData(), 3L * index);
 			}
 			int i = 3 * index;
 			return ((offsets[i] & 255) << 16) | ((offsets[i + 1] & 255) << 8) | (offsets[i + 2] & 255);
@@ -3325,14 +3325,18 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		LmdbSnapshotCodec.admit(charge != null);
 		Arena arena = null;
 		ProtectedReservation protection = null;
+		LmdbSnapshotInput.Mapping mapping = null;
 		try {
 			arena = Arena.ofShared();
 			if (in.lexical != null) {
 				protection = in.lexical.track(charge::close, aligned);
 			}
-			var mapping = in.mapPosting(arena, size, protection);
+			mapping = in.mapSlab(arena, size, protection);
 			return new Slab(charge, arena, mapping.data(), protection, mapping.verification());
 		} catch (IOException | RuntimeException | Error failure) {
+			if (mapping != null) {
+				LmdbIoTrace.unregister(mapping.data().address());
+			}
 			Slab.release(arena, protection, charge);
 			throw failure;
 		}
@@ -3627,11 +3631,18 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				if (group != null) {
 					group.release();
 				} else if (verification != null) {
-					verification.retire(() -> release(arena, protection, charge));
+					verification.retire(this::releaseData);
 				} else {
-					release(arena, protection, charge);
+					releaseData();
 				}
 			}
+		}
+
+		private void releaseData() {
+			if (data.isMapped()) {
+				LmdbIoTrace.unregister(data.address());
+			}
+			release(arena, protection, charge);
 		}
 
 		private static void release(Arena arena, ProtectedReservation protection, SlabCharge charge) {
@@ -3649,6 +3660,24 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					charge.close();
 				}
 			}
+		}
+	}
+
+	// Start only after verifiedData has discharged the section's verification gate.
+	private static int read24(MemorySegment data, long offset) {
+		long start = LmdbIoTrace.begin(data.address() + offset);
+		int value = data.get(Segment.ENTRY, offset) & 0xffffff;
+		if (start != 0) {
+			payloadRead(data, offset, start, Integer.BYTES);
+		}
+		return value;
+	}
+
+	private static void payloadRead(MemorySegment data, long offset, long start, long bytes) {
+		if (data.isMapped()) {
+			LmdbIoTrace.mapped("postingPayload", start, data.address() + offset, bytes);
+		} else {
+			LmdbIoTrace.end("postingPayloadNative", start, bytes);
 		}
 	}
 
@@ -3752,7 +3781,18 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 		private int end(int prefix) {
 			if (slab != null) {
-				return slab.verifiedData().get(END, offset + 2 * prefix) & 0xffff;
+				var data = slab.verifiedData();
+				int at = offset + 2 * prefix;
+				long start = LmdbIoTrace.begin(data.address() + at);
+				int value = data.get(END, at) & 0xffff;
+				if (start != 0) {
+					if (data.isMapped()) {
+						LmdbIoTrace.mapped("postingDirectory", start, data.address() + at, Short.BYTES);
+					} else {
+						LmdbIoTrace.end("postingDirectoryNative", start, Short.BYTES);
+					}
+				}
+				return value;
 			}
 			return ((packed[2 * prefix] & 255) << 8) | (packed[2 * prefix + 1] & 255);
 		}
@@ -3761,7 +3801,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			int at = DIRECTORY + 3 * i;
 			if (slab != null) {
 				// Include one preceding byte (always inside the directory or prior entry).
-				return slab.verifiedData().get(ENTRY, offset + at - 1) & 0xffffff;
+				return read24(slab.verifiedData(), offset + at - 1);
 			}
 			return ((packed[at] & 255) << 16) | ((packed[at + 1] & 255) << 8) | (packed[at + 2] & 255);
 		}
@@ -4179,9 +4219,14 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			while (at[0] < end) {
 				int from = at[0];
 				int length = Math.min(end - from, 511 - (work & 511));
+				long start = length == 0 ? 0 : LmdbIoTrace.begin(data.address() + 3L * from);
 				for (int i = 0; i < length; i++) {
 					int position = data.get(Segment.ENTRY, 3L * (from + i)) & 0xffffff;
 					ids[used + i] = block.restoreId(position);
+				}
+				if (start != 0) {
+					// Consecutive 4-byte loads overlap by one byte.
+					payloadRead(data, 3L * from, start, 3L * length + 1);
 				}
 				at[0] += length;
 				work += length;

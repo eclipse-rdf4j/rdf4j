@@ -287,6 +287,29 @@ final class LmdbLexicalPostingBlock {
 		}
 	}
 
+	// Even on restore these offsets are reconstructed into anonymous native slabs.
+	// Count actual word refills, not decoded IDs or hits in the reader's cached word.
+	private long readLong(int index) {
+		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.begin() : 0;
+		long value = offsets.getAtIndex(ValueLayout.JAVA_LONG, index);
+		LmdbIoTrace.end("postingPayloadNative", start, Long.BYTES);
+		return value;
+	}
+
+	private int readInt(int index) {
+		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.begin() : 0;
+		int value = offsets.getAtIndex(ValueLayout.JAVA_INT, index);
+		LmdbIoTrace.end("postingPayloadNative", start, Integer.BYTES);
+		return value;
+	}
+
+	private char readChar(int index) {
+		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.begin() : 0;
+		char value = offsets.getAtIndex(ValueLayout.JAVA_CHAR, index);
+		LmdbIoTrace.end("postingPayloadNative", start, Character.BYTES);
+		return value;
+	}
+
 	// Borrowed by one ordered merge input while its chain is pinned. Cache only
 	// the current group and word. All refills still use checked segment accesses.
 	static final class Reader {
@@ -308,8 +331,10 @@ final class LmdbLexicalPostingBlock {
 			}
 			if (!block.packed) {
 				int width = block.width;
+				long copy = LmdbIoTrace.begin();
 				MemorySegment.copy(block.offsets, ValueLayout.JAVA_LONG_UNALIGNED, (long) start * width,
 						ids, 0, Long.SIZE * width / Long.BYTES);
+				LmdbIoTrace.end("postingPayloadNative", copy, Long.SIZE * width);
 				if (width != Long.BYTES) {
 					int bits = width * Byte.SIZE;
 					int lanes = Long.BYTES / width;
@@ -322,11 +347,13 @@ final class LmdbLexicalPostingBlock {
 				}
 				return;
 			}
-			int descriptor = block.offsets.getAtIndex(ValueLayout.JAVA_INT, BASE_BYTES / Integer.BYTES + group);
-			long base = block.offsets.getAtIndex(ValueLayout.JAVA_LONG, group);
+			int descriptor = block.readInt(BASE_BYTES / Integer.BYTES + group);
+			long base = block.readLong(group);
 			int bits = descriptor & 127;
+			long copy = LmdbIoTrace.begin();
 			MemorySegment.copy(block.offsets, ValueLayout.JAVA_LONG, (long) (descriptor >>> 7) * Long.BYTES,
 					ids, 0, bits);
+			LmdbIoTrace.end("postingPayloadNative", copy, (long) bits * Long.BYTES);
 			long mask = -1L >>> (Long.SIZE - bits);
 			for (int i = Long.SIZE - 1; i >= 0; i--) {
 				int bit = i * bits;
@@ -348,8 +375,8 @@ final class LmdbLexicalPostingBlock {
 			boolean reload = lane == 0 || index != next || current != block;
 			if (reload) {
 				int group = index / Long.SIZE;
-				entry = block.offsets.getAtIndex(ValueLayout.JAVA_INT, BASE_BYTES / Integer.BYTES + group);
-				first = block.offsets.getAtIndex(ValueLayout.JAVA_LONG, group);
+				entry = block.readInt(BASE_BYTES / Integer.BYTES + group);
+				first = block.readLong(group);
 				current = block;
 			}
 			int bits = entry & 127;
@@ -358,11 +385,11 @@ final class LmdbLexicalPostingBlock {
 			int low = bit % Long.SIZE;
 			// Otherwise the preceding value ended in the word we need.
 			if (reload || low == 0) {
-				word = block.offsets.getAtIndex(ValueLayout.JAVA_LONG, wordIndex);
+				word = block.readLong(wordIndex);
 			}
 			long value = word >>> low;
 			if (low + bits > Long.SIZE) {
-				word = block.offsets.getAtIndex(ValueLayout.JAVA_LONG, wordIndex + 1);
+				word = block.readLong(wordIndex + 1);
 				value |= word << (Long.SIZE - low);
 			}
 			next = index + 1;
@@ -372,8 +399,8 @@ final class LmdbLexicalPostingBlock {
 
 	private long unpack(int index) {
 		int group = Objects.checkIndex(index, BATCH_SIZE) / Long.SIZE;
-		int entry = offsets.getAtIndex(ValueLayout.JAVA_INT, BASE_BYTES / Integer.BYTES + group);
-		return unpack(index, offsets.getAtIndex(ValueLayout.JAVA_LONG, group), entry);
+		int entry = readInt(BASE_BYTES / Integer.BYTES + group);
+		return unpack(index, readLong(group), entry);
 	}
 
 	private long unpack(int index, long first, int entry) {
@@ -381,9 +408,9 @@ final class LmdbLexicalPostingBlock {
 		int bit = (index % Long.SIZE) * bits;
 		int word = (entry >>> 7) + bit / Long.SIZE;
 		int low = bit % Long.SIZE;
-		long value = offsets.getAtIndex(ValueLayout.JAVA_LONG, word) >>> low;
+		long value = readLong(word) >>> low;
 		if (low + bits > Long.SIZE) {
-			value |= offsets.getAtIndex(ValueLayout.JAVA_LONG, word + 1) << (Long.SIZE - low);
+			value |= readLong(word + 1) << (Long.SIZE - low);
 		}
 		return first + ((value & (-1L >>> (Long.SIZE - bits))) << shift);
 	}
@@ -549,7 +576,7 @@ final class LmdbLexicalPostingBlock {
 		long first = 0;
 		while (lo < hi) {
 			int mid = (lo + hi) >>> 1;
-			long candidate = offsets.getAtIndex(ValueLayout.JAVA_LONG, mid);
+			long candidate = readLong(mid);
 			if (exact && candidate == target) {
 				return mid * Long.SIZE + 1;
 			}
@@ -566,7 +593,7 @@ final class LmdbLexicalPostingBlock {
 		int group = lo - 1;
 		hi = Math.min(end, lo * Long.SIZE);
 		lo = group * Long.SIZE + 1;
-		int entry = offsets.getAtIndex(ValueLayout.JAVA_INT, BASE_BYTES / Integer.BYTES + group);
+		int entry = readInt(BASE_BYTES / Integer.BYTES + group);
 		while (lo < hi) {
 			int mid = (lo + hi) >>> 1;
 			long candidate = unpack(mid, first, entry);
@@ -588,17 +615,17 @@ final class LmdbLexicalPostingBlock {
 				return unpack(index);
 			}
 			if (width == 8) {
-				return offsets.getAtIndex(ValueLayout.JAVA_LONG, index);
+				return readLong(index);
 			}
-			long offset = width == 2 ? offsets.getAtIndex(ValueLayout.JAVA_CHAR, index)
-					: Integer.toUnsignedLong(offsets.getAtIndex(ValueLayout.JAVA_INT, index));
+			long offset = width == 2 ? readChar(index)
+					: Integer.toUnsignedLong(readInt(index));
 			return base + (offset << shift);
 		}
-		if (full != null) {
-			return full[index];
-		}
-		long offset = narrow != null ? narrow[index] : Integer.toUnsignedLong(wide[index]);
-		return base + (offset << shift);
+		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.begin() : 0;
+		long value = full != null ? full[index]
+				: base + ((narrow != null ? narrow[index] : Integer.toUnsignedLong(wide[index])) << shift);
+		LmdbIoTrace.end("postingPayloadHeap", start, width);
+		return value;
 	}
 
 	boolean sameIds(long[] ids) {

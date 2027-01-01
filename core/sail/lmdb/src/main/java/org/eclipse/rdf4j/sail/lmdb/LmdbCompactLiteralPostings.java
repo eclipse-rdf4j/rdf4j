@@ -1513,8 +1513,11 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	}
 
 	private int rankAt(int index) {
+		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.begin() : 0;
 		if (packed == null) {
-			return entries[index] & ordinalMask;
+			int rank = entries[index] & ordinalMask;
+			LmdbIoTrace.end("compactRanksHeap", start, Integer.BYTES);
+			return rank;
 		}
 		long bit = (long) index * rankBits;
 		int word = features + (int) (bit >>> 6);
@@ -1523,6 +1526,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		if (shift + rankBits > Long.SIZE) {
 			rank |= packed[word + 1] << (Long.SIZE - shift);
 		}
+		LmdbIoTrace.end("compactRanksHeap", start, shift + rankBits > Long.SIZE ? 2 * Long.BYTES : Long.BYTES);
 		return (int) rank & ((1 << rankBits) - 1);
 	}
 
@@ -1559,15 +1563,19 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	private void copyRange(int start, long[] target, int out, int count) {
 		int end = out + count;
 		if (packed == null) {
+			long copy = count == 0 ? 0 : LmdbIoTrace.begin();
 			while (out < end) {
 				target[out++] = ids[entries[start++] & ordinalMask];
 			}
+			LmdbIoTrace.end("compactRanksHeap", copy, (long) count * Integer.BYTES);
 			return;
 		}
 		if (rankBits == 16) {
 			while ((start & 3) != 0 && out < end) {
 				target[out++] = ids[rankAt(start++)];
 			}
+			int words = (end - out) / 4;
+			long copy = words == 0 ? 0 : LmdbIoTrace.begin();
 			while (out + 4 <= end) {
 				long word = packed[features + (start >>> 2)];
 				target[out++] = ids[(char) word];
@@ -1576,11 +1584,14 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				target[out++] = ids[(int) (word >>> 48)];
 				start += 4;
 			}
+			LmdbIoTrace.end("compactRanksHeap", copy, (long) words * Long.BYTES);
 		} else {
 			// Three adjacent ranks need at most 60 bits. Read a second word only on a crossing.
 			int width = rankBits;
 			int mask = (1 << width) - 1;
 			long bit = (long) start * width;
+			long first = bit >>> 6;
+			long copy = out + 3 > end ? 0 : LmdbIoTrace.begin();
 			while (out + 3 <= end) {
 				int word = features + (int) (bit >>> 6);
 				int shift = (int) bit & 63;
@@ -1593,6 +1604,9 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				target[out++] = ids[(int) (ranks >>> (2 * width)) & mask];
 				start += 3;
 				bit += 3 * width;
+			}
+			if (copy != 0) {
+				LmdbIoTrace.end("compactRanksHeap", copy, (((bit + 63) >>> 6) - first) * Long.BYTES);
 			}
 		}
 		while (out < end) {
