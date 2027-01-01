@@ -487,7 +487,8 @@ final class LmdbAdjacencyDeltaGeneration {
 
 	private static boolean trackIncoming(long rows, long predicates) {
 		// Stay inside the existing two-int-per-row peak even with the extra bounds.
-		return rows > 256 && predicates > 1 && predicates <= rows / 2;
+		// An existing correction pair can need these bounds even when speculative previews are off.
+		return rows > Long.SIZE && predicates > 1 && predicates <= rows / 2;
 	}
 
 	private static final int OFFSET_MASK = (1 << 21) - 1;
@@ -548,8 +549,8 @@ final class LmdbAdjacencyDeltaGeneration {
 	}
 
 	IncomingRows incomingRows(long predicate) {
-		// Keep ordinary single-predicate cursor selection independent of speculative coverage.
-		return touchedPredicates.length == 1 ? null : previewIncomingRows(predicate);
+		// Keep ordinary cursor selection independent of speculative coverage.
+		return rowKeys.length <= 256 || touchedPredicates.length == 1 ? null : previewIncomingRows(predicate);
 	}
 
 	IncomingRows previewIncomingRows(long predicate) {

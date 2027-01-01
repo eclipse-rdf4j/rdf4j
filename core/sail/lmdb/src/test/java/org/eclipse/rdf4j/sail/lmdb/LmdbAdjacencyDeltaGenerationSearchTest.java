@@ -29,6 +29,36 @@ class LmdbAdjacencyDeltaGenerationSearchTest {
 
 	@Test
 	@RestoreSystemProperties
+	void mixedPreviewKeepsOrdinaryCursorsAndMetadataCeiling() {
+		String flag = "rdf4j.lmdb.adjacency.previewCorrections";
+		for (int count : new int[] { 64, 65, 66, 256, 257 }) {
+			for (int predicates : new int[] { count / 2, count / 2 + 1 }) {
+				var rows = new ArrayList<Row>();
+				for (int i = 0; i < count; i++) {
+					rows.add(new Row(i, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, i % predicates + 1, 0));
+				}
+				System.clearProperty(flag);
+				try (var before = new GenerationFixture(rows)) {
+					System.setProperty(flag, "true");
+					try (var after = new GenerationFixture(rows)) {
+						boolean eligible = predicates <= count / 2;
+						boolean ordinary = eligible && count > 256;
+						boolean preview = eligible && count > Long.SIZE;
+						assertThat(before.generation.previewIncomingRows(1) != null).isEqualTo(preview);
+						assertThat(before.generation.incomingRows(1) != null).isEqualTo(ordinary);
+						assertThat(after.generation.incomingRows(1) != null).isEqualTo(ordinary);
+						assertThat(after.generation.previewIncomingRows(1) != null).isEqualTo(preview);
+						assertThat(after.generation.metadataBytes()).isEqualTo(before.generation.metadataBytes());
+						assertThat(after.generation.metadataBytes())
+								.isLessThanOrEqualTo(LmdbAdjacencyDeltaGeneration.modeledJavaBytes(count));
+					}
+				}
+			}
+		}
+	}
+
+	@Test
+	@RestoreSystemProperties
 	void previewReservesBoundsOnlyForEligibleDirectories() {
 		String flag = "rdf4j.lmdb.adjacency.previewCorrections";
 		for (int count : new int[] { 1, 2, 8, 9, 520, 4096, 4097 }) {

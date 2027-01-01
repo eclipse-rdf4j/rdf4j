@@ -529,7 +529,27 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		return !historical && total <= DIRECTORY_LIMIT ? new Incoming(rows, predicate, 0, generations) : null;
 	}
 
-	private record Incoming(LmdbAdjacencyOverlaySet rows, long predicate, int versions, int generations) {
+	// Price and stage the same bounded set of current rows, including tombstones and any
+	// unrelated interior rows. A historical prefix cannot borrow a later directory.
+	private static Incoming queryIncoming(Plane source, LmdbAdjacencyOverlaySet rows, long predicate, int generations) {
+		if (source.partialPair != null && generations == 1 && rows.generationCount() == 1) {
+			var edit = rows.generation(0);
+			if (edit.firstRevision() == edit.revision() && edit.rowCount() > Long.SIZE) {
+				var range = edit.previewIncomingRows(predicate);
+				if (range != null && range.visits() <= Long.SIZE) {
+					return new Incoming(rows, predicate, range.visits(), 1, range);
+				}
+			}
+		}
+		return incoming(rows, predicate, generations);
+	}
+
+	private record Incoming(LmdbAdjacencyOverlaySet rows, long predicate, int versions, int generations,
+			LmdbAdjacencyDeltaGeneration.IncomingRows preview) {
+		private Incoming(LmdbAdjacencyOverlaySet rows, long predicate, int versions, int generations) {
+			this(rows, predicate, versions, generations, null);
+		}
+
 		boolean historical() {
 			return generations < rows.generationCount();
 		}
@@ -549,7 +569,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			}
 			for (int i = 0; i < generations; i++) {
 				var generation = rows.generation(i);
-				var range = generation.incomingRows(predicate);
+				var range = preview != null ? preview : generation.incomingRows(predicate);
 				if (range == null && !generation.hasRows(plane, predicate)) {
 					continue;
 				}
@@ -586,7 +606,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (rows == null) {
 			return profile(source, 0, needle, lower);
 		}
-		var incoming = incoming(rows, predicate, generations);
+		var incoming = queryIncoming(source, rows, predicate, generations);
 		if (incoming == null) {
 			var range = liveRange(rows, generations, predicate);
 			var pair = historicalPair(rows, generations, predicate);
@@ -2038,7 +2058,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			return false;
 		}
 		var edit = incoming.rows.generation(0);
-		return edit.firstRevision() == edit.revision() && edit.rowCount() <= Long.SIZE;
+		return edit.firstRevision() == edit.revision() && (incoming.preview != null || edit.rowCount() <= Long.SIZE);
 	}
 
 	private static boolean partialAvailable(Plane source, boolean deletionsOnly) {
@@ -2257,7 +2277,7 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (index == null || rows == null && source.changes == null) {
 			return null;
 		}
-		var incoming = rows == null ? null : incoming(rows, predicate, generations);
+		var incoming = rows == null ? null : queryIncoming(source, rows, predicate, generations);
 		var range = rows != null && incoming == null ? liveRange(rows, generations, predicate) : null;
 		var pair = rows != null && incoming == null ? historicalPair(rows, generations, predicate) : null;
 		boolean latest = rows != null && incoming == null && range == null && pair == null;
