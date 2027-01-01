@@ -52,6 +52,46 @@ class LmdbLiveCorrectionCursorTest {
 	private static final int CLEAN = LAST + 1;
 
 	@Test
+	void tombstoneCertificateCountsOriginalRowsAndRejectsNestedCompaction() {
+		for (int original : new int[] { 64, 65 }) {
+			var account = new LmdbAdjacencyMemoryAccount(2L << 20);
+			try (var arena = new LmdbAdjacencyArena(4096);
+					var catalog = LmdbAdjacencyArenaCatalog.of(arena)) {
+				var contexts = LmdbAdjacencyContextCatalog.base(arena, new long[0]);
+				// Both histories compact to the same 54 rows. The last incoming key was deleted.
+				var first = witness(catalog, account, 1, 10100, 54, 1, contexts);
+				var second = witness(catalog, account, 2, 10100, original - 54, 1);
+				var rows = new LmdbAdjacencyOverlaySet(new LmdbAdjacencyDeltaGeneration[] { first, second },
+						contexts, new long[0]);
+				var merged = witness(catalog, account, 2, 10100, 54, 1);
+				var third = witness(catalog, account, 3, 10101, 2, 1);
+				var nested = witness(catalog, account, 3, 10100, 55, 2);
+				var next = new LmdbAdjacencyOverlaySet(new LmdbAdjacencyDeltaGeneration[] { merged, third },
+						LmdbAdjacencyContextCatalog.base(arena, new long[0]), new long[0]);
+				try {
+					merged.coversFrom(1);
+					merged.certifyPreviewRows(rows, 0, 2, false);
+					assertThat(merged.previewRowCount()).isZero();
+					merged.certifyPreviewRows(rows, 0, 2, true);
+					assertThat(merged.previewRowCount()).isEqualTo(original == 64 ? 64 : 0);
+					// A second merge must not reset the debit to 54 + 2, even if the outer
+					// range incorrectly reports only the two most recent revisions.
+					for (int start : new int[] { 1, 2 }) {
+						nested.coversFrom(start);
+						nested.certifyPreviewRows(next, 0, 2, true);
+						assertThat(nested.previewRowCount()).isZero();
+					}
+				} finally {
+					next.release();
+					nested.release();
+					rows.release();
+				}
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
 	void rangeCertificateRequiresContinuousIdentityAndEveryOriginalIncomingKey() {
 		for (int count : new int[] { 4095, 4096, 4097 }) {
 			var account = new LmdbAdjacencyMemoryAccount(2L << 20);
@@ -143,6 +183,12 @@ class LmdbLiveCorrectionCursorTest {
 
 	private static LmdbAdjacencyDeltaGeneration witness(LmdbAdjacencyArenaCatalog catalog,
 			LmdbAdjacencyMemoryAccount account, long revision, long first, int count, int incomingCount) {
+		return witness(catalog, account, revision, first, count, incomingCount, null);
+	}
+
+	private static LmdbAdjacencyDeltaGeneration witness(LmdbAdjacencyArenaCatalog catalog,
+			LmdbAdjacencyMemoryAccount account, long revision, long first, int count, int incomingCount,
+			LmdbAdjacencyContextCatalog live) {
 		long[] keys = new long[count];
 		byte[] planes = new byte[count];
 		long[] predicates = new long[count];
@@ -160,10 +206,16 @@ class LmdbLiveCorrectionCursorTest {
 			keys[count - 1] = first + 1;
 		}
 		var delta = new LmdbAdjacencyArena(4096);
+		long[] runs = new long[count];
+		if (live != null) {
+			var encoder = LmdbAdjacencyRunCodec.writingEncoder(live, delta);
+			encoder.accept(130, 0);
+			runs[count - 1] = encoder.finish().rootRef;
+		}
 		return new LmdbAdjacencyDeltaGeneration(revision, delta, catalog.appendRetained(delta),
 				account.tryCharge(MemoryKind.DELTA, delta.capacityBytes()),
 				account.tryCharge(MemoryKind.JAVA_METADATA, LmdbAdjacencyDeltaGeneration.modeledJavaBytes(count)),
-				keys, planes, predicates, new long[count]);
+				keys, planes, predicates, runs);
 	}
 
 	private enum WitnessOrder {

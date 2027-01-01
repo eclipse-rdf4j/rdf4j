@@ -72,6 +72,7 @@ class LmdbPartialPairRestartTest {
 		SECOND_DELETE,
 		WIDE_FOUR(32, 1),
 		WIDE_FIVE(32, 1, 1),
+		CANCEL(1, 0),
 		TIER_FOUR(1, 1),
 		TIER_FIVE(1, 1, 1);
 
@@ -83,7 +84,7 @@ class LmdbPartialPairRestartTest {
 		}
 
 		boolean delete() {
-			return this != APPEND && this != RECYCLE && this != SECOND_APPEND;
+			return this != APPEND && this != RECYCLE && this != SECOND_APPEND && this != CANCEL;
 		}
 
 		boolean second() {
@@ -91,7 +92,7 @@ class LmdbPartialPairRestartTest {
 		}
 
 		boolean tiered() {
-			return this == TIER_FOUR || this == TIER_FIVE;
+			return this == CANCEL || this == TIER_FOUR || this == TIER_FIVE;
 		}
 
 		int extraCount(int commits) {
@@ -103,8 +104,11 @@ class LmdbPartialPairRestartTest {
 		}
 
 		Literal[] expected(int commits) {
+			if (this == CANCEL && commits == 2) {
+				return new Literal[] { STABLE, FIRST, LAST, NEXT, extraEdit(0) };
+			}
 			var prior = switch (this) {
-			case SECOND_APPEND -> new Literal[] { STABLE, FIRST, LAST, EXTRA, NEXT };
+			case SECOND_APPEND, CANCEL -> new Literal[] { STABLE, FIRST, LAST, EXTRA, NEXT };
 			case APPEND, RECYCLE -> new Literal[] { STABLE, FIRST, LAST, EXTRA };
 			default -> new Literal[] { STABLE, FIRST, EXTRA };
 			};
@@ -149,6 +153,93 @@ class LmdbPartialPairRestartTest {
 	@EnumSource(value = Restart.class, names = { "TIER_FOUR", "TIER_FIVE" })
 	void tieredCommitsSurviveTwoRestores(Restart scenario, @TempDir File directory) throws Exception {
 		checkRestarts(directory, scenario);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.dualAccess", value = "true")
+	void cancelledSeventhAdditionStaysSelectiveAcrossReinsertion(@TempDir File directory) throws Exception {
+		build(directory, configuration(), Restart.CANCEL);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.dualAccess", value = "true")
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "maxReplayBytes", value = "4096")
+	void cancelledPairReplaysEqualCountSubstitution(@TempDir File directory) throws Exception {
+		var config = configuration();
+		build(directory, config, Restart.CANCEL, true);
+		config.setDirectAdjacencyBuildOnStart(true);
+		System.clearProperty(LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds");
+		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore", "true");
+		var root = directory.toPath();
+		var reference = LmdbSnapshotRedoProof.capture(root);
+		assertThat(reference.contents()).isNotNull();
+		var image = root.resolve("adjacency.snapshot");
+		var original = LmdbSnapshotFileKey.read(image);
+		var before = Restart.CANCEL.expected(Restart.CANCEL.additions.length);
+		var after = new Literal[] { STABLE, FIRST, LAST, EXTRA, extraEdit(0) };
+		for (int pass = 0; pass < 3; pass++) {
+			var store = new LmdbStore(directory, config);
+			var repo = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			try (var writer = repo.getConnection()) {
+				assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+				var backing = store.getBackingStore();
+				direct = backing.directAdjacencyStore();
+				assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+				var base = direct.publishedStateForTest().base();
+				base.awaitLexicalForTest();
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				var ids = backing.valueStore();
+				long predicate = ids.getId(LABEL);
+				assertThat(ids.getId(EXTRA)).isPositive();
+				assertThat(ids.getId(NEXT)).isPositive();
+				try (var pin = direct.acquire(base.baseRevision());
+						var view = direct.adjacency(pin, predicate, false, true)) {
+					if (pass == 0) {
+						var plane = incoming(base, predicate);
+						assertThat(plane.partialPair).isNotNull();
+						assertThat(plane.partialPair.unknown(ids.getId(EXTRA))).isTrue();
+						assertThat(plane.partialPair.unknown(ids.getId(replacement(MISS)))).isFalse();
+						assertThat(view.find(ids.getId(EXTRA))).isEqualTo(NativeAdjacency.NOT_FOUND);
+						verify(writer, before, before.length);
+						direct.eagerFoldingForTest(false);
+						writer.begin();
+						writer.remove(ITEM, LABEL, NEXT, OTHER);
+						writer.add(ITEM, LABEL, EXTRA, OTHER);
+						writer.commit();
+						assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+						try (var current = direct.acquire(direct.publishedStateForTest().appliedRevision());
+								var live = direct.adjacency(current, predicate, false, true)) {
+							assertThat(current.base()).isSameAs(pin.base());
+							var screen = LmdbLiteralPostingLookup.exclusions(live, "helmet", false, bytes -> true);
+							assertThat(screen).isNotNull();
+							assertThat(screen.test(ids.getId(replacement(MISS)))).isTrue();
+							for (var hit : after) {
+								assertThat(screen.test(ids.getId(hit))).isFalse();
+							}
+							assertThat(live.find(ids.getId(NEXT))).isEqualTo(NativeAdjacency.NOT_FOUND);
+							assertThat(live.size(live.find(ids.getId(EXTRA)))).isOne();
+							// The staged union also offers the removed NEXT. Only visible roots are verified.
+							var plan = results(writer, after).explain(Explanation.Level.Telemetry).toGenericPlanNode();
+							assertThat(work(plan, "lexicalCandidateIdsActual")).isEqualTo(after.length + 1);
+							assertThat(work(plan, "lexicalProbeValuesVerifiedActual")).isEqualTo(after.length);
+						}
+						assertThat(view.size(view.find(ids.getId(NEXT)))).isOne();
+						assertThat(view.find(ids.getId(EXTRA))).isEqualTo(NativeAdjacency.NOT_FOUND);
+					} else {
+						assertThat(base.lexicalDiagnostics()).contains("restored+replay");
+						assertThat(view.find(ids.getId(NEXT))).isEqualTo(NativeAdjacency.NOT_FOUND);
+						assertThat(view.size(view.find(ids.getId(EXTRA)))).isOne();
+						results(writer, after);
+					}
+				}
+			} finally {
+				repo.shutDown();
+			}
+			assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+			assertThat(LmdbSnapshotFileKey.read(image)).isEqualTo(original);
+			reference.assertReplay(2);
+		}
 	}
 
 	private static Literal extraEdit(int i) {
@@ -368,6 +459,11 @@ class LmdbPartialPairRestartTest {
 	}
 
 	private static void build(File directory, LmdbStoreConfig config, Restart scenario) throws Exception {
+		build(directory, config, scenario, false);
+	}
+
+	private static void build(File directory, LmdbStoreConfig config, Restart scenario, boolean reopenCancelled)
+			throws Exception {
 		boolean delete = scenario.delete();
 		int more = scenario.additions.length;
 		var store = new LmdbStore(directory, config);
@@ -379,6 +475,11 @@ class LmdbPartialPairRestartTest {
 			direct.eagerFoldingForTest(false);
 			writer.begin();
 			writer.add(owner(MISS), OTHER, ITEM);
+			if (scenario == Restart.CANCEL) {
+				// Both reinsertion and replay require the original dictionary identities.
+				writer.add(OTHER, OTHER, EXTRA);
+				writer.add(OTHER, OTHER, NEXT);
+			}
 			writer.add(OTHER, LABEL, STABLE);
 			for (int i = 0; i < 165000; i++) {
 				var source = i < POSITIONS * 2 ? VF.createIRI("urn:source:" + i) : OTHER;
@@ -439,7 +540,11 @@ class LmdbPartialPairRestartTest {
 					verify(writer, live, live.length);
 				}
 				for (int i = 0; i < more; i++) {
+					boolean cancel = scenario == Restart.CANCEL && i == 1;
 					writer.begin();
+					if (cancel) {
+						writer.remove(ITEM, LABEL, EXTRA, OTHER);
+					}
 					for (int j = scenario.extraCount(i); j < scenario.extraCount(i + 1); j++) {
 						writer.add(ITEM, LABEL, extraEdit(j), OTHER);
 					}
@@ -452,11 +557,21 @@ class LmdbPartialPairRestartTest {
 					assertThat(rows.generationCount()).isEqualTo(mergedRange ? i + 3 : i + 6);
 					if (mergedRange) {
 						assertThat(rows.generation(3).previewRowCount()).isEqualTo(8);
-						assertThat(rows.generation(3).rowCount()).isEqualTo(6);
+						assertThat(rows.generation(3).rowCount()).isEqualTo(cancel ? 4 : 6);
 						assertThat(rows.generation(3).firstRevision()).isEqualTo(start + 7);
 						assertThat(rows.generation(3).revision()).isEqualTo(start + 10);
 					}
 					verify(writer, expected, expected.length);
+					if (cancel) {
+						assertThat(pinned.size(pinned.find(ids.getId(EXTRA)))).isOne();
+						results(old, STABLE, FIRST, LAST);
+						try (var pin = direct.acquire(start + 10);
+								var view = direct.adjacency(pin, predicate, false, true)) {
+							assertThat(view.find(ids.getId(EXTRA))).isEqualTo(NativeAdjacency.NOT_FOUND);
+							assertThat(LmdbLiteralPostingLookup.exclusions(view, "helmet", false, bytes -> true))
+									.isNull();
+						}
+					}
 				}
 				if (more > 0) {
 					var before = partial.base();
@@ -490,9 +605,50 @@ class LmdbPartialPairRestartTest {
 			verify(writer, expected, expected.length);
 			results(old, STABLE, FIRST, LAST);
 			old.rollback();
+			if (scenario == Restart.CANCEL) {
+				try (var pin = direct.acquire(start + 10);
+						var view = direct.adjacency(pin, predicate, false, true)) {
+					var screen = LmdbLiteralPostingLookup.exclusions(view, "helmet", false, bytes -> true);
+					assertThat(screen).isNotNull();
+					assertThat(screen.test(ids.getId(replacement(MISS)))).isTrue();
+					for (var hit : expected) {
+						assertThat(screen.test(ids.getId(hit))).isFalse();
+					}
+					assertThat(LmdbLiteralPostingLookup.exclusions(view, "helmet", false, bytes -> false)).isNull();
+				}
+			}
 			awaitSave(direct);
 			assertThat(LmdbSnapshotFileKey.read(image)).isNotEqualTo(original);
 			assertThat(ids.allowsAdjacencyCheckpoint()).isTrue();
+			// The restart arm leaves the pair clean and reintroduces EXTRA only after mapping it.
+			if (scenario == Restart.CANCEL && !reopenCancelled) {
+				long restored = ids.getId(EXTRA);
+				long miss = ids.getId(replacement(MISS));
+				try (var folded = direct.acquire(start + 10);
+						var prior = direct.adjacency(folded, predicate, false, true)) {
+					assertThat(prior.find(restored)).isEqualTo(NativeAdjacency.NOT_FOUND);
+					writer.add(owner(MISS), LABEL, EXTRA, ITEM);
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					assertThat(ids.getId(EXTRA)).isEqualTo(restored);
+					var live = Arrays.copyOf(expected, expected.length + 1);
+					live[expected.length] = EXTRA;
+					verify(writer, live, live.length);
+					try (var latest = direct.acquire(start + 11);
+							var current = direct.adjacency(latest, predicate, false, true)) {
+						assertThat(latest.base()).isSameAs(folded.base());
+						assertThat(merged.partialPair.unknown(restored)).isTrue();
+						assertThat(merged.partialPair.unknown(miss)).isFalse();
+						assertThat(current.size(current.find(restored))).isOne();
+						var screen = LmdbLiteralPostingLookup.exclusions(current, "helmet", false, bytes -> true);
+						assertThat(screen).isNotNull();
+						assertThat(screen.test(miss)).isTrue();
+						for (var hit : live) {
+							assertThat(screen.test(ids.getId(hit))).isFalse();
+						}
+						assertThat(prior.find(restored)).isEqualTo(NativeAdjacency.NOT_FOUND);
+					}
+				}
+			}
 		} finally {
 			repo.shutDown();
 		}

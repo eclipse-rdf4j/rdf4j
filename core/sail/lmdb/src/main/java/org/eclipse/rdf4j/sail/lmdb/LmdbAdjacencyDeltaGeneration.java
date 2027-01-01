@@ -278,9 +278,38 @@ final class LmdbAdjacencyDeltaGeneration {
 			rows += (int) part.rowCount();
 			incoming += part.incomingCount();
 		}
-		if (incoming == incomingCount()) {
+		int retained = incomingCount();
+		if (incoming == retained || incoming == retained + 1 && rows <= Long.SIZE
+				&& overwrittenByTombstone(source, from, to)) {
 			previewRows = (short) rows;
 		}
+	}
+
+	// The newest-row merge lost exactly one incoming occurrence. Prove that the repeated key
+	// now has an authoritative tombstone. It need not have been absent from the old base.
+	// Keep that key in the merged rows for both live suppression and folded uncertainty.
+	private boolean overwrittenByTombstone(LmdbAdjacencyOverlaySet source, int from, int to) {
+		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		for (int row = 0; row < rowKeys.length; row++) {
+			if (rowPlanes[row] != plane || !tombstoneAt(row)) {
+				continue;
+			}
+			boolean deleted = false;
+			for (int i = to - 1; i >= from; i--) {
+				var part = source.generation(i);
+				int at = part.rowIndex(rowKeys[row], plane, rowPredicates[row]);
+				if (at >= 0) {
+					if (deleted) {
+						return !part.tombstoneAt(at);
+					}
+					if (!part.tombstoneAt(at)) {
+						return false;
+					}
+					deleted = true;
+				}
+			}
+		}
+		return false;
 	}
 
 	private int incomingCount() {
