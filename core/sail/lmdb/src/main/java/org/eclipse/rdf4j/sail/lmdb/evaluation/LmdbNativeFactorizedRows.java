@@ -2012,6 +2012,100 @@ final class LmdbNativeFactorizedRows {
 			enumRefusedClockHand = (enumRefusedClockHand + 1) & (MAX_ENUM_REFUSED_KEYS - 1);
 		}
 
+		// A few VALUES rows can name a single very large subject. Check its real degree only
+		// after observing a full batch, before applying any filter or accepting any output.
+		private TailResult seekSubject(RowState row) throws IOException {
+			if (valueRows == 0 || valueRows > Long.SIZE || keySlots.length != 1 || keySlots[0] != pattern.s.slot
+					|| freshSlots.length != 1
+					|| valueSlots.length != 1 || !freshObjectFilter()
+					|| !LmdbNativeValueRunExtrema.unrestricted(pattern)
+					|| !MembershipFilter.dualAccessEnabled() || row.remainingDemand().bounded()
+					|| row.hashedExpressionDomains || row.encounterOrderRequired || row.preserveScanDirection
+					|| row.directLmdbSweep || !LmdbAdjacencyAggregatePlan.enabled()
+					|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
+				return null;
+			}
+			var proof = filters[0].capabilities();
+			if (!proof.replaySafe() || proof.effects() != EffectClass.PURE || proof.requiresCompleteReads()
+					|| proof.fixedPlacement() || filters[0].batchReadMask() != (1L << pattern.o.slot)) {
+				return null;
+			}
+			long predicate = pattern.p.constant;
+			try (var lookup = row.source.newProbe(row.cursorCancellation());
+					var view = lookup.adjacency(predicate, true)) {
+				if (view == null || !view.runsNeighborOrdered()) {
+					return null;
+				}
+				long handle = view.find(row.slots[pattern.s.slot]);
+				if (handle == NativeLmdbQuerySource.NativeAdjacency.NOT_FOUND) {
+					return null;
+				}
+				long degree = view.size(handle);
+				if (degree < 16L * BATCH_ROWS) {
+					return null;
+				}
+				try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
+						.reserveIfAvailable(LmdbNativeLexicalCandidates.PageCandidates.UNION_BYTES)) {
+					if (memory == null) {
+						return null;
+					}
+					var ids = LmdbNativeLexicalCandidates.PostingFilter.mandatoryRows(predicate, filters[0],
+							pattern.o.slot, row, (int) Math.min(Integer.MAX_VALUE, degree));
+					if (ids == null || ids.length * 128L > degree
+							|| !memory.tryGrowIfAvailable(32L + ids.length * Long.BYTES)) {
+						return null;
+					}
+					// Posting IDs are sorted, but collisions can repeat them. Two unsigned bounds
+					// count every context without decoding the intervening neighbors. Complete all
+					// seeks before evaluating any residual so an unsupported view can still decline.
+					long[] copies = new long[ids.length];
+					int seeks = 0;
+					for (int i = 0; i < ids.length; i++) {
+						row.cancellation.check();
+						long id = ids[i];
+						if (i > 0 && id == ids[i - 1]) {
+							continue;
+						}
+						long first = view.lowerBound(handle, 0, id, 0);
+						if (first < 0 || id == -1L) {
+							return null;
+						}
+						long end = view.lowerBound(handle, first, id + 1, 0);
+						if (end < first || end > degree) {
+							return null;
+						}
+						seeks += 2;
+						copies[i] = end - first;
+					}
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalSubjectRunSeeksActual", seeks);
+					int count = 0;
+					for (int i = 0; i < ids.length; i++) {
+						if (copies[i] == 0) {
+							continue;
+						}
+						int mark = row.mark();
+						try {
+							if (!row.bind(pattern.o.slot, ids[i]) || !filters[0].accept(row)) {
+								continue;
+							}
+							long required = Math.addExact(count, copies[i]);
+							if (required > FactorizedTail.MAX_COLLECTED_VALUES
+									|| required > enumScratch.length && !growEnumScratch((int) required)) {
+								return TailResult.REFUSED;
+							}
+							while (count < required) {
+								row.cancellation.check();
+								enumScratch[count++] = ids[i];
+							}
+						} finally {
+							row.rollback(mark);
+						}
+					}
+					return count == 0 ? TailResult.EMPTY : new TailResult(count, enumScratch);
+				}
+			}
+		}
+
 		private TailResult collectEnum(RowState row, long[] buffer, boolean repeatedKey) throws IOException {
 			if (lexical != null) {
 				TailResult result = collectLexical(row);
@@ -2031,11 +2125,22 @@ final class LmdbNativeFactorizedRows {
 			openProbe(row);
 			long count = 0L;
 			try (PatternCursor cursor = pattern.openRaw(row, probe, probeCursor)) {
+				boolean firstBatch = true;
 				while (true) {
 					int rows = cursor.fill(buffer, BATCH_ROWS);
 					if (rows == 0) {
 						break;
 					}
+					if (firstBatch && rows == BATCH_ROWS && valueRows > 0) {
+						TailResult sought = seekSubject(row);
+						if (sought != null) {
+							if (sought != TailResult.REFUSED) {
+								previousFilteredResult = sought;
+							}
+							return sought;
+						}
+					}
+					firstBatch = false;
 					checkWideProbe(row, rows);
 					for (int i = 0; i < rows; i++) {
 						int base = i * 4;

@@ -2211,6 +2211,35 @@ class LmdbLaggingCorrectionIndexTest {
 		assertThat(LmdbLiteralPostingLookup.exclusions(view, "helmet", false, bytes -> false)).isNull();
 	}
 
+	private static void checkSkewedValues(RepositoryConnection writer, Literal[] hits) {
+		String text = "SELECT ?o WHERE { VALUES ?s { <urn:item> <urn:item> <urn:other> <urn:other> "
+				+ "<urn:owner:0> <urn:owner:0> <urn:owner:1> <urn:owner:1> } "
+				+ "?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'helmet')) }";
+		var expected = new ArrayList<Literal>();
+		for (var hit : hits) {
+			expected.add(hit);
+			expected.add(hit);
+		}
+		for (boolean force : List.of(false, true)) {
+			var query = (SailTupleQuery) writer.prepareTupleQuery(text);
+			query.setIncludeInferred(false);
+			query.setLmdbResultCacheRequested(false);
+			if (force) {
+				query.setForcedLmdbExecutionStrategy("factorizedRows");
+			}
+			long before = LmdbQueryMemoryManager.process().usedBytes();
+			try (var result = query.evaluate()) {
+				assertThat(result.stream().map(entry -> entry.getValue("o")))
+						.containsExactlyInAnyOrderElementsOf(expected);
+			}
+			var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(work(plan, "lexicalSubjectRunSeeksActual")).isBetween(1L, 32L);
+			assertThat(work(plan, "lexicalPostingRejectsActual")).isLessThan(1024);
+			assertThat(work(plan, "nativeRowTermDomainEvaluationsActual")).isLessThan(32);
+			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
+		}
+	}
+
 	private static void afterTwoEdits(RepositoryConnection writer, RepositoryConnection reader,
 			LmdbDirectAdjacencyStore direct, ValueStore values, long predicate, long start, boolean remove)
 			throws Exception {
@@ -2309,6 +2338,7 @@ class LmdbLaggingCorrectionIndexTest {
 					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 					assertThat(values.getId(LAST)).isEqualTo(removedId);
 					var ninthExpected = remove ? new Literal[] { STABLE, FIRST, LAST, upper } : expected;
+					checkSkewedValues(writer, ninthExpected);
 					var ninthPlan = results(writer, ninthExpected).explain(Explanation.Level.Telemetry)
 							.toGenericPlanNode();
 					assertThat(work(ninthPlan, "lexicalCandidateIdsActual")).isEqualTo(ninthExpected.length);
