@@ -62,6 +62,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
@@ -650,6 +651,7 @@ class LmdbCorrelatedNeedleTest {
 		return List.of(Arguments.of(false, answers), Arguments.of(true, answers));
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest(name = "[{index}] {0}")
 	@MethodSource("inlineModes")
 	@DefaultLocale("en")

@@ -30,6 +30,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 
 /**
  * M-F3: aggregates over expressions compile natively through a hidden computed slot — exactly one evaluation per input
@@ -125,6 +126,7 @@ public class LmdbNativeAggregateExpressionTest {
 	}
 
 	@Test
+	@RestoreSystemProperties
 	public void aggregateCallsInHavingStayOnTheNativeGroupPath() {
 		String query = "SELECT ?s (COUNT(?v) AS ?c) WHERE { ?s <" + EX
 				+ "val> ?v } GROUP BY ?s HAVING (COUNT(?v) >= 1)";

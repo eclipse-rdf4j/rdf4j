@@ -63,6 +63,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 import org.slf4j.LoggerFactory;
 
@@ -2013,6 +2014,7 @@ class LmdbPostingSectionTest {
 		MISSING
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@EnumSource(Rename.class)
 	@SetSystemProperty(key = REQUIRE_EXISTING, value = "false")

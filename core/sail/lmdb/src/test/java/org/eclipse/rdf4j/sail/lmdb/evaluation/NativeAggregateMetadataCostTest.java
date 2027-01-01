@@ -1917,7 +1917,10 @@ class NativeAggregateMetadataCostTest {
 	}
 
 	private void property(String key, String value) {
-		savedProperties.putIfAbsent(key, System.getProperty(key));
+		// Null records an initially absent property, even when the same key is changed again.
+		if (!savedProperties.containsKey(key)) {
+			savedProperties.put(key, System.getProperty(key));
+		}
 		System.setProperty(key, value);
 	}
 }

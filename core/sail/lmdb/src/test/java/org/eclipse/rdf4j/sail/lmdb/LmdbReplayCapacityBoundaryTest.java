@@ -39,6 +39,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.ClearSystemProperty;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 import org.slf4j.LoggerFactory;
 
@@ -60,6 +61,7 @@ class LmdbReplayCapacityBoundaryTest {
 		FOLD_AFTER_COOLDOWN
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(booleans = { true, false })
 	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds")
@@ -149,6 +151,7 @@ class LmdbReplayCapacityBoundaryTest {
 		}
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds")
@@ -302,6 +305,7 @@ class LmdbReplayCapacityBoundaryTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(ints = { 4096, 4480, 6144, 12416, 1536, 1, 256, 2048 })
 	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds")
@@ -437,6 +441,7 @@ class LmdbReplayCapacityBoundaryTest {
 		}
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(ints = { 0, 1, 2, 3, 4, 5 })
 	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds")
@@ -674,6 +679,7 @@ class LmdbReplayCapacityBoundaryTest {
 		}
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds")
@@ -681,6 +687,7 @@ class LmdbReplayCapacityBoundaryTest {
 		checkTrace(CAPACITY + 1, directory, Trace.FOLD_DURING_COOLDOWN, pinned);
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds", value = "0")
@@ -688,6 +695,7 @@ class LmdbReplayCapacityBoundaryTest {
 		checkTrace(CAPACITY + 1, directory, Trace.FOLD_AFTER_COOLDOWN, pinned);
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(ints = { CAPACITY - 1, CAPACITY, CAPACITY + 1 })
 	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds")
@@ -695,6 +703,7 @@ class LmdbReplayCapacityBoundaryTest {
 		checkTrace(events, directory, Trace.BOUNDARY, false);
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds")
@@ -743,6 +752,7 @@ class LmdbReplayCapacityBoundaryTest {
 		assertThat(LmdbSnapshotFileKey.read(values)).isEqualTo(valueFile);
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(ints = { 1, 2 })
 	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds")

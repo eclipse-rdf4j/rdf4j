@@ -30,6 +30,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
@@ -54,6 +55,7 @@ class LmdbMappedFoldMaskTest {
 		checkReopens(directory, Edit.SPLIT, Prefixes.TIED);
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@EnumSource(Prefixes.class)
 	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "1")
