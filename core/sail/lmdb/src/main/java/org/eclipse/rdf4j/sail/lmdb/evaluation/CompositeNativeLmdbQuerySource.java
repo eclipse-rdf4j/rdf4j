@@ -795,6 +795,12 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	public long pendingTrigramCount(long predicate, long key, Runnable poll) {
+		var active = onlyActiveSource();
+		return active == null ? -1 : active.pendingTrigramCount(predicate, key, poll);
+	}
+
+	@Override
 	public boolean hasStoredUnitRelationProof(long first, long second, boolean bySubject) {
 		var active = onlyActiveSource();
 		return active != null && active.hasStoredUnitRelationProof(first, second, bySubject);

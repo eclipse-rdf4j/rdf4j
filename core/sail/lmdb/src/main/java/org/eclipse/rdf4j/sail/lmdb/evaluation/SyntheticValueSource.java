@@ -1043,6 +1043,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	}
 
 	@Override
+	public long pendingTrigramCount(long predicate, long key, Runnable poll) {
+		return synthetic(predicate) ? -1 : delegate.pendingTrigramCount(predicate, key, poll);
+	}
+
+	@Override
 	public boolean hasStoredUnitRelationProof(long first, long second, boolean bySubject) {
 		return !synthetic(first) && !synthetic(second) && delegate.hasStoredUnitRelationProof(first, second, bySubject);
 	}

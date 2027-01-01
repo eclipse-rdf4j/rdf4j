@@ -18781,6 +18781,24 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public long pendingTrigramCount(long predicate, long key, Runnable poll) {
+			return withNativeSourceRead(() -> {
+				if (!explicit || !hasStatementsInSource() || !directEligible() || adjacencyView.fullyApplied()
+						|| !pinnedReadOnlySnapshot()
+						|| directAdjacency.options().mode() != DirectAdjacencyMode.PREFER) {
+					return -1L;
+				}
+				try {
+					long result = LmdbPendingLexicalWeights.count(adjacencyView, predicate, key, directAdjacency,
+							tripleStore, txn, valueStore, poll);
+					return txn.version() == pinnedTxnVersion ? result : -1L;
+				} catch (IOException exception) {
+					throw new UncheckedIOException(exception);
+				}
+			});
+		}
+
+		@Override
 		public boolean hasStoredUnitRelationProof(long first, long second, boolean bySubject) {
 			return withNativeSourceRead(() -> explicit && hasStatementsInSource() && directEligible()
 					&& directAdjacency.hasStoredUnitRelationProof(adjacencyView, first, second, bySubject));

@@ -3760,6 +3760,12 @@ public interface NativeLmdbQuerySource {
 		return null;
 	}
 
+	/** Exact visible statement weight for a pending dot pattern, or unknown. */
+	@InternalUseOnly
+	default long pendingTrigramCount(long predicate, long key, Runnable poll) {
+		return -1;
+	}
+
 	/** Cost hint only. The executing pair must still verify the proof on its own bound views. */
 	@InternalUseOnly
 	default boolean hasStoredUnitRelationProof(long first, long second, boolean bySubject) {

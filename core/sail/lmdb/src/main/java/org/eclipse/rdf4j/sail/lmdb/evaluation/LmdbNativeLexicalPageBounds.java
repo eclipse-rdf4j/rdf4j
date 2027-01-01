@@ -953,6 +953,16 @@ final class LmdbNativeLexicalPageBounds {
 			try (var probe = row.source.newProbe(row.cursorCancellation());
 					var view = probe.adjacency(pattern.p.constant, bySubject)) {
 				if (view == null) {
+					if (!distinct && !bySubject && union == null && operation != null && trigram < 0
+							&& input.filterMask == 1L << slot) {
+						long hits = row.source.pendingTrigramCount(pattern.p.constant, trigram,
+								row.cancellation::check);
+						if (hits >= 0) {
+							row.cancellation.check();
+							LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateTrigramCountsActual", 1);
+							return BigInteger.valueOf(hits);
+						}
+					}
 					return null;
 				}
 				var guard = recipe == null && union == null ? LmdbNativeLexicalCandidates.LanguageGuard.NONE

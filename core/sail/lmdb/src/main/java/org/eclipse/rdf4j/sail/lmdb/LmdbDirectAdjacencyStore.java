@@ -1714,12 +1714,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				long[] resolvedSelected = coalesced.hasCapturedCoverage() ? coalesced.resolvedSelectedPredicates()
 						: captureResolvedSelectedPredicates(base);
 				PreparedApply prepared = prepareApply(coalesced, base, overlays, resolvedSelected);
-				if (prepared.generation != null) {
-					prepared.generation.coversFrom(records.get(0).revision());
-				}
-				if (checkpoint != null) {
-					checkpoint.confirmed(records.get(0).revision(), coalesced);
-				}
+				long first = records.get(0).revision();
+				completePreparation(prepared, first, coalesced, base, overlays);
 				metrics.recordCoalescedPreparation(records.size());
 				return prepared;
 			} catch (RuntimeException | Error failure) {
@@ -1769,29 +1765,39 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				long[] resolvedSelected = sealed.hasCapturedCoverage() ? sealed.resolvedSelectedPredicates()
 						: captureResolvedSelectedPredicates(base);
 				var prepared = prepareApply(sealed, base, overlays, resolvedSelected);
-				try {
-					var edit = prepared.generation;
-					if (edit != null && valueStore != null && edit.rowCount() <= LmdbLexicalChanges.BATCH_SIZE
-							&& log.headRevision() == record.revision() && valueStore.allowsAdjacencyCheckpoint()) {
-						try (var lookup = new LmdbAdjacencyLookupContext()) {
-							edit.captureLexicalWeights(base, previousRows(base, overlays, lookup), valueStore, account);
-						} catch (IOException unavailable) {
-							logger.debug("Could not capture optional lexical weight corrections", unavailable);
-						}
-					}
-					if (checkpoint != null) {
-						checkpoint.confirmed(record.revision(), sealed);
-					}
-					return prepared;
-				} catch (RuntimeException | Error failure) {
-					prepared.close();
-					throw failure;
-				}
+				completePreparation(prepared, record.revision(), sealed, base, overlays);
+				return prepared;
 			} catch (RuntimeException | Error failure) {
 				rememberUnexpectedMaintenanceFailure(failure);
 				throw failure;
 			} finally {
 				metrics.recordPreparation(Math.max(0L, System.nanoTime() - started));
+			}
+		}
+
+		private void completePreparation(PreparedApply prepared, long first, SealedDirectDelta sealed,
+				LmdbInMemoryAdjacencyIndex base, LmdbAdjacencyOverlaySet overlays) {
+			try {
+				var edit = prepared.generation;
+				if (edit != null && first != edit.revision()) {
+					edit.coversFrom(first);
+				}
+				// Previous rows and this generation fix the weights at this revision. The dictionary
+				// supplies only immutable terms, subject to the identity checks around capture.
+				if (edit != null && valueStore != null && edit.rowCount() <= LmdbLexicalChanges.BATCH_SIZE
+						&& valueStore.allowsAdjacencyCheckpoint()) {
+					try (var lookup = new LmdbAdjacencyLookupContext()) {
+						edit.captureLexicalWeights(base, previousRows(base, overlays, lookup), valueStore, account);
+					} catch (IOException unavailable) {
+						logger.debug("Could not capture optional lexical weight corrections", unavailable);
+					}
+				}
+				if (checkpoint != null) {
+					checkpoint.confirmed(first, sealed);
+				}
+			} catch (RuntimeException | Error failure) {
+				prepared.close();
+				throw failure;
 			}
 		}
 

@@ -255,6 +255,10 @@ final class LmdbAdjacencyDeltaGeneration {
 			throw new IllegalArgumentException("first revision " + firstRevision + " after " + revision);
 		}
 		previewRows = 0;
+		// A correction is valid only for the exact interval compared during capture.
+		if (firstRevision != this.firstRevision) {
+			lexicalWeights = null;
+		}
 		this.firstRevision = firstRevision;
 	}
 
@@ -411,7 +415,9 @@ final class LmdbAdjacencyDeltaGeneration {
 						delta.decline(index);
 					}
 				}
-				if (delta.usable()) {
+				// A cleanup reservation cannot undo earlier reclamation. Refuse if an already
+				// free ID was reassigned before the dictionary reader acquired its snapshot.
+				if (delta.usable() && values.allowsAdjacencyCheckpoint()) {
 					lexicalWeights = delta;
 				}
 			} finally {
@@ -427,7 +433,7 @@ final class LmdbAdjacencyDeltaGeneration {
 		if (preservesRowWeights(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate)) {
 			return 0;
 		}
-		return lexicalWeights == null || firstRevision != revision ? -1
+		return lexicalWeights == null ? -1
 				: lexicalWeights.copyTo(Arrays.binarySearch(touchedPredicates, predicate), target);
 	}
 
@@ -435,7 +441,7 @@ final class LmdbAdjacencyDeltaGeneration {
 		if (preservesRowWeights(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate)) {
 			return count;
 		}
-		return lexicalWeights == null || firstRevision != revision ? -1
+		return lexicalWeights == null ? -1
 				: lexicalWeights.correct(Arrays.binarySearch(touchedPredicates, predicate), key, count);
 	}
 
