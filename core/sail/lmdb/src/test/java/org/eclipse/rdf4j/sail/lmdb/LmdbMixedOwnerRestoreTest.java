@@ -116,7 +116,7 @@ class LmdbMixedOwnerRestoreTest {
 	}
 
 	private static void recoverPacked(File dir, Fixture fixture, int packed, ProofCapture proof) throws Exception {
-		saveWithUnfundedOwner(dir, fixture);
+		prepareSinglePassRepair(dir, fixture);
 		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore", "true");
 		var primary = dir.toPath().resolve("adjacency.snapshot");
 		var descriptor = dir.toPath().resolve("adjacency.snapshot.postings.meta");
@@ -201,7 +201,7 @@ class LmdbMixedOwnerRestoreTest {
 
 	@Test
 	void plainStringsAndBlankNodeRemainExactOnSecondReopen(@TempDir File dir) throws Exception {
-		saveWithUnfundedOwner(dir, Fixture.PLAIN);
+		prepareSinglePassRepair(dir, Fixture.PLAIN);
 		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore", "true");
 		for (int pass = 0; pass < 2; pass++) {
 			var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true).setInlineLiterals(false));
@@ -239,7 +239,7 @@ class LmdbMixedOwnerRestoreTest {
 
 	@Test
 	void missingMixedOwnerRestoresWithoutLosingCompleteSibling(@TempDir File dir) throws Exception {
-		saveWithUnfundedOwner(dir, Fixture.LANGUAGE);
+		prepareSinglePassRepair(dir, Fixture.LANGUAGE);
 		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore", "true");
 		var primary = dir.toPath().resolve("adjacency.snapshot");
 		var companion = dir.toPath().resolve("adjacency.snapshot.postings");
@@ -263,7 +263,7 @@ class LmdbMixedOwnerRestoreTest {
 
 	@Test
 	void recycledDecoyCannotHideANewMixedMatch(@TempDir File dir) throws Exception {
-		saveWithUnfundedOwner(dir, Fixture.PLAIN);
+		prepareSinglePassRepair(dir, Fixture.PLAIN);
 		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore", "true");
 		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true)
 				.setInlineLiterals(false)
@@ -906,6 +906,13 @@ class LmdbMixedOwnerRestoreTest {
 		} finally {
 			repository.shutDown();
 		}
+	}
+
+	private static void prepareSinglePassRepair(File dir, Fixture fixture) throws Exception {
+		saveWithUnfundedOwner(dir, fixture);
+		// Discarded seed and image allocations can force a second scan of the repair range.
+		// As in LmdbSharedPostingRepairTest, allow for restore, private writers and publication.
+		LmdbSnapshotTestHeap.requireHeadroom(4L * KEYS * 128);
 	}
 
 	private static void saveWithUnfundedOwner(File dir, Fixture fixture) throws Exception {
