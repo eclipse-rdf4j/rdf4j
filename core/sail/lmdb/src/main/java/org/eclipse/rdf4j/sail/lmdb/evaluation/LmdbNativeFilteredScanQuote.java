@@ -173,7 +173,8 @@ final class LmdbNativeFilteredScanQuote {
 		this.prefix = prefix;
 	}
 
-	static LmdbNativeFilteredScanQuote forPlan(SlotPlan plan, RowState row, boolean elided) {
+	static LmdbNativeFilteredScanQuote forPlan(SlotPlan plan, RowState row, boolean elided,
+			LmdbNativeLexicalCandidates.Offer lexical) {
 		if (row.source == null || !elided && !(plan instanceof FilterPlan)
 				&& !(plan instanceof MultiJoinPlan join && join.children.length == 1 && join.filters.length > 0)) {
 			return null;
@@ -188,7 +189,11 @@ final class LmdbNativeFilteredScanQuote {
 		if (elided && direction == null) {
 			return null;
 		}
-		if (direction == null
+		boolean sameFilter = lexical != null && !elided && !row.remainingDemand().bounded()
+				&& lexical.start().probe() == LmdbNativeLexicalCandidates.Probe.NONE
+				&& plan instanceof FilterPlan single && single.arg == lexical.start().labels()
+				&& single.filter == lexical.start().filter();
+		if (direction == null && !sameFilter
 				&& !(LmdbNativeKernelExecution.filteredWildcardScan(plan, row) && row.source.mayHaveWildcardViews())
 				&& NativeBatch.scanCapacity(plan, row) <= NativeBatch.rowsForDemand(row)) {
 			return null;
@@ -208,6 +213,15 @@ final class LmdbNativeFilteredScanQuote {
 			input = join.children[0];
 		}
 		double rows = LmdbNativeWork.rowsOut(input, row, row.boundMask());
+		// A posting driver and its competing scans feed the same projection. Use
+		// the driver's fanout estimate when the filter has no measured selectivity.
+		// This neither avoids scan inputs nor certifies any output or empty range.
+		if (sameFilter && !Double.isFinite(pass) && rows > 0D && Double.isFinite(rows)) {
+			double matches = lexical.quote().outputRows();
+			if (matches > 0D && matches < rows) {
+				pass = matches / rows;
+			}
+		}
 		if (direction != null && direction.posting() != null && rows > 0D && Double.isFinite(rows)) {
 			// Each rejected object accounts for at least one statement. Price all other predicates as
 			// possible hits. This estimate cannot prove emptiness or reduce the full-scan ceiling.

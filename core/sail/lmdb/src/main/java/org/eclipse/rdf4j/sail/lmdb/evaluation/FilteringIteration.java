@@ -2288,7 +2288,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	private LmdbNativeOffers<NativeUnorderedInput> rowOffers(RowState row, NativeTupleDistinctPlan distinctPlan,
 			MultiJoinPlan multiJoin, boolean correlatedEntry, int[] retainedSlots,
 			LmdbNativeLexicalCandidates.Offer lexical) throws IOException {
-		var scan = LmdbNativeFilteredScanQuote.forPlan(arg, row, elidedScanFilter);
+		var scan = LmdbNativeFilteredScanQuote.forPlan(arg, row, elidedScanFilter, lexical);
 		var prefix = scan == null ? LmdbNativeJoinPrefix.prepare(this, multiJoin, row) : null;
 		var sample = prefix == null ? null : prefix.sample();
 		SlotPlan direct = NativeLogicalResultTransferPlan.bindExclusiveInput(arg, row);

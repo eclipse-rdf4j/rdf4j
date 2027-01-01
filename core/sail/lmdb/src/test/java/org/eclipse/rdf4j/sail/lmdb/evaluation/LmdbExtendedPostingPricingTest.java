@@ -106,6 +106,17 @@ final class LmdbExtendedPostingPricingTest {
 		assertThat(winner.features().expected(LmdbNativeCostVector.Feature.MEMBERSHIP_TEST))
 				.isEqualTo((double) comparisons);
 		assertThat(winner.features().expected(LmdbNativeCostVector.Feature.ADJACENCY_PROBE)).isEqualTo((double) driver);
+		var output = LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION;
+		double matches = winner.features().expected(output);
+		assertThat(matches).isBetween((double) driver, 2D * driver);
+		// The same filter produces the same bag. Scans pay for traversal, but only
+		// the expected survivors are materialized. Keep full exhaustion possible.
+		assertThat(record.entries()).filteredOn(entry -> entry.id().equals("irKernel") && entry.admitted())
+				.isNotEmpty()
+				.allSatisfy(entry -> {
+					assertThat(Math.abs(entry.features().expected(output) - matches)).isLessThan(1D);
+					assertThat(entry.features().high(output)).isGreaterThanOrEqualTo((double) statements);
+				});
 		assertThat(record.entries()).filteredOn(entry -> entry.id().startsWith("irKernel") && entry.admitted())
 				.isNotEmpty()
 				.allSatisfy(entry -> assertThat(entry.expectedNanos()).as(entry.id())
