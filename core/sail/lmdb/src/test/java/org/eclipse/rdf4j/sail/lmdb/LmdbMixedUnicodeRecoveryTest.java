@@ -74,7 +74,14 @@ class LmdbMixedUnicodeRecoveryTest {
 		recycle(dir);
 	}
 
+	// Leave room for the label and mixed owners, including workers and publication,
+	// so the single-pass repair assertion is independent of garbage from earlier tests.
+	private static void requirePostingHeadroom() {
+		LmdbSnapshotTestHeap.requireHeadroom(2L * N * 128 * 4);
+	}
+
 	private static void writeImage(File dir) throws Exception {
+		requirePostingHeadroom();
 		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true));
 		var repo = new SailRepository(store);
 		LmdbDirectAdjacencyStore direct;
@@ -96,6 +103,7 @@ class LmdbMixedUnicodeRecoveryTest {
 	}
 
 	private static void verify(File dir, boolean repair) throws Exception {
+		requirePostingHeadroom();
 		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true));
 		var repo = new SailRepository(store);
 		LmdbDirectAdjacencyStore direct;
@@ -164,6 +172,7 @@ class LmdbMixedUnicodeRecoveryTest {
 	}
 
 	private static void recycle(File dir) throws Exception {
+		requirePostingHeadroom();
 		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true).setAsyncValueCleanup(false));
 		var repo = new SailRepository(store);
 		LmdbDirectAdjacencyStore direct;

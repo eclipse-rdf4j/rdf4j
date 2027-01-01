@@ -386,6 +386,9 @@ class LmdbMixedPostingAdmissionTest {
 			direct = store.getBackingStore().directAdjacencyStore();
 			var account = direct.memoryAccount();
 			if (restore) {
+				// The fresh arm already checks headroom around the held scan. Discarded seed or
+				// previous-generation allocations must not force a refusal on either reopen.
+				LmdbSnapshotTestHeap.requireHeadroom();
 				assertThat(direct.buildNowForTest()).isTrue();
 				assertThat(direct.snapshotMetrics().pass1SourceVisits).isZero();
 				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();

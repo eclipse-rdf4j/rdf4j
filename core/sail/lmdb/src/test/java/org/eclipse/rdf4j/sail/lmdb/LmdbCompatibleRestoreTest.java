@@ -56,6 +56,8 @@ class LmdbCompatibleRestoreTest {
 	}
 
 	private static void reopen(File dir, boolean extend) throws Exception {
+		// Allow the 128-byte per-key posting forecast and repair workspace on a reused fork.
+		LmdbSnapshotTestHeap.requireHeadroom(4L * KEYS * 128);
 		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true).setDirectAdjacencyBuildOnStart(false));
 		var repository = new SailRepository(store);
 		LmdbDirectAdjacencyStore direct;

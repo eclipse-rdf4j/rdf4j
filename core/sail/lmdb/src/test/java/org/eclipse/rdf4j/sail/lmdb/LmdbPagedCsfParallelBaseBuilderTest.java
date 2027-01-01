@@ -1440,6 +1440,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		String warn = "rdf4j.query.breaker.warn.free.mb";
 		Runnable raiseWarn = () -> System.setProperty(warn, Integer.toString(Integer.MAX_VALUE));
 		System.setProperty(warn, "1");
+		LmdbSnapshotTestHeap.requireHeadroom();
 		try (var fragment = sibling.tryReserveLexicalFragment(1024, 1024)) {
 			assertThat(fragment).isNotNull();
 			assertThat(samplingCoverage(128L << 20, 0, 1L << 20, 0, raiseWarn)).isZero();
