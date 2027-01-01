@@ -775,7 +775,7 @@ class BulkTaskSchedulerTest {
 			long memoryBytes = BulkLz4.mergeInputMemoryBytes(BulkCodec.NONE);
 			try (BulkTaskScheduler scheduler = new BulkTaskScheduler(1, memoryBytes, 1)) {
 				AtomicBoolean supplied = new AtomicBoolean();
-				scheduler.runAdaptive(() -> {
+				scheduler.<Path>runAdaptive(() -> {
 					if (supplied.getAndSet(true)) {
 						return exhausted();
 					}
