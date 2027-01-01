@@ -47,8 +47,10 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.Filter.ConditionBindingScope;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
+import org.eclipse.rdf4j.sail.lmdb.LmdbDictionaryReadTelemetry;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -408,6 +410,8 @@ final class NativeExecutionContext implements AutoCloseable {
 
 	/** Owner of query-wide state; nested synthetic catalogs retain separate runtime-id maps but share this owner. */
 	private final NativeExecutionContext queryScopeOwner;
+	private volatile LmdbDictionaryReadTelemetry dictionaryTelemetry;
+	private TupleExpr dictionaryTarget;
 	/** The prepared operator that opened this execution, shared with workers and nested frames. */
 	private final PreparedEntry entry;
 	/** One terminal query signal; operator-local and worker tokens retain it as their parent. */
@@ -529,6 +533,23 @@ final class NativeExecutionContext implements AutoCloseable {
 				? new NativeExecutionContext(QueryExecutionPolicy.DEFAULT, null, memoryOnly,
 						Objects.requireNonNull(ledger))
 				: new NativeExecutionContext(parent, memoryOnly);
+	}
+
+	// One publication for the whole invocation, including child contexts and parallel sources.
+	void observeDictionary(TupleExpr target) {
+		NativeExecutionContext owner = queryScopeOwner;
+		if (owner.dictionaryTelemetry == null && LmdbNativeExplain.runtimeTelemetryEnabled(target)) {
+			synchronized (owner) {
+				if (owner.dictionaryTelemetry == null && !owner.closed) {
+					owner.dictionaryTarget = target;
+					owner.dictionaryTelemetry = new LmdbDictionaryReadTelemetry();
+				}
+			}
+		}
+	}
+
+	LmdbDictionaryReadTelemetry dictionaryTelemetry() {
+		return queryScopeOwner.dictionaryTelemetry;
 	}
 
 	NativeCancellationToken cancellation() {
@@ -1571,6 +1592,12 @@ final class NativeExecutionContext implements AutoCloseable {
 			genericContext = null;
 			genericContexts.clear();
 			valueCapturer = null;
+			if (dictionaryTelemetry != null) {
+				dictionaryTelemetry.finish((name, count) -> LmdbNativeExplain.addObservedMetric(
+						dictionaryTarget, name, count));
+				dictionaryTelemetry = null;
+				dictionaryTarget = null;
+			}
 		}
 		return failure;
 	}

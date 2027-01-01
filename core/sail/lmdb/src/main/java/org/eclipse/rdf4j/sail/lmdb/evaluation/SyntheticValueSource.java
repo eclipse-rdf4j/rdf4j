@@ -46,6 +46,7 @@ import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.ValueResolutionScope;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 
 /**
@@ -508,7 +509,17 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 
 	@Override
 	public SailClosable openWorkerDictionaryReader() {
-		return delegate.openWorkerDictionaryReader();
+		var scope = delegate.openWorkerDictionaryReader();
+		var telemetry = context == null ? null : context.dictionaryTelemetry();
+		if (telemetry != null) {
+			try {
+				telemetry.observe(scope);
+			} catch (RuntimeException | Error failure) {
+				KernelRuntime.closeResource(scope, failure);
+				throw failure;
+			}
+		}
+		return scope;
 	}
 
 	@Override

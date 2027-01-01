@@ -153,6 +153,9 @@ final class RowState implements LmdbNativeSlotReader {
 		if (source instanceof SyntheticValueSource synthetic && synthetic.executionContext() != null) {
 			this.properties = synthetic.executionContext().properties;
 			this.memoryScope = synthetic.executionContext().memoryScope();
+			if (telemetryTarget != null) {
+				synthetic.executionContext().observeDictionary(telemetryTarget);
+			}
 		} else {
 			this.properties = null;
 			this.memoryScope = new LmdbNativeQueryMemoryScope();

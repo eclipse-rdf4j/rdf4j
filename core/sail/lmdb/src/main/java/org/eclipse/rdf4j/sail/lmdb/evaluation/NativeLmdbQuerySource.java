@@ -45,6 +45,7 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.sail.base.SailClosable;
+import org.eclipse.rdf4j.sail.lmdb.LmdbDictionaryReadTelemetry;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
@@ -73,6 +74,17 @@ public interface NativeLmdbQuerySource {
 	/** Poll the current native evaluation and speculative probe from an LMDB source operation. */
 	static void checkpointCancellation() {
 		NativeCancellationToken.checkpoint();
+	}
+
+	/** Attribute an ordinary (unretained) withData call only inside the matching evaluation's active scope. */
+	@InternalUseOnly
+	static LmdbDictionaryReadTelemetry currentDictionaryTelemetry(ValueStore store) {
+		var active = SyntheticValueSource.activeEvaluation();
+		if (active == null) {
+			return null;
+		}
+		var telemetry = active.executionContext().dictionaryTelemetry();
+		return telemetry != null && active.delegate.idSpace() == store ? telemetry : null;
 	}
 
 	/** Capture the active owner once when entering a native scan session. */

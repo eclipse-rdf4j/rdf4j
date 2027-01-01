@@ -157,11 +157,13 @@ import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.base.SailSource;
 import org.eclipse.rdf4j.sail.base.StatementInput;
+import org.eclipse.rdf4j.sail.lmdb.LmdbDictionaryReadTelemetry.Event;
 import org.eclipse.rdf4j.sail.lmdb.LmdbUtil.Transaction;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Mode;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeExpressionCompiler;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.ProjectedValueAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeProjectedBindingSet;
@@ -7620,6 +7622,17 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		if (context.workerDictionaryReader != null && context.borrowedTxn == 0L && !isWriteTransactionOwner()) {
 			return context.workerDictionaryReader.read(id, reader, overlayReader);
 		}
+		if (context.workerDictionaryReader != null) {
+			var trace = context.workerDictionaryReader.trace;
+			if (trace != null) {
+				trace.count(Event.NestedOrWriterBypasses);
+			}
+		} else {
+			var telemetry = NativeLmdbQuerySource.currentDictionaryTelemetry(this);
+			if (telemetry != null) {
+				telemetry.unretained();
+			}
+		}
 		return readTransaction(context, env, (stack, txn) -> readData(stack, txn, id, reader, overlayReader, null));
 	}
 
@@ -7633,6 +7646,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		var worker = context.workerDictionaryReader;
 		if (worker == null || context.borrowedTxn != 0L || valueOverlayEnabled || isWriteTransactionOwner()
 				|| count <= 0 || count > 32 || count > ids.length) {
+			if (worker != null && worker.trace != null) {
+				worker.trace.count(valueOverlayEnabled ? Event.BatchOverlayBypasses : Event.BatchOtherBypasses);
+			}
 			return false;
 		}
 		return worker.readBatch(ids, count, visitor);
@@ -7649,6 +7665,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					visitor.reader = overlayReader;
 					try {
 						if (overlay.visitRecord(id, visitor)) {
+							if (worker != null && worker.trace != null) {
+								worker.trace.count(Event.OverlayRecords);
+							}
 							return visitor.result;
 						}
 					} finally {
@@ -13584,7 +13603,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private MDBVal key;
 		private MDBVal data;
 		private DictionaryReadAhead ahead;
+		private LmdbDictionaryReadTelemetry.Reader trace;
 		private final DictionaryScan scan = new DictionaryScan();
+
+		void observe(LmdbDictionaryReadTelemetry telemetry) {
+			assert build == null && trace == null && cursor == null;
+			trace = telemetry.reader(dictionaryHints, Thread.currentThread().threadId());
+		}
 
 		// Eager workers only read explicit page IDs. Leave the thread's ordinary lookups untouched.
 		private WorkerDictionaryReader(LexicalBuildSnapshot build) {
@@ -13875,13 +13900,16 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					releaseReader();
 				}
 				if (!retainReader()) {
+					if (trace != null) {
+						trace.count(Event.RetentionBypasses);
+					}
 					return false;
 				}
 				try {
 					return withBorrowedReadContext(context, reader.get(), revision, true, (stack, txn) -> {
 						for (int i = 0; i < count; i++) {
 							reads++;
-							if (!readNative(ids[i], visitor)) {
+							if (!readNative(ids[i], visitor, true)) {
 								return false;
 							}
 						}
@@ -13933,6 +13961,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			} finally {
 				finishRead(stamp);
 			}
+			if (trace != null) {
+				trace.count(Event.RetentionBypasses);
+			}
 			return readTransaction(context, env,
 					(stack, txn) -> readData(stack, txn, id, consumer, overlayReader, null));
 		}
@@ -13943,6 +13974,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		 * Nested lookups use the borrowed transaction's ordinary path, leaving these descriptors private to the worker.
 		 */
 		private <T> T readNative(long id, ValueDataReader<T> consumer) throws IOException {
+			return readNative(id, consumer, false);
+		}
+
+		private <T> T readNative(long id, ValueDataReader<T> consumer, boolean batch) throws IOException {
 			if (cursor == null || cursorVersion != reader.version()) {
 				synchronized (reader) {
 					releaseCursor();
@@ -13954,14 +13989,32 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					if (!noReadahead && DictionaryReadAhead.supported()) {
 						ahead = new DictionaryReadAhead();
 					}
+					if (trace != null) {
+						trace.lease(nativeMapGeneration, mdb_txn_id(reader.get()));
+						trace.count(noReadahead ? Event.DisabledLeases
+								: ahead == null ? Event.UnsupportedLeases : Event.EnabledLeases);
+					}
 				}
 			}
+			long started = trace == null ? 0 : trace.now();
 			if (!scan.find(ValueStore.this, cursor.handle, encodedKey, key, data, id, lexicalWork)) {
+				if (trace != null) {
+					trace.count(Event.MissingRecords);
+				}
 				throw new MissingRetainedValueException(id);
 			}
 			long address = LmdbUtil.mdbValDataAddress(data);
 			int length = LmdbUtil.mdbValSize(data);
-			if (ahead != null && ahead.advancing(address) && !txnManager.hasQueuedOrdinaryReaders()) {
+			if (trace != null) {
+				trace.demand(address, length, started, batch);
+			}
+			if (ahead != null && ahead.advancing(address)) {
+				if (txnManager.hasQueuedOrdinaryReaders()) {
+					if (trace != null) {
+						trace.count(Event.AdvicePressure);
+					}
+					return consumer.read(address, length);
+				}
 				if (ahead.needsBound()) {
 					// The last key is only a second point known to lie inside this same mapping. It need not be
 					// physically last. Hint nothing beyond it, even on a fragmented database. Moving a read-only
@@ -13971,7 +14024,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 						ahead.boundBy(LmdbUtil.mdbValDataAddress(key), nativeMapGeneration, mdb_txn_id(reader.get()));
 					}
 				}
-				ahead.advise(dictionaryHints);
+				ahead.advise(dictionaryHints, trace);
 			}
 			return consumer.read(address, length);
 		}
@@ -14043,6 +14096,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				closeReader();
 			} finally {
 				epoch.close();
+			}
+			if (trace != null) {
+				trace.scan(scan.seeks, scan.advances);
+				trace = null;
 			}
 		}
 
