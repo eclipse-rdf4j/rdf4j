@@ -5972,7 +5972,8 @@ final class LmdbNativeLexicalCandidates {
 					&& (start == null ? pageMemory != null : start.probe() == Probe.NONE);
 			// Reserve the query callback and bound range only on a mandatory scan.
 			// Share the existing workspace's mask with the per-run fallback.
-			boolean frames = pageMemory != null && start != null && start.probe() == Probe.NONE
+			// An unpriced page scan also has a mandatory recipe. Keep its short-demand path lazy.
+			boolean frames = pageMemory != null && (start == null ? !bounded : start.probe() == Probe.NONE)
 					&& recipe.kind() == Kind.CONTAINS
 					&& (!bounded || recipe.mode() == CaseMode.NONE && hasRawScalar(recipe.needle()))
 					&& pageMemory.tryGrowIfAvailable(512);

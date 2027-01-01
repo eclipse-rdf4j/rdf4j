@@ -294,6 +294,18 @@ class LmdbPostingFrameTest {
 				costs.assertThat(clipped).as(expression + " clipped IDs").isEqualTo(3072L);
 				costs.assertThat(skipped * 4096 + clipped + ids).as(expression + " full stream").isEqualTo(decoys + 1L);
 				costs.assertThat(skipped).as(expression + " skipped frames").isBetween(14L, 16L);
+				query.setForcedLmdbExecutionStrategy("nestedLoop");
+				try (var rows = query.evaluate()) {
+					assertThat(rows.stream().toList()).hasSize(2).allSatisfy(row -> {
+						assertThat(row.getValue("s")).isEqualTo(hit);
+						assertThat(row.getValue("o")).isEqualTo(value);
+					});
+				}
+				var forced = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				costs.assertThat(work(forced, "lexicalPostingFramesSkippedActual")).as(expression).isEqualTo(skipped);
+				costs.assertThat(work(forced, "lexicalPostingClippedIdsActual")).as(expression).isEqualTo(clipped);
+				costs.assertThat(work(forced, "lexicalTrigramPostingIdsActual")).as(expression).isEqualTo(ids);
+				costs.assertThat(work(forced, "lexicalProbeRootsActual")).as(expression).isEqualTo(roots);
 				for (boolean grouped : new boolean[] { true, false }) {
 					String sparql = "SELECT " + (grouped ? "?lang " : "") + "(COUNT(*) AS ?n) WHERE {"
 							+ " ?s <urn:label> ?o FILTER(CONTAINS(" + expression + ",'" + NEEDLE + "')) }"
