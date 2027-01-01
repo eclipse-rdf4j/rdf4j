@@ -1768,10 +1768,24 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				long[] resolvedSelected = sealed.hasCapturedCoverage() ? sealed.resolvedSelectedPredicates()
 						: captureResolvedSelectedPredicates(base);
 				var prepared = prepareApply(sealed, base, overlays, resolvedSelected);
-				if (checkpoint != null) {
-					checkpoint.confirmed(record.revision(), sealed);
+				try {
+					var edit = prepared.generation;
+					if (edit != null && valueStore != null && edit.rowCount() <= LmdbLexicalChanges.BATCH_SIZE
+							&& log.headRevision() == record.revision() && valueStore.allowsAdjacencyCheckpoint()) {
+						try (var lookup = new LmdbAdjacencyLookupContext()) {
+							edit.captureTrigrams(base, previousRows(base, overlays, lookup), valueStore, account);
+						} catch (IOException unavailable) {
+							logger.debug("Could not capture optional trigram corrections", unavailable);
+						}
+					}
+					if (checkpoint != null) {
+						checkpoint.confirmed(record.revision(), sealed);
+					}
+					return prepared;
+				} catch (RuntimeException | Error failure) {
+					prepared.close();
+					throw failure;
 				}
-				return prepared;
 			} catch (RuntimeException | Error failure) {
 				rememberUnexpectedMaintenanceFailure(failure);
 				throw failure;
@@ -2341,11 +2355,14 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			if (!sealed.isEmpty()) {
 				long[] mergedExtra = classifySelected(extraSelected, sealed, base, resolvedSelected);
 				LongPredicate covered = coveredPredicate(base, mergedExtra);
-				LmdbAdjacencyDeltaApplier.Result result = LmdbAdjacencyDeltaApplier.apply(sealed, base, contextCatalog,
-						previousRows(base, overlays), covered, mergedExtra, account, workspaceRegionBytes,
-						options.supernodeEdges(), options.supernodeChunkEdges(), options.supernodeTargetBytes(),
-						LmdbAdjacencyMemoryAccount.MemoryKind.DELTA,
-						LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA);
+				LmdbAdjacencyDeltaApplier.Result result;
+				try (var lookup = new LmdbAdjacencyLookupContext()) {
+					result = LmdbAdjacencyDeltaApplier.apply(sealed, base, contextCatalog,
+							previousRows(base, overlays, lookup), covered, mergedExtra, account, workspaceRegionBytes,
+							options.supernodeEdges(), options.supernodeChunkEdges(), options.supernodeTargetBytes(),
+							LmdbAdjacencyMemoryAccount.MemoryKind.DELTA,
+							LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA);
+				}
 				generation = result.generation;
 				contextCatalog = result.contextCatalog;
 				ownsContextCatalog = contextCatalog != inheritedCatalog;
@@ -2456,11 +2473,10 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	private LmdbAdjacencyDeltaApplier.PreviousRows previousRows(LmdbInMemoryAdjacencyIndex base,
-			LmdbAdjacencyOverlaySet overlays) {
+			LmdbAdjacencyOverlaySet overlays, LmdbAdjacencyLookupContext baseSearch) {
 		LmdbAdjacencyOverlaySet.LatestRowLookup overlaySearch = new LmdbAdjacencyOverlaySet.LatestRowLookup();
 		LmdbAdjacencyContextCatalog overlayContexts = overlays == null ? base.contextCatalog()
 				: overlays.contextCatalog();
-		LmdbAdjacencyLookupContext baseSearch = new LmdbAdjacencyLookupContext();
 		return (rawKey, plane, rawPredicateId) -> {
 			if (overlays != null && overlays.generationCount() > 0
 					&& overlays.findLatest(rawKey, plane, rawPredicateId, overlaySearch)) {

@@ -13443,6 +13443,15 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		return !Thread.currentThread().isInterrupted();
 	}
 
+	// Optional delta summaries must never wait for a dictionary writer during publication.
+	LexicalBuildSnapshot tryDeltaSnapshot() throws IOException {
+		if (!allowsAdjacencyCheckpoint()) {
+			return null;
+		}
+		var guard = tryReserveCleanupIdentity();
+		return guard == null ? null : new LexicalBuildSnapshot(guard, false);
+	}
+
 	/**
 	 * Take before the adjacency statement family is pinned. Forward retirement may proceed, but cleanup cannot
 	 * physically remove or recycle any reverse record until the last worker has closed and the guard is released.
@@ -13482,7 +13491,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			owners++;
 		}
 
+		private final boolean retryReads;
+
 		private LexicalBuildSnapshot(CleanupReservation guard) {
+			this(guard, true);
+		}
+
+		private LexicalBuildSnapshot(CleanupReservation guard, boolean retryReads) {
+			this.retryReads = retryReads;
 			this.guard = guard;
 		}
 
@@ -13616,6 +13632,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				try {
 					return tryReadLexical(id, accumulator);
 				} catch (ValueReadAdmissionException contention) {
+					if (build != null && !build.retryReads) {
+						return null;
+					}
 					// The cleanup guard protects ID meaning, but publication can still race reader start.
 					// Retry only after releasing the native barrier, reader permit and ownership lock.
 					if (deadline == 0) {

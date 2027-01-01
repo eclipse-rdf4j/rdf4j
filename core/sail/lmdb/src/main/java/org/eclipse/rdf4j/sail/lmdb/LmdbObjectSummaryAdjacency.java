@@ -751,8 +751,7 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 		if (domain == null) {
 			return -1;
 		}
-		return domain.characters != null ? domain.characters.trigram(key)
-				: LmdbLexicalChanges.mixedStringPairCount(domain, key);
+		return domain.weightedTrigram(key);
 	}
 
 	@Override

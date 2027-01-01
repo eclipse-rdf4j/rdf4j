@@ -1224,6 +1224,23 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	}
 
 	@Override
+	public long trigramCount(long key) {
+		ensureOpen();
+		if (baseWeightsVisible() || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+			return super.trigramCount(key);
+		}
+		var domain = lexicalPlane();
+		if (domain == null || !domain.canCorrectTrigrams()) {
+			return -1;
+		}
+		long count = domain.weightedTrigram(key);
+		for (int i = 0; count >= 0 && i < applicableGenerationCount; i++) {
+			count = overlays.generation(i).correctedTrigramCount(predicate, key, count);
+		}
+		return count;
+	}
+
+	@Override
 	boolean baseWeightsVisible() {
 		return baseOnly || baseKeys != null && overlays.preservesRowWeights(snapshotRevision, plane, predicate);
 	}
@@ -1350,8 +1367,29 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	@Override
 	public PlaneKindWeights planeKindWeights(AdjacencyPageCursor.TermKindColumn column) {
 		ensureOpen();
-		return baseOnly && !baseAbsent && LmdbAdjacencyPlane.isOutgoing(plane)
-				? base.planeKindWeights(basePredicateOrdinal, plane, column == AdjacencyPageCursor.TermKindColumn.ROW)
+		if (baseOnly) {
+			return !baseAbsent && LmdbAdjacencyPlane.isOutgoing(plane)
+					? base.planeKindWeights(basePredicateOrdinal, plane,
+							column == AdjacencyPageCursor.TermKindColumn.ROW)
+					: null;
+		}
+		// Incoming root weights are outgoing neighbor weights. The signed counters cover all graphs,
+		// so they certify a common context only when the default graph is the sole catalog entry.
+		if (plane != LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT || column != AdjacencyPageCursor.TermKindColumn.NEIGHBOR
+				|| contexts.size() != 1) {
+			return null;
+		}
+		var statistics = visibleStatistics(readView, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+		if (statistics == null) {
+			return null;
+		}
+		long iris = statistics.objectKindCount(predicate, 1 << ValueIds.TERM_KIND_IRI, false);
+		long literals = statistics.objectKindCount(predicate, 1 << ValueIds.TERM_KIND_LITERAL, false);
+		long blanks = statistics.objectKindCount(predicate, 1 << ValueIds.TERM_KIND_BNODE, false);
+		// Reject incomplete counters and RDF-star triples, which this three-kind representation cannot express.
+		long total = statistics.quadCount(predicate, plane);
+		return iris >= 0 && literals >= 0 && blanks >= 0 && total > 0 && iris + literals + blanks == total
+				? new PlaneKindWeights(0, iris, literals, blanks)
 				: null;
 	}
 

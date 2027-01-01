@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPublishedState.AdjacencyServingState;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.PlaneKindWeights;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junitpioneer.jupiter.SetSystemProperty;
@@ -138,7 +139,7 @@ class LmdbCensusPlaneRollupTest {
 	}
 
 	@Test
-	void prefixFoldReusesUnchangedPlaneButTailEditMasksIt(@TempDir File directory) throws Exception {
+	void prefixFoldCorrectsNeighborsButTailEditMasksRows(@TempDir File directory) throws Exception {
 		seed(directory);
 		var vf = SimpleValueFactory.getInstance();
 		var p = vf.createIRI("urn:kind");
@@ -178,9 +179,12 @@ class LmdbCensusPlaneRollupTest {
 						var tail = direct.acquire(start + 2);
 						var changed = direct.adjacency(tail, predicate, true, true)) {
 					assertThat(unchanged.planeKindWeights(TermKindColumn.NEIGHBOR)).isEqualTo(original);
-					assertThat(changed.planeKindWeights(TermKindColumn.NEIGHBOR)).isNull();
+					assertThat(changed.planeKindWeights(TermKindColumn.NEIGHBOR))
+							.isEqualTo(new PlaneKindWeights(0, 3L * GROUPS + 1, literals - 1, 0));
 					assertThat(changed.planeKindWeights(TermKindColumn.ROW)).isNull();
-					check(c, "overlay", true, "?o", "isLiteral(?o)", 3 * GROUPS - 1, new ArrayList<>());
+					var missed = new ArrayList<String>();
+					check(c, "partial", true, "?o", "isLiteral(?o)", 3 * GROUPS - 1, missed);
+					assertThat(missed).isEmpty();
 					direct.consolidateNowForTest();
 					assertThat(direct.publishedStateForTest().overlays()).isNull();
 					try (var latest = direct.acquire(start + 2);
@@ -188,7 +192,8 @@ class LmdbCensusPlaneRollupTest {
 						assertThat(folded.planeKindWeights(TermKindColumn.NEIGHBOR).literals()).isEqualTo(literals - 1);
 						assertThat(folded.planeKindWeights(TermKindColumn.ROW).blanks()).isEqualTo(4L * GROUPS);
 					}
-					assertThat(changed.planeKindWeights(TermKindColumn.NEIGHBOR)).isNull();
+					assertThat(changed.planeKindWeights(TermKindColumn.NEIGHBOR))
+							.isEqualTo(new PlaneKindWeights(0, 3L * GROUPS + 1, literals - 1, 0));
 					assertThat(unchanged.planeKindWeights(TermKindColumn.NEIGHBOR)).isEqualTo(original);
 					assertThat(old.planeKindWeights(TermKindColumn.NEIGHBOR)).isEqualTo(original);
 				}
@@ -295,14 +300,19 @@ class LmdbCensusPlaneRollupTest {
 		}
 		var explanation = query.explain(Explanation.Level.Telemetry);
 		var plan = explanation.toGenericPlanNode();
-		if (phase.equals("overlay")) {
+		if (phase.equals("overlay") && !arg.equals("?o")) {
 			assertThat(work(plan, "nativeAdjacencyPlaneMetadataReadsActual")).as(tag).isZero();
 			return;
 		}
 		assertThat(explanation.toString()).as(tag).contains("nativeExecutionPath=" + CENSUS);
 		long shards = work(plan, "nativeAdjacencyShardsReducedActual");
 		long pages = work(plan, "nativeAdjacencyPagesVisitedActual");
-		if (arg.equals("*")) {
+		if (phase.equals("partial")) {
+			// The folded single-row predicate has only one shard. Only the edited plane needs a rollup.
+			assertThat(work(plan, "nativeAdjacencyPlaneMetadataReadsActual")).as(tag).isOne();
+			assertThat(shards).as(tag).isOne();
+			assertThat(pages).as(tag).isZero();
+		} else if (arg.equals("*")) {
 			assertThat(pages).as(tag).isGreaterThan(1);
 		} else if (shards != 0 || pages != 0 || work(plan, "nativeAdjacencyPlaneMetadataReadsActual") != 1) {
 			missed.add(tag + " shards=" + shards + " pages=" + pages);

@@ -482,6 +482,20 @@ final class LmdbAdjacencyMemoryAccount {
 			return true;
 		}
 
+		// A delta can own optional lexical facts alongside its mandatory row directory.
+		synchronized boolean tryGrowLexicalMetadata(long growth) {
+			ensureOpen();
+			if (kind != MemoryKind.JAVA_METADATA || growth < 0) {
+				throw new IllegalArgumentException("Expected lexical metadata growth");
+			}
+			long target = Math.addExact(bytes, growth);
+			if (account.reserve(kind, growth, 0, growth) != Admission.GRANTED) {
+				return false;
+			}
+			bytes = target;
+			return true;
+		}
+
 		synchronized boolean tryGrowSearchHeap(long growth) {
 			ensureOpen();
 			if (kind != MemoryKind.LEXICAL_SEARCH || growth < 0) {

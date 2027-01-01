@@ -2771,6 +2771,25 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 		LmdbCharacterSummary characters;
 		LmdbLexicalChanges changes;
+		LmdbTrigramDelta.Folded foldedTrigrams;
+
+		boolean canCorrectTrigrams() {
+			return characters != null ? characters.hasTrigrams() : foldedTrigrams != null;
+		}
+
+		long weightedTrigram(long key) {
+			if (characters != null) {
+				return characters.trigram(key);
+			}
+			if (foldedTrigrams != null && changes != null) {
+				long count = foldedTrigrams.correct(key, LmdbLexicalChanges.postings(this).trigram(key));
+				if (count >= 0) {
+					return count;
+				}
+			}
+			return LmdbLexicalChanges.mixedStringPairCount(this, key);
+		}
+
 		// Private to this immutable plane. Later folds may retain the correction
 		// IDs without inheriting any assumption about the literals behind them.
 		LmdbCompactLiteralPostings correctionIndex;
@@ -3153,6 +3172,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 		void close() {
 			if (refs.decrementAndGet() == 0) {
+				if (foldedTrigrams != null) {
+					foldedTrigrams.charge.close();
+				}
 				if (slices != null) {
 					slices.close();
 				}
@@ -3885,6 +3907,15 @@ final class LmdbPageSummaries implements AutoCloseable {
 							endReads - beforeCorrections + recoveryReads);
 				}
 			}
+			if (!stable && source != null && source.canCorrectTrigrams() && target.characters == null
+					&& target.changes != null && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+					&& LmdbLexicalChanges.postings(source) == LmdbLexicalChanges.postings(target)) {
+				target.foldedTrigrams = LmdbTrigramDelta.fold(source.foldedTrigrams, prefix, predicate, account);
+				if (target.foldedTrigrams != null) {
+					target.bytes += target.foldedTrigrams.charge.bytes();
+					bytes += target.foldedTrigrams.charge.bytes();
+				}
+			}
 			bytes -= sharedMaskBytes(slot, target);
 			missingPages += pages - target.known;
 		}
@@ -4155,6 +4186,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 		if (source.changes != null) {
 			target.changes = source.changes.retain();
+			if (source.foldedTrigrams != null) {
+				source.foldedTrigrams.charge.retain();
+				target.foldedTrigrams = source.foldedTrigrams;
+				retained += target.foldedTrigrams.charge.bytes();
+			}
 			target.preservedLiteralRanks = source.preservedLiteralRanks;
 			if (source.foldedRanks != null) {
 				retainFoldedRanks(target, source.foldedRanks);

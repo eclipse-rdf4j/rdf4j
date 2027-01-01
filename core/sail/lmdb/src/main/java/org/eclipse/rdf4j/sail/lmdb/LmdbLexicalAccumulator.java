@@ -390,6 +390,11 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		return true;
 	}
 
+	boolean accumulateTrigrams(long id, long weight, LmdbTrigramDelta delta, int predicate, int row)
+			throws IOException {
+		return prepare(id, false) && units <= current.length && delta.add(predicate, row, current, units, weight);
+	}
+
 	boolean reweightPredicate(long id, long delta, LmdbLanguageHistogram histogram, LmdbCharacterSummary summary)
 			throws IOException {
 		return prepare(id, false) && adjustPredicate(delta, histogram, summary);
