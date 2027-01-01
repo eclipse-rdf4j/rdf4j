@@ -442,7 +442,9 @@ class LmdbNativeNestedPostingTest {
 			String streamed = query.replace("evangelista", "volt");
 			var batches = verifyLate(actual, streamed, reference(generic, streamed), "auto", reporter);
 			assertThat(batches.toString()).contains("strategy: factorizedRows");
-			assertThat(metric(batches.toGenericPlanNode(), "lexicalSubjectRejectsActual")).isEqualTo(5005L);
+			assertThat(metric(batches.toGenericPlanNode(), "lexicalSubjectRejectsActual"))
+					.as(() -> AdjacencyEngagementTestAccess.publicationDiagnostics(store) + "\n" + batches.toJson())
+					.isEqualTo(5005L);
 			assertThat(budget.usedBytes()).isZero();
 			// Even a selective posting can span multiple batches on a larger driver.
 			String larger = query.replace("urn:kind", "urn:population").replace("evangelista", "rock");
