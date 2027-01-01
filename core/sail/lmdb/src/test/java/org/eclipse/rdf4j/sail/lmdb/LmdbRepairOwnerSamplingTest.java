@@ -79,7 +79,7 @@ class LmdbRepairOwnerSamplingTest {
 			long budget = 82L << 20;
 			// Keep the shared budget as the limiting factor. Reclaim discarded seed and image scratch
 			// if needed before pricing the repair, leaving room for the restore and its worker waves.
-			assertThat(account.buildLexicalHeadroom(2 * budget, () -> true)).isTrue();
+			LmdbSnapshotTestHeap.requireHeadroom(2 * budget);
 			try (var hold = account.tryCharge(MemoryKind.PENDING, account.availableBytes() - budget)) {
 				assertThat(hold).isNotNull();
 				assertThat(direct.buildNowForTest()).isTrue();

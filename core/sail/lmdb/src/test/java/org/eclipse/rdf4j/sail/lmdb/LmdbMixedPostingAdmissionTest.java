@@ -243,7 +243,7 @@ class LmdbMixedPostingAdmissionTest {
 			var vf = writer.getValueFactory();
 			var label = vf.createIRI("urn:mixed");
 			if (generation == 0) {
-				ApplierStepping.holdBuildAfterScan(direct);
+				LmdbFreshPostingAdmissionTest.holdBudgetLimitedBuild(direct, false);
 				long room = (fresh ? 78L : 52L) << 20;
 				try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes() - room)) {
 					assertThat(hold).isNotNull();
@@ -381,7 +381,7 @@ class LmdbMixedPostingAdmissionTest {
 			} else {
 				// The primary needs 48 MiB. Its partial sample skips both punctuation windows.
 				// Enough remains for the smaller mixed owner at 128 bytes per root.
-				ApplierStepping.holdBuildAfterScan(direct);
+				LmdbFreshPostingAdmissionTest.holdBudgetLimitedBuild(direct, false);
 				try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes() - (86L << 20))) {
 					assertThat(hold).isNotNull();
 					ApplierStepping.stepUntil(direct, () -> !direct.buildInFlightForTest(), "held scan");
@@ -655,7 +655,7 @@ class LmdbMixedPostingAdmissionTest {
 			var values = backing.valueStore();
 			var opens = new AtomicInteger();
 			account = direct.memoryAccount();
-			ApplierStepping.holdBuildAfterScan(direct);
+			LmdbFreshPostingAdmissionTest.holdBudgetLimitedBuild(direct, release);
 			try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes() - room)) {
 				assertThat(hold).isNotNull();
 				values.beforeLexicalWorkerForTest = () -> {

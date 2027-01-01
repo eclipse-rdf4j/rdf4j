@@ -56,6 +56,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CharacterMeasure;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
@@ -83,6 +84,13 @@ class LmdbPostingSectionTest {
 	static Path seedRoot;
 	@TempDir
 	File dir;
+
+	@BeforeEach
+	void reserveFixtureHeadroom() {
+		// The two-owner fixture allocates about 1.35 GiB across import, repair and two reopens
+		// without an intervening collection. Keep prior tests' garbage out of the admission checks.
+		LmdbSnapshotTestHeap.requireHeadroom(Math.min(1536L << 20, Runtime.getRuntime().maxMemory() / 2));
+	}
 
 	static LmdbStoreConfig config(boolean enable) {
 		return new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)

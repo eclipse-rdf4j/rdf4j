@@ -125,6 +125,17 @@ class LmdbFreshPostingAdmissionTest {
 				.setDirectAdjacencyMaxBytes(384L << 20);
 	}
 
+	static void holdBudgetLimitedBuild(LmdbDirectAdjacencyStore direct, boolean borrow) {
+		// The coordinator sizes the runs cache from free heap before the structural scan.
+		// Stale seed allocations must not promote the smaller predicates to priority owners.
+		LmdbSnapshotTestHeap.requireHeadroom();
+		ApplierStepping.holdBuildAfterScan(direct);
+		// The posting forecast runs after the scan. Let the fixture's explicit byte hold determine
+		// admission. The wide borrowing case also allocates two writers and a merge before collection.
+		long workspace = direct.memoryAccount().maxBytes() * (borrow ? 3 : 1);
+		LmdbSnapshotTestHeap.requireHeadroom(Math.min(workspace, Runtime.getRuntime().maxMemory() / 2));
+	}
+
 	static void buildFresh(File directory, boolean compact, boolean checkpoint) throws Exception {
 		loadWithoutAdjacency(directory, compact);
 		var store = new LmdbStore(directory, directConfig(false));
@@ -136,7 +147,7 @@ class LmdbFreshPostingAdmissionTest {
 			var values = backing.valueStore();
 			account = direct.memoryAccount();
 			var released = new AtomicBoolean();
-			ApplierStepping.holdBuildAfterScan(direct);
+			holdBudgetLimitedBuild(direct, false);
 			// The run budget was sized before this temporary charge. Only the 524,288-key owner
 			// exceeds its estimated capacity. Leave no spare mixed grant at the initial forecast.
 			try (var hold = account.tryCharge(MemoryKind.BASE, account.availableBytes() - (52L << 20))) {

@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
@@ -34,6 +35,17 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 class LmdbDeferredWidthTest {
 	private static final int IN = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 	private static final long KEYS = 7_362_751;
+	// Use a fixed ample forecast for controls that vary only the shared limit. A reused
+	// fork can otherwise turn a partial folded offer into a zero offer with cheaper heads.
+	private static final long AMPLE_HEAP = 2L << 30;
+
+	@BeforeEach
+	void reserveCompactWriterRoom() {
+		// At most eight int tail entries per key and under 11 MiB per writer
+		// for the 26^3 directory entries and their blocks. Real admission still checks both limits.
+		long directories = (11L << 20) * LmdbLexicalBuildCoordinator.workerLimit();
+		LmdbSnapshotTestHeap.requireSearchHeadroom(KEYS * 8 * Integer.BYTES + directories);
+	}
 
 	@Test
 	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "true")
@@ -70,6 +82,11 @@ class LmdbDeferredWidthTest {
 		assumeTrue(LmdbLexicalBuildCoordinator.workerLimit() > 1);
 		// A positive partial offer cannot use compact ordinals or offload its sealed batches.
 		assertThat(opens(530, 12, KEYS)).isOne();
+		// A zero folded offer prices compact heads instead. With about 288 MiB of
+		// forecast room all three fit; at about 240 MiB only two fit.
+		int cpu = LmdbLexicalBuildCoordinator.workerLimit();
+		assertThat(opens(530, 3, KEYS, 384L << 20, true)).isEqualTo(Math.min(cpu, 3));
+		assertThat(opens(4096, 3, KEYS, 320L << 20, true)).isEqualTo(Math.min(cpu, 2));
 	}
 
 	@Test
@@ -142,7 +159,7 @@ class LmdbDeferredWidthTest {
 	}
 
 	private static int opens(int mib, int readers, long keys) throws IOException {
-		return opens(mib, readers, keys, 0, true);
+		return opens(mib, readers, keys, AMPLE_HEAP, true);
 	}
 
 	private static int opens(int mib, int readers, long keys, long heap, boolean literal) throws IOException {

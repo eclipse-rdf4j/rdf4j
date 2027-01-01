@@ -90,6 +90,9 @@ class LmdbSharedPostingRepairTest {
 	private void writeImage() throws Exception {
 		LmdbTestSeed.oncePerMethod(seedRoot, "shared", dir, LmdbSharedPostingRepairTest::load);
 		LmdbPostingSectionTest.writeImageForStore(dir, true, 2 * QUADS_PER_PREDICATE, 4);
+		// Discarded seed and image allocations must not force a retry of the shared owner.
+		// Allow four times its 128-byte/key forecast for restore, private writers and publication.
+		LmdbSnapshotTestHeap.requireHeadroom(4L * (N + 2) * 128);
 	}
 
 	@Test

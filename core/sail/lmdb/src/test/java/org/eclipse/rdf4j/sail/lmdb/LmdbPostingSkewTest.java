@@ -409,6 +409,9 @@ class LmdbPostingSkewTest {
 				}
 				return repair.finish();
 			});
+			// Measure initial wave assignment without a heap-loss replay. Allow the repair's two
+			// 64-byte forecasts per key after reclaiming discarded work from earlier tests.
+			LmdbSnapshotTestHeap.requireHeadroom(128L * total);
 			String report = LmdbPostingRepair.rebuild(base, snapshot, account, () -> true);
 			assertThat(report).startsWith("ready, postingRepairKeys=" + total + ",");
 			assertThat(report).contains("postingRepairWorkers=" + lanes + ",");
