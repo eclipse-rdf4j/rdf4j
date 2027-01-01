@@ -702,6 +702,13 @@ class LmdbNativeHashPostingTest {
 					}
 					var work = broad.explain(Explanation.Level.Telemetry);
 					var expensive = work.toGenericPlanNode();
+					if (unrelated > 0 && end == 1025) {
+						String execution = work.toJson();
+						assertThat(execution).as(route)
+								.contains(
+										"actualOrder:\\n      0: Pattern(s=?other#",
+										"generatedOrder:\\n        0: Pattern(s=?other#");
+					}
 					assertThat(metric(expensive, "lexicalIrReverseIdsActual")).isNull();
 					if (!route.equals("auto")) {
 						assertThat(work.toString()).contains("nativeExecutionPath=" + route + ",");

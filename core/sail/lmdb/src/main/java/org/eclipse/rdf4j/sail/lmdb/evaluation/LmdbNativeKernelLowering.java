@@ -508,6 +508,8 @@ final class LmdbNativeKernelLowering {
 		 * deliberately NOT part of the kernel shape key, because the generated source never depends on it.
 		 */
 		final boolean strictOrderCompare;
+		// Bind-time producer order for explain only. Never part of the generated kernel shape.
+		final SlotPlan[] rowOrder;
 
 		Lowered(Kernel kernel, LmdbNativeKernelBindings bindings) {
 			this(kernel, bindings, null);
@@ -519,17 +521,13 @@ final class LmdbNativeKernelLowering {
 
 		Lowered(Kernel kernel, LmdbNativeKernelBindings bindings, String planBridgeReason,
 				boolean strictOrderCompare) {
-			this(kernel, bindings, planBridgeReason, strictOrderCompare, null);
-		}
-
-		private Lowered(Kernel kernel, LmdbNativeKernelBindings bindings, String planBridgeReason,
-				boolean strictOrderCompare, DistinctRowInput distinctRowInput) {
-			this(kernel, bindings, planBridgeReason, strictOrderCompare, distinctRowInput, null);
+			this(kernel, bindings, planBridgeReason, strictOrderCompare, null, null, null);
 		}
 
 		private Lowered(Kernel kernel, LmdbNativeKernelBindings bindings, String planBridgeReason,
 				boolean strictOrderCompare, DistinctRowInput distinctRowInput,
-				LmdbNativePhysicalAccessTrace.Attempt trace) {
+				LmdbNativePhysicalAccessTrace.Attempt trace, SlotPlan[] rowOrder) {
+			this.rowOrder = rowOrder;
 			this.trace = trace;
 			this.distinctRowInput = distinctRowInput;
 			this.kernel = kernel;
@@ -547,22 +545,23 @@ final class LmdbNativeKernelLowering {
 			}
 			attempt.kernel(lowered);
 			return new Lowered(lowered.kernel, bindings, planBridgeReason, strictOrderCompare, distinctRowInput,
-					attempt);
+					attempt, rowOrder);
 		}
 
 		Lowered withTelemetry(Kernel.TelemetryMode mode) {
 			Kernel variant = kernel.withTelemetry(mode);
 			return variant == kernel ? this
-					: new Lowered(variant, bindings, planBridgeReason, strictOrderCompare, distinctRowInput);
+					: new Lowered(variant, bindings, planBridgeReason, strictOrderCompare, distinctRowInput, null,
+							rowOrder);
 		}
 
 		Lowered withStrictOrderCompare(boolean strict) {
 			return strict == strictOrderCompare ? this
-					: new Lowered(kernel, bindings, planBridgeReason, strict, distinctRowInput);
+					: new Lowered(kernel, bindings, planBridgeReason, strict, distinctRowInput, null, rowOrder);
 		}
 
 		Lowered withDistinctRowInput(DistinctRowInput input) {
-			return new Lowered(kernel, bindings, planBridgeReason, strictOrderCompare, input);
+			return new Lowered(kernel, bindings, planBridgeReason, strictOrderCompare, input, null, rowOrder);
 		}
 	}
 
@@ -840,7 +839,7 @@ final class LmdbNativeKernelLowering {
 		LmdbNativeKernelBindings sunk = keyCount == 0 ? bindings
 				: bindings.withAdjacenciesAndColumns(bindings.adjacencies, bindings.columnEngineSlots, true);
 		OUTPUT_MODS_LOWERINGS.incrementAndGet();
-		return new Lowered(kernel, sunk, null, strictCompare);
+		return new Lowered(kernel, sunk, null, strictCompare, null, null, lowered.rowOrder);
 	}
 
 	/**
@@ -1844,6 +1843,7 @@ final class LmdbNativeKernelLowering {
 		private static final int UNASSIGNED_DOMAIN = -2;
 
 		final RowState row;
+		private SlotPlan[] rowOrder;
 		private AccessAssignment accesses = AccessAssignment.EMPTY;
 		final long entryMask;
 		/** Outer values hidden while a lexical-frame OPTIONAL lowers both arms, until an arm binds the slot itself. */
@@ -2866,6 +2866,9 @@ final class LmdbNativeKernelLowering {
 				// A selected one-shot subquery must remain on the driving edge when lowering this chain.
 				SlotPlan[] order = exclusive ? multiJoin.derivedPlan(row.boundMask() | availableBindings()).order
 						: multiJoin.derivedPlanForLowering(row, availableBindings()).order;
+				if (top && row.runtimePlan != null) {
+					rowOrder = order;
+				}
 				// Under DISTINCT sinking (plan 32 M4), branches whose fresh variables are all projected away
 				// contribute existence only — they lower to Exists semijoins AFTER the spine has produced their
 				// anchor variables, instead of multiplying rows the DISTINCT would collapse anyway.
@@ -7172,7 +7175,8 @@ final class LmdbNativeKernelLowering {
 					planRequests.toArray(new LmdbNativeKernelBindings.PlanRequest[0]), null, false, 16,
 					kernelResiduals.toArray(new MaskedFilter[0]));
 			return new Lowered(kernel,
-					withVariablePredicateRequests(bindings.withKernelColumns(kernelEngineSlots()), kernel));
+					withVariablePredicateRequests(bindings.withKernelColumns(kernelEngineSlots()), kernel),
+					null, false, null, null, rowOrder);
 		}
 
 		private int[] emittedEngineSlots() {

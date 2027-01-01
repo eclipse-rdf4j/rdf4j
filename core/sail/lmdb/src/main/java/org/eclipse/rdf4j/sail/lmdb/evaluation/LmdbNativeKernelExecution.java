@@ -2697,7 +2697,8 @@ final class LmdbNativeKernelExecution {
 
 	private static void activateKernel(RowState row, SlotPlan arg, LmdbNativeKernelLowering.Lowered lowered,
 			String route, String strategy) {
-		SlotPlan[] actualOrder = arg instanceof MultiJoinPlan join ? join.derivedPlan(row).order
+		SlotPlan[] actualOrder = arg instanceof MultiJoinPlan join
+				? (lowered.rowOrder != null ? lowered.rowOrder : join.derivedPlan(row).order)
 				: new SlotPlan[] { arg };
 		String activationRoute = lowered.planBridgeReason == null ? route
 				: route + ".enginePlanBridge[directLoweringReason=" + lowered.planBridgeReason + "]";
