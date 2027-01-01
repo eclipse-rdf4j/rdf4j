@@ -2,7 +2,7 @@
 
 ## Navigation
 
-Choose the module from its `pom.xml`. Run `cx init core/sail/lmdb` for LMDB or `cx init .` for cross-module lookups. Use `cx inspect 'Owner#method(Type)'` first. Combine related LMDB ranges with `cx read FILE N-M --also TEST N-M`. Confirm `cx impact` leads across modules against source and tests.
+Choose the module from its `pom.xml`. Run `cx init core/sail/lmdb` for LMDB or `cx init .` for cross-module lookups. Use `cx inspect 'Owner#method(Type)'` first. For LMDB handoffs start with the reported methods, ranges and tests. Group related reads with `--also`. Confirm `cx impact` leads across modules against source and tests.
 
 ## Choose a workflow
 
@@ -28,7 +28,7 @@ Summarize what changed and why, files touched, key commands, verification, remai
 Use JDK 25 or later. Run commands from the checkout root. Use [mvnf](.codex/skills/mvnf/SKILL.md) by default. Start with a method, then a class, module and affected neighbors as needed, respecting the global local-suite time limit.
 
 - Run `python3 .codex/skills/mvnf/scripts/mvnf.py ClassName#method`. Use `--it ITClass#method` for Failsafe, `--module PATH` to disambiguate a class, or a module path alone for its suite. Append Maven arguments after `--`.
-- Use [mvnf batches](.codex/skills/mvnf/SKILL.md#quick-start) for two or more same-module selectors. For small LMDB test edits use [--focus](.codex/skills/mvnf/SKILL.md#lmdb-iteration) in a named workspace. Before parallel cold builds, run the [dependency preflight](.codex/skills/mvnf/SKILL.md#isolated-workspace-mode) once from a verified workspace.
+- Use [mvnf batches](.codex/skills/mvnf/SKILL.md#quick-start) for two or more same-module selectors. Include independent checks in the next planned batch. For small LMDB test edits use [--focus](.codex/skills/mvnf/SKILL.md#lmdb-iteration) in a named workspace. Before parallel cold builds, run the [dependency preflight](.codex/skills/mvnf/SKILL.md#isolated-workspace-mode) once from a verified workspace.
 - Keep the same `--workspace ID` across edits. Use separate IDs for concurrent builds. Use the [mvnf log audit](.codex/skills/mvnf/SKILL.md#concurrency-and-cleanup-limits) to distinguish test failures from lost reuse. Let focused runs check installed prerequisites and compiled outputs. Check the install decision and fresh reports. A separate root install between runs invalidates reusable output. Use `--clean` for a clean integrated check and `--retain-logs` for successful runs. Reserve `--stream` for stalls.
 - **Never run tests with `-am` or `-q`.** Restrict `-am` to builds with tests skipped. A fast rerun must still execute the selected tests.
 - For unit and integration reports use the matching `surefire-reports` and `failsafe-reports` directories under the module build root. Legacy runs use `target/`. Use [debug-surefire](.codex/skills/debug-surefire/SKILL.md) for JDWP debugging.
