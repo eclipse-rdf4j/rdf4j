@@ -86,11 +86,15 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeProjectedBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeProjectedBindingSet.PackedResults;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Connection to an {@link LmdbStore}.
  */
 public class LmdbStoreConnection extends SailSourceConnection implements SailResultValueExposure {
+
+	private static final Logger logger = LoggerFactory.getLogger(LmdbStoreConnection.class);
 
 	/** The owning result or connection cancelled an already-dispatched worker's read capability. */
 	@InternalUseOnly
@@ -207,6 +211,8 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		private ReadThreadRegistration previous;
 		private ReadThreadRegistration next;
 		private int depth;
+		/** Counts the outermost reads the thread has begun, which tells a read from a later one of the same thread. */
+		private long activation;
 		private long cancellationGeneration;
 		private volatile boolean interruptedByConnection;
 		/** How many read scopes of this connection the thread is inside; only the owner reads and writes it. */
@@ -1955,6 +1961,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			throw new SailException("The LMDB connection is closed");
 		}
 		if (registration.depth == 0) {
+			registration.activation++;
 			registration.cancellationGeneration = readCancellationGeneration;
 			registration.interruptedByConnection = false;
 			registration.thread = Thread.currentThread();
@@ -2077,6 +2084,11 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		}
 	}
 
+	/**
+	 * Closes the delegate of a result now, or after the last active read of this connection has ended. A postponed
+	 * close runs in whichever read ends last. That read gets a failure of the close only if it closed the result
+	 * itself.
+	 */
 	private void closeDelegateWhenIdle(CloseableIteration<?> delegate) {
 		if (delegate == null) {
 			return;
@@ -2085,11 +2097,21 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		CloseableIteration<?> tracked;
 		synchronized (readAttemptLock) {
 			activeDelegateCloses++;
+			closeNow = activeReadOperations == 0;
+			ReadThreadRegistration closer = readThreadRegistration.get();
+			long closingRead = closer.depth == 0 ? 0 : closer.activation;
 			tracked = new IterationWrapper<Object>(delegate) {
 				@Override
 				protected void handleClose() {
 					try {
 						super.handleClose();
+					} catch (RuntimeException failure) {
+						if (closeNow || closer.owner == Thread.currentThread() && closer.activation == closingRead) {
+							throw failure;
+						}
+						// The call that closed the result has returned, and the read that runs this is not affected.
+						logger.warn("Failed to close an LMDB read result after the last active read had ended",
+								failure);
 					} finally {
 						synchronized (readAttemptLock) {
 							activeDelegateCloses--;
@@ -2098,7 +2120,6 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 					}
 				}
 			};
-			closeNow = activeReadOperations == 0;
 			if (!closeNow) {
 				pendingDelegateCloses.add(tracked);
 			}
