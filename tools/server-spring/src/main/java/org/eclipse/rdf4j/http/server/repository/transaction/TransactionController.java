@@ -156,15 +156,7 @@ public class TransactionController extends AbstractController implements Initial
 					"could not determine transaction id from path info " + request.getPathInfo());
 		}
 
-		Transaction transaction = ActiveTransactionRegistry.INSTANCE.getTransaction(transactionId);
-
-		if (transaction == null) {
-			logger.warn("could not find transaction for transaction id {}", transactionId);
-			throw new ClientHTTPException(SC_BAD_REQUEST,
-					"unable to find registered transaction for transaction id '" + transactionId + "'");
-		}
-
-		transaction.beginRequest();
+		Transaction transaction = ActiveTransactionRegistry.INSTANCE.beginRequest(transactionId);
 		try {
 			// if no action is specified in the request, it's a rollback (since it's
 			// the only txn operation that does not require the action parameter).

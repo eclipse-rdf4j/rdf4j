@@ -288,14 +288,26 @@ public enum ActiveTransactionRegistry {
 
 	public Transaction getTransaction(UUID id) {
 		synchronized (primaryCache) {
-			// expire first: the lookup below would otherwise close an expired transaction and still return it
-			secondaryCache.cleanUp();
+			// A hit checks expiry and refreshes access at the same instant. A separate cleanup followed
+			// by a loading get could expire the entry during the refresh and return a closed transaction.
+			if (secondaryCache.getIfPresent(id) == null) {
+				// Drain expiry notifications first: the listener either keeps a busy transaction or closes it.
+				secondaryCache.cleanUp();
+			}
 			Transaction entry = primaryCache.getIfPresent(id);
 			if (entry == null) {
 				throw new RepositoryException("transaction with id " + id.toString() + " not registered.");
 			}
-			updateSecondaryCache(entry);
 			return entry;
+		}
+	}
+
+	/** Pin the transaction before cleanup can run between lookup and the start of request handling. */
+	Transaction beginRequest(UUID id) {
+		synchronized (primaryCache) {
+			Transaction transaction = getTransaction(id);
+			transaction.beginRequest();
+			return transaction;
 		}
 	}
 
