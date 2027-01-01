@@ -78,8 +78,9 @@ class LmdbRepairOwnerSamplingTest {
 			var account = direct.memoryAccount();
 			long budget = 82L << 20;
 			// Keep the shared budget as the limiting factor. Reclaim discarded seed and image scratch
-			// if needed before pricing the repair, leaving room for the restore and its worker waves.
-			LmdbSnapshotTestHeap.requireHeadroom(2 * budget);
+			// if needed before pricing the repair. Restore and worker waves can allocate another
+			// 148 MiB before collection, in addition to the two-budget forecast allowance.
+			LmdbSnapshotTestHeap.requireHeadroom(4 * budget);
 			try (var hold = account.tryCharge(MemoryKind.PENDING, account.availableBytes() - budget)) {
 				assertThat(hold).isNotNull();
 				assertThat(direct.buildNowForTest()).isTrue();

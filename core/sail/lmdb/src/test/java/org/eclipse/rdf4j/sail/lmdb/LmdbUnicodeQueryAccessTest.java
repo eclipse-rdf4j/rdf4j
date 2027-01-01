@@ -167,6 +167,8 @@ class LmdbUnicodeQueryAccessTest {
 			events.start();
 			logger.addAppender(events);
 			logger.setLevel(Level.INFO);
+			// Pricing requires the optional posting owner. Reclaim discarded seed data before restore admission.
+			LmdbSnapshotTestHeap.requireHeadroom();
 			repository.init();
 			assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
 			var backing = store.getBackingStore();

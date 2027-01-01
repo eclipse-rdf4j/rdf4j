@@ -271,6 +271,9 @@ class LmdbLexicalPostingPressureTest {
 
 	private static Result build(long room, boolean digits, int predicates, boolean folded, int prefix)
 			throws Exception {
+		// Each build checks shared-budget pressure independently. Observed allocation
+		// through publication was about 184 MiB including scratch.
+		LmdbSnapshotTestHeap.requireHeadroom(256L << 20);
 		System.setProperty("rdf4j.lmdb.adjacency.digitPostings", Boolean.toString(digits));
 		var account = new LmdbAdjacencyMemoryAccount(LIMIT);
 		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);

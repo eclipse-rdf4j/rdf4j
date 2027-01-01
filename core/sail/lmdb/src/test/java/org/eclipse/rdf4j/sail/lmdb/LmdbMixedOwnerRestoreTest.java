@@ -910,9 +910,9 @@ class LmdbMixedOwnerRestoreTest {
 
 	private static void prepareSinglePassRepair(File dir, Fixture fixture) throws Exception {
 		saveWithUnfundedOwner(dir, fixture);
-		// Discarded seed and image allocations can force a second scan of the repair range.
-		// As in LmdbSharedPostingRepairTest, allow for restore, private writers and publication.
-		LmdbSnapshotTestHeap.requireHeadroom(4L * KEYS * 128);
+		// A reused fork with just four times the 128-byte/key forecast can still lose coverage
+		// and replay both stripes. Allow for restore, private writers and publication together.
+		LmdbSnapshotTestHeap.requireHeadroom(3L * 4 * KEYS * 128);
 	}
 
 	private static void saveWithUnfundedOwner(File dir, Fixture fixture) throws Exception {
