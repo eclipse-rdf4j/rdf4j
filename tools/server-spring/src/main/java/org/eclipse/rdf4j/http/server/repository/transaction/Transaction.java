@@ -26,6 +26,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevel;
@@ -123,6 +124,9 @@ class Transaction implements AutoCloseable {
 	 * while the operation is being submitted.
 	 */
 	private final Map<Object, Long> activeOperations = new ConcurrentHashMap<>();
+
+	/** How many requests for this transaction are being handled. */
+	private final AtomicInteger requestsInProgress = new AtomicInteger();
 
 	/** Says when an operation was submitted. The registry that holds this transaction sets its own clock. */
 	private volatile Ticker clock = Ticker.systemTicker();
@@ -495,6 +499,22 @@ class Transaction implements AutoCloseable {
 	 */
 	boolean hasActiveOperations() {
 		return !activeOperations.isEmpty();
+	}
+
+	/**
+	 * Marks the start of a request for this transaction. The transaction does not expire until the matching call of
+	 * {@link #endRequest()}, which also covers the time between the end of an operation and of its request.
+	 */
+	void beginRequest() {
+		requestsInProgress.incrementAndGet();
+	}
+
+	void endRequest() {
+		requestsInProgress.decrementAndGet();
+	}
+
+	boolean hasRequestsInProgress() {
+		return requestsInProgress.get() > 0;
 	}
 
 	/**

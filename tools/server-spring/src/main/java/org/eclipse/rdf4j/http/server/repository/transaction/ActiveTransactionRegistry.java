@@ -142,16 +142,17 @@ public enum ActiveTransactionRegistry {
 						final Transaction entry = notification.getValue();
 						logger.debug("expired transaction to be removed {}", transactionId);
 						synchronized (primaryCache) {
-							if (entry.hasActiveOperations() && !exceedsOperationTimeout(entry)) {
+							boolean inUse = entry.hasActiveOperations() || entry.hasRequestsInProgress();
+							if (inUse && !exceedsOperationTimeout(entry)) {
 								// A client waiting for an operation to return, such as a long commit, does not
 								// ping. Closing the transaction now would interrupt that operation.
 								getSecondaryCache().put(transactionId, entry);
-								logger.debug("kept expired transaction {} with an operation in flight", transactionId);
+								logger.debug("kept expired transaction {} that is in use", transactionId);
 							} else {
 								if (entry.hasActiveOperations()) {
 									warnOfOperationTimeout(entry);
 								}
-								// no operation active, or one that has been for too long: decommission this entry
+								// not in use, or with an operation in flight for too long: decommission this entry
 								primaryCache.invalidate(transactionId);
 								logger.debug("deregistered expired transaction {}", transactionId);
 								try {
