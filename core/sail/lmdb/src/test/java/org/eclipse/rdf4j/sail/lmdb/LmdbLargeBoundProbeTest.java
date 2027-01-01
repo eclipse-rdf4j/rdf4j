@@ -47,6 +47,119 @@ class LmdbLargeBoundProbeTest {
 	private static final String SELECT = "SELECT ?s ?o WHERE { ";
 
 	@Test
+	void splicedTailFenceUsesUnsignedIds() {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var sampling = new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL).fixedFolded(true);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		int boundary = 9 * 4096 + 3;
+		int end = 18 * 4096 + 9;
+		var telemetry = new LmdbPostingTelemetry();
+		var report = new SingletonSet();
+		report.setRuntimeTelemetryEnabled(true);
+		try (var front = LmdbTrigramIndex.createWorker(account, sampling, end, alphabet, false);
+				var back = LmdbTrigramIndex.createWorker(account, sampling, end, alphabet, false);
+				var scope = new LmdbRuntimeProperties(null, telemetry).activateSail()) {
+			long last = Long.MIN_VALUE + 256 + ValueIds.T_LITERAL;
+			var text = "com".toCharArray();
+			for (int i = 0; i < end; i++) {
+				(i < boundary ? front : back).add(last - (end - 1L - i) * 256, text, text.length, 1);
+			}
+			front.sealWorker();
+			back.sealWorker();
+			front.absorbWorker(back);
+			front.finishPublication();
+			assertThat(front.orderedFrames("com", true, end)).isNull();
+			var screen = front.foldedExclusions("com", true, bytes -> bytes < 4096);
+			assertThat(screen).isNotNull();
+			assertThat(screen.test(last - 512)).isFalse();
+			assertThat(screen.test(last)).isFalse();
+			assertThat(screen.test(last + 256)).isTrue();
+			telemetry.report(report);
+			assertThat(report.getLongMetricActual("lexicalFoldedTailProbesActual")).isEqualTo(2);
+			assertThat(report.getLongMetricActual("lexicalFoldedFenceMissesActual")).isOne();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void boundProbeSkipsLargeDisjointSuffix(@TempDir File directory) throws Exception {
+		var store = new LmdbStore(directory, MappedPostingFixture.config(true)
+				.setInlineLiterals(false)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setDirectAdjacencyMaxBytes(512L << 20));
+		var repo = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account;
+		try (var writer = repo.getConnection()) {
+			var direct = store.getBackingStore().directAdjacencyStore();
+			account = direct.memoryAccount();
+
+			var vf = writer.getValueFactory();
+			var label = vf.createIRI(LABEL);
+			var company = vf.createIRI("urn:company");
+			var type = vf.createIRI("urn:type");
+			for (int i = 0; i < 262144; i++) {
+				if (i % 16384 == 0) {
+					writer.begin();
+				}
+				writer.add(vf.createIRI("urn:label:" + (i / 2)), label,
+						vf.createLiteral((i < 2048 ? "other-" : "com-") + i, "en"));
+				if (i % 16384 == 16383) {
+					writer.commit();
+				}
+			}
+			var last = vf.createLiteral("Com", "en");
+			writer.add(vf.createIRI("urn:a"), label, last);
+			writer.begin();
+			writer.add(vf.createIRI("urn:a"), type, company);
+			for (int i = 0; i < 1024; i++) {
+				var subject = vf.createIRI("urn:late:" + i);
+				writer.add(subject, type, company);
+				writer.add(subject, label, vf.createLiteral("late-" + i, "en"));
+			}
+			writer.commit();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			var values = store.getBackingStore().valueStore();
+			long upper = values.getId(last);
+			var telemetry = new LmdbPostingTelemetry();
+			var report = new SingletonSet();
+			report.setRuntimeTelemetryEnabled(true);
+			try (var pin = direct.acquire(direct.publishedStateForTest().appliedRevision());
+					var view = direct.adjacency(pin, values.getId(label), false, true);
+					var scope = new LmdbRuntimeProperties(null, telemetry).activateSail()) {
+				var screen = LmdbLiteralPostingLookup.exclusions(view, "com", true, bytes -> bytes <= 1024);
+				assertThat(screen).isNotNull();
+				assertThat(screen.test(upper)).isFalse();
+				for (int i = 0; i < 1024; i++) {
+					long id = values.getId(vf.createLiteral("late-" + i, "en"));
+					assertThat(Long.compareUnsigned(id, upper)).isPositive();
+					assertThat(screen.test(id)).isTrue();
+				}
+			}
+			telemetry.report(report);
+			var query = (SailTupleQuery) writer.prepareTupleQuery(SELECT + "?s <urn:type> <urn:company> . "
+					+ "?s <" + LABEL + "> ?o FILTER(CONTAINS(STR(?o), 'Com')) }");
+			query.setLmdbResultCacheRequested(false);
+			query.setIncludeInferred(false);
+			try (var rows = query.evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("o"))).containsExactly(last);
+			}
+			var root = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(root.getStringMetricActual("nativeDecision.ROW.0")).startsWith("winner=factorizedRows");
+			assertThat(work(root, "lexicalCandidateIdsActual")).isZero();
+			long probes = work(root, "lexicalMembershipProbesActual");
+			assertThat(probes).isGreaterThan(900);
+			assertThat(work(root, "lexicalFoldedTailProbesActual")).isLessThanOrEqualTo(1);
+			assertThat(work(root, "lexicalFoldedFenceMissesActual")).isGreaterThanOrEqualTo(probes - 1);
+			assertThat(report.getLongMetricActual("lexicalFoldedTailProbesActual")).isOne();
+			assertThat(report.getLongMetricActual("lexicalFoldedFenceMissesActual")).isEqualTo(1024);
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void longerConstantKeepsResidualAndRejectsDisjointIds(@TempDir File directory) throws Exception {
 		var store = new LmdbStore(directory,
 				MappedPostingFixture.config(true)

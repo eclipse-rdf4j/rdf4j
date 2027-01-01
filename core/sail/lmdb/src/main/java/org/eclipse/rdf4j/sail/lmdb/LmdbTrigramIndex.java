@@ -1961,7 +1961,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		for (var part = driver; part != null; part = part.older) {
 			LmdbLexicalIdSort.checkpoint();
 			last[--count] = part.id(part.size - 1);
-			probes[count] = segmentExclusions(part);
+			probes[count] = segmentExclusions(part, last[count]);
 		}
 		return id -> {
 			int low = 0;
@@ -1979,6 +1979,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	private static LongPredicate segmentExclusions(Posting driver) {
+		// The order proof already visited this heap tail. Keep its upper fence for the pinned cursor.
+		return segmentExclusions(driver, driver.id(driver.size - 1));
+	}
+
+	private static LongPredicate segmentExclusions(Posting driver, long last) {
 		var blocks = new LmdbLexicalPostingBlock[driver.sealed == null ? 0 : driver.sealed.count];
 		for (var block = driver.sealed; block != null; block = block.previous) {
 			if (Thread.currentThread().isInterrupted()) {
@@ -1999,8 +2004,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				}
 			}
 			var block = low == blocks.length ? null : blocks[low];
-			long first = block == null ? driver.id(0) : block.base;
-			boolean excluded = Long.compareUnsigned(id, first) < 0;
+			boolean excluded = block != null ? Long.compareUnsigned(id, block.base) < 0
+					: Long.compareUnsigned(id, last) > 0 || Long.compareUnsigned(id, driver.id(0)) < 0;
 			if (telemetry != null) {
 				telemetry.foldedProbe(excluded, block == null);
 			}
