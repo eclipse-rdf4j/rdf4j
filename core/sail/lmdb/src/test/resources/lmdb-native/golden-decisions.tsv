@@ -16,6 +16,7 @@ cycle4ValuesFilteredOrdered	spoc,posc	lmdbOnly	Reduced	executionPath	-	orderedFu
 cycle3GroupedInterest	spoc,posc	lmdbOnly	Order	Decision 1: ORDER BY dispatch	direct	orderedFullSort	-	orderedFullSort	
 cycle3GroupedInterest	spoc,posc	lmdbOnly	Order	Decision 2: GROUP BY dispatch	normal	wcoj	-	wcoj,packedFtreeAggregate(serial),factorizedTail,janinoAggregate,irAggregate,irAggregateInterpreted,nestedLoop	packedFtreeAggregate(parallel),parallelAggregation,irAggregateParallel,irAggregateParallelInterpreted
 cycle3GroupedInterest	spoc,posc	lmdbOnly	Order/Projection/Extension/Extension/Filter	executionPath	-	wcoj	-	-	-
+cycle3GroupedInterest	spoc,posc	lmdbOnly	Order	executionPath	-	orderedFullSort	-	-	-
 cycle5ValuesCountMailboxHomepage	spoc,posc	lmdbOnly	Projection	Decision 1: GROUP BY dispatch	normal	wcoj	-	wcoj,packedFtreeAggregate(serial),factorizedTail,irAggregate,irAggregateInterpreted,nestedLoop	packedFtreeAggregate(parallel),parallelAggregation,janinoAggregate,irAggregateParallel,irAggregateParallelInterpreted
 cycle5ValuesCountMailboxHomepage	spoc,posc	lmdbOnly	Projection/Extension/Group ()	executionPath	-	wcoj	-	-	-
 cycle5ValuesDistinctMailboxOrdered	spoc,posc	lmdbOnly	Reduced	Decision 1: ORDER BY general fallback	direct	orderedFullSort	-	orderedFullSort	
@@ -44,6 +45,7 @@ distinctCities	spoc,posc	lmdbOnly	Distinct	executionPath	-	chunkPipeline	-	-	-
 groupedFanOut	spoc,posc	lmdbOnly	Slice 	Decision 1: ORDER BY dispatch	direct	orderedTopK	-	orderedTopK	
 groupedFanOut	spoc,posc	lmdbOnly	Slice 	Decision 2: GROUP BY dispatch	normal	nestedLoop	-	nestedLoop,irAggregate,irAggregateInterpreted,orderedSinglePatternGroups	packedFtreeAggregate(parallel),parallelAggregation,irAggregateParallel,irAggregateParallelInterpreted
 groupedFanOut	spoc,posc	lmdbOnly	Slice (limit=5)/Order/Projection/Extension/Group (a)	executionPath	-	singleSlotGroups	-	-	-
+groupedFanOut	spoc,posc	lmdbOnly	Slice (limit=5)/Order	executionPath	-	orderedTopK	-	-	-
 optionalNick	spoc,posc	lmdbOnly	Projection	Decision 1: row/join dispatch	normal	irKernel	-	irKernel,batch,irKernelParallel,irKernelParallelInterpreted,irKernelInterpreted,nestedLoop	prefixRun,factorizedRows,parallelPipelines,irKernelWildcard,irKernelWildcardInterpreted,adaptiveFilterPlacement
 optionalNick	spoc,posc	lmdbOnly	Projection	executionPath	-	irKernel	-	-	-
 filterAge	spoc,posc	lmdbOnly	Projection	Decision 1: row/join dispatch	normal	factorizedRows	-	factorizedRows,packedFtree(serial),irKernel,irKernelInterpreted,adaptiveFilterPlacement,nestedLoop	prefixRun,packedFtree(parallel),mergeJoin,hashJoin,batch,parallelPipelines,irKernelParallel,irKernelParallelInterpreted,irKernelWildcard,irKernelWildcardInterpreted
@@ -69,6 +71,7 @@ cycle4ValuesFilteredOrdered	spoc,posc	adjacency	Reduced	executionPath	-	orderedF
 cycle3GroupedInterest	spoc,posc	adjacency	Order	Decision 1: ORDER BY dispatch	direct	orderedFullSort	-	orderedFullSort	
 cycle3GroupedInterest	spoc,posc	adjacency	Order	Decision 2: GROUP BY dispatch	normal	wcoj	-	wcoj,packedFtreeAggregate(serial),factorizedTail,janinoAggregate,irAggregate,irAggregateInterpreted,nestedLoop	packedFtreeAggregate(parallel),parallelAggregation,irAggregateParallel,irAggregateParallelInterpreted
 cycle3GroupedInterest	spoc,posc	adjacency	Order/Projection/Extension/Extension/Filter	executionPath	-	wcoj	-	-	-
+cycle3GroupedInterest	spoc,posc	adjacency	Order	executionPath	-	orderedFullSort	-	-	-
 cycle5ValuesCountMailboxHomepage	spoc,posc	adjacency	Projection	Decision 1: GROUP BY dispatch	normal	wcoj	-	wcoj,packedFtreeAggregate(serial),factorizedTail,irAggregate,irAggregateInterpreted,nestedLoop	packedFtreeAggregate(parallel),parallelAggregation,janinoAggregate,irAggregateParallel,irAggregateParallelInterpreted
 cycle5ValuesCountMailboxHomepage	spoc,posc	adjacency	Projection/Extension/Group ()	executionPath	-	wcoj	-	-	-
 cycle5ValuesDistinctMailboxOrdered	spoc,posc	adjacency	Reduced	Decision 1: ORDER BY general fallback	direct	orderedFullSort	-	orderedFullSort	
@@ -97,6 +100,7 @@ distinctCities	spoc,posc	adjacency	Distinct	executionPath	-	chunkPipeline	-	-	-
 groupedFanOut	spoc,posc	adjacency	Slice 	Decision 1: ORDER BY dispatch	direct	orderedTopK	-	orderedTopK	
 groupedFanOut	spoc,posc	adjacency	Slice 	Decision 2: GROUP BY dispatch	normal	structuralCount(serial)	-	structuralCount(serial),structuralCount(parallel),adjacencyAggregate,prefixRunGroups,irAggregate,irAggregateInterpreted,orderedSinglePatternGroups,nestedLoop	packedFtreeAggregate(parallel),parallelAggregation,irAggregateParallel,irAggregateParallelInterpreted
 groupedFanOut	spoc,posc	adjacency	Slice (limit=5)/Order/Projection/Extension/Group (a)	executionPath	-	adjacencyAggregate	-	-	-
+groupedFanOut	spoc,posc	adjacency	Slice (limit=5)/Order	executionPath	-	orderedTopK	-	-	-
 optionalNick	spoc,posc	adjacency	Projection	Decision 1: row/join dispatch	normal	irKernel	-	irKernel,batch,irKernelParallel,irKernelParallelInterpreted,irKernelInterpreted,nestedLoop	prefixRun,factorizedRows,parallelPipelines,irKernelWildcard,irKernelWildcardInterpreted,adaptiveFilterPlacement
 optionalNick	spoc,posc	adjacency	Projection	executionPath	-	irKernel	-	-	-
 filterAge	spoc,posc	adjacency	Projection	Decision 1: row/join dispatch	normal	factorizedRows	-	factorizedRows,irKernel,irKernelInterpreted,nestedLoop	prefixRun,packedFtree(serial),packedFtree(parallel),mergeJoin,hashJoin,batch,parallelPipelines,irKernelParallel,irKernelParallelInterpreted,irKernelWildcard,irKernelWildcardInterpreted,adaptiveFilterPlacement
@@ -117,11 +121,12 @@ cycle3DistinctCityOrdered	spoc	lmdbOnly	Reduced	Decision 1: ORDER BY general fal
 cycle3DistinctCityOrdered	spoc	lmdbOnly	Reduced	Decision 2: row/join dispatch (ORDER BY fallback input)	normal	irKernel	-	irKernel,wcoj,factorizedRows,irKernelInterpreted,nestedLoop	packedFtree(serial),packedFtree(parallel),mergeJoin,hashJoin,batch,parallelPipelines,irKernelParallel,irKernelParallelInterpreted,irKernelWildcard,irKernelWildcardInterpreted,adaptiveFilterPlacement
 cycle3DistinctCityOrdered	spoc	lmdbOnly	Reduced	executionPath	-	irKernel | orderedFullSort	-	-	-
 cycle4ValuesFilteredOrdered	spoc	lmdbOnly	Reduced	Decision 1: ORDER BY general fallback	direct	orderedFullSort	-	orderedFullSort	
-cycle4ValuesFilteredOrdered	spoc	lmdbOnly	Reduced	Decision 2: row/join dispatch (ORDER BY fallback input)	normal	factorizedRows	-	factorizedRows,wcoj,irKernel,irKernelInterpreted,nestedLoop	packedFtree(serial),packedFtree(parallel),mergeJoin,hashJoin,batch,parallelPipelines,irKernelParallel,irKernelParallelInterpreted,irKernelWildcard,irKernelWildcardInterpreted,adaptiveFilterPlacement
-cycle4ValuesFilteredOrdered	spoc	lmdbOnly	Reduced	executionPath	-	factorizedRows(prefix=chain) | orderedFullSort	-	-	-
+cycle4ValuesFilteredOrdered	spoc	lmdbOnly	Reduced	Decision 2: row/join dispatch (ORDER BY fallback input)	normal	wcoj	-	wcoj,factorizedRows,irKernel,irKernelInterpreted,nestedLoop	packedFtree(serial),packedFtree(parallel),mergeJoin,hashJoin,batch,parallelPipelines,irKernelParallel,irKernelParallelInterpreted,irKernelWildcard,irKernelWildcardInterpreted,adaptiveFilterPlacement
+cycle4ValuesFilteredOrdered	spoc	lmdbOnly	Reduced	executionPath	-	orderedFullSort | wcoj	-	-	-
 cycle3GroupedInterest	spoc	lmdbOnly	Order	Decision 1: ORDER BY dispatch	direct	orderedFullSort	-	orderedFullSort	
 cycle3GroupedInterest	spoc	lmdbOnly	Order	Decision 2: GROUP BY dispatch	normal	nestedLoop	-	nestedLoop,wcoj,packedFtreeAggregate(serial),factorizedTail,janinoAggregate,irAggregate,irAggregateInterpreted	packedFtreeAggregate(parallel),parallelAggregation,irAggregateParallel,irAggregateParallelInterpreted
 cycle3GroupedInterest	spoc	lmdbOnly	Order/Projection/Extension/Extension/Filter	executionPath	-	singleSlotGroups	-	-	-
+cycle3GroupedInterest	spoc	lmdbOnly	Order	executionPath	-	orderedFullSort	-	-	-
 cycle5ValuesCountMailboxHomepage	spoc	lmdbOnly	Projection	Decision 1: GROUP BY dispatch	normal	wcoj	-	wcoj,packedFtreeAggregate(serial),factorizedTail,irAggregate,irAggregateInterpreted,nestedLoop	packedFtreeAggregate(parallel),parallelAggregation,janinoAggregate,irAggregateParallel,irAggregateParallelInterpreted
 cycle5ValuesCountMailboxHomepage	spoc	lmdbOnly	Projection/Extension/Group ()	executionPath	-	wcoj	-	-	-
 cycle5ValuesDistinctMailboxOrdered	spoc	lmdbOnly	Reduced	Decision 1: ORDER BY general fallback	direct	orderedFullSort	-	orderedFullSort	
@@ -150,6 +155,7 @@ distinctCities	spoc	lmdbOnly	Distinct	executionPath	-	chunkPipeline	-	-	-
 groupedFanOut	spoc	lmdbOnly	Slice 	Decision 1: ORDER BY dispatch	direct	orderedTopK	-	orderedTopK	
 groupedFanOut	spoc	lmdbOnly	Slice 	Decision 2: GROUP BY dispatch	normal	nestedLoop	-	nestedLoop,irAggregate,irAggregateInterpreted,orderedSinglePatternGroups	packedFtreeAggregate(parallel),parallelAggregation,irAggregateParallel,irAggregateParallelInterpreted
 groupedFanOut	spoc	lmdbOnly	Slice (limit=5)/Order/Projection/Extension/Group (a)	executionPath	-	singleSlotGroups	-	-	-
+groupedFanOut	spoc	lmdbOnly	Slice (limit=5)/Order	executionPath	-	orderedTopK	-	-	-
 optionalNick	spoc	lmdbOnly	Projection	Decision 1: row/join dispatch	normal	irKernel	-	irKernel,batch,irKernelParallel,irKernelParallelInterpreted,irKernelInterpreted,nestedLoop	prefixRun,factorizedRows,parallelPipelines,irKernelWildcard,irKernelWildcardInterpreted,adaptiveFilterPlacement
 optionalNick	spoc	lmdbOnly	Projection	executionPath	-	irKernel	-	-	-
 filterAge	spoc	lmdbOnly	Projection	Decision 1: row/join dispatch	normal	factorizedRows	-	factorizedRows,packedFtree(serial),irKernel,irKernelInterpreted,adaptiveFilterPlacement,nestedLoop	prefixRun,packedFtree(parallel),mergeJoin,hashJoin,batch,parallelPipelines,irKernelParallel,irKernelParallelInterpreted,irKernelWildcard,irKernelWildcardInterpreted
@@ -175,6 +181,7 @@ cycle4ValuesFilteredOrdered	spoc,posc,ospc,cspo	lmdbOnly	Reduced	executionPath	-
 cycle3GroupedInterest	spoc,posc,ospc,cspo	lmdbOnly	Order	Decision 1: ORDER BY dispatch	direct	orderedFullSort	-	orderedFullSort	
 cycle3GroupedInterest	spoc,posc,ospc,cspo	lmdbOnly	Order	Decision 2: GROUP BY dispatch	normal	wcoj	-	wcoj,packedFtreeAggregate(serial),factorizedTail,janinoAggregate,irAggregate,irAggregateInterpreted,nestedLoop	packedFtreeAggregate(parallel),parallelAggregation,irAggregateParallel,irAggregateParallelInterpreted
 cycle3GroupedInterest	spoc,posc,ospc,cspo	lmdbOnly	Order/Projection/Extension/Extension/Filter	executionPath	-	wcoj	-	-	-
+cycle3GroupedInterest	spoc,posc,ospc,cspo	lmdbOnly	Order	executionPath	-	orderedFullSort	-	-	-
 cycle5ValuesCountMailboxHomepage	spoc,posc,ospc,cspo	lmdbOnly	Projection	Decision 1: GROUP BY dispatch	normal	wcoj	-	wcoj,packedFtreeAggregate(serial),factorizedTail,irAggregate,irAggregateInterpreted,nestedLoop	packedFtreeAggregate(parallel),parallelAggregation,janinoAggregate,irAggregateParallel,irAggregateParallelInterpreted
 cycle5ValuesCountMailboxHomepage	spoc,posc,ospc,cspo	lmdbOnly	Projection/Extension/Group ()	executionPath	-	wcoj	-	-	-
 cycle5ValuesDistinctMailboxOrdered	spoc,posc,ospc,cspo	lmdbOnly	Reduced	Decision 1: ORDER BY general fallback	direct	orderedFullSort	-	orderedFullSort	
@@ -203,6 +210,7 @@ distinctCities	spoc,posc,ospc,cspo	lmdbOnly	Distinct	executionPath	-	chunkPipeli
 groupedFanOut	spoc,posc,ospc,cspo	lmdbOnly	Slice 	Decision 1: ORDER BY dispatch	direct	orderedTopK	-	orderedTopK	
 groupedFanOut	spoc,posc,ospc,cspo	lmdbOnly	Slice 	Decision 2: GROUP BY dispatch	normal	nestedLoop	-	nestedLoop,irAggregate,irAggregateInterpreted,orderedSinglePatternGroups	packedFtreeAggregate(parallel),parallelAggregation,irAggregateParallel,irAggregateParallelInterpreted
 groupedFanOut	spoc,posc,ospc,cspo	lmdbOnly	Slice (limit=5)/Order/Projection/Extension/Group (a)	executionPath	-	singleSlotGroups	-	-	-
+groupedFanOut	spoc,posc,ospc,cspo	lmdbOnly	Slice (limit=5)/Order	executionPath	-	orderedTopK	-	-	-
 optionalNick	spoc,posc,ospc,cspo	lmdbOnly	Projection	Decision 1: row/join dispatch	normal	irKernel	-	irKernel,batch,irKernelParallel,irKernelParallelInterpreted,irKernelInterpreted,nestedLoop	prefixRun,factorizedRows,parallelPipelines,irKernelWildcard,irKernelWildcardInterpreted,adaptiveFilterPlacement
 optionalNick	spoc,posc,ospc,cspo	lmdbOnly	Projection	executionPath	-	irKernel	-	-	-
 filterAge	spoc,posc,ospc,cspo	lmdbOnly	Projection	Decision 1: row/join dispatch	normal	factorizedRows	-	factorizedRows,packedFtree(serial),irKernel,irKernelInterpreted,adaptiveFilterPlacement,nestedLoop	prefixRun,packedFtree(parallel),mergeJoin,hashJoin,batch,parallelPipelines,irKernelParallel,irKernelParallelInterpreted,irKernelWildcard,irKernelWildcardInterpreted
@@ -228,6 +236,7 @@ cycle4ValuesFilteredOrdered	spoc,posc,ospc,cspo	adjacency	Reduced	executionPath	
 cycle3GroupedInterest	spoc,posc,ospc,cspo	adjacency	Order	Decision 1: ORDER BY dispatch	direct	orderedFullSort	-	orderedFullSort	
 cycle3GroupedInterest	spoc,posc,ospc,cspo	adjacency	Order	Decision 2: GROUP BY dispatch	normal	wcoj	-	wcoj,packedFtreeAggregate(serial),factorizedTail,janinoAggregate,irAggregate,irAggregateInterpreted,nestedLoop	packedFtreeAggregate(parallel),parallelAggregation,irAggregateParallel,irAggregateParallelInterpreted
 cycle3GroupedInterest	spoc,posc,ospc,cspo	adjacency	Order/Projection/Extension/Extension/Filter	executionPath	-	wcoj	-	-	-
+cycle3GroupedInterest	spoc,posc,ospc,cspo	adjacency	Order	executionPath	-	orderedFullSort	-	-	-
 cycle5ValuesCountMailboxHomepage	spoc,posc,ospc,cspo	adjacency	Projection	Decision 1: GROUP BY dispatch	normal	wcoj	-	wcoj,packedFtreeAggregate(serial),factorizedTail,irAggregate,irAggregateInterpreted,nestedLoop	packedFtreeAggregate(parallel),parallelAggregation,janinoAggregate,irAggregateParallel,irAggregateParallelInterpreted
 cycle5ValuesCountMailboxHomepage	spoc,posc,ospc,cspo	adjacency	Projection/Extension/Group ()	executionPath	-	wcoj	-	-	-
 cycle5ValuesDistinctMailboxOrdered	spoc,posc,ospc,cspo	adjacency	Reduced	Decision 1: ORDER BY general fallback	direct	orderedFullSort	-	orderedFullSort	
@@ -256,6 +265,7 @@ distinctCities	spoc,posc,ospc,cspo	adjacency	Distinct	executionPath	-	chunkPipel
 groupedFanOut	spoc,posc,ospc,cspo	adjacency	Slice 	Decision 1: ORDER BY dispatch	direct	orderedTopK	-	orderedTopK	
 groupedFanOut	spoc,posc,ospc,cspo	adjacency	Slice 	Decision 2: GROUP BY dispatch	normal	structuralCount(serial)	-	structuralCount(serial),structuralCount(parallel),adjacencyAggregate,prefixRunGroups,irAggregate,irAggregateInterpreted,orderedSinglePatternGroups,nestedLoop	packedFtreeAggregate(parallel),parallelAggregation,irAggregateParallel,irAggregateParallelInterpreted
 groupedFanOut	spoc,posc,ospc,cspo	adjacency	Slice (limit=5)/Order/Projection/Extension/Group (a)	executionPath	-	adjacencyAggregate	-	-	-
+groupedFanOut	spoc,posc,ospc,cspo	adjacency	Slice (limit=5)/Order	executionPath	-	orderedTopK	-	-	-
 optionalNick	spoc,posc,ospc,cspo	adjacency	Projection	Decision 1: row/join dispatch	normal	irKernel	-	irKernel,batch,irKernelParallel,irKernelParallelInterpreted,irKernelInterpreted,nestedLoop	prefixRun,factorizedRows,parallelPipelines,irKernelWildcard,irKernelWildcardInterpreted,adaptiveFilterPlacement
 optionalNick	spoc,posc,ospc,cspo	adjacency	Projection	executionPath	-	irKernel	-	-	-
 filterAge	spoc,posc,ospc,cspo	adjacency	Projection	Decision 1: row/join dispatch	normal	factorizedRows	-	factorizedRows,irKernel,irKernelInterpreted,nestedLoop	prefixRun,packedFtree(serial),packedFtree(parallel),mergeJoin,hashJoin,batch,parallelPipelines,irKernelParallel,irKernelParallelInterpreted,irKernelWildcard,irKernelWildcardInterpreted,adaptiveFilterPlacement

@@ -265,6 +265,20 @@ class LmdbNativeGoldenDecisionsTest {
 			if (adjacency) {
 				checkGroupedCounts(repository);
 			}
+			if ("spoc".equals(indexes) && !adjacency) {
+				// The single-index plan now chooses the cycle join over a factorized prefix.
+				// Check the complete ordered projection independently of the strategy fixture.
+				try (var connection = repository.getConnection()) {
+					String query = QueryScenario.CYCLE4_VALUES_FILTERED_ORDERED.query();
+					var nativeRows = results(connection, query);
+					System.setProperty(NATIVE_FLAG, "false");
+					try {
+						assertThat(nativeRows).isNotEmpty().containsExactlyElementsOf(results(connection, query));
+					} finally {
+						System.setProperty(NATIVE_FLAG, "true");
+					}
+				}
+			}
 		} finally {
 			repository.shutDown();
 			FileUtils.deleteDirectory(dataDir.toFile());
