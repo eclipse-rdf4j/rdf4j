@@ -171,13 +171,14 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 		if (languages instanceof LmdbNativePagePredicate.TagEquality equality) {
 			long key = LmdbNativePagePredicate.Language.membershipKey(equality.tag(), row);
 			if (key != 0 && row.source.hasTrigramMembership(pattern.p.constant, key)) {
-				return MaskTree.leaf(key);
+				return MaskTree.language(key, equality.tag());
 			}
 		} else if (languages instanceof LmdbNativePagePredicate.TagUnion union) {
 			long left = LmdbNativePagePredicate.Language.membershipKey(union.left().tag(), row);
 			long right = LmdbNativePagePredicate.Language.membershipKey(union.right().tag(), row);
 			if (left != 0 && right != 0) {
-				var tree = new MaskTree(0, MaskTree.leaf(left), MaskTree.leaf(right), 2, true, "(x|x)");
+				var tree = new MaskTree(0, MaskTree.language(left, union.left().tag()),
+						MaskTree.language(right, union.right().tag()), 2, true, "(x|x)");
 				return tree.promising(row.source, pattern.p.constant) ? tree : null;
 			}
 		}
@@ -426,8 +427,18 @@ record LmdbNativeStructuralFilter(int slot, NativeScalarPlan plan, int acceptedK
 					: new MaskTree(key, null, null, 1, false, "x", probe, null, group);
 		}
 
-		private static MaskTree leaf(long key) {
-			return new MaskTree(key, null, null, 1, false, "x");
+		// A group skipped during training has no learned row bits. Its absence proof
+		// still rejects that tag on this pinned view, but never establishes acceptance.
+		private static MaskTree language(long key, String tag) {
+			return new MaskTree(key, null, null, 1, false, "x", null, null,
+					new GroupExclusion(GroupField.LANGUAGE, tag, null));
+		}
+
+		long learnedGroupBytes() {
+			if (left != null) {
+				return left.learnedGroupBytes() + right.learnedGroupBytes();
+			}
+			return group == null ? 0 : GroupExclusion.BYTES;
 		}
 
 		boolean promising(NativeLmdbQuerySource source, long predicate) {

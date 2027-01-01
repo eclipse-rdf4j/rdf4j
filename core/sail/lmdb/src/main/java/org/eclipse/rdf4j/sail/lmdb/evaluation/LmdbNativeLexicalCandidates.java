@@ -343,7 +343,8 @@ final class LmdbNativeLexicalCandidates {
 
 		private static MembershipFilter borrow(long predicate, int slot, RowState row, MaskTree mask, int capacity,
 				NativeBooleanFilter filter, Scope scope) throws IOException {
-			long bytes = 65536L + 256 + (capacity > 0
+			// Exclusion-only trees reserve their probes separately when built below.
+			long bytes = 65536L + 256 + (mask == null ? 0 : mask.learnedGroupBytes()) + (capacity > 0
 					? 2L * PostingFilter.WINDOW * Long.BYTES + (long) capacity * Integer.BYTES
 					: 32L + 2L * SAMPLE * Long.BYTES);
 			var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes);

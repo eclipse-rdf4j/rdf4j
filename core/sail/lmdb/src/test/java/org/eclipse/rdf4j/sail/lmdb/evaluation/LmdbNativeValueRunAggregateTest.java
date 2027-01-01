@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -1811,13 +1812,14 @@ class LmdbNativeValueRunAggregateTest {
 					var ask = actual.prepareBooleanQuery(text);
 					assertThat(ask.evaluate()).isEqualTo(generic.prepareBooleanQuery(text).evaluate())
 							.isEqualTo(tag.equals("en"));
-					String work = ask.explain(Explanation.Level.Telemetry).toString();
+					var explanation = ask.explain(Explanation.Level.Telemetry);
+					String work = explanation.toString();
 					if (tag.equals("en")) {
 						assertThat(work).contains("lexicalLanguageVerificationsActual=");
 					} else if (postings) {
 						assertThat(work).containsPattern("lexicalCandidateIdsActual=32\\b")
-								.containsPattern("lexicalLanguageRejectsActual=32\\b")
 								.doesNotContain("lexicalLanguageVerificationsActual=");
+						assertThat(languageRejects(explanation.toGenericPlanNode())).isEqualTo(32);
 					} else {
 						assertThat(work).containsPattern("lexicalLanguageRejectsActual=64\\b")
 								.doesNotContain("lexicalLanguageVerificationsActual=");
@@ -1843,11 +1845,12 @@ class LmdbNativeValueRunAggregateTest {
 							.containsExactlyInAnyOrderElementsOf(QueryResults.asList(reference));
 					assertThat(bag.stream().filter(row -> !row.hasBinding("c")).count()).isEqualTo(grouped ? 1 : 8);
 				}
-				String work = request.explain(Explanation.Level.Telemetry).toString();
+				var explanation = request.explain(Explanation.Level.Telemetry);
+				String work = explanation.toString();
 				if (postings) {
 					assertThat(work).containsPattern("lexicalCandidateIdsActual=32\\b")
-							.containsPattern("lexicalLanguageRejectsActual=16\\b")
 							.containsPattern("lexicalLanguageVerificationsActual=16\\b");
+					assertThat(languageRejects(explanation.toGenericPlanNode())).isEqualTo(16);
 				} else {
 					assertThat(work).containsPattern("lexicalLanguageRejectsActual=32\\b")
 							.containsPattern("lexicalLanguageVerificationsActual=32\\b");
@@ -1867,16 +1870,29 @@ class LmdbNativeValueRunAggregateTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	void learnedLanguageScreensRepeatedObjectsInLongNestedJoin(@TempDir File dir) {
-		checkLongNestedLanguage(dir, false);
+		checkLongNestedLanguage(dir, LanguageJoin.REPEATED);
 	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
 	void learnedLanguageScreensObjectsAlreadyBoundByEarlierPredicate(@TempDir File dir) {
-		checkLongNestedLanguage(dir, true);
+		checkLongNestedLanguage(dir, LanguageJoin.OFFERED);
 	}
 
-	private static void checkLongNestedLanguage(File dir, boolean offered) {
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void learnedLanguageUnionRejectsOnlyWhenBothTagsAbsent(@TempDir File dir) {
+		checkLongNestedLanguage(dir, LanguageJoin.UNION);
+	}
+
+	private enum LanguageJoin {
+		REPEATED,
+		OFFERED,
+		UNION
+	}
+
+	private static void checkLongNestedLanguage(File dir, LanguageJoin shape) {
+		boolean offered = shape == LanguageJoin.OFFERED;
 		var store = new LmdbStore(dir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyBuildOnStart(false)
@@ -1899,8 +1915,10 @@ class LmdbNativeValueRunAggregateTest {
 						}
 					}
 					for (int i = start; i < Math.min(start + 512, 8257); i++) {
-						boolean french = i < 2048 || i >= 4096 && i % 64 < 32;
-						var value = vf.createLiteral((french ? "French " : "English ") + i, french ? "fr" : "en");
+						boolean german = shape == LanguageJoin.UNION && i == 0;
+						boolean french = !german && (i < 2048 || i >= 4096 && i % 64 < 32);
+						String tag = french ? "fr" : german ? "de" : "en";
+						var value = vf.createLiteral((french ? "French " : german ? "German " : "English ") + i, tag);
 						con.add(vf.createIRI("urn:s" + (i % 32)), label, value);
 						if (i < 16 || i >= 2048 && i < 2064) {
 							for (int j = 0; j < 4; j++) {
@@ -1936,12 +1954,25 @@ class LmdbNativeValueRunAggregateTest {
 			seed.setLmdbResultCacheRequested(false);
 			seed.setForcedLmdbExecutionStrategy("nestedLoop");
 			try (var rows = seed.evaluate()) {
-				assertThat(rows.stream().count()).isEqualTo(4385);
+				assertThat(rows.stream().count()).isEqualTo(shape == LanguageJoin.UNION ? 4385 - 17 : 4385);
 			}
 			assertThat(seed.explain(Explanation.Level.Telemetry).toString())
 					.contains("direction=object-to-subject")
 					.containsPattern("lexicalMembershipPagesActual=[1-9]");
 
+			if (shape == LanguageJoin.UNION) {
+				// Both learned masks lack bits in the English-only group. Neither absence alone rejects OR.
+				var second = (SailTupleQuery) connection.prepareTupleQuery("SELECT ?s ?o WHERE { "
+						+ body.replace("'fr'", "'de'") + " }");
+				second.setLmdbResultCacheRequested(false);
+				second.setForcedLmdbExecutionStrategy("nestedLoop");
+				try (var rows = second.evaluate()) {
+					assertThat(rows.stream().count()).isEqualTo(17);
+				}
+				assertThat(second.explain(Explanation.Level.Telemetry).toString())
+						.containsPattern("lexicalMembershipPagesActual=[1-9]");
+				body = body.replace("'fr'", "'fr' || LANG(?o) = 'de'");
+			}
 			String query = "SELECT ?g ?k ?s ?o WHERE { ?g <urn:kind> ?k . ?g <urn:gate> ?s . "
 					+ (offered ? "?g <urn:offer> ?o . " : "") + body + " }";
 			List<BindingSet> expected;
@@ -4868,7 +4899,8 @@ class LmdbNativeValueRunAggregateTest {
 				try (var result = query.evaluate()) {
 					assertThat(result.next().getValue("c").stringValue()).as(test[0]).isEqualTo(test[1]);
 				}
-				String plan = query.explain(Explanation.Level.Telemetry).toString();
+				var explanation = query.explain(Explanation.Level.Telemetry);
+				String plan = explanation.toString();
 				if (test[2].equals("predicateCharacterCountsActual")) {
 					assertThat(plan).as(test[0])
 							.contains("predicateCharacterCountsActual=1")
@@ -4879,8 +4911,12 @@ class LmdbNativeValueRunAggregateTest {
 				assertThat(plan).as(test[0])
 						.containsPattern("lexicalCountPagesActual=[1-9]")
 						.doesNotContain("lexicalScanPagesActual=", "dictionaryBatchRootsActual=");
-				String pages = plan.split("lexicalCountPagesActual=")[1].split("[^0-9]")[0];
-				assertThat(plan).as(test[0]).containsPattern(test[2] + "=" + pages + "(?![0-9])");
+				var root = explanation.toGenericPlanNode();
+				long classified = metric(root, test[2]);
+				if (test[2].equals("lexicalLanguagePagesActual")) {
+					classified += metric(root, "lexicalGroupLanguageSkippedPagesActual");
+				}
+				assertThat(classified).as(test[0]).isPositive().isEqualTo(metric(root, "lexicalCountPagesActual"));
 			}
 			String query = "SELECT (COUNT(*) AS ?c) WHERE { ?s <urn:mixed> ?o FILTER (LANG(?o) = 'en') }";
 			try (var pinned = repository.getConnection()) {
@@ -5478,5 +5514,20 @@ class LmdbNativeValueRunAggregateTest {
 		assertThat(connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
 				.as(query)
 				.contains(metric + "=");
+	}
+
+	private static long languageRejects(GenericPlanNode node) {
+		return metric(node, "lexicalLanguageMembershipRejectsActual") + metric(node, "lexicalLanguageRejectsActual");
+	}
+
+	private static long metric(GenericPlanNode node, String name) {
+		Long value = node.getLongMetricActual(name);
+		long total = value == null ? 0 : value;
+		if (node.getPlans() != null) {
+			for (var child : node.getPlans()) {
+				total += metric(child, name);
+			}
+		}
+		return total;
 	}
 }

@@ -1798,7 +1798,8 @@ final class LmdbNativeFactorizedRows {
 					openDirectory(row);
 				}
 			} else {
-				membershipMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L);
+				membershipMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
+						.reserveIfAvailable(65536L + membership.learnedGroupBytes());
 				if (membershipMemory != null) {
 					incoming = probe.adjacency(pattern.p.constant, false);
 				}
