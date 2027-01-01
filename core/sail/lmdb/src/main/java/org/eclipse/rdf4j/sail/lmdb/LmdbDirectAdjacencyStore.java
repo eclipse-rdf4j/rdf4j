@@ -5122,15 +5122,31 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	OptionalLong exactPredicateCount(LmdbAdjacencyReadView view, long predicate, boolean explicit) {
-		if (predicate <= 0L) {
-			return OptionalLong.empty();
-		}
-		long count = tryCountInternal(view, -1L, predicate, -1L, -1L, explicit, false, null);
+		return exactPredicateCount(view, predicate, explicit, false);
+	}
+
+	OptionalLong exactPredicateCount(LmdbAdjacencyReadView view, long predicate, boolean explicit,
+			boolean pinnedSnapshot) {
+		long count = predicateCount(view, predicate, explicit, pinnedSnapshot);
 		return count < 0L ? OptionalLong.empty() : OptionalLong.of(count);
 	}
 
 	boolean canExactPredicateCount(LmdbAdjacencyReadView view, long predicate) {
-		return scanAggregatesEnabled() && predicateStatistics(view, predicate) != null;
+		return canExactPredicateCount(view, predicate, false);
+	}
+
+	boolean canExactPredicateCount(LmdbAdjacencyReadView view, long predicate, boolean pinnedSnapshot) {
+		return scanAggregatesEnabled() && predicateStatistics(view, predicate, pinnedSnapshot) != null;
+	}
+
+	private long predicateCount(LmdbAdjacencyReadView view, long predicate, boolean explicit, boolean pinnedSnapshot) {
+		var statistics = scanAggregatesEnabled() ? predicateStatistics(view, predicate, pinnedSnapshot) : null;
+		if (statistics == null) {
+			return -1;
+		}
+		long count = statistics.quadCount(predicate, plane(true, explicit));
+		metrics.recordHit();
+		return count;
 	}
 
 	private long tryCountInternal(LmdbAdjacencyReadView view, long subject, long predicate, long object, long context,
@@ -5159,14 +5175,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 					existenceOnly, cancellation);
 		}
 		if (!subjectBound && !objectBound) {
-			LmdbAdjacencyPlaneStatistics statistics = scanAggregatesEnabled() ? predicateStatistics(view, predicate)
-					: null;
-			if (statistics == null) {
-				return -1;
-			}
-			long count = statistics.quadCount(predicate, plane(true, explicit));
-			metrics.recordHit();
-			return count;
+			return predicateCount(view, predicate, explicit, false);
 		}
 		boolean bySubject;
 		long key;

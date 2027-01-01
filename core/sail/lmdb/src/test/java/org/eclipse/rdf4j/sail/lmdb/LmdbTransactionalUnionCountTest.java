@@ -51,6 +51,94 @@ class LmdbTransactionalUnionCountTest {
 		}
 	}
 
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
+	void freshSnapshotWhileLabelsAreDirty(@TempDir File directory) throws Exception {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 28));
+		var repo = new SailRepository(store);
+		var vf = SimpleValueFactory.getInstance();
+		var p31 = vf.createIRI("http://www.wikidata.org/prop/direct/P31");
+		var description = vf.createIRI("http://schema.org/description");
+		var alias = vf.createIRI("http://www.w3.org/2004/02/skos/core#altLabel");
+		var shared = vf.createIRI("urn:shared");
+		var label = vf.createIRI("urn:txn105:row:0");
+		int expected = 8192;
+		try (var early = repo.getConnection(); var late = repo.getConnection(); var head = repo.getConnection()) {
+			head.begin(IsolationLevels.NONE);
+			for (int i = 0; i < expected / 2; i++) {
+				var s = vf.createIRI("urn:s:" + i);
+				head.add(s, RDF.TYPE, shared);
+				head.add(s, description, shared);
+				head.add(s, p31, shared);
+			}
+			for (int i = 0; i < 8; i++) {
+				head.add(vf.createIRI("urn:txn105:row:" + i), i < 4 ? RDFS.LABEL : alias,
+						vf.createLiteral("Com txn105 168 " + i, "en"));
+			}
+			head.commit();
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			direct.eagerFoldingForTest(false);
+			assertThat(direct.buildNowForTest()).isTrue();
+			backing.enableMultiThreading = false;
+			var previous = vf.createLiteral("Com txn105 168 0", "en");
+			early.begin(IsolationLevels.SNAPSHOT);
+			assertThat(early.hasStatement(label, RDFS.LABEL, previous, false)).isTrue();
+			var dirty = new CountDownLatch(1);
+			var release = new CountDownLatch(1);
+			String held;
+			try (var executor = Executors.newSingleThreadExecutor()) {
+				var task = executor.submit(() -> {
+					try (var sink = backing.getExplicitSailSource().sink(IsolationLevels.READ_COMMITTED)) {
+						for (int i = 0; i < 8; i++) {
+							var s = vf.createIRI("urn:txn105:row:" + i);
+							var p = i < 4 ? RDFS.LABEL : alias;
+							sink.deprecate(vf.createStatement(s, p, vf.createLiteral("Com txn105 168 " + i, "en")));
+							sink.approve(vf.createStatement(s, p, vf.createLiteral("Com txn105 169 " + i, "en")));
+						}
+						dirty.countDown();
+						release.await();
+						sink.flush();
+					}
+					return null;
+				});
+				try {
+					assertThat(dirty.await(10, TimeUnit.SECONDS)).isTrue();
+					assertThat(direct.writeTransactionBlocksAdjacency()).isTrue();
+					late.begin(IsolationLevels.SNAPSHOT);
+					assertThat(late.hasStatement(label, RDFS.LABEL, previous, false)).isTrue();
+					held = check(late, "held", expected);
+				} finally {
+					release.countDown();
+					task.get();
+				}
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			assertThat(head.hasStatement(label, RDFS.LABEL, previous, false)).isFalse();
+			String first = check(early, "early", expected);
+			String second = check(late, "late", expected);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			String folded = check(late, "folded", expected);
+			assertThat(late.hasStatement(label, RDFS.LABEL, previous, false)).isTrue();
+			assertThat(early.hasStatement(label, RDFS.LABEL, previous, false)).isTrue();
+			late.rollback();
+			early.rollback();
+			for (String plan : new String[] { first, second, folded, held }) {
+				assertThat(plan).contains("strategy: structuralCount(serial)")
+						.containsPattern("\"structuralCountRootWordRowsActual\"\\s*:\\s*4096\\b");
+			}
+		} finally {
+			repo.shutDown();
+		}
+	}
+
 	private static void run(File directory, String edit) throws Exception {
 		var store = new LmdbStore(new File(directory, edit), new LmdbStoreConfig("spoc,posc")
 				.setNativeEvaluationEnabled(true)

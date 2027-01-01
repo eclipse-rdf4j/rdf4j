@@ -16559,7 +16559,7 @@ class LmdbSailStore implements SailStore {
 			}
 			LmdbAdjacencyReadView view = exactAdjacencyView(true);
 			return view == null ? OptionalLong.empty()
-					: directAdjacency.exactPredicateCount(view, predicate, explicit);
+					: directAdjacency.exactPredicateCount(view, predicate, explicit, pinnedReadOnlySnapshot(view));
 		}
 
 		@Override
@@ -16572,7 +16572,8 @@ class LmdbSailStore implements SailStore {
 				return prepareSnapshotTotal(this);
 			}
 			LmdbAdjacencyReadView view = directAdjacency == null ? null : exactAdjacencyView(true);
-			if (view != null && directAdjacency.canExactPredicateCount(view, predicate)) {
+			if (view != null && directAdjacency.canExactPredicateCount(view, predicate,
+					pinnedReadOnlySnapshot(view))) {
 				return new NativeLmdbQuerySource.PreparedPredicateCount() {
 					@Override
 					public double workUnits() {
@@ -16587,7 +16588,10 @@ class LmdbSailStore implements SailStore {
 					@Override
 					public OptionalLong execute() {
 						checkOpen();
-						return directAdjacency.exactPredicateCount(view, predicate, explicit);
+						return exactAdjacencyView(true) == view
+								? directAdjacency.exactPredicateCount(view, predicate, explicit,
+										pinnedReadOnlySnapshot(view))
+								: OptionalLong.empty();
 					}
 				};
 			}
@@ -18792,7 +18796,8 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public OptionalLong exactPredicateCount(long predicate) {
 			return withNativeSourceRead(() -> !hasStatementsInSource() || !directEligible() ? OptionalLong.empty()
-					: directAdjacency.exactPredicateCount(adjacencyView, predicate, explicit));
+					: directAdjacency.exactPredicateCount(adjacencyView, predicate, explicit,
+							pinnedReadOnlySnapshot()));
 		}
 
 		@Override
@@ -18804,7 +18809,8 @@ class LmdbSailStore implements SailStore {
 				if (predicate == LmdbValue.UNKNOWN_ID) {
 					return prepareSnapshotTotal(this);
 				}
-				if (directEligible() && directAdjacency.canExactPredicateCount(adjacencyView, predicate)) {
+				if (directEligible() && directAdjacency.canExactPredicateCount(adjacencyView, predicate,
+						pinnedReadOnlySnapshot())) {
 					return new NativeLmdbQuerySource.PreparedPredicateCount() {
 						@Override
 						public double workUnits() {
@@ -18822,7 +18828,8 @@ class LmdbSailStore implements SailStore {
 							// over since this count was prepared, exactly as the unprepared sibling checks per call.
 							return withNativeSourceRead(() -> !hasStatementsInSource() || !directEligible()
 									? OptionalLong.empty()
-									: directAdjacency.exactPredicateCount(adjacencyView, predicate, explicit));
+									: directAdjacency.exactPredicateCount(adjacencyView, predicate, explicit,
+											pinnedReadOnlySnapshot()));
 						}
 					};
 				}
