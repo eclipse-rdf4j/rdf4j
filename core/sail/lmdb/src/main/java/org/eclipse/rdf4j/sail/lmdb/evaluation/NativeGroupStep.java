@@ -1902,11 +1902,14 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		// adjacency index can serve this source.
 		NativeLmdbQuerySource.IndexAccessProfile adjacencyProfile = adjacencyAggregate != null
 				&& adjacencyAggregate.handles(row) ? row.source.indexAccessProfile() : null;
-		if (adjacencyProfile != null && !adjacencyProfile.adjacencyPossible()) {
+		// A concurrent writer may disable statement scans while a pinned read still proves the entire count.
+		boolean aggregateAvailable = adjacencyProfile != null && (adjacencyProfile.adjacencyPossible()
+				|| adjacencyAggregate.reducesCompleteVisiblePlaneFromMetadata(row));
+		if (adjacencyProfile != null && !aggregateAvailable) {
 			LmdbNativeAttemptMetrics.recordDecline(explainTarget, LmdbNativeAttemptMetrics.PATH_ADJACENCY_AGGREGATE,
 					"The adjacency index is not serving this source; the metadata path would fall back to scans");
 		}
-		if (adjacencyProfile != null && adjacencyProfile.adjacencyPossible()) {
+		if (aggregateAvailable) {
 			arbiter.offer(() -> estimatedProposal(() -> {
 				List<BindingSet> result = adjacencyAggregate.evaluate(this, row);
 				if (result != null) {

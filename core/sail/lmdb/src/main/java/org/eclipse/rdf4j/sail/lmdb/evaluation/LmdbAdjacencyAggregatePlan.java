@@ -383,6 +383,10 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		return Math.min(Double.MAX_VALUE, left + right);
 	}
 
+	boolean reducesCompleteVisiblePlaneFromMetadata(RowState row) {
+		return reducesCompleteVisiblePlaneFromMetadata(row, predicate);
+	}
+
 	/**
 	 * Proof for a global COUNT reduction from the complete visible predicate metadata of a lowered key/neighbor loop.
 	 * Each requested endpoint domain must be exact for this revision; enumeration direction does not change that
