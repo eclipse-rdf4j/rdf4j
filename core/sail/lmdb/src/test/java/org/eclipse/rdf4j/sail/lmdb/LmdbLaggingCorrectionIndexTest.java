@@ -29,6 +29,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -1932,15 +1933,15 @@ class LmdbLaggingCorrectionIndexTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "false")
 	void disjointSeventhCommitBuildsCurrentPairWithoutPreview(@TempDir File directory) throws Exception {
-		disrupted(directory, false, true);
+		disrupted(directory, Disruption.APPEND_WITHOUT_PREVIEW);
 	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "false")
 	void interveningCommitStrandsSpeculativeDictionaryReads(@TempDir File directory) throws Exception {
-		var off = disrupted(new File(directory, "off"), false, false);
+		var off = disrupted(new File(directory, "off"), Disruption.REPLACE_WITHOUT_PREVIEW);
 		System.setProperty("rdf4j.lmdb.adjacency.previewCorrections", "true");
-		var on = disrupted(new File(directory, "on"), true, false);
+		var on = disrupted(new File(directory, "on"), Disruption.REPLACE);
 		assertThat(off.fallback()).isEqualTo(POSITIONS * 3 / 4 + 2);
 		assertThat(on.fallback()).isEqualTo(3);
 		assertThat(on.fullReads()).isLessThanOrEqualTo(off.fullReads());
@@ -1952,39 +1953,47 @@ class LmdbLaggingCorrectionIndexTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "true")
 	void disjointSeventhCommitRetainsPreviewAsPartialOnly(@TempDir File directory) throws Exception {
-		disrupted(directory, true, true);
+		disrupted(directory, Disruption.APPEND);
 	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "true")
 	void seventhCommitRechecksTouchedMissAndDeclinesTwoEdits(@TempDir File directory) throws Exception {
-		disrupted(directory, true, false, replacement(5), false);
+		disrupted(directory, Disruption.TOUCH_MISS);
 	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "true")
 	void eighthCommitKeepsSmallAppendsSelective(@TempDir File directory) throws Exception {
-		disrupted(directory, true, true, null, true);
+		disrupted(directory, Disruption.SECOND_APPEND);
 	}
 
-	private static Disrupted disrupted(File directory, boolean preview, boolean appendOnly) throws Exception {
-		return disrupted(directory, preview, appendOnly, null, false);
-	}
-
-	private static Disrupted disrupted(File directory, boolean preview, boolean appendOnly, Literal touchedMiss,
-			boolean secondAppend)
-			throws Exception {
-		return disrupted(directory, preview, appendOnly, touchedMiss, secondAppend, false);
+	private enum Disruption {
+		APPEND_WITHOUT_PREVIEW,
+		REPLACE_WITHOUT_PREVIEW,
+		REPLACE,
+		APPEND,
+		TOUCH_MISS,
+		SECOND_APPEND,
+		HUB_APPEND,
+		REVERSE_DISJOINT,
+		REVERSE_OVERLAP,
+		AT_ROW_LIMIT,
+		OVER_ROW_LIMIT,
+		FOLD_APPEND,
+		FOLD_REMOVE
 	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "true")
 	void earlierTombstoneWinsAfterUpperAppendAcrossRefill(@TempDir File directory) throws Exception {
-		disrupted(directory, true, true, null, false, true);
+		disrupted(new File(directory, "disjoint"), Disruption.REVERSE_DISJOINT);
+		disrupted(new File(directory, "overlap"), Disruption.REVERSE_OVERLAP);
 	}
 
 	private static void reverseEdits(RepositoryConnection writer, RepositoryConnection reader,
-			LmdbDirectAdjacencyStore direct, ValueStore values, long predicate, long start) throws Exception {
+			LmdbDirectAdjacencyStore direct, ValueStore values, long predicate, long start,
+			boolean overlap) throws Exception {
 		var expected = new ArrayList<Literal>();
 		expected.add(STABLE);
 		expected.add(FIRST);
@@ -2047,6 +2056,24 @@ class LmdbLaggingCorrectionIndexTest {
 				assertThat(interrupted).isTrue();
 				assertThat(remaining).isEmpty();
 			}
+			if (overlap) {
+				writer.begin();
+				writer.remove(ITEM, LABEL, expected.remove(2), OTHER);
+				writer.commit();
+				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.publishedStateForTest().overlays().generationCount()).isEqualTo(6);
+				results(writer, expected.toArray(Literal[]::new));
+				assertThat(candidates(direct, predicate)).isGreaterThan(POSITIONS * 3 / 4);
+				direct.consolidateNowForTest();
+				var merged = direct.publishedStateForTest().base();
+				merged.awaitLexicalForTest();
+				assertThat(merged.eager(merged.bindPredicate(predicate),
+						LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT).partialPair).isNull();
+				results(writer, expected.toArray(Literal[]::new));
+				assertThat(candidates(old)).isEqualTo(263);
+				reader.rollback();
+				return;
+			}
 			var third = VF.createLiteral("third helmet", "nb");
 			writer.begin();
 			writer.add(ITEM, LABEL, third, OTHER);
@@ -2054,17 +2081,36 @@ class LmdbLaggingCorrectionIndexTest {
 			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 			assertThat(direct.publishedStateForTest().overlays().generationCount()).isEqualTo(6);
 			expected.add(third);
-			results(writer, expected.toArray(Literal[]::new));
-			assertThat(candidates(direct, predicate)).isGreaterThan(POSITIONS * 3 / 4);
+			var live = results(writer, expected.toArray(Literal[]::new)).explain(Explanation.Level.Telemetry)
+					.toGenericPlanNode();
+			int streamed = candidates(direct, predicate);
+			var edits = direct.publishedStateForTest().overlays();
+			var original = seventh.base()
+					.eager(seventh.base().bindPredicate(predicate),
+							LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
 			assertThat(candidates(old)).isEqualTo(263);
 			direct.consolidateNowForTest();
 			var full = direct.publishedStateForTest().base();
 			full.awaitLexicalForTest();
-			assertThat(
-					full.eager(full.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT).partialPair)
-							.as("third edit cannot reuse two witnesses")
-							.isNull();
-			results(writer, expected.toArray(Literal[]::new));
+			var pair = full.eager(full.bindPredicate(predicate),
+					LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT).partialPair;
+			var folded = results(writer, expected.toArray(Literal[]::new)).explain(Explanation.Level.Telemetry)
+					.toGenericPlanNode();
+			assertThat(streamed).isEqualTo(expected.size());
+			assertThat(pair).isNotNull();
+			assertThat(pair.indexes()).isSameAs(original.liveTail.postings());
+			var domain = full.keyDomain(full.bindPredicate(predicate), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			var refused = direct.memoryAccount().childBudget(1);
+			assertThat(original.liveTail.extendedDirectory(original, edits, refused, domain)).isNull();
+			assertThat(refused.totalChargedBytes()).isZero();
+			assertThat(pair.unknown(removed)).isTrue();
+			assertThat(pair.unknown(values.getId(third))).isTrue();
+			assertThat(pair.unknown(values.getId(expected.get(2)))).isTrue();
+			assertThat(pair.count()).isEqualTo(262);
+			for (var evidence : List.of(live, folded)) {
+				assertThat(work(evidence, "lexicalCandidateIdsActual")).isEqualTo(expected.size());
+				assertThat(work(evidence, "lexicalProbeValuesVerifiedActual")).isEqualTo(expected.size());
+			}
 			reader.rollback();
 		}
 	}
@@ -2072,9 +2118,8 @@ class LmdbLaggingCorrectionIndexTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "true")
 	void combinedPhysicalEditRowsAreBounded(@TempDir File directory) throws Exception {
-		for (int total : new int[] { LmdbLexicalChanges.BATCH_SIZE, LmdbLexicalChanges.BATCH_SIZE + 1 }) {
-			disrupted(new File(directory, Integer.toString(total)), true, true, null, false, false, total);
-		}
+		disrupted(new File(directory, "at"), Disruption.AT_ROW_LIMIT);
+		disrupted(new File(directory, "over"), Disruption.OVER_ROW_LIMIT);
 	}
 
 	private static void boundedEdits(RepositoryConnection writer, LmdbDirectAdjacencyStore direct, ValueStore values,
@@ -2129,30 +2174,17 @@ class LmdbLaggingCorrectionIndexTest {
 		}
 	}
 
-	private static Disrupted disrupted(File directory, boolean preview, boolean appendOnly, Literal touchedMiss,
-			boolean secondAppend, boolean reverse) throws Exception {
-		return disrupted(directory, preview, appendOnly, touchedMiss, secondAppend, reverse, 0);
-	}
-
-	private static Disrupted disrupted(File directory, boolean preview, boolean appendOnly, Literal touchedMiss,
-			boolean secondAppend, boolean reverse, int budgetRows)
-			throws Exception {
-		return disrupted(directory, preview, appendOnly, touchedMiss,
-				secondAppend ? VF.createIRI("urn:source:100") : null, reverse, budgetRows, null);
-	}
-
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "true")
 	void eighthCommitHubRetainsPairAfterShapeFold(@TempDir File directory) throws Exception {
-		disrupted(directory, true, true, null, OTHER, false, 0, null);
+		disrupted(directory, Disruption.HUB_APPEND);
 	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "true")
 	void eighthCommitThenFoldKeepsOlderReadersExact(@TempDir File directory) throws Exception {
-		for (boolean remove : new boolean[] { false, true }) {
-			disrupted(new File(directory, Boolean.toString(remove)), true, true, null, null, false, 0, remove);
-		}
+		disrupted(new File(directory, "append"), Disruption.FOLD_APPEND);
+		disrupted(new File(directory, "remove"), Disruption.FOLD_REMOVE);
 	}
 
 	private static void afterTwoEdits(RepositoryConnection writer, RepositoryConnection reader,
@@ -2258,9 +2290,19 @@ class LmdbLaggingCorrectionIndexTest {
 		assertThat(remaining).isLessThan(pinned);
 	}
 
-	private static Disrupted disrupted(File directory, boolean preview, boolean appendOnly, Literal touchedMiss,
-			IRI secondSubject, boolean reverse, int budgetRows, Boolean remove)
-			throws Exception {
+	private static Disrupted disrupted(File directory, Disruption scenario) throws Exception {
+		boolean preview = scenario != Disruption.APPEND_WITHOUT_PREVIEW
+				&& scenario != Disruption.REPLACE_WITHOUT_PREVIEW;
+		boolean appendOnly = switch (scenario) {
+		case REPLACE_WITHOUT_PREVIEW, REPLACE, TOUCH_MISS -> false;
+		default -> true;
+		};
+		var touchedMiss = scenario == Disruption.TOUCH_MISS ? replacement(5) : null;
+		IRI secondSubject = switch (scenario) {
+		case SECOND_APPEND -> VF.createIRI("urn:source:100");
+		case HUB_APPEND -> OTHER;
+		default -> null;
+		};
 		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setAsyncValueCleanup(false)
 				.setDirectAdjacencyEnabled(true)
@@ -2306,17 +2348,21 @@ class LmdbLaggingCorrectionIndexTest {
 				assertThat(extra).isPositive();
 				assertThat(plane.liveTail.matches(partial.overlays())).isTrue();
 			}
-			if (remove != null) {
-				afterTwoEdits(writer, reader, direct, backing.valueStore(), predicate, start, remove);
+			switch (scenario) {
+			case FOLD_APPEND, FOLD_REMOVE:
+				afterTwoEdits(writer, reader, direct, backing.valueStore(), predicate, start,
+						scenario == Disruption.FOLD_REMOVE);
 				return new Disrupted(reads, 0, 0);
-			}
-			if (budgetRows > 0) {
-				boundedEdits(writer, direct, backing.valueStore(), predicate, start, budgetRows);
+			case AT_ROW_LIMIT, OVER_ROW_LIMIT:
+				int budget = LmdbLexicalChanges.BATCH_SIZE + (scenario == Disruption.OVER_ROW_LIMIT ? 1 : 0);
+				boundedEdits(writer, direct, backing.valueStore(), predicate, start, budget);
 				return new Disrupted(reads, 0, 0);
-			}
-			if (reverse) {
-				reverseEdits(writer, reader, direct, backing.valueStore(), predicate, start);
+			case REVERSE_DISJOINT, REVERSE_OVERLAP:
+				reverseEdits(writer, reader, direct, backing.valueStore(), predicate, start,
+						scenario == Disruption.REVERSE_OVERLAP);
 				return new Disrupted(reads, 0, 0);
+			default:
+				break;
 			}
 			// No head query benefits from preview before the next commit. Pin the old revision independently.
 			try (var pin = direct.acquire(start + 6)) {

@@ -1373,6 +1373,10 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 					overlays.generation(to - 1).revision(), arenaOwner, catalog, generationMetadataCharge, weight, keys,
 					planes, predicates, runRefs, distinctCounts);
 			merged.coversFrom(overlays.generation(from).firstRevision());
+			if (merged.rowCount() <= LmdbLexicalChanges.BATCH_SIZE && valueStore != null
+					&& Boolean.getBoolean("rdf4j.lmdb.adjacency.previewCorrections")) {
+				merged.certifyPreviewRows(overlays, from, to, valueStore.allowsAdjacencyCheckpoint());
+			}
 			return merged;
 		} finally {
 			nativeCharge.close();

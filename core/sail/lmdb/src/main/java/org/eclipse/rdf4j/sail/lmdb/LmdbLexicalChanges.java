@@ -1770,42 +1770,37 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			return true;
 		}
 
-		// The preview certified its own prefix only. Permit one more bounded
-		// transaction, whose incoming IDs must all remain uncertain.
-		LmdbAdjacencyDeltaGeneration followingEdit(LmdbAdjacencyOverlaySet rows, long key) {
-			int size = generations.size();
-			if (predicate != key || rows.generationCount() != size + 1 || !matchesPrefix(rows)) {
-				return null;
-			}
-			var edit = rows.generation(size);
-			return edit.firstRevision() == edit.revision() && edit.revision() == cut + size + 1
-					&& edit.solePredicate(key) && edit.rowCount() <= BATCH_SIZE ? edit : null;
-		}
+		// Bound both the range comparisons and nested 128-ID stream buffers. The preview
+		// owns two or three generations, leaving at most six edits, totalling one batch.
+		private static final int MAX_PREVIEW_GENERATIONS = 8;
 
-		// Both live selection and a folded witness require disjoint incoming ranges
-		// so a second edit cannot undo or replace any first-edit witness.
 		private long liveEditRows(LmdbAdjacencyOverlaySet rows) {
 			int start = generations.size();
-			if (rows.generationCount() == start + 1) {
-				var edit = followingEdit(rows, predicate);
-				return edit == null ? -1 : edit.rowCount();
-			}
-			if (rows.generationCount() != start + 2 || !matchesPrefix(rows)) {
+			int end = rows.generationCount();
+			if (end <= start || end > MAX_PREVIEW_GENERATIONS || !matchesPrefix(rows)) {
 				return -1;
 			}
 			long count = 0;
-			for (int i = start; i < rows.generationCount(); i++) {
+			long revision = cut + start;
+			for (int i = start; i < end; i++) {
 				var edit = rows.generation(i);
-				if (edit.firstRevision() != edit.revision() || edit.revision() != cut + i + 1
-						|| !edit.solePredicate(predicate) || edit.rowCount() > BATCH_SIZE - count
+				int original = edit.previewRowCount();
+				if (original <= 0 || edit.firstRevision() != revision + 1
+						|| edit.revision() - cut > MAX_PREVIEW_GENERATIONS
+						|| !edit.solePredicate(predicate) || original > BATCH_SIZE - count
 						|| !edit.hasRows(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT)) {
 					return -1;
 				}
-				count += edit.rowCount();
+				for (int j = start; j < i; j++) {
+					var previous = rows.generation(j);
+					if (!precedes(previous, edit) && !precedes(edit, previous)) {
+						return -1;
+					}
+				}
+				count += original;
+				revision = edit.revision();
 			}
-			var first = rows.generation(start);
-			var second = rows.generation(start + 1);
-			return precedes(first, second) || precedes(second, first) ? count : -1;
+			return count;
 		}
 
 		private boolean precedes(LmdbAdjacencyDeltaGeneration left, LmdbAdjacencyDeltaGeneration right) {
@@ -1861,21 +1856,23 @@ final class LmdbLexicalChanges implements AutoCloseable {
 			return hits;
 		}
 
-		// Collect both witnesses in key order even when their commits arrived in reverse.
-		record FollowingEdits(LmdbAdjacencyDeltaGeneration lower, LmdbAdjacencyDeltaGeneration upper) {
-		}
-
-		FollowingEdits followingEdits(LmdbAdjacencyOverlaySet rows, long key) {
+		// The live guard proved strict disjointness. Sort only the fold's bounded references.
+		LmdbAdjacencyDeltaGeneration[] followingEdits(LmdbAdjacencyOverlaySet rows, long key) {
 			if (predicate != key || liveEditRows(rows) < 0) {
 				return null;
 			}
 			int start = generations.size();
-			var first = rows.generation(start);
-			if (rows.generationCount() == start + 1) {
-				return new FollowingEdits(first, null);
+			var ordered = new LmdbAdjacencyDeltaGeneration[rows.generationCount() - start];
+			for (int i = 0; i < ordered.length; i++) {
+				var next = rows.generation(start + i);
+				int j = i;
+				while (j > 0 && precedes(next, ordered[j - 1])) {
+					ordered[j] = ordered[j - 1];
+					j--;
+				}
+				ordered[j] = next;
 			}
-			var second = rows.generation(start + 1);
-			return precedes(first, second) ? new FollowingEdits(first, second) : new FollowingEdits(second, first);
+			return ordered;
 		}
 
 		LmdbLexicalChanges extendedDirectory(Plane source, LmdbAdjacencyOverlaySet rows,

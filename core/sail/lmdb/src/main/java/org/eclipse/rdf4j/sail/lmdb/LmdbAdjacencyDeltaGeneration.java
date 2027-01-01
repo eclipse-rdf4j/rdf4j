@@ -34,7 +34,7 @@ final class LmdbAdjacencyDeltaGeneration {
 
 	private static final int KEYS_MAY_CHANGE = 1;
 	private static final int KEYS_AND_WEIGHTS_PRESERVED = 0x11;
-	// Conservative aligned shell: 16-byte header, 13 references, four longs, one int and one boolean.
+	// Conservative aligned shell: 16-byte header, 13 references, four longs, one int, one short and one boolean.
 	private static final long GENERATION_OBJECT_BYTES = 160;
 
 	static final long NO_VERSION = -3L;
@@ -65,6 +65,7 @@ final class LmdbAdjacencyDeltaGeneration {
 
 	private final AtomicLong refs = new AtomicLong(1);
 	private boolean current;
+	private short previewRows;
 
 	/**
 	 * Caller-owned cursor for an ascending batch of row lookups. Targets must be nondecreasing independently within
@@ -251,7 +252,49 @@ final class LmdbAdjacencyDeltaGeneration {
 		if (firstRevision > revision) {
 			throw new IllegalArgumentException("first revision " + firstRevision + " after " + revision);
 		}
+		previewRows = 0;
 		this.firstRevision = firstRevision;
+	}
+
+	// Called before publication only for a range compacted from original transactions.
+	// The merge retains the newest row for each key, including tombstones. Thus an equal
+	// incoming count proves that no incoming key was overwritten or cancelled.
+	void certifyPreviewRows(LmdbAdjacencyOverlaySet source, int from, int to, boolean continuousIds) {
+		if (!continuousIds || to - from < 2 || to - from > 6 || touchedPredicates.length != 1
+				|| rowCount() > LmdbLexicalChanges.BATCH_SIZE || revision - firstRevision != to - from - 1) {
+			return;
+		}
+		int rows = 0;
+		int incoming = 0;
+		for (int i = from; i < to; i++) {
+			var part = source.generation(i);
+			if (part.firstRevision != part.revision || part.revision != firstRevision + (i - from)
+					|| !part.solePredicate(touchedPredicates[0])
+					|| !part.hasRows(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT)
+					|| part.rowCount() > LmdbLexicalChanges.BATCH_SIZE - rows
+					|| Thread.currentThread().isInterrupted()) {
+				return;
+			}
+			rows += (int) part.rowCount();
+			incoming += part.incomingCount();
+		}
+		if (incoming == incomingCount()) {
+			previewRows = (short) rows;
+		}
+	}
+
+	private int incomingCount() {
+		int count = 0;
+		for (byte plane : rowPlanes) {
+			if (plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+				count++;
+			}
+		}
+		return count;
+	}
+
+	int previewRowCount() {
+		return firstRevision == revision ? rowKeys.length : previewRows;
 	}
 
 	long rowCount() {

@@ -27,8 +27,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -48,6 +50,207 @@ class LmdbLiveCorrectionCursorTest {
 	private static final int TOMBSTONE = 8192;
 	private static final int REINTRODUCED = 4097;
 	private static final int CLEAN = LAST + 1;
+
+	@Test
+	void rangeCertificateRequiresContinuousIdentityAndEveryOriginalIncomingKey() {
+		for (int count : new int[] { 4095, 4096, 4097 }) {
+			var account = new LmdbAdjacencyMemoryAccount(2L << 20);
+			try (var arena = new LmdbAdjacencyArena(4096);
+					var catalog = LmdbAdjacencyArenaCatalog.of(arena)) {
+				// The 4095 case cancels one key. The two others preserve exactly two incoming keys.
+				boolean repeat = count == 4095;
+				var first = witness(catalog, account, 1, 10100, count - 10, 1);
+				var second = witness(catalog, account, 2, repeat ? 10100 : 10101, 10, 1);
+				var rows = new LmdbAdjacencyOverlaySet(new LmdbAdjacencyDeltaGeneration[] { first, second },
+						LmdbAdjacencyContextCatalog.base(arena, new long[0]), new long[0]);
+				// Both inputs share outgoing keys 1..9. The merged physical size always fits.
+				var merged = witness(catalog, account, 2, 10100, count - (repeat ? 10 : 9), repeat ? 1 : 2);
+				try {
+					merged.coversFrom(1);
+					merged.certifyPreviewRows(rows, 0, 2, false);
+					assertThat(merged.previewRowCount()).isZero();
+					try {
+						Thread.currentThread().interrupt();
+						merged.certifyPreviewRows(rows, 0, 2, true);
+						assertThat(merged.previewRowCount()).isZero();
+					} finally {
+						Thread.interrupted();
+					}
+					merged.certifyPreviewRows(rows, 0, 2, true);
+					assertThat(merged.previewRowCount()).isEqualTo(count == 4096 ? 4096 : 0);
+				} finally {
+					merged.release();
+					rows.release();
+				}
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "true")
+	void threeWitnessesRequirePairwiseDisjointUnsignedRangesWithinOneBatch() {
+		long[] keys = { Long.MAX_VALUE - 1, Long.MIN_VALUE + 1, -2 };
+		for (int first = 0; first < 3; first++) {
+			for (int second = 0; second < 3; second++) {
+				if (first != second) {
+					checkWitnesses(keys[first], keys[second], keys[3 - first - second], 4096);
+				}
+			}
+		}
+		checkWitnesses(keys[0], keys[2], keys[0], 4096);
+		checkWitnesses(keys[0], keys[2], keys[0] + 1, 4096);
+		checkWitnesses(keys[0], keys[1], keys[2], 4097);
+	}
+
+	private static void checkWitnesses(long first, long second, long third, int count) {
+		var account = new LmdbAdjacencyMemoryAccount(2L << 20);
+		try (var arena = new LmdbAdjacencyArena(4096);
+				var catalog = LmdbAdjacencyArenaCatalog.of(arena)) {
+			var one = witness(catalog, account, 1, 10, 1);
+			var two = witness(catalog, account, 2, 20, 1);
+			var a = witness(catalog, account, 3, first, count - 2);
+			var b = witness(catalog, account, 4, second, 1);
+			var c = witness(catalog, account, 5, third, 1);
+			var rows = new LmdbAdjacencyOverlaySet(new LmdbAdjacencyDeltaGeneration[] { one, two, a, b, c },
+					LmdbAdjacencyContextCatalog.base(arena, new long[0]), new long[0]);
+			try {
+				var prefix = List.of(new WeakReference<>(one), new WeakReference<>(two));
+				var preview = new LmdbLexicalChanges.LiveTail(PREDICATE, 0, prefix, null);
+				var edits = preview.followingEdits(rows, PREDICATE);
+				if (count > 4096 || third == first || third == first + 1) {
+					assertThat(edits).isNull();
+				} else {
+					var expected = List.of(a, b, c)
+							.stream()
+							.sorted((x, y) -> Long.compareUnsigned(x.rowKeyAt((int) x.rowCount() - 1),
+									y.rowKeyAt((int) y.rowCount() - 1)))
+							.toList();
+					assertThat(edits).containsExactlyElementsOf(expected);
+					assertThat(preview.followingEdits(rows, PREDICATE + 128)).isNull();
+				}
+			} finally {
+				rows.release();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static LmdbAdjacencyDeltaGeneration witness(LmdbAdjacencyArenaCatalog catalog,
+			LmdbAdjacencyMemoryAccount account, long revision, long first, int count) {
+		return witness(catalog, account, revision, first, count, Math.min(count, 2));
+	}
+
+	private static LmdbAdjacencyDeltaGeneration witness(LmdbAdjacencyArenaCatalog catalog,
+			LmdbAdjacencyMemoryAccount account, long revision, long first, int count, int incomingCount) {
+		long[] keys = new long[count];
+		byte[] planes = new byte[count];
+		long[] predicates = new long[count];
+		Arrays.fill(predicates, PREDICATE);
+		Arrays.fill(planes, (byte) LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT);
+		for (int i = 0; i < count; i++) {
+			keys[i] = i + 1;
+		}
+		keys[count - 1] = first;
+		planes[count - 1] = INCOMING;
+		if (incomingCount > 1) {
+			// Outgoing rows are unrelated, but count against the shared physical budget.
+			keys[count - 2] = first;
+			planes[count - 2] = INCOMING;
+			keys[count - 1] = first + 1;
+		}
+		var delta = new LmdbAdjacencyArena(4096);
+		return new LmdbAdjacencyDeltaGeneration(revision, delta, catalog.appendRetained(delta),
+				account.tryCharge(MemoryKind.DELTA, delta.capacityBytes()),
+				account.tryCharge(MemoryKind.JAVA_METADATA, LmdbAdjacencyDeltaGeneration.modeledJavaBytes(count)),
+				keys, planes, predicates, new long[count]);
+	}
+
+	private enum WitnessOrder {
+		FORWARD,
+		REVERSE,
+		DECLINE
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "true")
+	void previewFencesCompareUnsignedIncomingRowsIncludingTombstones() {
+		long low = Long.MAX_VALUE;
+		long high = Long.MIN_VALUE;
+		// The first interval crosses the signed boundary. A signed comparison could
+		// accept both an interior key and a duplicate of the final tombstone.
+		checkFences(low, high + 4, high + 1, 4, PREDICATE, WitnessOrder.DECLINE);
+		checkFences(low, high + 4, high + 4, 4, PREDICATE, WitnessOrder.DECLINE);
+		checkFences(high, high + 4, low, 4, PREDICATE, WitnessOrder.REVERSE);
+		checkFences(low, high + 4, high + 5, 4, PREDICATE, WitnessOrder.FORWARD);
+		checkFences(low, high + 4, high + 5, 5, PREDICATE, WitnessOrder.DECLINE);
+		checkFences(low, high + 4, high + 5, 4, PREDICATE + 128, WitnessOrder.DECLINE);
+	}
+
+	private static void checkFences(long first, long last, long later, long revision, long predicate,
+			WitnessOrder order) {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		try (var arena = new LmdbAdjacencyArena(4096);
+				var catalog = LmdbAdjacencyArenaCatalog.of(arena)) {
+			var one = tombstones(catalog, account, 1, PREDICATE, 1);
+			var two = tombstones(catalog, account, 2, PREDICATE, 2);
+			var left = tombstones(catalog, account, 3, PREDICATE, first, last);
+			var right = tombstones(catalog, account, revision, predicate, later);
+			var rows = new LmdbAdjacencyOverlaySet(new LmdbAdjacencyDeltaGeneration[] { one, two, left, right },
+					LmdbAdjacencyContextCatalog.base(arena, new long[0]), new long[0]);
+			try {
+				var prefix = List.of(new WeakReference<>(one), new WeakReference<>(two));
+				// A witness decision must never open the payload.
+				var preview = new LmdbLexicalChanges.LiveTail(PREDICATE, 0, prefix, null);
+				var edits = preview.followingEdits(rows, PREDICATE);
+				if (order == WitnessOrder.DECLINE) {
+					assertThat(edits).isNull();
+				} else {
+					assertThat(edits).hasSize(2);
+					assertThat(edits[0]).isSameAs(order == WitnessOrder.REVERSE ? right : left);
+					assertThat(edits[1]).isSameAs(order == WitnessOrder.REVERSE ? left : right);
+					assertThat(preview.followingEdits(rows, PREDICATE + 128)).isNull();
+					var replacement = tombstones(catalog, account, 1, PREDICATE, 1);
+					try {
+						var different = List.of(new WeakReference<>(replacement), new WeakReference<>(two));
+						var stale = new LmdbLexicalChanges.LiveTail(PREDICATE, 0, different, null);
+						assertThat(stale.followingEdits(rows, PREDICATE)).isNull();
+					} finally {
+						replacement.release();
+					}
+				}
+			} finally {
+				rows.release();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static LmdbAdjacencyDeltaGeneration tombstones(LmdbAdjacencyArenaCatalog catalog,
+			LmdbAdjacencyMemoryAccount account, long revision, long predicate, long... incoming) {
+		// Force the charged bounds on the two-key edit and the ordinary scan on its peer.
+		int count = incoming.length == 2 ? 10 : 1;
+		long[] keys = new long[count];
+		byte[] planes = new byte[count];
+		long[] predicates = new long[count];
+		Arrays.fill(predicates, predicate);
+		Arrays.fill(planes, (byte) LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT);
+		for (int i = 0; i < count; i++) {
+			keys[i] = i + 1;
+		}
+		keys[count - 1] = incoming[incoming.length - 1];
+		planes[count - 1] = INCOMING;
+		if (count > 1) {
+			keys[count - 3] = incoming[0];
+			planes[count - 3] = INCOMING;
+			keys[count - 2] = incoming[0] + 1;
+		}
+		var delta = new LmdbAdjacencyArena(4096);
+		return new LmdbAdjacencyDeltaGeneration(revision, delta, catalog.appendRetained(delta),
+				account.tryCharge(MemoryKind.DELTA, delta.capacityBytes()),
+				account.tryCharge(MemoryKind.JAVA_METADATA, LmdbAdjacencyDeltaGeneration.modeledJavaBytes(count)),
+				keys, planes, predicates, new long[count]);
+	}
 
 	@Test
 	void streamsOnlyTheTargetAcrossBatchBoundaries() throws IOException {
