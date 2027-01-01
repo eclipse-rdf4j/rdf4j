@@ -83,7 +83,7 @@ class LmdbSnapshotForkReuseTest {
 			byte[] retained = allocate();
 			assertThatThrownBy(LmdbSnapshotTestHeap::requireHeadroom)
 					.isInstanceOf(AssertionError.class)
-					.hasMessageContaining("live lexical headroom");
+					.hasMessageContaining("live heap headroom for ");
 			assertThat(LmdbAdjacencyMemoryAccount.fitsLexicalHeap(1)).isFalse();
 			Reference.reachabilityFence(retained);
 			return;

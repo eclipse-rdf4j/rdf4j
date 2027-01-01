@@ -187,7 +187,12 @@ class LmdbAsyncValueCleanupProtectionTest {
 	/** The values were handed out by the removal, so their revision is released once the JVM has collected them. */
 	private static boolean awaitReclaimed(ValueStore values, List<Literal> removed) {
 		return ApplierStepping.awaitCondition(() -> {
-			System.gc();
+			// The store still holds its current revision. Request collection only when a retired
+			// revision is protected, so full collections cannot starve the worker advancing it.
+			long oldest = values.oldestProtectedRevisionId();
+			if (oldest != Long.MAX_VALUE && oldest != values.getRevision().getRevisionId()) {
+				System.gc();
+			}
 			for (Literal literal : removed) {
 				try {
 					if (values.getId(literal) != LmdbValue.UNKNOWN_ID) {
