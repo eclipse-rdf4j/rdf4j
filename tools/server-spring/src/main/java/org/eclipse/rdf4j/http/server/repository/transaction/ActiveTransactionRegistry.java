@@ -142,10 +142,11 @@ public enum ActiveTransactionRegistry {
 						final Transaction entry = notification.getValue();
 						logger.debug("expired transaction to be removed {}", transactionId);
 						synchronized (primaryCache) {
-							boolean inUse = entry.hasActiveOperations() || entry.hasRequestsInProgress();
+							boolean inUse = entry.hasActiveOperations()
+									|| entry.hasRecentRequestProgress(TimeUnit.SECONDS.toNanos(timeout));
 							if (inUse && !exceedsOperationTimeout(entry)) {
-								// A client waiting for an operation to return, such as a long commit, does not
-								// ping. Closing the transaction now would interrupt that operation.
+								// A client waiting for a long operation does not ping. Also allow the request a bounded
+								// idle grace period to refresh the transaction after collecting the operation result.
 								getSecondaryCache().put(transactionId, entry);
 								logger.debug("kept expired transaction {} that is in use", transactionId);
 							} else {

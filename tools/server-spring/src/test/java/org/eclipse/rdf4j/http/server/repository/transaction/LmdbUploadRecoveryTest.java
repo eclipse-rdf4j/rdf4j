@@ -21,6 +21,10 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.SocketTimeoutException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
@@ -185,6 +189,100 @@ class LmdbUploadRecoveryTest {
 			assertThat(connection.hasStatement(null, Values.iri(NAMESPACE + "p"), Values.literal("prefix"), false))
 					.as("statements of the stalled upload")
 					.isFalse();
+			assertThat(connection.size()).isEqualTo(1);
+		}
+		assertRetryUpload();
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 0, 1 })
+	void stalledUpdateBeforeAnyOperationDoesNotKeepNoneTransactionOpen(int operationTimeout) throws Exception {
+		initializeExistingStore(1);
+		ActiveTransactionRegistry registry = ActiveTransactionRegistry.INSTANCE;
+		ManualTicker clock = new ManualTicker();
+		registry.setTicker(clock);
+		registry.setOperationTimeout(operationTimeout);
+		CountDownLatch readingBody = new CountDownLatch(1);
+		CountDownLatch finishBody = new CountDownLatch(1);
+		var clients = Executors.newFixedThreadPool(2);
+		try (Transaction transaction = new Transaction(repository)) {
+			transaction.begin(IsolationLevels.NONE);
+			registry.register(transaction);
+			Future<ModelAndView> update = null;
+			try {
+				MockHttpServletRequest upload = new MockHttpServletRequest();
+				configureAddRequest(upload, transaction);
+				upload.setContent(DATA.getBytes(UTF_8));
+				assertThat(transactions.handleRequest(upload, new MockHttpServletResponse()).getModel())
+						.containsEntry(SimpleResponseView.SC_KEY, 200);
+
+				MockHttpServletRequest request = new MockHttpServletRequest() {
+					@Override
+					public ServletInputStream getInputStream() {
+						readingBody.countDown();
+						try {
+							if (!finishBody.await(30, TimeUnit.SECONDS)) {
+								throw new AssertionError("test did not release the request body");
+							}
+						} catch (InterruptedException e) {
+							Thread.currentThread().interrupt();
+							throw new IllegalStateException(e);
+						}
+						return new DelegatingServletInputStream(new ByteArrayInputStream(
+								"INSERT DATA { <urn:late> <urn:p> <urn:o> }".getBytes(UTF_8)));
+					}
+				};
+				configureTransactionRequest(request, transaction, "PUT");
+				request.setContentType(Protocol.SPARQL_UPDATE_MIME_TYPE);
+				request.setParameter(Protocol.ACTION_PARAM_NAME, "UPDATE");
+				update = clients.submit(() -> transactions.handleRequest(request, new MockHttpServletResponse()));
+
+				assertThat(readingBody.await(5, TimeUnit.SECONDS)).isTrue();
+				assertThat(transaction.hasActiveOperations()).isFalse();
+				assertThat(transaction.hasRequestsInProgress()).isTrue();
+
+				clock.advance(4 * registry.getTimeout(TimeUnit.SECONDS) + 1, TimeUnit.SECONDS);
+				registry.cleanUpSecondaryCache();
+				Future<Long> independentReader = clients.submit(() -> {
+					try (var connection = repository.getConnection()) {
+						connection.begin(IsolationLevels.SNAPSHOT_READ);
+						long size = connection.size();
+						connection.commit();
+						return size;
+					}
+				});
+
+				// The reader must complete while the request is still blocked, seeing only committed data.
+				assertThat(independentReader.get(5, TimeUnit.SECONDS)).isEqualTo(1);
+				assertTransactionClosed(transaction);
+				finishBody.countDown();
+				Future<ModelAndView> expiredUpdate = update;
+				assertThatThrownBy(() -> expiredUpdate.get(5, TimeUnit.SECONDS))
+						.isInstanceOf(ExecutionException.class);
+				assertTransactionClosed(transaction);
+			} finally {
+				finishBody.countDown();
+				try {
+					if (update != null) {
+						try {
+							update.get(5, TimeUnit.SECONDS);
+						} catch (ExecutionException ignored) {
+							// The expired UPDATE is expected to fail when its body is finally available.
+						}
+					}
+				} finally {
+					if (!transaction.isClosed()) {
+						registry.deregister(transaction);
+					}
+				}
+			}
+		} finally {
+			clients.shutdownNow();
+			clients.awaitTermination(10, TimeUnit.SECONDS);
+			registry.setOperationTimeout(0);
+			registry.setTicker(Ticker.systemTicker());
+		}
+		try (var connection = repository.getConnection()) {
 			assertThat(connection.size()).isEqualTo(1);
 		}
 		assertRetryUpload();

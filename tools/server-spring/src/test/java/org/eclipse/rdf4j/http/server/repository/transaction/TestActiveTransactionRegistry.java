@@ -28,6 +28,8 @@ import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.http.protocol.Protocol;
 import org.eclipse.rdf4j.repository.Repository;
@@ -442,6 +444,100 @@ public class TestActiveTransactionRegistry {
 			assertTrue(txn.isClosed(), "the transaction was not closed after it was left idle");
 		} finally {
 			controller.destroy();
+			txn.close();
+		}
+	}
+
+	@Test
+	public void boundsTheRequestOnlyPinAfterALongOperationFinishes() throws Exception {
+		Transaction txn = new Transaction(repository);
+		registry.register(txn);
+		registry.beginRequest(txn.getID());
+		try {
+			Mockito.doAnswer(invocation -> {
+				ticker.advance(4 * registry.getTimeout(TimeUnit.NANOSECONDS), TimeUnit.NANOSECONDS);
+				return null;
+			}).when(connection).prepare();
+			txn.prepare();
+
+			// Even if the idle cache entry expired during the operation, the just-completed operation
+			// must keep the transaction alive until the request can refresh it.
+			registry.cleanUpSecondaryCache();
+			assertFalse(txn.isClosed(), "cleanup raced with the completed long operation");
+			assertSame(txn, registry.getTransaction(txn.getID()));
+
+			// A second overlapping request can finish without prematurely dropping the first request's pin.
+			registry.beginRequest(txn.getID());
+			registry.active(txn);
+			txn.endRequest();
+			assertTrue(txn.hasRequestsInProgress());
+
+			// However, a handler that stops making progress after an operation only receives an idle-timeout grace.
+			expireIdleTransactions();
+			assertTrue(txn.isClosed(), "the completed operation left an unbounded request-only pin");
+			registry.active(txn);
+			assertThrows(RepositoryException.class, () -> registry.getTransaction(txn.getID()));
+		} finally {
+			txn.endRequest();
+			if (!txn.isClosed()) {
+				registry.deregister(txn);
+			}
+			txn.close();
+		}
+	}
+
+	@Test
+	public void aDelayedCollectorCannotOverwriteNewerOperationProgress() throws Exception {
+		Transaction txn = new Transaction(repository);
+		registry.register(txn);
+		registry.beginRequest(txn.getID());
+		registry.beginRequest(txn.getID());
+		CountDownLatch sampledOlderTime = new CountDownLatch(1);
+		CountDownLatch finishOlderCollector = new CountDownLatch(1);
+		AtomicReference<Thread> olderCollector = new AtomicReference<>();
+		AtomicInteger reads = new AtomicInteger();
+		try {
+			registry.setTicker(new Ticker() {
+				@Override
+				public long read() {
+					long time = ticker.read();
+					// The first read records the submission; pause the collection of its completed result
+					// after sampling the clock, so the second request can collect a newer result first.
+					if (Thread.currentThread() == olderCollector.get() && reads.incrementAndGet() == 2) {
+						sampledOlderTime.countDown();
+						try {
+							assertTrue(finishOlderCollector.await(10, TimeUnit.SECONDS));
+						} catch (InterruptedException e) {
+							Thread.currentThread().interrupt();
+							throw new IllegalStateException(e);
+						}
+					}
+					return time;
+				}
+			});
+			Future<Void> first = client.submit(() -> {
+				olderCollector.set(Thread.currentThread());
+				txn.prepare();
+				return null;
+			});
+			assertTrue(sampledOlderTime.await(10, TimeUnit.SECONDS));
+
+			ticker.advance(2 * registry.getTimeout(TimeUnit.NANOSECONDS), TimeUnit.NANOSECONDS);
+			txn.prepare();
+			finishOlderCollector.countDown();
+			first.get(10, TimeUnit.SECONDS);
+
+			assertFalse(txn.hasActiveOperations());
+			registry.cleanUpSecondaryCache();
+			assertFalse(txn.isClosed(), "a delayed collector discarded the newer request's progress");
+		} finally {
+			finishOlderCollector.countDown();
+			registry.setTicker(ticker);
+			txn.endRequest();
+			txn.endRequest();
+			if (!txn.isClosed()) {
+				registry.deregister(txn);
+			}
 			txn.close();
 		}
 	}

@@ -27,6 +27,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevel;
@@ -127,6 +128,9 @@ class Transaction implements AutoCloseable {
 
 	/** How many requests for this transaction are being handled. */
 	private final AtomicInteger requestsInProgress = new AtomicInteger();
+
+	/** Registry-clock time of the last collected operation result, initially the registration time. */
+	private final AtomicLong lastOperationCompletion = new AtomicLong();
 
 	/** Says when an operation was submitted. The registry that holds this transaction sets its own clock. */
 	private volatile Ticker clock = Ticker.systemTicker();
@@ -502,8 +506,9 @@ class Transaction implements AutoCloseable {
 	}
 
 	/**
-	 * Marks the start of a request for this transaction. The transaction does not expire until the matching call of
-	 * {@link #endRequest()}, which also covers the time between the end of an operation and of its request.
+	 * Marks the start of a request for this transaction, until the matching call of {@link #endRequest()}. The registry
+	 * refreshes the idle timeout on admission, and allows a bounded grace period after operation completion for the
+	 * handler to refresh it again. Request handling alone does not exempt a transaction from expiry.
 	 */
 	void beginRequest() {
 		requestsInProgress.incrementAndGet();
@@ -515,6 +520,10 @@ class Transaction implements AutoCloseable {
 
 	boolean hasRequestsInProgress() {
 		return requestsInProgress.get() > 0;
+	}
+
+	boolean hasRecentRequestProgress(long idleTimeoutNanos) {
+		return hasRequestsInProgress() && clock.read() - lastOperationCompletion.get() < idleTimeoutNanos;
 	}
 
 	/**
@@ -533,6 +542,7 @@ class Transaction implements AutoCloseable {
 
 	void setClock(Ticker clock) {
 		this.clock = clock;
+		lastOperationCompletion.set(clock.read());
 	}
 
 	/**
@@ -682,6 +692,14 @@ class Transaction implements AutoCloseable {
 		try {
 			return result.get();
 		} finally {
+			if (hasRequestsInProgress() && result.isDone() && !result.isCancelled()) {
+				// Publish progress before removing the active token, so cleanup cannot see an idle gap between a
+				// long operation and the request's final refresh. An interrupted wait on an unfinished operation
+				// is not progress. Concurrent collectors must not overwrite a more recent completion time.
+				long completed = clock.read();
+				lastOperationCompletion.accumulateAndGet(completed,
+						(previous, next) -> next - previous > 0 ? next : previous);
+			}
 			activeOperations.remove(result);
 		}
 	}
