@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -26,6 +27,71 @@ import org.junit.jupiter.api.Test;
 import org.junitpioneer.jupiter.RestoreSystemProperties;
 
 class LmdbAdjacencyDeltaGenerationSearchTest {
+
+	@Test
+	void mixedBoundsRespectLastByteAndSurviveRetirementUntilFinalRelease() {
+		for (int count : new int[] { 64, 65, 256, 257 }) {
+			checkMixedReservation(count, 1);
+			checkMixedReservation(count, 0);
+		}
+	}
+
+	private static void checkMixedReservation(int count, int shortfall) {
+		int predicates = count / 2;
+		long[] keys = new long[count];
+		byte[] planes = new byte[count];
+		long[] ids = new long[count];
+		for (int i = 0; i < count; i++) {
+			keys[i] = i + 1L;
+			planes[i] = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			ids[i] = 1 + i % predicates;
+		}
+		long peak = LmdbAdjacencyDeltaGeneration.modeledJavaBytes(count);
+		// The three trimmed columns store predicate IDs, plane flags and two or four int bounds.
+		long trimmed = (count - predicates) * Long.BYTES + (Math.ceilDiv(count, 8) - Math.ceilDiv(predicates, 8)) * 8L
+				+ (count - (count > Long.SIZE ? 2 : 1) * predicates) * 2L * Integer.BYTES;
+		long retained = peak - trimmed;
+		try (var base = new LmdbAdjacencyArena(REGION_BYTES);
+				var catalog = LmdbAdjacencyArenaCatalog.of(base)) {
+			var delta = new LmdbAdjacencyArena(REGION_BYTES);
+			delta.allocateRef(8, 8);
+			long capacity = delta.capacityBytes();
+			var account = new LmdbAdjacencyMemoryAccount(capacity + peak - shortfall);
+			var nativeCharge = account.tryCharge(MemoryKind.DELTA, capacity);
+			var metadata = account.tryCharge(MemoryKind.JAVA_METADATA, peak - 1);
+			var directory = catalog.appendRetained(delta);
+			if (shortfall != 0) {
+				assertThatThrownBy(() -> new LmdbAdjacencyDeltaGeneration(8, delta, directory, nativeCharge,
+						metadata, keys, planes, ids, new long[count]))
+								.isInstanceOf(LmdbAdjacencyMemoryRefusedException.class)
+								.hasMessageContaining("predicate directory");
+				assertThat(account.refusedBytes()).isOne();
+			} else {
+				var generation = new LmdbAdjacencyDeltaGeneration(8, delta, directory, nativeCharge, metadata,
+						keys, planes, ids, new long[count]);
+				try {
+					generation.activateCurrent();
+					try {
+						assertThat(account.chargedBytes(MemoryKind.JAVA_METADATA)).isEqualTo(retained);
+						generation.retain();
+					} finally {
+						generation.deactivateCurrent();
+					}
+				} finally {
+					generation.release();
+				}
+				try {
+					assertThat(account.chargedBytes(MemoryKind.RETAINED_SNAPSHOT)).isEqualTo(capacity + retained);
+					assertThat(generation.previewIncomingRows(1) != null).isEqualTo(count > Long.SIZE);
+				} finally {
+					generation.release();
+				}
+			}
+			assertThat(account.highWaterBytes()).isEqualTo(capacity + peak - shortfall);
+			assertThat(account.totalChargedBytes()).isZero();
+			assertThat(delta.ownerCount()).isZero();
+		}
+	}
 
 	@Test
 	@RestoreSystemProperties
