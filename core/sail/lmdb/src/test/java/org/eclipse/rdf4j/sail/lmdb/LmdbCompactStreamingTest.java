@@ -47,6 +47,146 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 class LmdbCompactStreamingTest {
 	private static final String FILTER = " WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'msø')) }";
 
+	@ParameterizedTest
+	@ValueSource(ints = { 0, 898, 899 })
+	void boundedCompactIntersectionStopsAfterFirstVerifiedMatch(int match, @TempDir File dir) throws Exception {
+		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setInlineLiterals(false));
+		var repo = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account;
+		try (var c = repo.getConnection()) {
+			var direct = store.getBackingStore().directAdjacencyStore();
+			account = direct.memoryAccount();
+			var vf = c.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var subject = vf.createIRI("urn:subject");
+			if (match == 0) {
+				c.add(subject, label, vf.createLiteral("ford", "en"));
+			}
+			c.begin();
+			for (int i = 0; i < 32768; i++) {
+				String prefix = i < 899 ? "for ord" : i < 4096 ? "ord" : i < 8192 ? "for" : "other";
+				if (i != match || i >= 899) {
+					c.add(subject, label, vf.createLiteral(prefix + "-" + i, "en"));
+				}
+			}
+			c.commit();
+			if (match == 898) {
+				c.add(subject, label, vf.createLiteral("ford", "en"));
+			}
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			String text = "SELECT ?o WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'ford')) }";
+			var query = (SailTupleQuery) c.prepareTupleQuery(text + " LIMIT 1");
+			query.setIncludeInferred(false);
+			query.setLmdbResultCacheRequested(false);
+			try (var rows = query.evaluate()) {
+				assertThat(rows.hasNext()).isEqualTo(match < 899);
+				assertThat(rows.hasNext()).isEqualTo(match < 899);
+				assertThat(rows.stream().map(row -> row.getValue("o").stringValue()).toList())
+						.containsExactlyElementsOf(match == 899 ? List.of() : List.of("ford"));
+			}
+			var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			int consumed = Math.min(match + 1, 899);
+			assertThat(work(plan, "lexicalProbeValuesVerifiedActual")).isEqualTo(consumed);
+			assertThat(work(plan, "lexicalCandidateIdsActual")).isEqualTo(consumed);
+			assertThat(work(plan, "lexicalResolvedHandlesActual")).isEqualTo(consumed);
+			long predicate = store.getBackingStore().valueStore().getId(label);
+			try (var pin = direct.acquire(direct.publishedStateForTest().baseRevision())) {
+				var view = direct.adjacency(pin, predicate, false, true);
+				ResolvedLexicalBatches cursor;
+				long[] buffer = new long[4096];
+				try (view) {
+					var probe = new LexicalPostingProbe() {
+						@Override
+						public boolean boundedDemand() {
+							return true;
+						}
+
+						@Override
+						public int preferredBatchSize() {
+							return 1;
+						}
+
+						@Override
+						public void skippedWindow(boolean saturated, boolean refused) {
+							throw new AssertionError();
+						}
+
+						@Override
+						public void run() {
+						}
+					};
+					assertThat(view.lexicalCandidateBatches("fo", false, probe)).isNull();
+					cursor = (ResolvedLexicalBatches) view.lexicalCandidateBatches("ford", false, probe);
+					assertThat(cursor).isNotNull();
+					assertThat(cursor.applyAsInt(buffer)).isOne();
+				}
+				assertThatThrownBy(() -> cursor.applyAsInt(buffer)).isInstanceOf(IllegalStateException.class);
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void boundedShortListRetainsProbeAcrossCancellationAndExhaustion(boolean intersection) {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		try (var owner = LmdbCompactLiteralPostings.create(account, 8192)) {
+			for (int i = 0; i < 8192; i++) {
+				String text = i < 899 ? "ford" : i < 1024 ? "for" : i < 1152 ? "ord" : "xyz";
+				assertThat(owner.add(id(i), text.toCharArray(), text.length())).isTrue();
+			}
+			assertThat(owner.seal()).isTrue();
+			var needle = intersection ? "ford" : "for";
+			assertThat(owner.candidateBatches(needle, false, null)).isNull();
+			var checkpoint = new LexicalPostingProbe() {
+				boolean cancel = true;
+
+				@Override
+				public boolean boundedDemand() {
+					return true;
+				}
+
+				@Override
+				public int preferredBatchSize() {
+					return 1;
+				}
+
+				@Override
+				public void skippedWindow(boolean saturated, boolean refused) {
+					throw new AssertionError();
+				}
+
+				@Override
+				public void run() {
+					if (cancel) {
+						cancel = false;
+						throw new CancellationException();
+					}
+				}
+			};
+			var cursor = owner.candidateBatches(needle, false, checkpoint);
+			assertThat(cursor).isNotNull();
+			long[] ids = new long[1024];
+			assertThatThrownBy(() -> cursor.applyAsInt(ids)).isInstanceOf(CancellationException.class);
+			int seen = 0;
+			for (int count; (count = cursor.applyAsInt(ids)) > 0;) {
+				assertThat(count).isEqualTo(intersection ? 1 : ids.length);
+				for (int i = 0; i < count; i++) {
+					assertThat(ids[i]).isEqualTo(id(seen++));
+				}
+			}
+			assertThat(seen).isEqualTo(intersection ? 899 : 1024);
+			assertThat(cursor.applyAsInt(ids)).isZero();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	@Test
 	void limitSkipsProvenDeletedCorrectionsButKeepsNewMatches(@TempDir File dir) throws Exception {
 		var store = new LmdbStore(dir, LmdbPostingSectionTest.config(true)

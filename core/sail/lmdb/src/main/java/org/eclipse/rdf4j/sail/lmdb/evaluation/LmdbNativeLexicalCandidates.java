@@ -5879,6 +5879,22 @@ final class LmdbNativeLexicalCandidates {
 			Reservation joinMemory, long checkRows, Start start, LearnedPair pair, SubjectRestriction restriction,
 			Reservation pageMemory, UnionChoice choice) {
 		row.cursorCancellation().checkpointNow();
+		// A clean compact owner can stream even a small intersection. Pull only the requested
+		// prefix and grow through residual misses. No join or alternate driver is preflighted here.
+		if (pageMemory != null && joinMemory == null && choice == UnionChoice.NONE
+				&& start != null && start.probe() == Probe.NONE
+				&& row.remainingDemand().bounded() && row.remainingDemand().rows() == 1
+				&& !Start.junction(start.filter(), true) && LmdbLiteralPostingLookup.compactStream(view)) {
+			var stream = openBatches(view, recipe, row, true, null, null);
+			if (!(stream instanceof NativeAdjacency.LexicalPostingBatches posting)) {
+				// The same compact probe also decides array eligibility. Decline before consuming.
+				return null;
+			}
+			// This pinned compact cursor respects the output length, including on retries.
+			int size = Math.clamp(posting.minimumPostingReads(), 1, LIMIT);
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateScansActual", 1);
+			return requireLiteral(new LmdbNativeLexicalCandidates(new long[size], new long[size], stream), recipe);
+		}
 		long[] ids = view.lexicalCandidates(recipe.needle(), recipe.mode() == CaseMode.LOWER);
 		int count;
 		int limit = LIMIT;

@@ -193,6 +193,16 @@ public final class LmdbLiteralPostingLookup {
 		return keys == null ? from : keys.pageInteriorEnd(page, ids, from, end);
 	}
 
+	/** Only an unchanged incoming compact owner can open a bounded rank stream before materializing a list. */
+	public static boolean compactStream(NativeAdjacency view) {
+		if (!(view instanceof LmdbDirectNativeAdjacency direct) || direct.lexicalKeys() == null) {
+			return false;
+		}
+		var plane = direct.lexicalPlane();
+		return plane != null && plane.changes == null && plane.characters != null
+				&& plane.characters.hasCompactPostings();
+	}
+
 	/** Admission hint for a single folded mask on a pinned peer. Never certifies a match or a miss. */
 	public static boolean mayExcludeFolded(NativeAdjacency view, int minimum) {
 		if (!(view instanceof LmdbObjectSummaryAdjacency local) || local.base == null) {

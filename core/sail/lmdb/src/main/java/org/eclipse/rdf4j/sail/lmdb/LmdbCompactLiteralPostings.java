@@ -1977,8 +1977,18 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 
 	ToIntFunction<long[]> candidateBatches(String needle, boolean lower, Runnable checkpoint, boolean includeSmall) {
 		var probe = probe(needle, lower);
-		if (probe == null || !includeSmall && !probe.streaming()) {
+		if (probe == null) {
 			return null;
+		}
+		if (!includeSmall && !probe.streaming()) {
+			if (!(checkpoint instanceof LexicalPostingProbe demand) || !demand.boundedDemand()) {
+				return null;
+			}
+			// Only progressively intersect two lists. Copy a short single list or
+			// tiny intersection once, retaining the probe and cancellation checks.
+			if (probe.peerSize == 0 || probe.candidates <= 256) {
+				checkpoint = demand::run;
+			}
 		}
 		return LmdbPostingTelemetry.observe("Compact", new RankedBatches(probe, checkpoint, true));
 	}
@@ -2037,9 +2047,16 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			if (probe.peerSize != 0) {
 				return intersect(output, matchedRanks == null ? count : Math.min(count, matchedRanks.length));
 			}
-			for (int i = 0; i < count; i += 256) {
+			for (int i = 0; i < count;) {
 				poll();
-				copyIds(probe, probe.start + position + i, output, i, Math.min(256, count - i));
+				int start = probe.start + position + i;
+				int take = Math.min(256, count - i);
+				if (packed != null && !probe.streaming() && count - i > 256) {
+					// Keep packed groups intact across polls in the single eager pull.
+					take = rankBits == 16 ? 256 - (start & 3) : 255;
+				}
+				copyIds(probe, start, output, i, take);
+				i += take;
 			}
 			// A failed checkpoint must leave the entire unreturned prefix available.
 			batchStart = probe.start + position;
