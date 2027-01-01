@@ -16673,7 +16673,8 @@ class LmdbSailStore implements SailStore {
 	}
 
 	final class LmdbSailDataset
-			implements SailDataset, NativeLmdbQuerySource, StableStatementSailDataset, BNodeIdResolver, AccessMetadata,
+			implements SailDataset, NativeLmdbQuerySource.AppliedSnapshotSource, StableStatementSailDataset,
+			BNodeIdResolver, AccessMetadata,
 			StatementObjectTerms {
 
 		private static final EmptyIteration<Boolean> NO_STATEMENT_MATCHES = new EmptyIteration<>();
@@ -16705,14 +16706,14 @@ class LmdbSailStore implements SailStore {
 		private final SnapshotScope snapshotScope;
 		/** Direct-adjacency view acquired after the transaction is registered, or {@code null} (plan 27). */
 		private final LmdbAdjacencyReadView adjacencyView;
+		private volatile LmdbSailDataset appliedSource;
 		/**
 		 * Store-wide direct-adjacency metrics captured when this dataset opened, or {@code null} when INFO logging is
 		 * off or the index is disabled. Diffed at close to attribute this dataset's decline census (diagnostic only).
 		 */
 		private final LmdbAdjacencyMetrics.Snapshot adjacencyOpenSnapshot;
 		private final StampedLongAdderLockManager nativeSourceLock = new StampedLongAdderLockManager();
-		private final QueryExecutionContext.ReplayCheckpoint nativeSourceReplay = QueryExecutionContext
-				.replayCheckpoint();
+		private final QueryExecutionContext.ReplayCheckpoint nativeSourceReplay;
 		private final AtomicBoolean closed = new AtomicBoolean();
 		/**
 		 * Coarse diagnostic engagement only. The owning dataset is the single-threaded source; parallel workers receive
@@ -16740,6 +16741,7 @@ class LmdbSailStore implements SailStore {
 		private LongObjectHashMap<OptionalDouble> plannerFanOutByObject;
 
 		private LmdbSailDataset(boolean explicit, ReadView readView, IsolationLevel level) {
+			this.nativeSourceReplay = QueryExecutionContext.replayCheckpoint();
 			this.explicit = explicit;
 			this.readView = readView;
 			this.txn = readView.tripleTxn();
@@ -16774,6 +16776,53 @@ class LmdbSailStore implements SailStore {
 					retainRollbackFailure(failure, cleanup);
 				}
 				throw failure;
+			}
+		}
+
+		private LmdbSailDataset(LmdbSailDataset owner, LmdbAdjacencyReadView applied) {
+			explicit = owner.explicit;
+			txn = owner.txn;
+			snapshotRevision = owner.snapshotRevision;
+			pinnedTxnVersion = owner.pinnedTxnVersion;
+			snapshotScope = owner.snapshotScope;
+			adjacencyEligible = owner.adjacencyEligible;
+			adjacencyView = applied;
+			adjacencyOpenSnapshot = null;
+			nativeSourceReplay = owner.nativeSourceReplay;
+			readView = owner.readView.retain();
+		}
+
+		@Override
+		public NativeLmdbQuerySource forEvaluation() {
+			if (snapshotScope == null || adjacencyView == null || adjacencyView.fullyApplied()
+					|| !adjacencyView.servesSnapshot()) {
+				return this;
+			}
+			return withNativeSourceRead(this::appliedSourceForEvaluation);
+		}
+
+		// Never change a view under an open cursor. Keep at most one successor on the same native pair.
+		private synchronized NativeLmdbQuerySource appliedSourceForEvaluation() {
+			if (closed.get() || txn.version() != pinnedTxnVersion) {
+				return this;
+			}
+			if (appliedSource != null) {
+				return appliedSource;
+			}
+			var applied = directAdjacency.appliedSnapshot(adjacencyView);
+			if (applied == null) {
+				return this;
+			}
+			try {
+				if (txn.version() != pinnedTxnVersion) {
+					return this;
+				}
+				appliedSource = new LmdbSailDataset(this, applied);
+				return appliedSource;
+			} finally {
+				if (appliedSource == null) {
+					applied.close();
+				}
 			}
 		}
 
@@ -17324,6 +17373,9 @@ class LmdbSailStore implements SailStore {
 				}
 				Throwable failure = closeDatasetResource(null, this::logAdjacencyDeclineCensus);
 				// Release adjacency before native transactions, retaining every cleanup failure.
+				if (appliedSource != null) {
+					failure = closeDatasetResource(failure, appliedSource::close);
+				}
 				if (adjacencyView != null) {
 					failure = closeDatasetResource(failure, adjacencyView::close);
 				}

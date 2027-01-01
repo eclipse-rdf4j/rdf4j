@@ -2618,6 +2618,22 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		return acquire(snapshotRevision, 0L, true);
 	}
 
+	// The state observation only avoids an unnecessary acquisition. The returned lease is authoritative.
+	LmdbAdjacencyReadView appliedSnapshot(LmdbAdjacencyReadView pending) {
+		long revision = pending.snapshotRevision();
+		var state = applierState();
+		if (state.status() != AdjacencyState.Status.SERVING || state.appliedRevision() != revision
+				|| state.minSnapshotRevision() > revision || state.gapFromRevision() <= revision) {
+			return null;
+		}
+		var acquired = acquire(revision, pending.lifetimeId(), true);
+		if (acquired.fullyApplied() && acquired.state().appliedRevision() == revision) {
+			return acquired;
+		}
+		acquired.close();
+		return null;
+	}
+
 	private LmdbAdjacencyReadView acquire(long snapshotRevision, long lifetimeId, boolean pinnedSnapshot) {
 		throwIfStrictMaintenanceFailed();
 		if (closed) {

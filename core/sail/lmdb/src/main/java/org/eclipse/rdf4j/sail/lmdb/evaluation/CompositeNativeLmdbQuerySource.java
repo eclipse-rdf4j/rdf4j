@@ -71,9 +71,32 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 			}
 		}
 		if (sources.size() == 1) {
-			return first;
+			return forEvaluation(first, idSpace);
 		}
-		return new CompositeNativeLmdbQuerySource(List.copyOf(sources), idSpace);
+		List<NativeLmdbQuerySource> selected = sources;
+		int index = 0;
+		for (NativeLmdbQuerySource source : sources) {
+			var next = forEvaluation(source, idSpace);
+			if (next == null) {
+				return null;
+			}
+			if (next != source) {
+				if (selected == sources) {
+					selected = new ArrayList<>(sources);
+				}
+				selected.set(index, next);
+			}
+			index++;
+		}
+		return new CompositeNativeLmdbQuerySource(List.copyOf(selected), idSpace);
+	}
+
+	private static NativeLmdbQuerySource forEvaluation(NativeLmdbQuerySource source, Object idSpace) {
+		if (!(source instanceof AppliedSnapshotSource pinned)) {
+			return source;
+		}
+		var selected = pinned.forEvaluation();
+		return selected != null && (selected == source || selected.idSpace() == idSpace) ? selected : null;
 	}
 
 	@Override

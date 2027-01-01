@@ -129,6 +129,76 @@ class LmdbPinnedGroupedLengthTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	@Test
+	void pendingLabelReplacementRecoversGroupedDescriptionLength(@TempDir File directory) throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var description = vf.createIRI("http://schema.org/description");
+		var label = vf.createIRI("http://www.w3.org/2000/01/rdf-schema#label");
+		var alias = vf.createIRI("http://www.w3.org/2004/02/skos/core#altLabel");
+		var seed = new SailRepository(new LmdbStore(directory, LmdbPostingSectionTest.config(false)));
+		long expected = 0;
+		try (var c = seed.getConnection()) {
+			c.begin();
+			for (int i = 0; i < 4096; i++) {
+				var subject = vf.createIRI("urn:s:" + i);
+				String value = "description-" + i;
+				c.add(subject, description, vf.createLiteral(value, "en"));
+				c.add(subject, description, vf.createLiteral("x", "nb"));
+				expected += value.length() + 2L;
+			}
+			for (int i = 0; i < 8; i++) {
+				c.add(vf.createIRI("urn:txn105:row:" + i), i < 4 ? label : alias,
+						vf.createLiteral("Com txn105 174 " + i, "en"));
+			}
+			c.commit();
+		} finally {
+			seed.shutDown();
+		}
+
+		var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true));
+		var repo = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account;
+		try (var reader = repo.getConnection(); var writer = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			var direct = store.getBackingStore().directAdjacencyStore();
+			account = direct.memoryAccount();
+			direct.eagerFoldingForTest(false);
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			check(writer, "before replacement", expected);
+			long start = direct.publishedStateForTest().appliedRevision();
+			direct.pauseApplierForTest(true);
+			try {
+				writer.begin();
+				for (int i = 0; i < 8; i++) {
+					var subject = vf.createIRI("urn:txn105:row:" + i);
+					var predicate = i < 4 ? label : alias;
+					writer.remove(subject, predicate, vf.createLiteral("Com txn105 174 " + i, "en"));
+					writer.add(subject, predicate, vf.createLiteral("Com txn105 175 " + i, "en"));
+				}
+				writer.commit();
+				assertThat(direct.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
+				reader.begin(IsolationLevels.SNAPSHOT);
+				assertThat(reader.hasStatement(vf.createIRI("urn:txn105:row:0"), label,
+						vf.createLiteral("Com txn105 175 0", "en"), false)).isTrue();
+				assertThat(direct.publishedStateForTest().pending()).isNotEmpty();
+				assertThat(direct.publishedStateForTest().appliedRevision()).isEqualTo(start);
+			} finally {
+				direct.pauseApplierForTest(false);
+			}
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			check(reader, "applied after admission", expected);
+			writer.add(vf.createIRI("urn:new"), description, vf.createLiteral("second"));
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			direct.consolidateNowForTest();
+			check(reader, "retained after later description edit", expected);
+			evaluate(writer, "later description edit", expected + 6);
+			reader.rollback();
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	private static void check(RepositoryConnection c, String phase, long expected) {
 		long before = LmdbPrefixRunPlan.OUTGOING_METADATA_COUNTS.get();
 		var query = evaluate(c, phase, expected);

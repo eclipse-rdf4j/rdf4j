@@ -438,6 +438,17 @@ public interface NativeLmdbQuerySource {
 	 */
 	Object idSpace();
 
+	/** Optional dataset-owned replacement for a pending physical view, before planning any operators. */
+	@InternalUseOnly
+	interface AppliedSnapshotSource extends NativeLmdbQuerySource {
+		/**
+		 * Select a stable view before opening any operators. The dataset owns the result and retains it for the caller.
+		 * Repeated selection must preserve the pinned revision, ID space, graph scope and explicit or inferred plane.
+		 * Return this source if the pending view cannot be improved.
+		 */
+		NativeLmdbQuerySource forEvaluation();
+	}
+
 	/**
 	 * Whether every RDF term resolves to at most one id in this source's id space. Stores written without canonical
 	 * language tags may hold two distinct ids for one language-tagged literal ({@code "x"@en} vs {@code "x"@EN}, equal

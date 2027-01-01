@@ -134,6 +134,26 @@ class LmdbTransactionalUnionCountTest {
 				assertThat(plan).contains("strategy: structuralCount(serial)")
 						.containsPattern("\"structuralCountRootWordRowsActual\"\\s*:\\s*4096\\b");
 			}
+			// A new snapshot can see the commit before the adjacency applier has published it.
+			direct.pauseApplierForTest(true);
+			try {
+				head.add(label, RDFS.LABEL, previous);
+				late.begin(IsolationLevels.SNAPSHOT);
+				assertThat(late.hasStatement(label, RDFS.LABEL, previous, false)).isTrue();
+				assertThat(direct.publishedStateForTest().pending()).isNotEmpty();
+				check(late, "pending", expected);
+			} finally {
+				direct.pauseApplierForTest(false);
+			}
+			assertThat(check(late, "applied", expected))
+					.containsPattern("\"structuralCountRootWordRowsActual\"\\s*:\\s*4096\\b");
+			head.add(vf.createIRI("urn:s:1"), p31, vf.createIRI("urn:new-type"));
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			AdjacencyEngagementTestAccess.foldHead(store);
+			check(head, "after later edit", expected + 2);
+			assertThat(check(late, "retained", expected))
+					.containsPattern("\"structuralCountRootWordRowsActual\"\\s*:\\s*4096\\b");
+			late.rollback();
 		} finally {
 			repo.shutDown();
 		}
