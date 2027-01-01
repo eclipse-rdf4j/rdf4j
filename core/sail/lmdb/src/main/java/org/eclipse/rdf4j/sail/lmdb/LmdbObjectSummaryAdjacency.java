@@ -764,8 +764,17 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 
 	@Override
 	public long lexicalCharacterSum(int ascii, CharacterMeasure measure) {
-		var summary = characters();
-		return summary == null ? -1 : summary.sum(ascii, measure);
+		var facts = weightedLexicalPlane();
+		return facts == null ? -1 : characterSum(facts, ascii, measure);
+	}
+
+	final long characterSum(LmdbPageSummaries.Plane facts, int ascii, CharacterMeasure measure) {
+		if (facts.characters != null) {
+			return facts.characters.sum(ascii, measure);
+		}
+		return facts.foldedWeights == null || facts.changes == null ? -1
+				: facts.foldedWeights.correct(LmdbLexicalWeightDelta.character(ascii, measure),
+						LmdbLexicalChanges.postings(facts).sum(ascii, measure));
 	}
 
 	@Override

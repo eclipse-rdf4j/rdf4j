@@ -2771,18 +2771,19 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 		LmdbCharacterSummary characters;
 		LmdbLexicalChanges changes;
-		LmdbTrigramDelta.Folded foldedTrigrams;
+		LmdbLexicalWeightDelta.Folded foldedWeights;
 
-		boolean canCorrectTrigrams() {
-			return characters != null ? characters.hasTrigrams() : foldedTrigrams != null;
+		boolean canCorrectLexicalWeights() {
+			return characters != null ? characters.hasTrigrams() : foldedWeights != null;
 		}
 
 		long weightedTrigram(long key) {
 			if (characters != null) {
 				return characters.trigram(key);
 			}
-			if (foldedTrigrams != null && changes != null) {
-				long count = foldedTrigrams.correct(key, LmdbLexicalChanges.postings(this).trigram(key));
+			if (foldedWeights != null && changes != null) {
+				long count = foldedWeights.correct(LmdbLexicalWeightDelta.trigram(key),
+						LmdbLexicalChanges.postings(this).trigram(key));
 				if (count >= 0) {
 					return count;
 				}
@@ -3172,8 +3173,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 		void close() {
 			if (refs.decrementAndGet() == 0) {
-				if (foldedTrigrams != null) {
-					foldedTrigrams.charge.close();
+				if (foldedWeights != null) {
+					foldedWeights.charge.close();
 				}
 				if (slices != null) {
 					slices.close();
@@ -3907,13 +3908,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 							endReads - beforeCorrections + recoveryReads);
 				}
 			}
-			if (!stable && source != null && source.canCorrectTrigrams() && target.characters == null
+			if (!stable && source != null && source.canCorrectLexicalWeights() && target.characters == null
 					&& target.changes != null && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
 					&& LmdbLexicalChanges.postings(source) == LmdbLexicalChanges.postings(target)) {
-				target.foldedTrigrams = LmdbTrigramDelta.fold(source.foldedTrigrams, prefix, predicate, account);
-				if (target.foldedTrigrams != null) {
-					target.bytes += target.foldedTrigrams.charge.bytes();
-					bytes += target.foldedTrigrams.charge.bytes();
+				target.foldedWeights = LmdbLexicalWeightDelta.fold(source.foldedWeights, prefix, predicate, account);
+				if (target.foldedWeights != null) {
+					target.bytes += target.foldedWeights.charge.bytes();
+					bytes += target.foldedWeights.charge.bytes();
 				}
 			}
 			bytes -= sharedMaskBytes(slot, target);
@@ -4186,10 +4187,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 		if (source.changes != null) {
 			target.changes = source.changes.retain();
-			if (source.foldedTrigrams != null) {
-				source.foldedTrigrams.charge.retain();
-				target.foldedTrigrams = source.foldedTrigrams;
-				retained += target.foldedTrigrams.charge.bytes();
+			if (source.foldedWeights != null) {
+				source.foldedWeights.charge.retain();
+				target.foldedWeights = source.foldedWeights;
+				retained += target.foldedWeights.charge.bytes();
 			}
 			target.preservedLiteralRanks = source.preservedLiteralRanks;
 			if (source.foldedRanks != null) {

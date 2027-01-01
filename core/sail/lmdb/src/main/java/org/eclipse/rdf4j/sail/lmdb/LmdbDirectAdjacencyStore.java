@@ -1773,9 +1773,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 					if (edit != null && valueStore != null && edit.rowCount() <= LmdbLexicalChanges.BATCH_SIZE
 							&& log.headRevision() == record.revision() && valueStore.allowsAdjacencyCheckpoint()) {
 						try (var lookup = new LmdbAdjacencyLookupContext()) {
-							edit.captureTrigrams(base, previousRows(base, overlays, lookup), valueStore, account);
+							edit.captureLexicalWeights(base, previousRows(base, overlays, lookup), valueStore, account);
 						} catch (IOException unavailable) {
-							logger.debug("Could not capture optional trigram corrections", unavailable);
+							logger.debug("Could not capture optional lexical weight corrections", unavailable);
 						}
 					}
 					if (checkpoint != null) {

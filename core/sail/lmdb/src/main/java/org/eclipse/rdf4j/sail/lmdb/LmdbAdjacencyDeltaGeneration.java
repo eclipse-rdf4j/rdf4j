@@ -66,7 +66,7 @@ final class LmdbAdjacencyDeltaGeneration {
 
 	private final AtomicLong refs = new AtomicLong(1);
 	private boolean current;
-	private LmdbTrigramDelta trigramDelta;
+	private LmdbLexicalWeightDelta lexicalWeights;
 	private short previewRows;
 
 	/**
@@ -359,7 +359,7 @@ final class LmdbAdjacencyDeltaGeneration {
 	}
 
 	// Called only while preparing this generation. Its metadata charge follows retained readers.
-	void captureTrigrams(LmdbInMemoryAdjacencyIndex base, LmdbAdjacencyDeltaApplier.PreviousRows previous,
+	void captureLexicalWeights(LmdbInMemoryAdjacencyIndex base, LmdbAdjacencyDeltaApplier.PreviousRows previous,
 			ValueStore values, LmdbAdjacencyMemoryAccount account) throws IOException {
 		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 		long original = metadataCharge.bytes();
@@ -370,11 +370,11 @@ final class LmdbAdjacencyDeltaGeneration {
 			}
 			long ordinal = base.bindPredicate(predicate);
 			var facts = ordinal < 0 ? null : base.eager(ordinal, plane);
-			if (facts == null || !facts.canCorrectTrigrams()) {
+			if (facts == null || !facts.canCorrectLexicalWeights()) {
 				continue;
 			}
-			int capacity = LmdbTrigramDelta.capacity(rowKeys.length);
-			long bytes = LmdbTrigramDelta.bytes(capacity, touchedPredicates.length);
+			int capacity = LmdbLexicalWeightDelta.capacity(rowKeys.length);
+			long bytes = LmdbLexicalWeightDelta.bytes(capacity, touchedPredicates.length);
 			try (var scratch = account.tryReserveLexicalScratch(LmdbLexicalAccumulator.WORKER_BYTES);
 					var snapshot = scratch == null || !metadataCharge.tryGrowLexicalMetadata(bytes)
 							? null
@@ -385,7 +385,7 @@ final class LmdbAdjacencyDeltaGeneration {
 				if (worker == null) {
 					return;
 				}
-				var delta = new LmdbTrigramDelta(capacity, touchedPredicates.length);
+				var delta = new LmdbLexicalWeightDelta(capacity, touchedPredicates.length);
 				for (int i = 0; i < rowKeys.length; i++) {
 					if (rowPlanes[i] != plane) {
 						continue;
@@ -397,7 +397,7 @@ final class LmdbAdjacencyDeltaGeneration {
 					if (!delta.started(index)) {
 						long id = base.bindPredicate(rowPredicates[i]);
 						var summary = id < 0 ? null : base.eager(id, plane);
-						if (summary == null || !summary.canCorrectTrigrams()) {
+						if (summary == null || !summary.canCorrectLexicalWeights()) {
 							delta.decline(index);
 							continue;
 						}
@@ -406,15 +406,16 @@ final class LmdbAdjacencyDeltaGeneration {
 					var prior = previous.find(rowKeys[i], plane, rowPredicates[i]);
 					long before = prior == null ? 0 : LmdbAdjacencyRunCodec.edgeCount(prior.catalog, prior.handle);
 					long after = tombstoneAt(i) ? 0 : LmdbAdjacencyRunCodec.edgeCount(catalog, handleAt(i));
-					if (before != after && !worker.accumulateTrigrams(rowKeys[i], after - before, delta, index, i)) {
+					if (before != after
+							&& !worker.accumulateLexicalWeights(rowKeys[i], after - before, delta, index, i)) {
 						delta.decline(index);
 					}
 				}
 				if (delta.usable()) {
-					trigramDelta = delta;
+					lexicalWeights = delta;
 				}
 			} finally {
-				if (trigramDelta == null) {
+				if (lexicalWeights == null) {
 					metadataCharge.adjustTo(original);
 				}
 			}
@@ -422,20 +423,20 @@ final class LmdbAdjacencyDeltaGeneration {
 		}
 	}
 
-	int mergeTrigrams(long predicate, LmdbTrigramDelta target) {
+	int mergeLexicalWeights(long predicate, LmdbLexicalWeightDelta target) {
 		if (preservesRowWeights(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate)) {
 			return 0;
 		}
-		return trigramDelta == null || firstRevision != revision ? -1
-				: trigramDelta.copyTo(Arrays.binarySearch(touchedPredicates, predicate), target);
+		return lexicalWeights == null || firstRevision != revision ? -1
+				: lexicalWeights.copyTo(Arrays.binarySearch(touchedPredicates, predicate), target);
 	}
 
-	long correctedTrigramCount(long predicate, long key, long count) {
+	long correctedLexicalWeight(long predicate, int key, long count) {
 		if (preservesRowWeights(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate)) {
 			return count;
 		}
-		return trigramDelta == null || firstRevision != revision ? -1
-				: trigramDelta.correct(Arrays.binarySearch(touchedPredicates, predicate), key, count);
+		return lexicalWeights == null || firstRevision != revision ? -1
+				: lexicalWeights.correct(Arrays.binarySearch(touchedPredicates, predicate), key, count);
 	}
 
 	boolean preservesRowWeights(int plane, long rawPredicateId) {

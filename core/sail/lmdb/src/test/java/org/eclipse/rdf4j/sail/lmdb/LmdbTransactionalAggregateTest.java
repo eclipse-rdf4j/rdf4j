@@ -16,8 +16,10 @@ import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.File;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -25,12 +27,89 @@ import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
 class LmdbTransactionalAggregateTest {
-	@Test
-	void preservesWeightedCountAfterNewLabel(@TempDir File directory) throws Exception {
+	@ParameterizedTest
+	@ValueSource(strings = { "dot", "after", "before", "ends" })
+	void signedScalarMeasures(String operation, @TempDir File directory) throws Exception {
+		seed(directory);
+		var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true).setInlineLiterals(false));
+		var repo = new SailRepository(store);
+		var vf = repo.getValueFactory();
+		var p = vf.createIRI("urn:label");
+		var s = vf.createIRI("urn:subject");
+		var emoji = vf.createLiteral("c😀maaa", "en");
+		var other = vf.createIRI("urn:second");
+		LmdbAdjacencyMemoryAccount account;
+		try (var old = repo.getConnection(); var writer = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(45, TimeUnit.SECONDS)).isTrue();
+			var direct = store.getBackingStore().directAdjacencyStore();
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			account = direct.memoryAccount();
+			direct.eagerFoldingForTest(false);
+			long start = direct.publishedStateForTest().baseRevision();
+			old.begin(IsolationLevels.SNAPSHOT);
+			scalar(old, operation, "base", 0, 0, 0, 0);
+			writer.begin();
+			writer.add(s, p, emoji);
+			writer.add(s, p, vf.createLiteral("c\nma", "en"));
+			writer.add(s, p, vf.createLiteral("ac.m", "no"));
+			writer.commit();
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			scalar(writer, operation, "overlay", 2, 5, 6, 2);
+			writer.add(other, p, emoji);
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			scalar(writer, operation, "weight", 3, 7, 9, 3);
+			direct.consolidatePrefixNowForTest(1);
+			assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + 1);
+			scalar(writer, operation, "prefix", 3, 7, 9, 3);
+			writer.remove(s, p, emoji);
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			scalar(writer, operation, "remove", 2, 5, 6, 2);
+			direct.consolidateNowForTest();
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + 3);
+			scalar(writer, operation, "folded", 2, 5, 6, 2);
+			scalar(old, operation, "pin", 0, 0, 0, 0);
+			old.rollback();
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void scalar(RepositoryConnection c, String operation, String phase, int dots, int after,
+			int before, int ends) {
+		boolean dot = operation.equals("dot");
+		String expression = switch (operation) {
+		case "dot" -> "COUNT(*)";
+		case "ends" -> "SUM(xsd:integer(STRENDS(?o, 'a')))";
+		default -> "SUM(STRLEN(STR" + operation + "(?o, 'a')))";
+		};
+		int expected = switch (operation) {
+		case "dot" -> 131072 + dots;
+		case "before" -> before;
+		case "after" -> after;
+		case "ends" -> ends;
+		default -> throw new AssertionError(operation);
+		};
+		var q = (SailTupleQuery) c.prepareTupleQuery("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT ("
+				+ expression + " AS ?n) WHERE { ?s <urn:label> ?o " + (dot ? "FILTER REGEX(?o, 'c.m')" : "") + " }");
+		q.setIncludeInferred(false);
+		q.setLmdbResultCacheRequested(false);
+		var plan = q.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+		try (var rows = q.evaluate()) {
+			assertThat(rows.next().getValue("n").stringValue()).as(phase).isEqualTo(Integer.toString(expected));
+			assertThat(rows.hasNext()).isFalse();
+		}
+		assertThat(work(plan, dot ? "predicateTrigramCountsActual" : "predicateCharacterSumsActual")).as(phase).isOne();
+	}
+
+	private static void seed(File directory) {
 		var seed = new SailRepository(new LmdbStore(directory, LmdbPostingSectionTest.config(false)
 				.setInlineLiterals(false)));
 		var vf = seed.getValueFactory();
@@ -46,6 +125,14 @@ class LmdbTransactionalAggregateTest {
 		} finally {
 			seed.shutDown();
 		}
+	}
+
+	@Test
+	void preservesWeightedCountAfterNewLabel(@TempDir File directory) throws Exception {
+		seed(directory);
+		var vf = SimpleValueFactory.getInstance();
+		var p = vf.createIRI("urn:label");
+		var s = vf.createIRI("urn:subject");
 		var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true).setInlineLiterals(false));
 		var repo = new SailRepository(store);
 		LmdbAdjacencyMemoryAccount account;
@@ -108,25 +195,46 @@ class LmdbTransactionalAggregateTest {
 	}
 
 	@Test
+	void wildcardRequiresOneNonTerminatorAndPreservesCase() {
+		long key = Long.MIN_VALUE | ((long) 'c' << 42) | ((long) '.' << 21) | 'm';
+		int code = LmdbLexicalWeightDelta.trigram(key);
+		assertThat(code).isPositive();
+		assertThat(LmdbLexicalWeightDelta.trigram(key ^ (1L << 21))).isZero();
+		for (String value : new String[] { "c\nm", "c\rm", "c\u0085m", "c\u2028m", "c\u2029m", "c😀m",
+				"c\0m", "c.m", "cm", "cЖm", "cmmcøm", "coM", "Com", "c\u0301m", "c🧑‍🔬m" }) {
+			var delta = new LmdbLexicalWeightDelta(256, 1);
+			delta.start(0);
+			int points = value.codePointCount(0, value.length());
+			assertThat(delta.add(0, 0, value.toCharArray(), value.length(), points, -7)).isTrue();
+			boolean match = Pattern.compile("c.m").matcher(value).find();
+			assertThat(delta.correct(0, code, 100)).as(value).isEqualTo(match ? 93 : 100);
+		}
+	}
+
+	@Test
 	void foldSizesOnlyTheRequestedPredicate() {
-		var delta = new LmdbTrigramDelta(65536, 2);
+		var delta = new LmdbLexicalWeightDelta(65536, 2);
 		delta.start(0);
 		delta.start(1);
-		assertThat(delta.add(0, 0, "comcom".toCharArray(), 6, 3)).isTrue();
+		for (int i = 0; i < 4; i++) {
+			String text = "comcom";
+			int feature = (text.charAt(i) << 14) | (text.charAt(i + 1) << 7) | text.charAt(i + 2);
+			assertThat(delta.contribute(0, 0, feature, 3)).isTrue();
+		}
 		for (int i = 0; i < 10000; i++) {
 			char[] word = { (char) ('a' + i / 676), (char) ('a' + i / 26 % 26), (char) ('a' + i % 26) };
-			assertThat(delta.add(1, i + 1, word, 3, -1)).isTrue();
+			assertThat(delta.contribute(1, i + 1, (word[0] << 14) | (word[1] << 7) | word[2], -1)).isTrue();
 		}
 		assertThat(delta.copyTo(0, null)).isEqualTo(3);
 		assertThat(delta.copyTo(1, null)).isEqualTo(10000);
-		var folded = new LmdbTrigramDelta(8, 1);
+		var folded = new LmdbLexicalWeightDelta(8, 1);
 		folded.start(0);
 		assertThat(delta.copyTo(0, folded)).isEqualTo(3);
 		long key = ((long) 'c' << 42) + ((long) 'o' << 21) + 'm' + 1;
-		assertThat(folded.correct(0, key, 100)).isEqualTo(103);
+		assertThat(folded.correct(0, LmdbLexicalWeightDelta.trigram(key), 100)).isEqualTo(103);
 		delta.decline(1);
 		assertThat(delta.copyTo(1, null)).isNegative();
-		assertThat(delta.correct(1, key, 100)).isNegative();
+		assertThat(delta.correct(1, LmdbLexicalWeightDelta.trigram(key), 100)).isNegative();
 	}
 
 	private static void check(RepositoryConnection c, int expected, String phase) {

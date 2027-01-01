@@ -1230,12 +1230,27 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 			return super.trigramCount(key);
 		}
 		var domain = lexicalPlane();
-		if (domain == null || !domain.canCorrectTrigrams()) {
+		if (domain == null || !domain.canCorrectLexicalWeights()) {
 			return -1;
 		}
-		long count = domain.weightedTrigram(key);
+		return correctedWeight(LmdbLexicalWeightDelta.trigram(key), domain.weightedTrigram(key));
+	}
+
+	@Override
+	public long lexicalCharacterSum(int ascii, CharacterMeasure measure) {
+		ensureOpen();
+		if (baseWeightsVisible() || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+			return super.lexicalCharacterSum(ascii, measure);
+		}
+		var domain = lexicalPlane();
+		return domain == null ? -1
+				: correctedWeight(LmdbLexicalWeightDelta.character(ascii, measure),
+						characterSum(domain, ascii, measure));
+	}
+
+	private long correctedWeight(int key, long count) {
 		for (int i = 0; count >= 0 && i < applicableGenerationCount; i++) {
-			count = overlays.generation(i).correctedTrigramCount(predicate, key, count);
+			count = overlays.generation(i).correctedLexicalWeight(predicate, key, count);
 		}
 		return count;
 	}
