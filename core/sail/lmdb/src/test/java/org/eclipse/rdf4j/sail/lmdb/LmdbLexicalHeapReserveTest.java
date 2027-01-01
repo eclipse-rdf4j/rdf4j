@@ -33,6 +33,7 @@ class LmdbLexicalHeapReserveTest {
 		var other = new LmdbAdjacencyMemoryAccount(4096);
 		String warn = "rdf4j.query.breaker.warn.free.mb";
 		System.setProperty(warn, "1");
+		LmdbSnapshotTestHeap.requireHeadroom();
 		try (var fragment = builder.tryReserveLexicalFragment(1024, 1024)) {
 			assertThat(fragment).isNotNull();
 			System.setProperty(warn, Integer.toString(Integer.MAX_VALUE));
@@ -148,6 +149,7 @@ class LmdbLexicalHeapReserveTest {
 
 	@Test
 	void preservesPublicationAcrossSiblingBuildersWithoutChargingTemporaryArrays() {
+		LmdbSnapshotTestHeap.requireHeadroom();
 		var root = new LmdbAdjacencyMemoryAccount(4096);
 		var builder = root.childBudget(4096);
 		var sibling = root.childBudget(4096);
@@ -178,6 +180,7 @@ class LmdbLexicalHeapReserveTest {
 
 	@Test
 	void failedConstructionRefundsThePromiseAndPublicationOnlyOnce() {
+		LmdbSnapshotTestHeap.requireHeadroom();
 		var root = new LmdbAdjacencyMemoryAccount(4096);
 		var child = root.childBudget(8192);
 		var first = child.tryReserveLexicalFragment(2048, 2048);

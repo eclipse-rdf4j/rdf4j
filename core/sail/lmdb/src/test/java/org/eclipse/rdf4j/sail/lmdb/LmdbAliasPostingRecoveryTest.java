@@ -107,8 +107,15 @@ class LmdbAliasPostingRecoveryTest {
 		return base.eager(ordinal, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
 	}
 
+	// The label and alias share one index. Leave room for all three physical owners,
+	// including private workers and publication, before checking single-pass repair or reuse.
+	private static void requirePostingHeadroom() {
+		LmdbSnapshotTestHeap.requireHeadroom(3L * N * 128 * 4);
+	}
+
 	private void writeEarlierPostings() throws Exception {
 		LmdbTestSeed.oncePerMethod(seedRoot, "aliases", dir, LmdbAliasPostingRecoveryTest::load);
+		requirePostingHeadroom();
 		var store = new LmdbStore(dir, config(false));
 		var repo = new SailRepository(store);
 		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
@@ -179,6 +186,7 @@ class LmdbAliasPostingRecoveryTest {
 		int limit = LmdbDirectAdjacencyOptions.buildWorkerLimit(Runtime.getRuntime().availableProcessors());
 		var started = new CountDownLatch(Math.min(2, limit));
 		var release = new CountDownLatch(1);
+		requirePostingHeadroom();
 		var store = LmdbRestoredLexicalBuildTest.gated(dir, config(true), started, release);
 		var repo = new SailRepository(store);
 		LmdbDirectAdjacencyStore direct;
@@ -212,6 +220,7 @@ class LmdbAliasPostingRecoveryTest {
 	}
 
 	private void openShared(boolean recycle) throws Exception {
+		requirePostingHeadroom();
 		var store = new LmdbStore(dir, config(true));
 		var repo = new SailRepository(store);
 		LmdbDirectAdjacencyStore direct = null;
@@ -227,7 +236,8 @@ class LmdbAliasPostingRecoveryTest {
 			var label = incoming(base, values, "urn:label");
 			var alias = incoming(base, values, "urn:alias");
 			assertSame(label.characters, alias.characters);
-			assertTrue(label.characters.hasTrigrams());
+			assertTrue(label.characters.hasTrigrams(), base.lexicalDiagnostics()
+					+ ", searchHeapRefusals=" + direct.memoryAccount().searchHeapRefusals());
 			assertTrue(label.characters.covers(N));
 			assertTrue(alias.languages.covers(N));
 			assertNotNull(label.characters.candidateBatches("helmet", false, null));

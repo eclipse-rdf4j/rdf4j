@@ -345,7 +345,9 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 	void mediumDomainSamplesDigitsWithoutClaimingTextCoverage() throws Exception {
 		// A 512 MiB budget can cache at most 524288 keys in runs. The competing
 		// predicate exceeds the shared posting forecast and takes priority for text.
-		var account = new LmdbAdjacencyMemoryAccount(512L << 20);
+		long budget = 512L << 20;
+		LmdbSnapshotTestHeap.requireHeadroom(2 * budget);
+		var account = new LmdbAdjacencyMemoryAccount(budget);
 		var snapshot = mock(ValueStore.LexicalBuildSnapshot.class);
 		var worker = mock(LmdbLexicalAccumulator.class, RETURNS_SELF);
 		when(snapshot.openWorker(any())).thenReturn(worker);
@@ -1555,6 +1557,8 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 	}
 
 	private int samplingCoverage(long budget, long counters, long primaryKeys, int neighbours) throws Exception {
+		// Keep the mock budget binding even after the live heap discount and fixture setup.
+		LmdbSnapshotTestHeap.requireHeadroom(2 * budget);
 		return samplingCoverage(budget, counters, primaryKeys, neighbours, () -> {
 		});
 	}
