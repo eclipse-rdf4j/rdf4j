@@ -26,9 +26,11 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.junitpioneer.jupiter.DefaultLocale;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
+@Isolated
 @DefaultLocale("en")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
 @SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "enabled", value = "true")
@@ -67,6 +69,9 @@ class LmdbRejectedPagePostingTest {
 			seed.shutDown();
 		}
 		for (boolean restored : new boolean[] { false, true }) {
+			// Three keys per subject need a 96 MiB posting forecast. Leave room for the structural
+			// build and publication before automatic startup samples the Unicode windows.
+			LmdbSnapshotTestHeap.requireHeadroom(3L * N * 128 * 4);
 			var store = new LmdbStore(dir, MappedPostingFixture.config(true));
 			var repo = new SailRepository(store);
 			LmdbDirectAdjacencyStore direct;
@@ -160,6 +165,43 @@ class LmdbRejectedPagePostingTest {
 				repo.shutDown();
 			}
 			assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbTrigramIndex.UNICODE_POSTINGS, value = "false")
+	void absentUnicodeWindowStillVerifiesSparseMatches(@TempDir File dir) throws Exception {
+		var store = new LmdbStore(dir, MappedPostingFixture.config(true).setDirectAdjacencyBuildOnStart(false));
+		var repo = new SailRepository(store);
+		try (var c = repo.getConnection()) {
+			var vf = c.getValueFactory();
+			var predicate = vf.createIRI("urn:label");
+			var expected = new BitSet();
+			c.begin();
+			for (int i = 0; i < 8192; i++) {
+				c.add(vf.createIRI("urn:i" + i), predicate, vf.createLiteral(label(i), "en"));
+				if (label(i).contains("ÅƏ神")) {
+					expected.set(i);
+				}
+			}
+			c.commit();
+			assertThat(expected.cardinality()).isEqualTo(256);
+			var direct = store.getBackingStore().directAdjacencyStore();
+			assertThat(direct.buildNowForTest()).isTrue();
+			var base = direct.publishedStateForTest().base();
+			long id = store.getBackingStore().valueStore().getId(predicate);
+			try (var pin = direct.acquire(base.baseRevision());
+					var view = direct.adjacency(pin, id, false, true)) {
+				assertThat(view.lexicalCandidateBatches("ÅƏ神", false, null)).isNull();
+			}
+			var query = (SailTupleQuery) c.prepareTupleQuery(
+					"SELECT ?s ?o WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'ÅƏ神')) }");
+			query.setLmdbResultCacheRequested(false);
+			var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(work(plan, "lexicalCandidateIdsActual")).isZero();
+			verifyRows(query, expected, vf);
+		} finally {
+			repo.shutDown();
 		}
 	}
 

@@ -22,13 +22,30 @@ final class LmdbSnapshotTestHeap {
 	}
 
 	static void requireHeadroom() {
+		requireHeadroom(WORKING_BYTES);
+	}
+
+	static void requireHeadroom(long workingBytes) {
+		requireHeadroom(workingBytes, false);
+	}
+
+	static void requireSearchHeadroom(long workingBytes) {
+		requireHeadroom(workingBytes, true);
+	}
+
+	private static void requireHeadroom(long workingBytes, boolean search) {
 		// Surefire reuses its forks. Uncollected objects from earlier tests count against the same live
 		// heap guard as real allocations. Collect once before creating the fixture, never retry a restore.
-		if (!LmdbAdjacencyMemoryAccount.fitsLexicalHeap(WORKING_BYTES)) {
+		if (!fits(workingBytes, search)) {
 			System.gc();
 		}
-		assertThat(LmdbAdjacencyMemoryAccount.fitsLexicalHeap(WORKING_BYTES))
-				.as("live lexical headroom for checkpoint fixture")
+		assertThat(fits(workingBytes, search))
+				.as("live heap headroom for %d fixture bytes", workingBytes)
 				.isTrue();
+	}
+
+	private static boolean fits(long bytes, boolean search) {
+		return LmdbAdjacencyMemoryAccount.fitsLexicalHeap(bytes)
+				&& (!search || LmdbAdjacencyMemoryAccount.fitsHeap(bytes));
 	}
 }
