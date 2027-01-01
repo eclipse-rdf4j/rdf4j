@@ -57,6 +57,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
@@ -711,6 +712,48 @@ class LmdbAdjacencySnapshotTest {
 		} catch (IOException failure) {
 			throw new UncheckedIOException(failure);
 		}
+	}
+
+	@RestoreSystemProperties
+	@ParameterizedTest
+	@ValueSource(ints = { 133, 134, 4 << 20 })
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "minIntervalSeconds", value = "0")
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "maxReplayBytes", value = "0")
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "requireRestore", value = "false")
+	void jointReferenceDoesNotCountTowardsFoldRefresh(int limit, @TempDir File directory) throws Exception {
+		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "maxReplayBytes", Integer.toString(limit));
+		create(directory);
+		var reference = LmdbSnapshotRedoProof.capture(directory.toPath());
+		assertThat(reference.contents()).isNotNull();
+		var original = fileIdentity(image(directory));
+		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore", "true");
+		var store = new LmdbStore(directory, config(true));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var c = repo.getConnection()) {
+			direct = ready(store);
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			substitute(c, 1, 7000);
+			direct.awaitCommitCleanupForTest();
+			direct.consolidateNowForTest();
+			assertThat(direct.snapshotMetrics().overlayGenerationCount).isZero();
+			assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 10, TimeUnit.SECONDS)).isTrue();
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+		// Two events use 66 bytes. Half of 133 rounds down to 66, half of 134 is 67.
+		// Counting the joint posting reference would incorrectly refresh both small cases.
+		var after = fileIdentity(image(directory));
+		if (limit == 133) {
+			assertThat(after).isNotEqualTo(original);
+			assertThat(LmdbSnapshotRedoProof.capture(directory.toPath()).contents()).isNotNull();
+		} else {
+			assertThat(after).isEqualTo(original);
+			reference.assertReplay(2);
+		}
+		verifyOpen(directory, config(true), true, 12291, 8397655);
+		assertThat(fileIdentity(image(directory))).isEqualTo(after);
 	}
 
 	@Test
