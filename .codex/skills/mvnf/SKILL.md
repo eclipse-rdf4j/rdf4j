@@ -5,7 +5,7 @@ description: Run Maven tests in this repo with a consistent workflow, optionally
 
 # mvnf
 
-After `cx init MODULE --workspace ID`, `cx test SELECTOR` prints a plan only. Run mvnf for verification.
+After `cx init MODULE --workspace ID`, `cx test SELECTOR` prints a plan only. Run mvnf for verification. When sharing reports include `--selector Class#method` and verify the producing workspace.
 
 ## Quick start
 
