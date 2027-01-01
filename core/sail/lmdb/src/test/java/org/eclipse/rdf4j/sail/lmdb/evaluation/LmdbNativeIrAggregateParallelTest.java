@@ -1323,6 +1323,7 @@ class LmdbNativeIrAggregateParallelTest {
 		assertThat(count("SELECT (COUNT(*) AS ?c)" + driver + str + " }", null)).isEqualTo(66L);
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(strings = { "?s <urn:type> <urn:company> . ?s <urn:tag> ?tag . ",
 			"?s <urn:tag> ?tag . ?s <urn:type> <urn:company> . " })

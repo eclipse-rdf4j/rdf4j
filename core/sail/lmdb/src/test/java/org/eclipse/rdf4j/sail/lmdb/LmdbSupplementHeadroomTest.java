@@ -20,7 +20,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.longThat;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 import java.util.BitSet;
@@ -96,7 +95,7 @@ class LmdbSupplementHeadroomTest {
 
 	private static void check(Phase phase) throws Exception {
 		long limit = phase == Phase.SHARED_LIMIT ? 24L << 20 : 256L << 20;
-		var account = spy(new LmdbAdjacencyMemoryAccount(limit));
+		var account = LmdbTestMemoryAccounts.unrecorded(limit);
 		// A low initial forecast or a lower forecast after reserving worker scratch. Model
 		// reclaimable garbage deterministically, without allocating junk or depending on GC timing.
 		var recovered = new AtomicBoolean();
