@@ -57,6 +57,59 @@ class LmdbScalarGroupSnapshotTest {
 	}
 
 	@Test
+	void restoredPredicateTotalCannotCertifyAnUncoveredPage() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var base = base();
+		for (int version : new int[] { 1, 2 }) {
+			var bytes = new ByteArrayOutputStream();
+			try (var out = new DataOutputStream(bytes)) {
+				out.writeLong(128); // all physical summaries missing
+				out.writeInt(-2);
+				out.writeInt(version);
+				out.writeInt(-1);
+				out.writeInt(1);
+				out.writeInt(128);
+				out.writeLong(0);
+				out.writeLong(0);
+				out.writeBoolean(false);
+				out.writeInt(-1);
+				out.writeInt(-1);
+				out.writeInt(0); // no prefixes
+				out.writeInt(0); // no runs
+				out.writeBoolean(false);
+				out.writeInt(-1); // no postings
+				out.writeInt(-1);
+				out.writeInt(-1);
+				out.writeInt(1); // independent whole-predicate contribution
+				out.writeLong(777);
+				out.writeBoolean(false);
+				out.writeInt(-1);
+			}
+			try (var input = new LmdbSnapshotInput(new ByteArrayInputStream(bytes.toByteArray()), null)) {
+				if (version != 1) {
+					assertThatThrownBy(() -> LmdbPageSummaries.readSnapshot(input, base, account))
+							.isInstanceOf(IOException.class);
+				} else {
+					try (var table = LmdbPageSummaries.readSnapshot(input, base, account)) {
+						assertThat(input.read()).isEqualTo(-1);
+						var facts = table.plane(1);
+						assertThat(facts.lengthTotal()).isEqualTo(777);
+						long[] partial = { -1 };
+						assertThat(facts.lengthPrefix(0, 128, partial)).isZero();
+						assertThat(partial[0]).isEqualTo(-1);
+						var copy = new ByteArrayOutputStream();
+						try (var out = new LmdbSnapshotOutput(copy, OutputStream.nullOutputStream())) {
+							table.writeSnapshot(out);
+						}
+						assertThat(copy.toByteArray()).containsExactly(bytes.toByteArray());
+					}
+				}
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
 	void chargesLiveTailReferenceOnAllocationAndRestore() throws IOException {
 		for (boolean split : new boolean[] { false, true }) {
 			var base = base();
@@ -65,8 +118,8 @@ class LmdbScalarGroupSnapshotTest {
 				when(domain.shardStartPage(127L)).thenReturn(63L);
 			}
 			// 128 pages in two aligned groups or three groups with an explicit offset directory.
-			// Include both the pending live tail and runtime partial pair references.
-			long plane = 192L + (split ? 3 * 8 + 24 + 4 * 4 : 2 * 8);
+			// Include the signed length total and the optional shard directory reference.
+			long plane = 208L + (split ? 3 * 8 + 24 + 4 * 4 : 2 * 8);
 			long directory = LmdbPageSummaries.directoryBytes(1);
 			long limit = directory + plane + 224; // one width-zero block
 			long[] words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];

@@ -62,6 +62,61 @@ class LmdbSnapshotLexicalReconciliationTest {
 	}
 
 	@Test
+	void foldedFeatureCorrectionsRequireTheirOriginalOwnerAndRefundOnFailure() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		int triple = ('c' << 14) | ('o' << 7) | 'm';
+		int dot = ('c' << 14) | ('.' << 7) | 'm';
+		byte[] descriptor = write(out -> {
+			out.writeInt(2);
+			out.writeInt(dot);
+			out.writeLong(3);
+			out.writeInt(triple);
+			out.writeLong(-2);
+		});
+		var missing = read(descriptor, in -> LmdbLexicalWeightDelta.Folded.readSnapshot(in, account, false));
+		assertThat(missing).isNull();
+		account.refuseKindForTest(MemoryKind.JAVA_METADATA);
+		try {
+			var refused = read(descriptor, in -> LmdbLexicalWeightDelta.Folded.readSnapshot(in, account, true));
+			assertThat(refused).isNull();
+		} finally {
+			account.clearRefusalForTest();
+		}
+		var folded = read(descriptor, in -> LmdbLexicalWeightDelta.Folded.readSnapshot(in, account, true));
+		try {
+			assertThat(folded.correct(triple, 7)).isEqualTo(5);
+			assertThat(folded.correct(dot, 7)).isEqualTo(10);
+			assertThat(folded.correct(triple, 1)).isNegative();
+			assertThat(folded.correct(dot, Long.MAX_VALUE)).isNegative();
+			assertThat(write(folded::writeSnapshot)).containsExactly(descriptor);
+		} finally {
+			folded.charge.close();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		for (int second : new int[] { triple, dot, 0, -1, Integer.MAX_VALUE }) {
+			byte[] invalid = write(out -> {
+				out.writeInt(2);
+				out.writeInt(triple);
+				out.writeLong(1);
+				out.writeInt(second);
+				out.writeLong(2);
+			});
+			assertThatIOException().isThrownBy(() -> read(invalid,
+					in -> LmdbLexicalWeightDelta.Folded.readSnapshot(in, account, true)));
+			assertThatIOException().isThrownBy(() -> read(invalid,
+					in -> LmdbLexicalWeightDelta.Folded.readSnapshot(in, account, false)));
+			account.refuseKindForTest(MemoryKind.JAVA_METADATA);
+			try {
+				assertThatIOException().isThrownBy(() -> read(invalid,
+						in -> LmdbLexicalWeightDelta.Folded.readSnapshot(in, account, true)));
+			} finally {
+				account.clearRefusalForTest();
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
 	void compactAndPromotedReferencesRoundTripBeforePinnedFold() throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
 		long key = ((long) 'a' << 42 | (long) 'b' << 21 | 'c') + 1;

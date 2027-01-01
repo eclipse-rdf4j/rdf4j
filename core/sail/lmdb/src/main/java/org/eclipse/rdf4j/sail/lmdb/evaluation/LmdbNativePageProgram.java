@@ -81,8 +81,43 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private int groupDecision;
 	private boolean allMatch;
 	private final boolean reduceLengths;
+	private final LengthPrefix lengthPrefix;
 	private long lengthSum = -1;
 	private long lengthPages;
+
+	/** Worker-local reduction over an offer clipped by the physical cursor, also used by grouped sums. */
+	static final class LengthPrefix implements IntUnaryOperator {
+		private final NativeAdjacency view;
+		private final long[] total = new long[1];
+		private long first;
+		private long covered;
+
+		LengthPrefix(NativeAdjacency view) {
+			this.view = view;
+		}
+
+		int consume(AdjacencyPageCursor pages, long page) {
+			first = page;
+			int consumed = pages.tryReduceShardPages(this);
+			covered += consumed;
+			return consumed;
+		}
+
+		@Override
+		public int applyAsInt(int limit) {
+			// Keep cancellation bounded even with an unusually large configured shard.
+			return view.lexicalLengthPrefix(first, Math.min(limit, 4096), total);
+		}
+
+		long sum() {
+			return total[0];
+		}
+
+		long covered() {
+			return covered;
+		}
+	}
+
 	private long scannedPages;
 	private NativeLexicalOps.PageReducer scan;
 	private NativeBooleanFilter scanFilter;
@@ -829,6 +864,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	private LmdbNativePageProgram(NativeAdjacency view, RowState row, LmdbNativePagePredicate predicate,
 			boolean reduceLengths) {
 		this.reduceLengths = reduceLengths;
+		lengthPrefix = reduceLengths ? new LengthPrefix(view) : null;
 		this.view = view;
 		this.row = row;
 		if (predicate != null) {
@@ -851,6 +887,16 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	@Override
 	public int tryAdvanceShard(AdjacencyPageCursor pages, boolean reduce, long pageOrdinal) {
 		pendingGroupPage = null;
+		if (reduce && lengthPrefix != null) {
+			int consumed = lengthPrefix.consume(pages, pageOrdinal);
+			if (consumed > 0) {
+				lengthSum = lengthPrefix.sum();
+				lengthPages += consumed;
+				accepted += consumed;
+				allMatch = true;
+				return consumed;
+			}
+		}
 		// Sparse seeks use a stateless lower bound and may jump across many shards. A landing
 		// can still be a false positive, so check its raw scalar and pair masks before decoding.
 		if (candidateSeek != null) {
@@ -1323,6 +1369,9 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		}
 		if (lengthPages > 0) {
 			LmdbNativeExplain.addRuntimeMetric(target, "lexicalLengthPagesActual", lengthPages);
+			if (lengthPrefix.covered() > 0) {
+				LmdbNativeExplain.addRuntimeMetric(target, "lexicalLengthPrefixPagesActual", lengthPrefix.covered());
+			}
 		}
 		LmdbNativeExplain.addRuntimeMetric(target, "lexicalPagesConsideredActual", accepted + rejected + ambiguous);
 		LmdbNativeExplain.addRuntimeMetric(target, "lexicalPagesAcceptedActual", accepted);

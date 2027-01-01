@@ -23,7 +23,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated
@@ -32,9 +32,9 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
 class LmdbWeightFoldAdmissionTest {
 	@ParameterizedTest
-	@ValueSource(booleans = { false, true })
-	void transferRepairsMissingPagesWhenDictionaryReadersReturn(boolean exhaust, @TempDir File directory)
-			throws Exception {
+	@CsvSource({ "false,false", "true,true", "false,true", "true,false" })
+	void transferRepairsMissingPagesWhenDictionaryReadersReturn(boolean refuseCapture, boolean exhaust,
+			@TempDir File directory) throws Exception {
 		var vf = SimpleValueFactory.getInstance();
 		var label = vf.createIRI("urn:label");
 		var anchor = vf.createIRI("urn:anchor");
@@ -76,8 +76,22 @@ class LmdbWeightFoldAdmissionTest {
 				writer.begin();
 				writer.remove(moved, label, miss);
 				writer.add(moved, label, hit);
-				writer.commit();
+				// Separate admission during publication from reader pressure during the subsequent fold.
+				direct.pauseApplierForTest(true);
+				try {
+					writer.commit();
+					int slots = readers.availableReadTxnSlots(TxnManager.POOL_SIZE, 1);
+					try (var hold = refuseCapture ? readers.reserveReadTxnPinnedFamily(slots) : null) {
+						ApplierStepping.stepUntil(direct,
+								() -> direct.publishedStateForTest().appliedRevision() == revision + 1, "transfer");
+					}
+				} finally {
+					direct.pauseApplierForTest(false);
+				}
 				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				var edit = direct.publishedStateForTest().overlays().generation(0);
+				assertThat(edit.correctedLexicalWeight(predicate, LmdbLexicalWeightDelta.LENGTH, 5L * fillers + 16))
+						.isEqualTo(refuseCapture ? -1 : 5L * fillers + 11);
 				assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(revision);
 				// Reserve permits without acquiring native barriers. The fold must still publish,
 				// even when neither the fold nor deferred repair can decode the changed values.
@@ -89,7 +103,8 @@ class LmdbWeightFoldAdmissionTest {
 							var rows = direct.adjacency(pin, predicate, false, true)) {
 						assertThat(pin.base().summaries().reweightedRoots).isEqualTo(exhaust ? 0 : 2);
 						assertThat(pin.base().lacksSummaries()).isEqualTo(exhaust);
-						assertThat(rows.lexicalLengthSum(-1)).isEqualTo(exhaust ? -1 : 5L * fillers + 11);
+						assertThat(rows.lexicalLengthSum(-1))
+								.isEqualTo(exhaust && refuseCapture ? -1 : 5L * fillers + 11);
 						assertThat(rows.size(rows.find(first))).isEqualTo(2);
 						assertThat(rows.size(rows.find(second))).isOne();
 					}

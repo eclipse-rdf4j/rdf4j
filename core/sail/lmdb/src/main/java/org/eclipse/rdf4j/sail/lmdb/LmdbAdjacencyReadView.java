@@ -14,6 +14,8 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.concurrent.atomic.AtomicLong;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbDirectAdjacencyCommitDelta.PendingTable;
+
 /**
  * One dataset's direct-adjacency view at a snapshot revision: either an exact view over one retained
  * {@link AdjacencyAcquisition} and its {@link LmdbAdjacencyPublishedState} projection, or a lightweight fallback view
@@ -30,6 +32,7 @@ final class LmdbAdjacencyReadView implements AutoCloseable {
 	private final long snapshotRevision;
 	private final boolean servesSnapshot;
 	private final boolean fullyApplied;
+	private final PendingWindow pendingWindow;
 	// The view pins one immutable catalog. Cache the last named ID, negated for a miss, across repeated probes.
 	private volatile long lastContext;
 	private AdjacencyAcquisition<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet> acquisition;
@@ -53,6 +56,7 @@ final class LmdbAdjacencyReadView implements AutoCloseable {
 				&& snapshotRevision <= state.horizonRevision() && state.gapFromRevision() > snapshotRevision;
 		this.fullyApplied = servesSnapshot && snapshotRevision <= state.appliedRevision()
 				&& (state.pending().length == 0 || state.pending()[0].revision() > snapshotRevision);
+		this.pendingWindow = servesSnapshot && !fullyApplied ? PendingWindow.capture(state, snapshotRevision) : null;
 		this.fallbackReason = fallbackReason;
 		this.onFullyReleased = onFullyReleased;
 	}
@@ -113,6 +117,72 @@ final class LmdbAdjacencyReadView implements AutoCloseable {
 	/** Admission hint only. Reading the immutable flags does not require access to the detachable state. */
 	boolean pendingAtAcquisition() {
 		return servesSnapshot && !fullyApplied;
+	}
+
+	/**
+	 * A proof for the contiguous sealed interval (applied, snapshot]. Later tables in the same publication must neither
+	 * suppress a usable predicate nor contribute keys to a correction. Keep no references to the arenas here. The
+	 * owning lease gives each consumer access to exactly the same immutable tables.
+	 */
+	private record PendingWindow(int tables, int rows, long predicates) {
+		static PendingWindow capture(LmdbAdjacencyPublishedState state, long snapshot) {
+			long revision = state.appliedRevision();
+			if (revision >= snapshot) {
+				return null;
+			}
+			int tables = 0;
+			int rows = 0;
+			long predicates = 0;
+			for (var table : state.pending()) {
+				if (++tables > AdjacencyApplier.MAX_PENDING_RECORDS || table.revision() != ++revision
+						|| table.rowCount() > Integer.MAX_VALUE - rows) {
+					return null;
+				}
+				rows += table.rowCount();
+				predicates |= table.predicateMask();
+				if (revision == snapshot) {
+					return new PendingWindow(tables, rows, predicates);
+				}
+			}
+			return null;
+		}
+	}
+
+	/** The complete row budget for pending corrections, or -1 if this lease cannot prove their scope. */
+	int pendingRows() {
+		return state == null || pendingWindow == null ? -1 : pendingWindow.rows;
+	}
+
+	int collectPendingIncomingKeys(long first, long second, long[] keys, int offset) {
+		int rows = pendingRows();
+		if (rows < 0 || offset < 0 || rows > keys.length - offset) {
+			throw new IllegalStateException("Missing pending coverage or insufficient correction capacity");
+		}
+		for (int i = 0; i < pendingWindow.tables; i++) {
+			offset = state.pending()[i].collectIncomingKeys(first, second, keys, offset);
+		}
+		return offset;
+	}
+
+	/** Only a pinned, fixed predicate can use the applied prefix despite a pending suffix. */
+	boolean completeForPredicate(long predicate, boolean pinnedSnapshot) {
+		if (predicate <= 0 || state == null) {
+			return false;
+		}
+		if (fullyApplied) {
+			return true;
+		}
+		if (!pinnedSnapshot || pendingWindow == null || pendingWindow.rows > PendingTable.MAX_PREDICATE_ROWS) {
+			return false;
+		}
+		if ((pendingWindow.predicates & PendingTable.predicateBit(predicate)) != 0) {
+			for (int i = 0; i < pendingWindow.tables; i++) {
+				if (state.pending()[i].touchesPredicate(predicate)) {
+					return false;
+				}
+			}
+		}
+		return true;
 	}
 
 	boolean missingContext(long id) {

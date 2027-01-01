@@ -929,14 +929,15 @@ record NativeAggregateKernelInput(SlotPlan input, LmdbNativeKernelLowering.Lower
 						&& pages >= workers * 2L)) {
 			var binding = lowered.bindings.bindHooks[site.bind()];
 			var recipe = binding.lexicalInteger();
-			if (recipe != null && recipe.operation() == NativeLexicalOps.LENGTH && view.lexicalLengthSum(-1) >= 0) {
-				// A complete weighted summary replaces every page with a single witness. Retain the original
-				// scalar ceiling because a cursor, page program or worker reservation can still decline.
-				var operations = LmdbNativeCostVector.bounds(SCANNED_ROW, pages, pages, ceiling)
+			if (recipe != null && recipe.operation() == NativeLexicalOps.LENGTH && view.estimatedLengthPages() == pages
+					&& view.lexicalLengthSum(-1) >= 0) {
+				// A prefix can supply one witness for the entire input. Keep the per-page estimate until
+				// the cursor offers its clipped spans, and the scalar ceiling if a worker declines.
+				var operations = LmdbNativeCostVector.bounds(SCANNED_ROW, 1D, pages, ceiling)
 						.plus(LmdbNativeCostVectors.repeated(NativeScalarCosts.expression(binding.scalarPlan()), 0D,
 								new LmdbNativeWork.RowBounds(0D, ceiling)));
 				var input = new NativeAggregateCostQuotes.Input(pages, 0D, 1D, 0D, 0D, 0D, ceiling, operations);
-				var work = work(row, input, 1, pages, pages, ceiling);
+				var work = work(row, input, 1, 1D, pages, ceiling);
 				return new NativeAggregatePhysicalPlan.Work(input, work.extra(), work.retainedRows(),
 						work.outputProof(), work.coordinator(), true);
 			}

@@ -153,23 +153,13 @@ final class LmdbRelationshipProofs {
 				|| store.statementAccessResiduals(txn, StatementOrder.S, -1, first, 1, -1) != 0) {
 			return null;
 		}
-		var state = view.state();
-		var rows = state.overlays();
-		long limit = rows == null ? 0 : rows.latestRowCount();
-		if (limit > MAX_CORRECTION_ROWS || state.pending().length > MAX_CORRECTION_ROWS
-				|| rows != null && !rows.supportsLatestCursor()) {
+		var rows = view.state().overlays();
+		int pending = view.pendingRows();
+		long applied = rows == null ? 0 : rows.latestRowCount();
+		if (pending < 0 || applied > MAX_CORRECTION_ROWS - pending || rows != null && !rows.supportsLatestCursor()) {
 			return null;
 		}
-		long revision = state.appliedRevision();
-		for (var table : state.pending()) {
-			if (table.revision() != ++revision || table.rowCount() > MAX_CORRECTION_ROWS - limit) {
-				return null;
-			}
-			limit += table.rowCount();
-		}
-		if (revision != view.snapshotRevision()) {
-			return null;
-		}
+		long limit = applied + pending;
 		var base = view.base();
 		long a = base.bindPredicate(first);
 		long b = base.bindPredicate(second);
@@ -203,9 +193,7 @@ final class LmdbRelationshipProofs {
 					}
 				}
 			}
-			for (var table : state.pending()) {
-				size = table.collectIncomingKeys(first, second, keys, size);
-			}
+			size = view.collectPendingIncomingKeys(first, second, keys, size);
 			Arrays.sort(keys, 0, size);
 			// A weighted base row can also be a hub. Check the old degrees before decoding
 			// either neighbor stream, even when the pending replacement is small.

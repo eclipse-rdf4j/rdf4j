@@ -1248,6 +1248,34 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 						characterSum(domain, ascii, measure));
 	}
 
+	@Override
+	public long estimatedLengthPages() {
+		ensureOpen();
+		if (baseOnly) {
+			return super.estimatedLengthPages();
+		}
+		// Never construct an overlay directory for a quote. A clipped page or a replacement
+		// must be decoded. Pessimistically assume every base gap survived on a whole page.
+		if (overlayPages == null || baseKeys == null || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+			return -1;
+		}
+		var facts = lexicalPlane();
+		return facts == null || facts.pages != baseKeys.pageCount() ? -1
+				: Math.max(0L, overlayPages.wholePages() - (facts.pages - facts.literals));
+	}
+
+	@Override
+	public long lexicalLengthSum(long page) {
+		ensureOpen();
+		if (page != -1 || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT || baseWeightsVisible()) {
+			return super.lexicalLengthSum(page);
+		}
+		// Only the whole-domain reduction survives a change to the visible page boundaries.
+		var domain = lexicalPlane();
+		return domain == null || !domain.hasLengthTotal() ? -1
+				: correctedWeight(LmdbLexicalWeightDelta.LENGTH, domain.lengthTotal());
+	}
+
 	private long correctedWeight(int key, long count) {
 		for (int i = 0; count >= 0 && i < applicableGenerationCount; i++) {
 			count = overlays.generation(i).correctedLexicalWeight(predicate, key, count);
@@ -1454,6 +1482,13 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		ensureOpen();
 		if (baseWeightsVisible()) {
 			return baseCsf == null ? -1L : baseCsf.quadCount(basePredicateOrdinal, plane);
+		}
+		// The signed count needs no merged directory. Historical cuts and overlay sets
+		// without their own counters must still resolve the visible rows.
+		var statistics = objectStatistics();
+		if (statistics != null && statistics == overlays.planeStatistics()
+				&& applicableGenerationCount == overlays.generationCount()) {
+			return statistics.quadCount(predicate, plane);
 		}
 		return overlayPages() == null ? -1L : estimatedWorkBeforeKey(domainKeyCount);
 	}
@@ -1703,6 +1738,13 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		@Override
 		public int consumedShardCount() {
 			return delegate.consumedShardCount();
+		}
+
+		@Override
+		public int tryReduceShardPages(IntUnaryOperator reducePrefix) {
+			// Only whole base ranges reach the CSF skip. Its directory retains both the first
+			// physical root and the quad rank difference, even for a clipped shard.
+			return trySkipShardPages(reducePrefix);
 		}
 
 		@Override

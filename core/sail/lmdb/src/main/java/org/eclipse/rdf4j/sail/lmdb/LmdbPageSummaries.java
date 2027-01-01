@@ -59,6 +59,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 	long runPages;
 	long runBytes;
 	long sharedPages;
+	long retainedLengthShards;
+	long reducedLengthShards;
 	long copiedPages;
 	long rebuiltPages;
 	long reweightedRoots;
@@ -124,6 +126,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	void writeSnapshot(LmdbSnapshotOutput out, LmdbInMemoryAdjacencyIndex base) throws IOException {
 		out.writeLong(missingPages);
+		int first = nextReduction(0, base);
+		if (first >= 0) {
+			// A negative non-alias tag is rejected by a reader that cannot interpret this section.
+			out.writeInt(REDUCTIONS);
+			out.writeInt(REDUCTION_VERSION);
+		}
 		for (int slot = 0; slot < planes.length; slot++) {
 			LmdbSnapshotCodec.checkCancelled();
 			var plane = planes[slot];
@@ -212,6 +220,44 @@ final class LmdbPageSummaries implements AutoCloseable {
 				}
 			}
 		}
+		if (first >= 0) {
+			for (int slot = first; slot >= 0; slot = nextReduction(slot + 1, base)) {
+				LmdbSnapshotCodec.checkCancelled();
+				var plane = planes[slot];
+				out.writeInt(slot);
+				out.writeLong(plane.literals == plane.pages ? -1 : plane.lengthTotal());
+				boolean signed = writesWeights(plane, base);
+				out.writeBoolean(signed);
+				if (signed) {
+					plane.foldedWeights.writeSnapshot(out);
+				}
+			}
+			out.writeInt(-1);
+		}
+	}
+
+	// These facts belong to the primary, never to an independently refreshed posting companion.
+	private static final int REDUCTIONS = -2;
+	private static final int REDUCTION_VERSION = 1;
+
+	private int nextReduction(int first, LmdbInMemoryAdjacencyIndex base) {
+		for (int slot = first; slot < planes.length; slot++) {
+			var plane = planes[slot];
+			if (plane == null || slot % 4 != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+					|| plane.firstSlot >= 0 && plane.firstSlot < slot && planes[plane.firstSlot] == plane) {
+				continue;
+			}
+			if (plane.literals < plane.pages && plane.hasLengthTotal() || writesWeights(plane, base)) {
+				return slot;
+			}
+		}
+		return -1;
+	}
+
+	private static boolean writesWeights(Plane plane, LmdbInMemoryAdjacencyIndex base) {
+		return plane.foldedWeights != null && plane.changes != null
+				&& (!plane.changes.derived() || base != null && base.baseRevision() != 0)
+				&& LmdbLexicalChanges.postings(plane).hasTrigrams();
 	}
 
 	// Use the same representative in the primary and its compact companion. A
@@ -985,7 +1031,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 				target.bytes += retained;
 				table.bytes += retained;
 				// Identity copy of complete pages never needs a dictionary reader or gap scratch.
+				table.prepareShardLengths(slot, domain);
 				table.new Merger(target, domain, null, null).copy(source, 0, 0, source.pages);
+				table.sealShardLengths(target);
 				table.bytes -= table.sharedMaskBytes(slot, target);
 				if (table.refused || target.known != source.known || target.runPages != source.runPages) {
 					return false;
@@ -1396,9 +1444,15 @@ final class LmdbPageSummaries implements AutoCloseable {
 		LmdbSnapshotCodec.admit(result != null);
 		try {
 			result.missingPages = in.readLong();
+			int first = in.readInt();
+			boolean reductions = first == REDUCTIONS;
+			if (reductions) {
+				LmdbSnapshotCodec.check(in.readInt() == REDUCTION_VERSION);
+				first = in.readInt();
+			}
 			for (int slot = 0; slot < result.planes.length; slot++) {
 				LmdbSnapshotCodec.checkCancelled();
-				int origin = in.readInt();
+				int origin = slot == 0 ? first : in.readInt();
 				if (origin == -1) {
 					continue;
 				}
@@ -1414,17 +1468,61 @@ final class LmdbPageSummaries implements AutoCloseable {
 					result.readPlane(in, slot, pages, base);
 				}
 			}
+			if (reductions) {
+				result.readReductions(in);
+			}
 			// Wait until the descriptor and all alias links are complete. A synthetic
 			// candidate owner must never satisfy an on-disk character alias.
 			if ((in.allowPostingRefusal || in.requireExistingPostings) && in.postings != null
 					&& LmdbTrigramIndex.unicodeEnabled()) {
 				result.offerMissingMixed(base);
 			}
+			// Admit optional accelerators only after every persisted owner and alias has been restored.
+			// Block sums and verified CSF cuts remain sufficient if there is no headroom.
+			for (int slot = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT; slot < result.planes.length; slot += 4) {
+				var plane = result.planes[slot];
+				if (plane != null && plane.pages > GROUP && plane.literals > GROUP
+						&& (plane.firstSlot < 0 || plane.firstSlot == slot)) {
+					LmdbSnapshotCodec.checkCancelled();
+					result.finishShardLengths(slot, base.keyDomain(slot / 4, slot % 4));
+				}
+			}
 			return result;
 		} catch (IOException | RuntimeException | Error failure) {
 			result.close();
 			throw failure;
 		}
+	}
+
+	private void readReductions(LmdbSnapshotInput in) throws IOException {
+		int previous = -1;
+		for (int slot = in.readInt(); slot != -1; slot = in.readInt()) {
+			LmdbSnapshotCodec.checkCancelled();
+			LmdbSnapshotCodec.check(slot > previous && slot < planes.length
+					&& slot % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			var plane = planes[slot];
+			LmdbSnapshotCodec.check(plane != null && (plane.firstSlot < 0 || plane.firstSlot == slot));
+			long length = in.readLong();
+			int signed = in.readUnsignedByte();
+			LmdbSnapshotCodec.check(signed <= 1 && (signed == 1 || length >= 0));
+			LmdbSnapshotCodec.check(length == -1 || plane.known == plane.literals && plane.literals < plane.pages
+					&& plane.sum >= 0 && length >= plane.sum);
+			plane.retainedLength = length;
+			if (signed == 1) {
+				LmdbSnapshotCodec.check(plane.changes != null && plane.characters == null);
+				// Only the embedded historical index can take these deltas. A companion
+				// assembled from current values already accounts for the visible weights.
+				var owner = LmdbLexicalChanges.postings(plane);
+				plane.foldedWeights = LmdbLexicalWeightDelta.Folded.readSnapshot(in, account, owner.hasTrigrams());
+				if (plane.foldedWeights != null) {
+					long retained = plane.foldedWeights.charge.bytes();
+					plane.bytes += retained;
+					bytes += retained;
+				}
+			}
+			previous = slot;
+		}
+		LmdbSnapshotCodec.check(previous >= 0);
 	}
 
 	private void offerMissingMixed(LmdbInMemoryAdjacencyIndex base) {
@@ -1502,8 +1600,15 @@ final class LmdbPageSummaries implements AutoCloseable {
 				block.literals = in.readInt();
 				block.resources = in.readInt();
 				block.sum = in.readLong();
-				LmdbSnapshotCodec.check(block.known <= count && block.known == block.literals + block.resources
-						+ Long.bitCount(block.incompatible));
+				// A full literal block may be consumed without visiting its individual pages.
+				// Check the counts before they can establish coverage or feed a shard total.
+				LmdbSnapshotCodec.check(block.known >= 0 && block.known <= count
+						&& block.literals >= 0 && block.literals <= count && (width != 0 || block.literals == 0)
+						&& block.resources >= 0 && block.resources <= count
+						&& (width == IRI_WORDS || block.resources == 0)
+						&& (count == Long.SIZE || block.incompatible >>> count == 0)
+						&& block.known == block.literals + block.resources + Long.bitCount(block.incompatible)
+						&& block.sum >= -1 && (block.literals != 0 || block.sum == 0));
 				if (block.data != null) {
 					LmdbSnapshotCodec.read(in, block.data);
 				}
@@ -2777,6 +2882,72 @@ final class LmdbPageSummaries implements AutoCloseable {
 			return characters != null ? characters.hasTrigrams() : foldedWeights != null;
 		}
 
+		// A lagging fold can prove the predicate sum without a dictionary for every
+		// replacement page. Keep that proof separate from the sum of known pages.
+		private long retainedLength = -1;
+		private ShardLengths shardLengths;
+
+		long lengthTotal() {
+			return literals == pages ? sum : known == literals ? retainedLength : -1;
+		}
+
+		boolean hasLengthTotal() {
+			return pages > 0 && lengthTotal() >= 0;
+		}
+
+		// The cursor supplies the shard boundary. Never use retainedLength for a subrange.
+		// A full block contributes in constant time, even when a preceding shard shifted it.
+		int lengthPrefix(int first, int limit, long[] result) {
+			if (first < 0 || limit <= 0 || first > pages - limit) {
+				return 0;
+			}
+			int page = first;
+			int end = first + limit;
+			long total = 0;
+			for (int index = group(first); page < end; index++) {
+				int span = shardLengths == null ? 0 : shardLengths.spans[index];
+				if (span > 0 && page == groupStart(index) && span <= end - page
+						&& shardLengths.sums[index] <= Long.MAX_VALUE - total) {
+					total += shardLengths.sums[index];
+					page += span;
+					index += Math.ceilDiv(span, GROUP) - 1;
+					continue;
+				}
+				var block = blocks[index];
+				if (block == null) {
+					break;
+				}
+				int start = groupStart(index);
+				int next = groupStart(index + 1);
+				if (page == start && next <= end && block.literals == next - start
+						&& block.sum >= 0 && block.sum <= Long.MAX_VALUE - total) {
+					total += block.sum;
+					page = next;
+					continue;
+				}
+				int stop = Math.min(end, next);
+				while (page < stop) {
+					int at = block.offset(page - start);
+					if (!block.literal(at)) {
+						break;
+					}
+					long value = block.data[at + 5];
+					if (value < 0 || value > Long.MAX_VALUE - total) {
+						break;
+					}
+					total += value;
+					page++;
+				}
+				if (page < stop) {
+					break;
+				}
+			}
+			if (page != first) {
+				result[0] = total;
+			}
+			return page - first;
+		}
+
 		long weightedTrigram(long key) {
 			if (characters != null) {
 				return characters.trigram(key);
@@ -3226,6 +3397,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 					sharedMasks.origin.release();
 					sharedMasks.charge.close();
 				}
+				if (shardLengths != null) {
+					shardLengths.charge.close();
+				}
 				directory.close();
 			}
 		}
@@ -3293,6 +3467,21 @@ final class LmdbPageSummaries implements AutoCloseable {
 		private boolean knows(int page) {
 			Block b = block(page);
 			return b != null && b.pageWidth(local(page)) >= 0;
+		}
+
+		// Completion operates on the same immutable base. A complete shard or group can
+		// bypass individual coverage checks, including for a short group at a shard end.
+		private int knownSpan(int page) {
+			int index = group(page);
+			if (page != groupStart(index)) {
+				return 0;
+			}
+			if (shardLengths != null && shardLengths.spans[index] > 0) {
+				return shardLengths.spans[index];
+			}
+			var block = blocks[index];
+			int size = groupSize(index);
+			return block != null && block.known == size ? size : 0;
 		}
 
 		private void attach(int index, Block b) {
@@ -3374,9 +3563,103 @@ final class LmdbPageSummaries implements AutoCloseable {
 		return charge;
 	}
 
+	// Indexed by the first local group of a shard. Zero means no entry. A negative span
+	// requests reduction before publication. A positive span certifies the whole sum.
+	private static final class ShardLengths {
+		final Charge charge;
+		final int[] spans;
+		final long[] sums;
+
+		ShardLengths(Charge charge, int groups) {
+			this.charge = charge;
+			spans = new int[groups];
+			sums = new long[groups];
+		}
+	}
+
+	private void prepareShardLengths(int slot, KeyDomain domain) {
+		var target = planes[slot];
+		if (target == null || target.pages <= GROUP || slot % 4 != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+				|| target.shardLengths != null || domain.pageCount() != target.pages) {
+			return;
+		}
+		for (int end = target.pages; end > 0;) {
+			int start = Math.toIntExact(domain.shardStartPage(end - 1));
+			if (start < 0 || start >= end) {
+				return;
+			}
+			// Short shards already have a single block total. Never index a partial group cut.
+			if (end - start > GROUP && target.local(start) == 0
+					&& target.group(end - 1) - target.group(start) + 1 == Math.ceilDiv(end - start, GROUP)
+					&& (end == target.pages || target.local(end) == 0)) {
+				if (target.shardLengths == null) {
+					int groups = target.blocks.length;
+					long size = 96L + 12L * groups;
+					var charge = account.tryChargeLexicalMetadata(size);
+					if (charge == null) {
+						return;
+					}
+					try {
+						target.shardLengths = new ShardLengths(charge, groups);
+					} catch (RuntimeException | Error failure) {
+						charge.close();
+						throw failure;
+					}
+					target.bytes += size;
+					bytes += size;
+				}
+				target.shardLengths.spans[target.group(start)] = start - end;
+			}
+			end = start;
+		}
+	}
+
+	void finishShardLengths(int slot, KeyDomain domain) {
+		prepareShardLengths(slot, domain);
+		sealShardLengths(planes[slot]);
+	}
+
+	private void sealShardLengths(Plane target) {
+		var lengths = target == null ? null : target.shardLengths;
+		if (lengths == null) {
+			return;
+		}
+		boolean useful = false;
+		for (int i = 0; i < lengths.spans.length; i++) {
+			int span = -lengths.spans[i];
+			if (span <= 0) {
+				useful |= span < 0;
+				continue;
+			}
+			lengths.spans[i] = 0;
+			long sum = 0;
+			int end = i + Math.ceilDiv(span, GROUP);
+			for (int j = i; j < end; j++) {
+				var block = target.blocks[j];
+				if (block == null || block.literals != target.groupSize(j)) {
+					sum = -1;
+					break;
+				}
+				sum = add(sum, block.sum);
+			}
+			if (sum >= 0) {
+				lengths.sums[i] = sum;
+				lengths.spans[i] = span;
+				useful = true;
+				reducedLengthShards++;
+			}
+		}
+		if (!useful) {
+			target.shardLengths = null;
+			target.bytes -= lengths.charge.bytes();
+			bytes -= lengths.charge.bytes();
+			lengths.charge.close();
+		}
+	}
+
 	private static long planeBytes(long count, int groups) {
 		// No auxiliary directory on globally aligned planes.
-		return 192L + (groups == 0 ? 8 * Math.ceilDiv(count, GROUP) : 8L * groups + 24 + 4L * (groups + 1));
+		return 208L + (groups == 0 ? 8 * Math.ceilDiv(count, GROUP) : 8L * groups + 24 + 4L * (groups + 1));
 	}
 
 	private Plane allocate(int slot, KeyDomain domain) {
@@ -3549,6 +3832,25 @@ final class LmdbPageSummaries implements AutoCloseable {
 	void fold(LmdbInMemoryAdjacencyIndex next, LmdbInMemoryAdjacencyIndex previous, LmdbPageSummaries old,
 			LmdbAdjacencyOverlaySet prefix, LmdbLexicalAccumulator dictionary, LmdbAdjacencyDeltaGeneration suffix,
 			LmdbAdjacencyOverlaySet lagging, boolean allowPair, boolean replay) {
+		fold(next, previous, old, prefix, dictionary, suffix, lagging, allowPair, replay, null);
+	}
+
+	void fold(LmdbInMemoryAdjacencyIndex next, LmdbInMemoryAdjacencyIndex previous, LmdbPageSummaries old,
+			LmdbAdjacencyOverlaySet prefix, LmdbLexicalAccumulator dictionary, LmdbAdjacencyDeltaGeneration suffix,
+			LmdbAdjacencyOverlaySet lagging, boolean allowPair, boolean replay, ValueStore values) {
+		try (var recovery = values == null || replay ? null
+				: new LmdbLexicalWeightDelta.Recovery(prefix, previous, values, account, dictionary)) {
+			foldPlanes(next, previous, old, prefix, dictionary, suffix, lagging, allowPair, replay, recovery);
+			if (recovery != null) {
+				incomingFoldReads += recovery.dictionaryReads();
+			}
+		}
+	}
+
+	private void foldPlanes(LmdbInMemoryAdjacencyIndex next, LmdbInMemoryAdjacencyIndex previous, LmdbPageSummaries old,
+			LmdbAdjacencyOverlaySet prefix, LmdbLexicalAccumulator dictionary, LmdbAdjacencyDeltaGeneration suffix,
+			LmdbAdjacencyOverlaySet lagging, boolean allowPair, boolean replay,
+			LmdbLexicalWeightDelta.Recovery recovery) {
 		long[] scratch = new long[IRI_WORDS];
 		long[] endpoints = dictionary == null ? null : new long[GROUP];
 		var changes = changedPages(next, prefix);
@@ -3583,6 +3885,15 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 			if (stable) {
 				retainPredicateFacts(slot, source, target);
+			} else if (source != null && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+					&& prefix.generationCount() > 0 && source.hasLengthTotal()) {
+				// Fold precisely this prefix. A reader applies the remaining generations once.
+				long length = source.lengthTotal();
+				for (int i = 0; i < prefix.generationCount() && length >= 0; i++) {
+					length = prefix.generation(i)
+							.correctedLexicalWeight(predicate, LmdbLexicalWeightDelta.LENGTH, length);
+				}
+				target.retainedLength = length;
 			}
 			// A later dictionary cannot supply arbitrary historical terms. Reweight only
 			// repeated edits to a complete literal plane with uninterrupted key membership.
@@ -3596,6 +3907,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				worker = null;
 			}
 			long reads = worker == null ? 0 : worker.dictionaryReads();
+			prepareShardLengths(slot, domain);
 			var merger = new Merger(target, domain, worker, scratch);
 			if (!LmdbAdjacencyPlane.isOutgoing(direction)) {
 				// New predicates and partial folds can have no masks to copy. Collect
@@ -3690,6 +4002,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				});
 			}
 			merger.fill(source == null ? 0 : source.pages, target.pages);
+			sealShardLengths(target);
 			if (worker == null && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
 					&& source != null && source.groupMasks != null && target.known < target.pages
 					&& changes.containsKey(slot)) {
@@ -3908,10 +4221,28 @@ final class LmdbPageSummaries implements AutoCloseable {
 							endReads - beforeCorrections + recoveryReads);
 				}
 			}
-			if (!stable && source != null && source.canCorrectLexicalWeights() && target.characters == null
-					&& target.changes != null && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
-					&& LmdbLexicalChanges.postings(source) == LmdbLexicalChanges.postings(target)) {
-				target.foldedWeights = LmdbLexicalWeightDelta.fold(source.foldedWeights, prefix, predicate, account);
+			if (!stable && source != null && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+				boolean features = source.canCorrectLexicalWeights() && target.characters == null
+						&& target.changes != null
+						&& LmdbLexicalChanges.postings(source) == LmdbLexicalChanges.postings(target);
+				if (features) {
+					target.foldedWeights = LmdbLexicalWeightDelta.fold(source.foldedWeights, prefix, predicate,
+							account);
+				}
+				boolean missingFeatures = features && target.foldedWeights == null;
+				long baseLength = target.known == target.literals && target.known < target.pages
+						&& !target.hasLengthTotal() && source.hasLengthTotal() ? source.lengthTotal() : -1;
+				if (recovery != null && (missingFeatures || baseLength >= 0)) {
+					var repaired = recovery.recover(source.foldedWeights, predicate, missingFeatures, baseLength);
+					if (repaired != null) {
+						if (repaired.weights() != null) {
+							target.foldedWeights = repaired.weights();
+						}
+						if (repaired.length() >= 0) {
+							target.retainedLength = repaired.length();
+						}
+					}
+				}
 				if (target.foldedWeights != null) {
 					target.bytes += target.foldedWeights.charge.bytes();
 					bytes += target.foldedWeights.charge.bytes();
@@ -4174,6 +4505,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	// Repartitioning unchanged weighted roots or filling missing pages changes only physical facts.
 	private void retainPredicateFacts(int slot, Plane source, Plane target) {
+		target.retainedLength = source.lengthTotal();
 		target.min = source.min;
 		target.max = source.max;
 		long retained = 0;
@@ -4242,10 +4574,17 @@ final class LmdbPageSummaries implements AutoCloseable {
 					bytes += retained;
 				}
 			}
+			prepareShardLengths(slot, domain);
 			var merger = new Merger(target, domain, worker, scratch);
 			// Missing incoming pages may be the only source of coverage for a whole group.
 			merger.rebuildGroupMasks = !LmdbAdjacencyPlane.isOutgoing(slot % 4);
 			for (int page = 0; page < target.pages;) {
+				int knownSpan = source == null ? 0 : source.knownSpan(page);
+				if (knownSpan > 0) {
+					merger.copy(source, page, page, knownSpan);
+					page += knownSpan;
+					continue;
+				}
 				int from = page;
 				boolean known = source != null && source.knows(page);
 				// One block at a time, so that no page is read for a block that does not fit the budget.
@@ -4261,6 +4600,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 					merger.position = page;
 				}
 			}
+			sealShardLengths(target);
 			bytes -= sharedMaskBytes(slot, target);
 			missingPages += target.pages - target.known;
 		}
@@ -4747,6 +5087,16 @@ final class LmdbPageSummaries implements AutoCloseable {
 				int local = from - source.groupStart(origin);
 				if (local == 0 && position == target.groupStart(destination) && count >= size
 						&& size == target.groupSize(destination)) {
+					// copy() is clipped to unchanged pages. Rebind a scalar only when this
+					// one physical range covers both complete shards with identical cuts.
+					if (source.shardLengths != null && target.shardLengths != null) {
+						int span = source.shardLengths.spans[origin];
+						if (span > 0 && span <= count && target.shardLengths.spans[destination] == -span) {
+							target.shardLengths.sums[destination] = source.shardLengths.sums[origin];
+							target.shardLengths.spans[destination] = span;
+							retainedLengthShards++;
+						}
+					}
 					copyGroupMasks(source, origin, destination);
 					if (b != null) {
 						b.charge.retain();

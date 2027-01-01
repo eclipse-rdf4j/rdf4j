@@ -2591,6 +2591,9 @@ final class LmdbLexicalBuildCoordinator implements AutoCloseable {
 				if (prefixes != null) {
 					prefixes.sealLengths(table.plane(slot));
 				}
+				if (source == 0) {
+					table.finishShardLengths(slot, geometry);
+				}
 				var features = featurePlan(slot);
 				if (features != null && features.planned == features.pages
 						&& table.takeGroupMasks(slot, features.pages, features.starts, features.masks)) {

@@ -1043,8 +1043,8 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	}
 
 	@Override
-	public long pendingTrigramCount(long predicate, long key, Runnable poll) {
-		return synthetic(predicate) ? -1 : delegate.pendingTrigramCount(predicate, key, poll);
+	public long pendingLexicalWeight(long predicate, LexicalReduction reduction, Runnable poll) {
+		return synthetic(predicate) ? -1 : delegate.pendingLexicalWeight(predicate, reduction, poll);
 	}
 
 	@Override

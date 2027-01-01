@@ -1288,6 +1288,8 @@ final class LmdbDirectAdjacencyCommitDelta {
 	 * The sorted, deduplicated, fenced touched-row table of one committed transaction (plan 27).
 	 */
 	static final class PendingTable implements AdjacencyPending {
+		static final int MAX_PREDICATE_ROWS = 64;
+		private final long predicateMask;
 		private final long[] rawKeys;
 		private final long[] rawPredicates;
 		private final byte[] planes;
@@ -1315,9 +1317,15 @@ final class LmdbDirectAdjacencyCommitDelta {
 			this.planes = planes;
 			this.size = size;
 			int mask = 0;
+			long predicates = 0;
 			for (int i = 0; i < size; i++) {
 				mask |= 1 << planes[i];
+				if (size <= MAX_PREDICATE_ROWS) {
+					predicates |= predicateBit(rawPredicates[i]);
+				}
 			}
+			// Outside the exact lookup budget every predicate remains possible.
+			this.predicateMask = size <= MAX_PREDICATE_ROWS ? predicates : -1L;
 			this.planeMask = mask;
 			this.minRawKey = size == 0 ? 0 : rawKeys[0];
 			this.maxRawKey = size == 0 ? 0 : rawKeys[size - 1];
@@ -1351,6 +1359,27 @@ final class LmdbDirectAdjacencyCommitDelta {
 
 		long revision() {
 			return revision;
+		}
+
+		static long predicateBit(long predicate) {
+			return 1L << ((predicate * 0x9E3779B97F4A7C15L) >>> 58);
+		}
+
+		// Only called for short pending intervals. A set bit still requires an exact identity check.
+		long predicateMask() {
+			return predicateMask;
+		}
+
+		boolean touchesPredicate(long predicate) {
+			if ((predicateMask & predicateBit(predicate)) == 0) {
+				return false;
+			}
+			for (int i = 0; i < size; i++) {
+				if (rawPredicates[i] == predicate) {
+					return true;
+				}
+			}
+			return false;
 		}
 
 		int collectIncomingKeys(long first, long second, long[] keys, int count) {

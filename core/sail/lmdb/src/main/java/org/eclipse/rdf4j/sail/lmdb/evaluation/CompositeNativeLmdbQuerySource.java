@@ -795,9 +795,9 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	}
 
 	@Override
-	public long pendingTrigramCount(long predicate, long key, Runnable poll) {
+	public long pendingLexicalWeight(long predicate, LexicalReduction reduction, Runnable poll) {
 		var active = onlyActiveSource();
-		return active == null ? -1 : active.pendingTrigramCount(predicate, key, poll);
+		return active == null ? -1 : active.pendingLexicalWeight(predicate, reduction, poll);
 	}
 
 	@Override

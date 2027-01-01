@@ -246,6 +246,9 @@ class LmdbPendingAggregateProofTest {
 				assertThat(reader.hasStatement(vf.createIRI("urn:txn105:row:0"), RDFS.LABEL,
 						vf.createLiteral("Com txn105 179 0", "en"), false)).isTrue();
 				proof(reader, "rolling", 8192, 0);
+				// Of the two joined predicates only rdfs:label changed. Check both operand orders.
+				String reversed = "?s <" + RDFS.LABEL + "> ?o . ?s <" + SKOS.PREF_LABEL + "> ?o";
+				checkProof(reader, "rolling reversed", reversed, 8192, true);
 				reader.rollback();
 			} finally {
 				direct.pauseApplierForTest(false);
@@ -256,28 +259,31 @@ class LmdbPendingAggregateProofTest {
 	}
 
 	private static void proof(RepositoryConnection c, String phase, int pairs, int dots) {
-		for (boolean pair : new boolean[] { true, false }) {
-			String body = pair ? "?s <" + SKOS.PREF_LABEL + "> ?o . ?s <" + RDFS.LABEL + "> ?o"
-					: "?s <" + RDFS.LABEL + "> ?o FILTER REGEX(?o, 'c.m')";
-			var query = (SailTupleQuery) c.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { " + body + " }");
-			query.setIncludeInferred(true);
-			query.setLmdbResultCacheRequested(false);
-			try (var rows = query.evaluate()) {
-				assertThat(rows.next().getValue("n").stringValue()).as(phase)
-						.isEqualTo(Integer.toString(pair ? pairs : dots));
-				assertThat(rows.hasNext()).isFalse();
-			}
-			var plan = query.explain(Explanation.Level.Telemetry);
-			var node = plan.toGenericPlanNode();
-			long actual = pair ? work(node, "structuralCountCorrectedRootsActual")
-					+ work(node, "structuralCountEquivalentRelationsActual")
-					: work(node, "predicateTrigramCountsActual");
-			if (pair && !phase.equals("base")) {
-				assertThat(actual).as(phase).isEqualTo(8);
-			}
-			if (pair || phase.equals("applied") || phase.equals("latest")) {
-				assertThat(actual).as(phase + " pair=" + pair).isPositive();
-			}
+		checkProof(c, phase, "?s <" + SKOS.PREF_LABEL + "> ?o . ?s <" + RDFS.LABEL + "> ?o", pairs, true);
+		checkProof(c, phase, "?s <" + RDFS.LABEL + "> ?o FILTER REGEX(?o, 'c.m')", dots, false);
+	}
+
+	private static void checkProof(RepositoryConnection c, String phase, String body, int expected, boolean pair) {
+		var query = (SailTupleQuery) c.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { " + body + " }");
+		query.setIncludeInferred(true);
+		query.setLmdbResultCacheRequested(false);
+		try (var rows = query.evaluate()) {
+			assertThat(rows.next().getValue("n").stringValue()).as(phase).isEqualTo(Integer.toString(expected));
+			assertThat(rows.hasNext()).isFalse();
+		}
+		var plan = query.explain(Explanation.Level.Telemetry);
+		var node = plan.toGenericPlanNode();
+		long corrected = pair ? work(node, "structuralCountCorrectedRootsActual") : 0;
+		long actual = pair ? corrected + work(node, "structuralCountEquivalentRelationsActual")
+				: work(node, "predicateTrigramCountsActual");
+		if (pair && phase.startsWith("rolling")) {
+			assertThat(corrected).as(phase + " corrected roots").isEqualTo(8);
+		}
+		if (pair && !phase.equals("base")) {
+			assertThat(actual).as(phase).isEqualTo(8);
+		}
+		if (pair || phase.equals("applied") || phase.equals("latest")) {
+			assertThat(actual).as(phase + " pair=" + pair).isPositive();
 		}
 	}
 }

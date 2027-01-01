@@ -99,7 +99,6 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	static final String NODE_PREDICATE_SERVE_PROPERTY = "rdf4j.lmdb.directAdjacency.nodePredicateProjection.serve.enabled";
 	private static final String ARBITRATED_INDEX_PREFIX = "arbitrated-";
 	private static final String DIRECT_INDEX_PREFIX = "direct-";
-	private static final int MAX_PENDING_TABLES = 64;
 	/** Sentinel for {@link #lastGapRecoveryNanos}: {@link System#nanoTime()} may legitimately return any value. */
 	private static final long GAP_RECOVERY_NEVER_ATTEMPTED = Long.MIN_VALUE;
 	/** Kernel adjacency views served; one increment per successful operator bind, never per row lookup. */
@@ -2075,11 +2074,14 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 											? null
 											: snapshot.openWorker(Thread.currentThread()::isInterrupted)) {
 				var admitted = laggingIndex && log.headRevision() != dictionaryRevision ? null : worker;
+				// openWorker constructs a lazy reader. Borrowing its cursor for optional
+				// repairs can still acquire the last foreground permit on the first lookup.
+				boolean spareReader = snapshot != null && snapshot.availableWorkers() > 0;
 				summaries.fold(updated, previous, previous.summaries(), prefix, admitted, suffix,
 						laggingIndex ? overlays : null, prefix == overlays && admitted != null
 								&& log.headRevision() == cut
-								&& valueStore.allowsAdjacencyCheckpoint() && snapshot.availableWorkers() > 0,
-						replay);
+								&& valueStore.allowsAdjacencyCheckpoint() && spareReader,
+						replay, replay || admitted != null && !spareReader ? null : valueStore);
 			} catch (IOException failure) {
 				throw new UncheckedIOException(failure);
 			}
@@ -3723,14 +3725,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		if (predicate <= 0L) {
 			return "PREDICATE_UNBOUND";
 		}
-		LmdbAdjacencyPublishedState state = view.state();
-		if (view.snapshotRevision() > state.appliedRevision()) {
+		if (!view.completeForPredicate(predicate, pinnedSnapshot)) {
 			return FallbackReason.KERNEL_REQUIRES_COMPLETE_REVISION.name();
-		}
-		for (PendingTable pending : state.pending()) {
-			if (pending.revision() <= view.snapshotRevision()) {
-				return FallbackReason.KERNEL_REQUIRES_COMPLETE_REVISION.name();
-			}
 		}
 		return FallbackReason.PLANE_NOT_COVERED.name();
 	}
@@ -4530,21 +4526,11 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			return LmdbInMemoryAdjacencyIndex.NOT_COVERED;
 		}
 		LmdbAdjacencyPublishedState state = view.state();
-		// kernel completeness rule: a kernel can touch keys unknown at bind time and cannot restart after partial
-		// output, so it may only bind when the snapshot is continuously applied with no pending rows before it
-		if (view.snapshotRevision() > state.appliedRevision()) {
+		if (!view.completeForPredicate(predicate, pinnedSnapshot)) {
 			if (recordFallback) {
 				metrics.recordFallback(FallbackReason.KERNEL_REQUIRES_COMPLETE_REVISION);
 			}
 			return LmdbInMemoryAdjacencyIndex.NOT_COVERED;
-		}
-		for (PendingTable pending : state.pending()) {
-			if (pending.revision() <= view.snapshotRevision()) {
-				if (recordFallback) {
-					metrics.recordFallback(FallbackReason.KERNEL_REQUIRES_COMPLETE_REVISION);
-				}
-				return LmdbInMemoryAdjacencyIndex.NOT_COVERED;
-			}
 		}
 		LmdbInMemoryAdjacencyIndex base = state.base();
 		LmdbAdjacencyOverlaySet overlays = state.overlays();
@@ -4726,7 +4712,14 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	@Override
 	public OptionalDouble meanFanOut(LmdbAdjacencyReadView view, long predicate, boolean bySubject,
 			boolean explicit) {
-		LmdbAdjacencyPlaneStatistics statistics = plannerStatsEnabled() ? predicateStatistics(view, predicate) : null;
+		return meanFanOut(view, predicate, bySubject, explicit, false);
+	}
+
+	OptionalDouble meanFanOut(LmdbAdjacencyReadView view, long predicate, boolean bySubject,
+			boolean explicit, boolean pinnedSnapshot) {
+		LmdbAdjacencyPlaneStatistics statistics = plannerStatsEnabled()
+				? predicateStatistics(view, predicate, pinnedSnapshot)
+				: null;
 		if (statistics == null) {
 			return OptionalDouble.empty();
 		}
@@ -4830,7 +4823,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		return predicate > 0L && view != null && view.servesSnapshot() && !closed
 				&& options.mode() == DirectAdjacencyMode.PREFER
 				&& (pinnedSnapshot || !writeTransactionBlocksAdjacency())
-				&& view.snapshotRevision() == view.state().appliedRevision() && planeCovered(view, predicate)
+				&& view.snapshotRevision() >= view.state().appliedRevision()
+				&& view.completeForPredicate(predicate, pinnedSnapshot) && planeCovered(view, predicate)
 						? view.state().planeStatistics()
 						: null;
 	}

@@ -18,6 +18,7 @@ import static org.mockito.Mockito.when;
 import java.util.BitSet;
 import java.util.List;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.CsfFragmentTestSupport;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.Builder;
@@ -29,6 +30,36 @@ class LmdbShardLocalLexicalFoldTest {
 	private static final int IN = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 	private static final int ROOTS = 1024;
 	private static final int LATER = 131;
+
+	@Test
+	void lengthPrefixStopsAtGapsAndOverflowWithoutDiscardingLaterPages() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var table = LmdbPageSummaries.create(1, account)) {
+			long[] header = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			header[1] = -2;
+			header[6] = Long.MIN_VALUE;
+			for (int page = 0; page < 132; page++) {
+				if (page != 65) {
+					header[5] = page == 128 ? Long.MAX_VALUE : 1;
+					assertThat(table.install(IN, 132, page, header, 0)).isTrue();
+				}
+			}
+			var facts = table.plane(IN);
+			long[] total = { -1 };
+			assertThat(facts.lengthPrefix(0, 132, total)).isEqualTo(65);
+			assertThat(total[0]).isEqualTo(65);
+			assertThat(facts.lengthPrefix(65, 67, total)).isZero();
+			assertThat(total[0]).isEqualTo(65);
+			assertThat(facts.lengthPrefix(66, 66, total)).isEqualTo(62);
+			assertThat(total[0]).isEqualTo(62);
+			assertThat(facts.lengthPrefix(128, 4, total)).isOne();
+			assertThat(total[0]).isEqualTo(Long.MAX_VALUE);
+			assertThat(facts.lengthPrefix(129, 3, total)).isEqualTo(3);
+			assertThat(total[0]).isEqualTo(3);
+			assertThat(facts.lengthPrefix(129, 4, total)).isZero();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
 
 	@Test
 	void shiftRetainsLaterShardGroups() {
@@ -154,10 +185,41 @@ class LmdbShardLocalLexicalFoldTest {
 					header[6] = Long.MIN_VALUE;
 					assertThat(old.install(IN, before.pageCount(), page, header, 0)).isTrue();
 				}
+				long[] total = { -1 };
+				account.refuseKindForTest(MemoryKind.JAVA_METADATA);
+				try {
+					old.finishShardLengths(IN, before);
+					assertThat(old.reducedLengthShards).isZero();
+					assertThat(old.plane(IN).lengthPrefix(oldStart, 128, total)).isEqualTo(128);
+					assertThat(total[0]).isEqualTo(128L * oldStart + 128L * 129 / 2);
+				} finally {
+					account.clearRefusalForTest();
+				}
+				old.finishShardLengths(IN, before);
+				assertThat(old.reducedLengthShards).isOne();
 				fold(old, next, before, after);
+				assertThat(next.retainedLengthShards).isOne();
+				assertThat(next.reducedLengthShards).isZero();
 				assertThat(next.incomingFoldReads).isZero();
 				assertThat(next.sharedPages).as("unchanged pages copied=%s", next.copiedPages).isEqualTo(LATER);
 				assertThat(next.copiedPages).isZero();
+				var facts = next.plane(IN);
+				if (newStart > 0) {
+					assertThat(facts.lengthPrefix(0, newStart, total)).isZero();
+					assertThat(facts.lengthTotal()).isNegative();
+				}
+				try (var pages = AdjacencyEngagementTestAccess.directPage(
+						after.pageCursor(newStart, newStart + LATER))) {
+					assertThat(pages.tryReduceShardPages(n -> facts.lengthPrefix(newStart, n, total))).isEqualTo(128);
+					assertThat(total[0]).isEqualTo(128L * oldStart + 128L * 129 / 2);
+					assertThat(pages.quadCount()).isEqualTo(128L * ROOTS);
+					assertThat(pages.firstRow()).isEqualTo(ValueIds.createId(ValueIds.T_LITERAL, keys + 1));
+					assertThat(pages.tryReduceShardPages(n -> facts.lengthPrefix(newStart + 128, n, total)))
+							.isEqualTo(3);
+					assertThat(total[0]).isEqualTo(3L * oldStart + 129 + 130 + 131);
+					assertThat(pages.quadCount()).isEqualTo(3L * ROOTS);
+					assertThat(pages.advance()).isFalse();
+				}
 				for (int page = 0; page < LATER; page++) {
 					assertThat((Object) next.plane(IN).block(page + newStart))
 							.isSameAs(old.plane(IN).block(page + oldStart));

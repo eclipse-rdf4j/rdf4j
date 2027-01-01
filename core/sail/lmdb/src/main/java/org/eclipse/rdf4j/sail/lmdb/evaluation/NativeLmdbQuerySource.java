@@ -2140,6 +2140,22 @@ public interface NativeLmdbQuerySource {
 			return -1;
 		}
 
+		/** Advisory count of reusable length pages. Never use it to certify a range or a predicate sum. */
+		@InternalUseOnly
+		default long estimatedLengthPages() {
+			return -1;
+		}
+
+		/**
+		 * Certify consecutive complete incoming pages beginning at {@code first}. On success write the quad-weighted
+		 * code point total to {@code result[0]} and return the covered page count. A gap at the first page returns zero
+		 * without changing the result.
+		 */
+		@InternalUseOnly
+		default int lexicalLengthPrefix(long first, int limit, long[] result) {
+			return 0;
+		}
+
 		/** Number of incoming pages with valid prefix and length bounds, or -1 when coverage is unknown. */
 		@InternalUseOnly
 		default long lexicalPageCount() {
@@ -2273,6 +2289,15 @@ public interface NativeLmdbQuerySource {
 			 */
 			@InternalUseOnly
 			default int trySkipShardPages(IntUnaryOperator skipPrefix) {
+				return 0;
+			}
+
+			/**
+			 * As for trySkipShardPages, but a positive reduction also requires the first visible root as a witness.
+			 * Cursors unable to supply both firstRow() and quadCount() must decline.
+			 */
+			@InternalUseOnly
+			default int tryReduceShardPages(IntUnaryOperator reducePrefix) {
 				return 0;
 			}
 
@@ -3760,9 +3785,19 @@ public interface NativeLmdbQuerySource {
 		return null;
 	}
 
-	/** Exact visible statement weight for a pending dot pattern, or unknown. */
+	/** A whole-domain length sum, a packed raw trigram, or a single ASCII delimiter and its measure. */
 	@InternalUseOnly
-	default long pendingTrigramCount(long predicate, long key, Runnable poll) {
+	record LexicalReduction(long key, NativeAdjacency.CharacterMeasure measure, boolean length) {
+		static final LexicalReduction LENGTH = new LexicalReduction(0, null, true);
+
+		static LexicalReduction character(int point, NativeAdjacency.CharacterMeasure measure) {
+			return new LexicalReduction(point, Objects.requireNonNull(measure), false);
+		}
+	}
+
+	/** Return a nonnegative exact total on this snapshot or decline before output. */
+	@InternalUseOnly
+	default long pendingLexicalWeight(long predicate, LexicalReduction reduction, Runnable poll) {
 		return -1;
 	}
 

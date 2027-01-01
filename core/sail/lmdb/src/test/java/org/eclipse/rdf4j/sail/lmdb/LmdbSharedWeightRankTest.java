@@ -175,7 +175,12 @@ class LmdbSharedWeightRankTest {
 							var deleted = direct.adjacency(fresh, predicate, false, true)) {
 						assertEquals(NativeAdjacency.NOT_FOUND, deleted.find(removedId));
 						assertNull(LmdbLiteralPostingLookup.borrow(deleted));
-						assertNull(LmdbLiteralPostingLookup.exclusions(deleted, "com", true, bytes -> true));
+						// Ranks have shifted, but physical IDs of unchanged terms still support screening.
+						assertNull(LmdbLiteralPostingLookup.exclusions(deleted, "com", true, bytes -> false));
+						var remaining = LmdbLiteralPostingLookup.exclusions(deleted, "com", true, bytes -> true);
+						assertNotNull(remaining);
+						assertFalse(remaining.test(company));
+						assertTrue(remaining.test(hitId));
 					}
 					try (var fresh = direct.acquire(reduced.baseRevision());
 							var replaced = direct.adjacency(fresh, sibling, false, true)) {

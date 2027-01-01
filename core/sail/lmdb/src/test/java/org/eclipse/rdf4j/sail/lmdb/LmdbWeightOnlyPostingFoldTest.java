@@ -658,6 +658,7 @@ class LmdbWeightOnlyPostingFoldTest {
 		var bonjour = vf.createLiteral("bonjour", "fr");
 		var next = vf.createLiteral("東京都", "ja");
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setAsyncValueCleanup(false)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyBuildOnStart(false)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -698,10 +699,15 @@ class LmdbWeightOnlyPostingFoldTest {
 					writer.remove(item, label, bonjour, graph);
 					writer.add(item, label, tokyo, graph);
 				}
-				writer.commit();
-				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 				List<Long> overlay;
-				try (var view = direct.acquire(start + 1); var rows = direct.adjacency(view, predicate, false, true)) {
+				try (var view = pinOverlay(direct, start + 1, writer::commit);
+						var rows = direct.adjacency(view, predicate, false, true)) {
+					// Capture after the writer releases its dictionary guard. This is the zero-reread arm.
+					long before = old.lexicalLengthSum(-1);
+					assertThat(before).isPositive();
+					var edit = view.state().overlays().generation(0);
+					assertThat(edit.correctedLexicalWeight(predicate, LmdbLexicalWeightDelta.LENGTH, before))
+							.isEqualTo(before + (replace ? 1 : -5));
 					overlay = candidates(rows);
 					checkWeights(rows, replace ? 1 : 2);
 					if (replace) {

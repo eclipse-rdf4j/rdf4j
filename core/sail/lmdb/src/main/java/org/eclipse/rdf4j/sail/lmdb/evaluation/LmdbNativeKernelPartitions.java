@@ -1515,6 +1515,13 @@ final class LmdbNativeKernelPartitions {
 		}
 
 		@Override
+		public int lexicalLengthPrefix(long first, int limit, long[] result) {
+			return first >= 0 && limit > 0 && first <= pageCount() - limit
+					? delegate.lexicalLengthPrefix(fromPage + first, limit, result)
+					: 0;
+		}
+
+		@Override
 		public long lexicalLengthSum(long page) {
 			return page >= 0 && page < pageCount() ? delegate.lexicalLengthSum(fromPage + page) : -1;
 		}

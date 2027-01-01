@@ -22,6 +22,7 @@ import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -209,6 +210,64 @@ class LmdbDirectAdjacencyRowResolutionTest {
 				fixture.assertBaseNotSearched();
 			}
 		}
+	}
+
+	@Test
+	void pendingScopeEndsAtThePinAndChecksHashCollisionsExactly() {
+		long other = PREDICATE + 1;
+		while (PendingTable.predicateBit(other) != PendingTable.predicateBit(PREDICATE)) {
+			other++;
+		}
+		var first = pendingIncoming(1, PREDICATE, 1);
+		var second = pendingIncoming(2, other, 1);
+		try (var older = pendingView(1, first, second); var newer = pendingView(2, first, second)) {
+			assertThat(older.completeForPredicate(PREDICATE, true)).isFalse();
+			assertThat(older.completeForPredicate(other, true)).isTrue();
+			assertThat(older.completeForPredicate(other, false)).isFalse();
+			assertThat(older.completeForPredicate(-1, true)).isFalse();
+			assertThat(newer.completeForPredicate(other, true)).isFalse();
+			assertThat(older.pendingRows()).isOne();
+			assertThat(newer.pendingRows()).isEqualTo(2);
+			long[] keys = { -1, -1, -1 };
+			assertThat(older.collectPendingIncomingKeys(PREDICATE, other, keys, 1)).isEqualTo(2);
+			assertThat(keys).containsExactly(-1, KEY + 1, -1);
+			assertThat(newer.collectPendingIncomingKeys(PREDICATE, other, keys, 1)).isEqualTo(3);
+			assertThat(keys).containsExactly(-1, KEY + 1, KEY + 2);
+		}
+	}
+
+	@Test
+	void predicateProofAndCorrectionBudgetAreIndependent() {
+		var first = pendingIncoming(1, PREDICATE, 64);
+		try (var gap = pendingView(3, first, pending(3));
+				var atLimit = pendingView(1, first);
+				var above = pendingView(2, first, pending(2))) {
+			assertThat(gap.pendingRows()).isNegative();
+			assertThat(gap.completeForPredicate(PREDICATE + 1, true)).isFalse();
+			assertThat(atLimit.completeForPredicate(PREDICATE + 1, true)).isTrue();
+			assertThat(above.completeForPredicate(PREDICATE + 1, true)).isFalse();
+			assertThat(above.pendingRows()).isEqualTo(65);
+			assertThat(above.collectPendingIncomingKeys(PREDICATE, PREDICATE, new long[65], 0)).isEqualTo(64);
+		}
+	}
+
+	private static LmdbAdjacencyReadView pendingView(long snapshot, PendingTable... tables) {
+		var state = new LmdbAdjacencyPublishedState(1, mock(LmdbInMemoryAdjacencyIndex.class), null, tables, 0,
+				Long.MAX_VALUE, LmdbAdjacencyPublishedState.AdjacencyServingState.ROW_EXACT, 0,
+				LmdbAdjacencyPlaneStatistics.empty());
+		return LmdbAdjacencyReadView.exact(snapshot, state, null);
+	}
+
+	private static PendingTable pendingIncoming(long revision, long predicate, int count) {
+		long[] keys = new long[count];
+		Arrays.setAll(keys, i -> KEY + revision + i);
+		long[] predicates = new long[count];
+		Arrays.fill(predicates, predicate);
+		byte[] planes = new byte[count];
+		Arrays.fill(planes, (byte) LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+		var table = new PendingTable(keys, predicates, planes);
+		table.stampRevision(revision);
+		return table;
 	}
 
 	private static PendingTable pending(long revision) {

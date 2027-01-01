@@ -153,7 +153,8 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 				|| !a.s.hasSlot() || !a.o.hasSlot() || !b.s.hasSlot() || !b.o.hasSlot() || a.s.slot == a.o.slot
 				|| a.s.slot != b.s.slot || a.o.slot != b.o.slot || a.p.constant == b.p.constant
 				|| !LmdbNativeStructuralPlan.cleanInput(row)
-				|| row.source.adjacencyKeyDomainCardinality(a.p.constant, false).isPresent()) {
+				|| row.source.adjacencyKeyDomainCardinality(a.p.constant, false).isPresent()
+						&& row.source.adjacencyKeyDomainCardinality(b.p.constant, false).isPresent()) {
 			return null;
 		}
 		return row.source.correctedPairCount(a.p.constant, b.p.constant, row.cancellation::check);

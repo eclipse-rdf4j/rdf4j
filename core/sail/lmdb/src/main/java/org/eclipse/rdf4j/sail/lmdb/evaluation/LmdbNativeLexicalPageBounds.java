@@ -34,6 +34,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalReduction;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
@@ -177,20 +178,28 @@ final class LmdbNativeLexicalPageBounds {
 			try (var probe = row.source.newProbe(row.cursorCancellation());
 					var view = probe.adjacency(pattern.p.constant, false)) {
 				if (measure != null) {
-					long sum = view == null ? -1 : view.lexicalCharacterSum(recipe.operation().point(0), measure);
+					int point = recipe.operation().point(0);
+					long sum = view == null
+							? row.source.pendingLexicalWeight(pattern.p.constant,
+									LexicalReduction.character(point, measure), row.cancellation::check)
+							: view.lexicalCharacterSum(point, measure);
 					if (sum < 0) {
 						return null;
 					}
+					row.cancellation.check();
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateCharacterSumsActual", 1);
 					return ExtensionTotal.lexical(BigInteger.valueOf(sum), "adjacencyLexicalCharacter");
 				}
 				// An exact whole-domain sum requires neither key enumeration nor a merged page directory.
-				long total = view == null ? -1 : view.lexicalLengthSum(-1);
+				long total = view == null
+						? row.source.pendingLexicalWeight(pattern.p.constant, LexicalReduction.LENGTH,
+								row.cancellation::check)
+						: view.lexicalLengthSum(-1);
 				if (total < 0) {
 					return null;
 				}
 				if (row.telemetryTarget != null) {
-					long pages = view.lexicalPageCount();
+					long pages = view == null ? -1 : view.lexicalPageCount();
 					if (pages > 0) {
 						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalLengthPagesActual", pages);
 					} else {
@@ -953,13 +962,30 @@ final class LmdbNativeLexicalPageBounds {
 			try (var probe = row.source.newProbe(row.cursorCancellation());
 					var view = probe.adjacency(pattern.p.constant, bySubject)) {
 				if (view == null) {
-					if (!distinct && !bySubject && union == null && operation != null && trigram < 0
+					// Only the original unary expression can certify the result. A folded posting
+					// key or a mandatory fragment alone cannot replace its residual filter.
+					if (!distinct && !bySubject && union == null && operation != null
 							&& input.filterMask == 1L << slot) {
-						long hits = row.source.pendingTrigramCount(pattern.p.constant, trigram,
-								row.cancellation::check);
+						long hits;
+						if (measure == NativeAdjacency.CharacterMeasure.STARTS
+								|| measure == NativeAdjacency.CharacterMeasure.ENDS
+								|| measure == NativeAdjacency.CharacterMeasure.CONTAINS) {
+							hits = row.source.pendingLexicalWeight(pattern.p.constant,
+									LexicalReduction.character(operation.point(0), measure),
+									row.cancellation::check);
+						} else if (trigram != 0 && operation.width() == 3
+								&& trigram == operation.countKey(filter.str())) {
+							hits = row.source.pendingLexicalWeight(pattern.p.constant,
+									new LexicalReduction(trigram, null, false),
+									row.cancellation::check);
+						} else {
+							return null;
+						}
 						if (hits >= 0) {
 							row.cancellation.check();
-							LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateTrigramCountsActual", 1);
+							String metric = measure == null ? "predicateTrigramCountsActual"
+									: "predicateCharacterCountsActual";
+							LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, metric, 1);
 							return BigInteger.valueOf(hits);
 						}
 					}

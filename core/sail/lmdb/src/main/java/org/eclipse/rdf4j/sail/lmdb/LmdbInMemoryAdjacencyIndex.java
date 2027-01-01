@@ -1120,7 +1120,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	long lexicalLengthSum(long ordinal, int plane, long pages, long page, LmdbPageSummaries.Plane p) {
 		if (p != null && pages == p.pages) {
 			if (page == -1) {
-				return p.literals == pages ? p.sum : -1;
+				return p.lengthTotal();
 			}
 			var block = p.block(page);
 			int at = block == null ? 0 : block.offset(p.local(page));

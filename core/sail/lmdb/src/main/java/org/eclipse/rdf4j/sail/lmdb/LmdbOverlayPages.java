@@ -52,6 +52,7 @@ final class LmdbOverlayPages {
 	private long[] runStart;
 	private int ranges;
 	private long pages;
+	private long wholePages;
 
 	private LmdbOverlayPages(long[] keys, long[] runs, int[] deltas, long keyCount) {
 		this.deltas = deltas;
@@ -231,6 +232,9 @@ final class LmdbOverlayPages {
 
 	private void append(long physical, long bounds, long length) {
 		if (length > 0) {
+			if (bounds == 0) {
+				wholePages = Math.addExact(wholePages, length);
+			}
 			if (bounds == 0 && ranges > 0 && extent[ranges - 1] == 0
 					&& source[ranges - 1] + (pages - first[ranges - 1]) == physical) {
 				pages = Math.addExact(pages, length);
@@ -246,6 +250,10 @@ final class LmdbOverlayPages {
 
 	long pageCount() {
 		return pages;
+	}
+
+	long wholePages() {
+		return wholePages;
 	}
 
 	int clipGroupSpan(long page, int span) {

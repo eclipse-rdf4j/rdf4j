@@ -17,6 +17,7 @@ import java.util.Arrays;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalReduction;
 
 /** Query-local correction. A pending row identifies a touched key, never its old spelling or its final weight. */
 final class LmdbPendingLexicalWeights {
@@ -26,10 +27,19 @@ final class LmdbPendingLexicalWeights {
 	private LmdbPendingLexicalWeights() {
 	}
 
-	static long count(LmdbAdjacencyReadView view, long predicate, long key, LmdbDirectAdjacencyStore direct,
-			TripleStore store, Txn txn, ValueStore values, Runnable poll) throws IOException {
-		int code = LmdbLexicalWeightDelta.trigram(key);
-		if (key >= 0 || code == 0 || predicate <= 0 || !view.servesSnapshot() || view.fullyApplied()
+	static long reduce(LmdbAdjacencyReadView view, long predicate, LexicalReduction reduction,
+			LmdbDirectAdjacencyStore direct, TripleStore store, Txn txn, ValueStore values, Runnable poll)
+			throws IOException {
+		// A learned long-needle or folded key cannot stand in for an exact raw feature.
+		long key = reduction.key();
+		var measure = reduction.measure();
+		if (reduction.length() && (measure != null || key != 0) || measure != null && (key < 0 || key >= 128)) {
+			return -1;
+		}
+		int code = reduction.length() ? LmdbLexicalWeightDelta.LENGTH
+				: measure == null ? LmdbLexicalWeightDelta.trigram(key)
+						: LmdbLexicalWeightDelta.character((int) key, measure);
+		if (code == 0 || predicate <= 0 || !view.servesSnapshot() || view.fullyApplied()
 				|| view.snapshotRevision() != txn.snapshotRevision() || view.base().csfBase() == null
 				|| !values.allowsAdjacencyCheckpoint()
 				|| store.statementAccessResiduals(txn, StatementOrder.S, -1, predicate, 1, -1) != 0) {
@@ -37,28 +47,29 @@ final class LmdbPendingLexicalWeights {
 		}
 		long ordinal = view.base().bindPredicate(predicate);
 		var facts = ordinal < 0 ? null : view.base().eager(ordinal, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
-		if (facts == null || !facts.canCorrectLexicalWeights()) {
+		if (facts == null) {
 			return -1;
 		}
-		var state = view.state();
-		if (state.pending().length > MAX_ROWS
-				|| state.overlays() != null && state.overlays().generationCount() > MAX_ROWS) {
-			return -1;
-		}
-		long revision = state.appliedRevision();
-		int limit = 0;
-		for (var table : state.pending()) {
-			if (table.revision() != ++revision || table.rowCount() > MAX_ROWS - limit) {
+		if (reduction.length()) {
+			if (!facts.hasLengthTotal()) {
 				return -1;
 			}
-			limit += table.rowCount();
-		}
-		if (revision != view.snapshotRevision() || limit == 0) {
+		} else if (measure != null && facts.characters != null) {
+			// A complete character summary can exist without a posting index.
+			long quads = view.base().csfBase().quadCount(ordinal, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			if (!facts.characters.covers(quads)) {
+				return -1;
+			}
+		} else if (!facts.canCorrectLexicalWeights()) {
 			return -1;
 		}
-		int capacity = LmdbLexicalWeightDelta.capacity(limit);
+		int limit = view.pendingRows();
+		var overlays = view.state().overlays();
+		if (limit <= 0 || limit > MAX_ROWS || overlays != null && overlays.generationCount() > MAX_ROWS) {
+			return -1;
+		}
 		long bytes = 16384L + 16L * limit + LmdbLexicalAccumulator.WORKER_BYTES
-				+ LmdbLexicalWeightDelta.bytes(capacity, 1);
+				+ LmdbLexicalWeightDelta.queryBytes();
 		var account = direct.memoryAccount();
 		try (var charge = account.tryCharge(MemoryKind.BUILD_COUNTERS, bytes);
 				var scratch = charge == null ? null : account.tryReserveLexicalScratch(bytes)) {
@@ -67,15 +78,22 @@ final class LmdbPendingLexicalWeights {
 			}
 			long[] ids = new long[limit];
 			long[] weights = new long[limit];
-			int size = 0;
-			for (var table : state.pending()) {
-				size = table.collectIncomingKeys(predicate, predicate, ids, size);
-			}
+			int size = view.collectPendingIncomingKeys(predicate, predicate, ids, 0);
 			Arrays.sort(ids, 0, size);
 			long total;
 			// Retained adjacency includes the applied overlay prefix only. Never expose it as a pending view.
 			try (var applied = direct.bindRetainedAdjacency(view, predicate, false, true)) {
-				if (applied == null || (total = applied.trigramCount(key)) < 0) {
+				if (applied == null) {
+					return -1;
+				}
+				try {
+					total = reduction.length() ? applied.lexicalLengthSum(-1)
+							: measure == null ? applied.trigramCount(key)
+									: applied.lexicalCharacterSum((int) key, measure);
+				} catch (ArithmeticException overflow) {
+					return -1;
+				}
+				if (total < 0) {
 					return -1;
 				}
 				int visits = 0;
@@ -114,15 +132,23 @@ final class LmdbPendingLexicalWeights {
 					if (worker == null) {
 						return -1;
 					}
-					var delta = new LmdbLexicalWeightDelta(capacity, 1);
-					delta.start(0);
+					var delta = LmdbLexicalWeightDelta.forQuery(code);
 					for (int i = 0; i < size; i++) {
 						poll.run();
 						if (weights[i] != 0 && !worker.accumulateLexicalWeights(ids[i], weights[i], delta, 0, i)) {
 							return -1;
 						}
 					}
-					return values.allowsAdjacencyCheckpoint() ? delta.correct(0, code, total) : -1;
+					if (!values.allowsAdjacencyCheckpoint()) {
+						return -1;
+					}
+					try {
+						long result = delta.correct(0, code, total);
+						return result < 0 ? -1 : result;
+					} catch (ArithmeticException overflow) {
+						// A weighted character sum can exceed the primitive accumulator.
+						return -1;
+					}
 				}
 			}
 		}

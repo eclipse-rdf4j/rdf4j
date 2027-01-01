@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -36,6 +37,68 @@ import org.junit.jupiter.api.Test;
 class LmdbResidentPageProofTest {
 	private final NativeAdjacency view = mock(NativeAdjacency.class);
 	private final AdjacencyPageCursor pages = mock(AdjacencyPageCursor.class);
+
+	@Test
+	void lengthPrefixesStayInsideTheWorkerWindow() {
+		when(view.pageCount()).thenReturn(128L);
+		var window = new LmdbNativeKernelPartitions.PageWindowView(view, 63, 66);
+		long[] total = { -1 };
+		when(view.lexicalLengthPrefix(63L, 3, total)).thenAnswer(call -> {
+			total[0] = 41;
+			return 3;
+		});
+		assertThat(window.lexicalLengthPrefix(-1, 1, total)).isZero();
+		assertThat(window.lexicalLengthPrefix(1, 3, total)).isZero();
+		assertThat(window.lexicalLengthPrefix(Long.MAX_VALUE, 2, total)).isZero();
+		assertThat(total[0]).isEqualTo(-1);
+		assertThat(window.lexicalLengthPrefix(0, 3, total)).isEqualTo(3);
+		assertThat(total[0]).isEqualTo(41);
+		verify(view).lexicalLengthPrefix(anyLong(), anyInt(), any());
+	}
+
+	@Test
+	void weightedLengthConsumesOneWitnessAcrossContinuationPages() {
+		ImmutablePagedQuadCsfIndex.BuildPlan plan;
+		try (var builder = ImmutablePagedQuadCsfIndex.sizingBuilder(1)) {
+			addFanout(builder);
+			plan = builder.finishPlan();
+		}
+		try (var builder = ImmutablePagedQuadCsfIndex.materializingBuilder(plan)) {
+			addFanout(builder);
+			try (var index = builder.finishIndex()) {
+				var domain = index.keyDomain(0, 0);
+				int count = Math.toIntExact(domain.pageCount());
+				assertThat(count).isBetween(2, 63);
+				when(view.lexicalLengthPrefix(eq(0L), eq(count), any())).thenAnswer(call -> {
+					call.<long[]>getArgument(2)[0] = 7L * 80_001;
+					return count;
+				});
+				try (var cursor = AdjacencyEngagementTestAccess.directPage(domain.pageCursor());
+						var program = LmdbNativePageProgram.create(view, row(), null, true)) {
+					assertThat(program.tryAdvanceShard(cursor, false, 0)).isZero();
+					assertThat(program.tryAdvanceShard(cursor, true, 0)).isEqualTo(count);
+					assertThat(program.lengthSum()).isEqualTo(7L * 80_001);
+					assertThat(cursor.firstRow()).isEqualTo(ValueIds.createId(ValueIds.T_LITERAL, 1L));
+					assertThat(cursor.quadCount()).isEqualTo(80_001);
+					assertThat(cursor.advance()).isFalse();
+				}
+				verify(view).lexicalLengthPrefix(eq(0L), eq(count), any());
+				verify(view, never()).lexicalLengthSum(anyLong());
+			}
+		}
+	}
+
+	@Test
+	void unknownLengthPrefixFallsBackAtTheSamePage() {
+		when(pages.tryReduceShardPages(any())).thenAnswer(call -> call.<IntUnaryOperator>getArgument(0).applyAsInt(9));
+		when(view.lexicalLengthSum(17L)).thenReturn(37L);
+		try (var program = LmdbNativePageProgram.create(view, row(), null, true)) {
+			assertThat(program.tryAdvanceShard(pages, true, 17)).isZero();
+			assertThat(program.decision(17, pages)).isOne();
+			assertThat(program.lengthSum()).isEqualTo(37);
+		}
+		verify(view).lexicalLengthPrefix(eq(17L), eq(9), any());
+	}
 
 	@Test
 	void negativeGroupUsesOneRangeWeightAndNoIndividualPagePositioning() {
@@ -156,10 +219,13 @@ class LmdbResidentPageProofTest {
 	}
 
 	private LmdbNativePageProgram program() {
+		return LmdbNativePageProgram.create(view, row(), LmdbNativePagePredicate.prefix("Car"));
+	}
+
+	private static RowState row() {
 		var layout = new NativeSlotLayout(Map.of("v", 0), null);
 		layout.freeze(List.of("v"));
-		var row = new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
-		return LmdbNativePageProgram.create(view, row, LmdbNativePagePredicate.prefix("Car"));
+		return new RowState(mock(NativeLmdbQuerySource.class), layout, EmptyBindingSet.getInstance());
 	}
 
 	private static boolean excludesCar(long[] words) {

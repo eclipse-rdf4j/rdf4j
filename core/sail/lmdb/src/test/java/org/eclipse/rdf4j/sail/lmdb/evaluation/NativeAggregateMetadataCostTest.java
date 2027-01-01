@@ -820,6 +820,7 @@ class NativeAggregateMetadataCostTest {
 			assertNotNull(pages, result::toString);
 			assertTrue(pages > 1);
 			assertEquals(pages, longMetric(result, "lexicalLengthPagesActual"), result::toString);
+			assertEquals(pages, longMetric(result, "lexicalLengthPrefixPagesActual"), result::toString);
 			var quote = candidate(quotes(result), mode);
 			assertNotNull(quote, result::toString);
 			assertEquals(pages.doubleValue(), expected(quote, SCANNED_ROW), quote::toString);

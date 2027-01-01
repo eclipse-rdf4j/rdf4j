@@ -760,7 +760,8 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 					assertThat(changed).isBetween(0L, pages - 1);
 					assertThat(next.lexicalPageCount(ordinal, in, pages)).isPositive();
 					assertThat(next.lexicalLengthSum(ordinal, in, pages, changed) >= 0).isEqualTo(!lagging);
-					assertThat(next.lexicalLengthSum(ordinal, in, pages, -1)).isEqualTo(lagging ? -1 : length(fresh));
+					// The signed predicate total survives even while the changed page and extrema lag.
+					assertThat(next.lexicalLengthSum(ordinal, in, pages, -1)).isEqualTo(length(fresh));
 					long[] extremes = new long[2];
 					assertThat(next.lexicalBounds(ordinal, in, pages, -1, extremes, false)).isEqualTo(!lagging);
 					if (!lagging) {
@@ -772,7 +773,7 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 					long oldPages = original.keyDomain(oldOrdinal, in).pageCount();
 					assertThat(original.lexicalLengthSum(oldOrdinal, in, oldPages, -1)).isEqualTo(length(old));
 				}
-				assertLabels(writer, label, fresh, lagging ? "pages" : "metadata");
+				assertLabels(writer, label, fresh, "metadata");
 				assertLabels(reader, label, old, "metadata");
 				if (lagging) {
 					writer.commit();

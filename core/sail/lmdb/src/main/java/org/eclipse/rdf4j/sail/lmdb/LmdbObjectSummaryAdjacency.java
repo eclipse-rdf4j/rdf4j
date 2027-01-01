@@ -778,6 +778,32 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 	}
 
 	@Override
+	public long estimatedLengthPages() {
+		if (LmdbAdjacencyPlane.isOutgoing(plane) || physicalPage(-1, 1) != -1) {
+			return -1;
+		}
+		var facts = lexicalPlane();
+		long pages = basePages();
+		if (pages <= 0) {
+			return -1;
+		}
+		return facts != null && facts.pages == pages
+				? facts.literals
+				: base.lexicalPageCount(summaryOrdinal(), plane, pages, null);
+	}
+
+	@Override
+	public int lexicalLengthPrefix(long first, int limit, long[] result) {
+		if (first < 0 || limit <= 0 || LmdbAdjacencyPlane.isOutgoing(plane)) {
+			return 0;
+		}
+		long physical = physicalPage(first, limit);
+		var facts = physical < 0 ? null : lexicalPlane();
+		return facts == null || physical > facts.pages - limit ? 0
+				: facts.lengthPrefix((int) physical, limit, result);
+	}
+
+	@Override
 	public long lexicalLengthSum(long page) {
 		if (page == -1) {
 			// Only the complete sum is independent of the overlay's physical page boundaries.

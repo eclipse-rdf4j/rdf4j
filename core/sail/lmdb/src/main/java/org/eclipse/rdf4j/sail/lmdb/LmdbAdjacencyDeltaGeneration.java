@@ -367,6 +367,8 @@ final class LmdbAdjacencyDeltaGeneration {
 			ValueStore values, LmdbAdjacencyMemoryAccount account) throws IOException {
 		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
 		long original = metadataCharge.bytes();
+		boolean lengths = false;
+		boolean grams = false;
 		for (int slot = 0; slot < touchedPredicates.length; slot++) {
 			long predicate = touchedPredicates[slot];
 			if (preservesRowWeights(plane, predicate)) {
@@ -374,59 +376,88 @@ final class LmdbAdjacencyDeltaGeneration {
 			}
 			long ordinal = base.bindPredicate(predicate);
 			var facts = ordinal < 0 ? null : base.eager(ordinal, plane);
-			if (facts == null || !facts.canCorrectLexicalWeights()) {
-				continue;
+			grams |= facts != null && facts.canCorrectLexicalWeights();
+			lengths |= facts != null && facts.hasLengthTotal();
+			if (grams && lengths) {
+				break;
 			}
-			int capacity = LmdbLexicalWeightDelta.capacity(rowKeys.length);
-			long bytes = LmdbLexicalWeightDelta.bytes(capacity, touchedPredicates.length);
-			try (var scratch = account.tryReserveLexicalScratch(LmdbLexicalAccumulator.WORKER_BYTES);
-					var snapshot = scratch == null || !metadataCharge.tryGrowLexicalMetadata(bytes)
-							? null
-							: values.tryDeltaSnapshot();
-					var worker = snapshot == null || snapshot.availableWorkers() == 0
-							|| !values.allowsAdjacencyCheckpoint() ? null
-									: snapshot.openWorker(Thread.currentThread()::isInterrupted)) {
-				if (worker == null) {
-					return;
-				}
-				var delta = new LmdbLexicalWeightDelta(capacity, touchedPredicates.length);
-				for (int i = 0; i < rowKeys.length; i++) {
-					if (rowPlanes[i] != plane) {
-						continue;
-					}
-					int index = Arrays.binarySearch(touchedPredicates, rowPredicates[i]);
-					if (!delta.eligible(index)) {
-						continue;
-					}
-					if (!delta.started(index)) {
-						long id = base.bindPredicate(rowPredicates[i]);
-						var summary = id < 0 ? null : base.eager(id, plane);
-						if (summary == null || !summary.canCorrectLexicalWeights()) {
-							delta.decline(index);
-							continue;
-						}
-						delta.start(index);
-					}
-					var prior = previous.find(rowKeys[i], plane, rowPredicates[i]);
-					long before = prior == null ? 0 : LmdbAdjacencyRunCodec.edgeCount(prior.catalog, prior.handle);
-					long after = tombstoneAt(i) ? 0 : LmdbAdjacencyRunCodec.edgeCount(catalog, handleAt(i));
-					if (before != after
-							&& !worker.accumulateLexicalWeights(rowKeys[i], after - before, delta, index, i)) {
-						delta.decline(index);
-					}
-				}
-				// A cleanup reservation cannot undo earlier reclamation. Refuse if an already
-				// free ID was reassigned before the dictionary reader acquired its snapshot.
-				if (delta.usable() && values.allowsAdjacencyCheckpoint()) {
-					lexicalWeights = delta;
-				}
-			} finally {
-				if (lexicalWeights == null) {
-					metadataCharge.adjustTo(original);
-				}
-			}
+		}
+		if (!grams && !lengths) {
 			return;
 		}
+		int capacity = reserveLexicalCapacity(grams, lengths);
+		if (capacity == 0) {
+			return;
+		}
+		try (var scratch = account.tryReserveLexicalScratch(LmdbLexicalAccumulator.WORKER_BYTES);
+				var snapshot = scratch == null ? null : values.tryDeltaSnapshot();
+				var worker = snapshot == null || snapshot.availableWorkers() == 0
+						|| !values.allowsAdjacencyCheckpoint() ? null
+								: snapshot.openWorker(Thread.currentThread()::isInterrupted)) {
+			if (worker == null) {
+				return;
+			}
+			var delta = new LmdbLexicalWeightDelta(capacity, touchedPredicates.length);
+			for (int i = 0; i < rowKeys.length; i++) {
+				if (rowPlanes[i] != plane) {
+					continue;
+				}
+				int index = Arrays.binarySearch(touchedPredicates, rowPredicates[i]);
+				if (!delta.eligible(index)) {
+					continue;
+				}
+				if (!delta.started(index)) {
+					long id = base.bindPredicate(rowPredicates[i]);
+					var summary = id < 0 ? null : base.eager(id, plane);
+					if (capacity != LmdbLexicalWeightDelta.LENGTH_CAPACITY
+							&& summary != null && summary.canCorrectLexicalWeights()) {
+						if (summary.hasLengthTotal()) {
+							delta.startWithLengthFallback(index);
+						} else {
+							delta.start(index);
+						}
+					} else if (summary != null && summary.hasLengthTotal()) {
+						delta.startLengthOnly(index);
+					} else {
+						delta.decline(index);
+						continue;
+					}
+				}
+				var prior = previous.find(rowKeys[i], plane, rowPredicates[i]);
+				long before = prior == null ? 0 : LmdbAdjacencyRunCodec.edgeCount(prior.catalog, prior.handle);
+				long after = tombstoneAt(i) ? 0 : LmdbAdjacencyRunCodec.edgeCount(catalog, handleAt(i));
+				if (before != after
+						&& !worker.accumulateLexicalWeights(rowKeys[i], after - before, delta, index, i)) {
+					delta.decline(index);
+				}
+			}
+			// A cleanup reservation cannot undo earlier reclamation. Refuse if an already
+			// free ID was reassigned before the dictionary reader acquired its snapshot.
+			if (delta.usable() && values.allowsAdjacencyCheckpoint()) {
+				lexicalWeights = delta;
+			}
+		} finally {
+			if (lexicalWeights == null) {
+				metadataCharge.adjustTo(original);
+			}
+		}
+	}
+
+	private int reserveLexicalCapacity(boolean grams, boolean lengths) {
+		if (grams) {
+			int capacity = LmdbLexicalWeightDelta.capacity(rowKeys.length);
+			if (metadataCharge
+					.tryGrowLexicalMetadata(LmdbLexicalWeightDelta.bytes(capacity, touchedPredicates.length))) {
+				return capacity;
+			}
+		}
+		// Length uses one scalar per predicate and never inserts a feature. Keep this
+		// independent proof when a full gram table does not fit the retained budget.
+		int small = LmdbLexicalWeightDelta.LENGTH_CAPACITY;
+		return lengths
+				&& metadataCharge.tryGrowLexicalMetadata(LmdbLexicalWeightDelta.bytes(small, touchedPredicates.length))
+						? small
+						: 0;
 	}
 
 	int mergeLexicalWeights(long predicate, LmdbLexicalWeightDelta target) {

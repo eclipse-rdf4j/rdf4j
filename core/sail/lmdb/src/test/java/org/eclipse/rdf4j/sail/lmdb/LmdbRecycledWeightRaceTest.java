@@ -27,6 +27,7 @@ import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalReduction;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -116,8 +117,9 @@ class LmdbRecycledWeightRaceTest {
 					long key = Long.MIN_VALUE | ((long) 'c' << 42) | ((long) '.' << 21) | 'm';
 					try (var txn = triples.getTxnManager().createReadTxnPinned(triples::getDataRevision);
 							var view = direct.acquireForPinnedSnapshot(txn.snapshotRevision())) {
-						long corrected = LmdbPendingLexicalWeights.count(view, values.getId(p), key, direct,
-								triples, txn, values, () -> {
+						var reduction = new LexicalReduction(key, null, false);
+						long corrected = LmdbPendingLexicalWeights.reduce(view, values.getId(p), reduction,
+								direct, triples, txn, values, () -> {
 								});
 						assertThat(opened).isTrue();
 						assertThat(values.getId(replacement)).isEqualTo(id);

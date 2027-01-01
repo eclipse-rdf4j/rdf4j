@@ -1258,6 +1258,7 @@ class LmdbOverlayRootCursorBoundTest {
 			var pages = LmdbOverlayPages.plan(null, keys, removed, new long[4], new int[5], roots.length - 4,
 					charge, null);
 			assertThat(pages.pageCount()).isEqualTo(5);
+			assertThat(pages.wholePages()).isZero();
 			var tracked = spy(keys);
 			doAnswer(call -> spy(keys.pageCursor((long) call.getArgument(0), (long) call.getArgument(1))))
 					.when(tracked)

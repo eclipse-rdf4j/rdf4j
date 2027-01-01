@@ -14733,35 +14733,29 @@ class LmdbSailStore implements SailStore {
 		}
 	}
 
-	/**
-	 * A sibling read-only view for intra-query parallelism: it owns one untracked read transaction pinned to the same
-	 * snapshot as its source and is confined to the worker thread that uses it. The shared value store is safe to read
-	 * concurrently. Each worker's read transaction owns its record cursors.
-	 */
-	/**
-	 * Exact-first fan-out mean for the optimizer: the direct adjacency index (when the supplied read view serves the
-	 * snapshot) wins over the sampled {@link TripleStore#meanFanOut} statistics.
-	 */
-	private OptionalDouble fanOutMean(long predicate, boolean bySubject, boolean explicit,
-			LmdbAdjacencyReadView adjacencyView) {
-		if (directAdjacency != null && adjacencyView != null) {
-			OptionalDouble exact = directAdjacency.meanFanOut(adjacencyView, predicate, bySubject, explicit);
-			if (exact.isPresent()) {
-				return exact;
-			}
+	// TripleStore samples follow the latest writer. As for
+	// AccessStatistics, publication must remain current on both sides of the sample.
+	private OptionalDouble sampledFanOut(ReadView view, long predicate, boolean bySubject, boolean explicit,
+			boolean distinct) {
+		if (!view.isCurrentForStatistics()) {
+			return OptionalDouble.empty();
 		}
-		return tripleStore.meanFanOut(predicate, bySubject, explicit);
+		OptionalDouble sample = distinct ? tripleStore.distinctFanOutKeys(predicate, bySubject, explicit)
+				: tripleStore.meanFanOut(predicate, bySubject, explicit);
+		return view.isCurrentForStatistics() ? sample : OptionalDouble.empty();
 	}
 
 	private OptionalDouble fanOutDistinct(long predicate, boolean bySubject, boolean explicit,
-			LmdbAdjacencyReadView adjacencyView) {
-		if (adjacencyView != null && LmdbDirectAdjacencyStore.plannerStatsEnabled()) {
-			OptionalLong exact = directAdjacency.keyDomainCardinality(adjacencyView, predicate, bySubject, explicit);
+			ReadView readView, LmdbAdjacencyReadView adjacencyView, boolean pinnedSnapshot) {
+		if (adjacencyView != null && LmdbDirectAdjacencyStore.plannerStatsEnabled()
+				&& !directAdjacency.writeTransactionBlocksAdjacency()) {
+			OptionalLong exact = directAdjacency.keyDomainCardinality(adjacencyView, predicate, bySubject, explicit,
+					pinnedSnapshot);
 			if (exact.isPresent()) {
 				return OptionalDouble.of(exact.getAsLong());
 			}
 		}
-		return tripleStore.distinctFanOutKeys(predicate, bySubject, explicit);
+		return sampledFanOut(readView, predicate, bySubject, explicit, true);
 	}
 
 	private static boolean unrestrictedQuads(StorageRequest request) {
@@ -15282,6 +15276,11 @@ class LmdbSailStore implements SailStore {
 		}
 	}
 
+	/**
+	 * A sibling read-only view for intra-query parallelism: it owns one untracked read transaction pinned to the same
+	 * snapshot as its source and is confined to the worker thread that uses it. The shared value store is safe to read
+	 * concurrently. Each worker's read transaction owns its record cursors.
+	 */
 	private final class ParallelSnapshotSource implements NativeLmdbQuerySource.ParallelSource, AccessMetadata {
 
 		private final Txn txn;
@@ -16436,17 +16435,29 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public OptionalDouble meanFanOut(long predicate, boolean bySubject) {
 			checkOpen();
-			return hasStatementsInSource()
-					? fanOutMean(predicate, bySubject, explicit, exactAdjacencyView(false))
-					: OptionalDouble.empty();
+			if (!hasStatementsInSource()) {
+				return OptionalDouble.empty();
+			}
+			var view = exactAdjacencyView(false);
+			if (view != null && !directAdjacency.writeTransactionBlocksAdjacency()) {
+				var exact = directAdjacency.meanFanOut(view, predicate, bySubject, explicit,
+						pinnedReadOnlySnapshot(view));
+				if (exact.isPresent()) {
+					return exact;
+				}
+			}
+			return sampledFanOut(lease.readView, predicate, bySubject, explicit, false);
 		}
 
 		@Override
 		public OptionalDouble distinctFanOutKeys(long predicate, boolean bySubject) {
 			checkOpen();
-			return hasStatementsInSource()
-					? fanOutDistinct(predicate, bySubject, explicit, exactAdjacencyView(false))
-					: OptionalDouble.empty();
+			if (!hasStatementsInSource()) {
+				return OptionalDouble.empty();
+			}
+			var view = exactAdjacencyView(false);
+			return fanOutDistinct(predicate, bySubject, explicit, lease.readView, view,
+					view != null && pinnedReadOnlySnapshot(view));
 		}
 
 		@Override
@@ -18610,7 +18621,8 @@ class LmdbSailStore implements SailStore {
 						&& !directAdjacency.writeTransactionBlocksAdjacency()) {
 					OptionalDouble exact = cachedPlannerFanOut(predicate, bySubject);
 					if (exact == null) {
-						exact = directAdjacency.meanFanOut(adjacencyView, predicate, bySubject, explicit);
+						exact = directAdjacency.meanFanOut(adjacencyView, predicate, bySubject, explicit,
+								pinnedReadOnlySnapshot());
 						if (exact.isPresent()) {
 							cachePlannerFanOut(predicate, bySubject, exact);
 						}
@@ -18623,7 +18635,7 @@ class LmdbSailStore implements SailStore {
 						return exact;
 					}
 				}
-				return tripleStore.meanFanOut(predicate, bySubject, explicit);
+				return sampledFanOut(readView, predicate, bySubject, explicit, false);
 			});
 		}
 
@@ -18732,9 +18744,14 @@ class LmdbSailStore implements SailStore {
 
 		@Override
 		public OptionalDouble distinctFanOutKeys(long predicate, boolean bySubject) {
-			return withNativeSourceRead(() -> hasStatementsInSource()
-					? fanOutDistinct(predicate, bySubject, explicit, directEligible() ? adjacencyView : null)
-					: OptionalDouble.empty());
+			return withNativeSourceRead(() -> {
+				if (!hasStatementsInSource()) {
+					return OptionalDouble.empty();
+				}
+				var view = directEligible() ? adjacencyView : null;
+				return fanOutDistinct(predicate, bySubject, explicit, readView, view,
+						view != null && pinnedReadOnlySnapshot());
+			});
 		}
 
 		@Override
@@ -18781,7 +18798,7 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
-		public long pendingTrigramCount(long predicate, long key, Runnable poll) {
+		public long pendingLexicalWeight(long predicate, LexicalReduction reduction, Runnable poll) {
 			return withNativeSourceRead(() -> {
 				if (!explicit || !hasStatementsInSource() || !directEligible() || adjacencyView.fullyApplied()
 						|| !pinnedReadOnlySnapshot()
@@ -18789,8 +18806,8 @@ class LmdbSailStore implements SailStore {
 					return -1L;
 				}
 				try {
-					long result = LmdbPendingLexicalWeights.count(adjacencyView, predicate, key, directAdjacency,
-							tripleStore, txn, valueStore, poll);
+					long result = LmdbPendingLexicalWeights.reduce(adjacencyView, predicate, reduction,
+							directAdjacency, tripleStore, txn, valueStore, poll);
 					return txn.version() == pinnedTxnVersion ? result : -1L;
 				} catch (IOException exception) {
 					throw new UncheckedIOException(exception);

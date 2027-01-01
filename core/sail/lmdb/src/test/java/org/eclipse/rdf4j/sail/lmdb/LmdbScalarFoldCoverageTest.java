@@ -267,8 +267,11 @@ class LmdbScalarFoldCoverageTest {
 		long available = limit - 1;
 		byte[] image = descriptor.toByteArray();
 		try (var file = FileChannel.open(Files.createFile(root.resolve("payload")))) {
-			// Leave one byte less than the previous restore needed, dropping one more optional tier each time.
-			for (int tiers = 3; tiers >= 0; tiers--) {
+			// Each mask refusal frees enough room to readmit the smaller shard length directory.
+			// Exercise each mask level with and without that optional directory.
+			long withDirectory = 0;
+			for (int step = 7; step >= 0; step--) {
+				int tiers = step / 2;
 				long reserved = limit - available;
 				try (var pressure = constrained.tryCharge(MemoryKind.BASE, reserved);
 						var input = new LmdbSnapshotInput(new ByteArrayInputStream(image), file);
@@ -278,6 +281,12 @@ class LmdbScalarFoldCoverageTest {
 					assertThat(constrained.totalChargedBytes()).isEqualTo(reserved + restored.bytes);
 					var plane = restored.plane(1);
 					assertThat(plane.known).isEqualTo(191);
+					assertThat(plane.lengthPrefix(0, 128, new long[1])).isEqualTo(128);
+					if ((step & 1) != 0) {
+						withDirectory = restored.bytes;
+					} else {
+						assertThat(withDirectory - restored.bytes).isEqualTo(96L + 3 * 12L);
+					}
 					assertThat(plane.pairGap(0, LEFT, RIGHT, 128)).as("pair, tiers %s", tiers)
 							.isEqualTo(tiers >= 3 ? 128 : 0);
 					assertThat(plane.prefixGap(0, RIGHT, 64)).as("group, tiers %s", tiers)
