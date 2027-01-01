@@ -196,6 +196,11 @@ class LmdbDirectAdjacencySnapshotTest {
 	void completedPagedBuildExposesScaleProjectionAndExactMemoryKinds() {
 		openStore(null, null);
 
+		// Lexical completion can still schedule a checkpoint. Its writer uses the same scratch account.
+		var base = direct.publishedStateForTest().base();
+		assertThat(ApplierStepping.awaitCondition(
+				() -> !base.lexicalPending() && !base.lexicalActiveForTest() && direct.checkpointIdleForTest(),
+				30, TimeUnit.SECONDS)).as("lexical publication and checkpoint writer finished").isTrue();
 		LmdbAdjacencyMetrics.Snapshot metrics = direct.snapshotMetrics();
 		assertThat(metrics.activeBuildThreads).isZero();
 		long desiredWorkers = LmdbDirectAdjacencyOptions.buildWorkerLimit(Runtime.getRuntime().availableProcessors());
