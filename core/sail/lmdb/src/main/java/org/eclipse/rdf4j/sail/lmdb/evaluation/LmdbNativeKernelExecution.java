@@ -877,9 +877,11 @@ final class LmdbNativeKernelExecution {
 			} else {
 				long opens = SHAPE_OPENS.increment(shapeKey);
 				observedRows = opens * ROWS_PER_OPEN_ESTIMATE;
-				compilation = LmdbNativeJaninoCodegen.kernelAttempt(shapeKey, lowered.kernel.className(),
-						() -> LmdbNativeKernelEmitter.emit(lowered.kernel), observedRows, compileRoute,
-						() -> LmdbNativeKernelInterpreter.forAggregate(lowered.kernel));
+				// Queued compilation can outlive the query. Capture no bindings or execution order.
+				var shape = lowered.kernel;
+				compilation = LmdbNativeJaninoCodegen.kernelAttempt(shapeKey, shape.className(),
+						() -> LmdbNativeKernelEmitter.emit(shape), observedRows, compileRoute,
+						() -> LmdbNativeKernelInterpreter.forAggregate(shape));
 				kernel = compilation.kernel();
 				interpretedExecution = compilation.interpreted();
 				if (compilation.declineReason() != null) {
@@ -2093,9 +2095,11 @@ final class LmdbNativeKernelExecution {
 			} else {
 				long opens = SHAPE_OPENS.increment(shapeKey);
 				observedRows = opens * ROWS_PER_OPEN_ESTIMATE;
-				compilation = LmdbNativeJaninoCodegen.kernelAttempt(shapeKey, lowered.kernel.className(),
-						() -> LmdbNativeKernelEmitter.emit(lowered.kernel), observedRows, compileRoute,
-						() -> LmdbNativeKernelInterpreter.forRows(lowered.kernel));
+				// Queued compilation can outlive the query. Capture no bindings or execution order.
+				var shape = lowered.kernel;
+				compilation = LmdbNativeJaninoCodegen.kernelAttempt(shapeKey, shape.className(),
+						() -> LmdbNativeKernelEmitter.emit(shape), observedRows, compileRoute,
+						() -> LmdbNativeKernelInterpreter.forRows(shape));
 				kernel = compilation.kernel();
 				interpretedExecution = compilation.interpreted();
 				if (compilation.declineReason() != null) {

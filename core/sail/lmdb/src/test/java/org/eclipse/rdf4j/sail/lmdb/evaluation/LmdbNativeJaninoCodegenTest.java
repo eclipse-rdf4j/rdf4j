@@ -25,6 +25,9 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.io.IOException;
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -62,6 +65,29 @@ import jdk.jfr.consumer.RecordingFile;
  * hits, compile-failure fallback without retry storms, entry-limit eviction, and source dumping.
  */
 public class LmdbNativeJaninoCodegenTest {
+
+	@Test
+	void queuedCompilerSuppliersCaptureOnlyKernelShape() throws IOException {
+		// The single compiler thread may be busy long after the originating query has closed.
+		// Inspect the actual capture types without relying on GC or queue timing.
+		try (var bytes = LmdbNativeKernelExecution.class.getResourceAsStream("LmdbNativeKernelExecution.class")) {
+			var captures = ClassFile.of()
+					.parse(bytes.readAllBytes())
+					.methods()
+					.stream()
+					.flatMap(method -> method.code().stream())
+					.flatMap(code -> code.elementStream())
+					.filter(InvokeDynamicInstruction.class::isInstance)
+					.map(InvokeDynamicInstruction.class::cast)
+					.map(site -> site.typeSymbol())
+					.filter(type -> type.returnType().descriptorString().equals(Supplier.class.descriptorString()))
+					.flatMap(type -> type.parameterList().stream())
+					.map(type -> type.descriptorString())
+					.distinct()
+					.toList();
+			assertEquals(List.of(LmdbNativeKernelIr.Kernel.class.descriptorString()), captures);
+		}
+	}
 
 	private static final String SYNCHRONOUS_PROPERTY = "rdf4j.lmdb.janinoCodegen.synchronous";
 	private static final String FAIL_ON_ERROR_PROPERTY = "rdf4j.lmdb.janinoCodegen.failOnError";
