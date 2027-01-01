@@ -1882,19 +1882,29 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 					int high = rankAt(end - 1);
 					searches += 2;
 					if (first < low) {
-						searches += Integer.SIZE - Integer.numberOfLeadingZeros(peerSize);
+						searches += 1 + Integer.SIZE - Integer.numberOfLeadingZeros(peerSize);
 						peer = rankLowerBound(peer, peerEnd, low);
+						// The outer clip already proved low <= high <= last.
+						first = rankAt(peer);
 					}
-					if (last > high) {
-						searches += Integer.SIZE - Integer.numberOfLeadingZeros(peerEnd - peer);
-						peerEnd = rankLowerBound(peer, peerEnd, high + 1);
-					}
-					if (peer == peerEnd) {
+					if (first > high) {
 						end = start;
 					} else {
-						searches += 2 + 2L * (Integer.SIZE - Integer.numberOfLeadingZeros(end - start));
-						start = rankLowerBound(start, end, rankAt(peer));
-						end = rankLowerBound(start, end, rankAt(peerEnd - 1) + 1);
+						// Equal endpoints already witness a shared rank. A singleton
+						// needs no second peer search, even when it was absent.
+						if (first > low) {
+							searches += Integer.SIZE - Integer.numberOfLeadingZeros(end - start);
+							start = rankLowerBound(start, end, first);
+						}
+						if (last > high && first < high) {
+							searches += 1 + Integer.SIZE - Integer.numberOfLeadingZeros(peerEnd - peer);
+							peerEnd = rankLowerBound(peer, peerEnd, high + 1);
+							last = rankAt(peerEnd - 1);
+							if (last < high) {
+								searches += Integer.SIZE - Integer.numberOfLeadingZeros(end - start);
+								end = rankLowerBound(start, end, last + 1);
+							}
+						}
 					}
 				}
 				size = end - start;
