@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.BitSet;
+import java.util.function.LongBinaryOperator;
 import java.util.function.LongConsumer;
 import java.util.function.ObjLongConsumer;
 import java.util.function.ToIntFunction;
@@ -650,6 +651,9 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 		if (gap == null) {
 			return visible;
 		}
+		var regional = !probe.boundedDemand() && keys.keyCount() >= LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS
+				? probe.postingRegionGap(this, needle, lower)
+				: null;
 		return new LmdbTrigramIndex.FrameRange() {
 			@Override
 			public boolean visit(long first, long last, LongConsumer accept) {
@@ -658,6 +662,15 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 
 			@Override
 			public boolean excludes(long first, long last) {
+				return excludes(first, last, gap);
+			}
+
+			@Override
+			public boolean excludesRegion(long first, long last) {
+				return regional != null && excludes(first, last, regional);
+			}
+
+			private boolean excludes(long first, long last, LongBinaryOperator proof) {
 				if (keys != lexicalKeys() || summaryPredicate() != boundPredicate
 						|| Long.compareUnsigned(first, last) > 0) {
 					return false;
@@ -665,7 +678,7 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 				// Include every continuation of either endpoint, even across shards.
 				long from = keys.firstPageEndingAtOrAfter(first);
 				long count = keys.firstPageStartingAfter(last) - from;
-				return count > 0 && count <= LEXICAL_GROUP_PAGES && gap.applyAsLong(from, count) == count;
+				return count > 0 && count <= LEXICAL_GROUP_PAGES && proof.applyAsLong(from, count) == count;
 			}
 		};
 	}

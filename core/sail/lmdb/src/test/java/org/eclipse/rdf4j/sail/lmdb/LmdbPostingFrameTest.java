@@ -169,7 +169,24 @@ class LmdbPostingFrameTest {
 		checkOrderedFrames(directory, reporter, true);
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.csf.adaptiveAccelerators.maxObjectBytes", value = "8388608")
+	void decodedTailRetainsPageProofAfterClipping(@TempDir File directory, TestReporter reporter, TestInfo test)
+			throws Exception {
+		if (LmdbLexicalTestFork.executedInChild(test, directory)) {
+			return;
+		}
+		// A short tail cannot be clipped as a full frame. Decoded page rejection must still skip its interiors.
+		checkOrderedFrames(directory, reporter, true, 3072);
+	}
+
 	private void checkOrderedFrames(File directory, TestReporter reporter, boolean decoded) throws Exception {
+		checkOrderedFrames(directory, reporter, decoded, 0);
+	}
+
+	private void checkOrderedFrames(File directory, TestReporter reporter, boolean decoded, int extra)
+			throws Exception {
+		int decoys = 65536 + extra;
 		var store = new LmdbStore(directory, MappedPostingFixture.config(true).setDirectAdjacencyBuildOnStart(false));
 		var repository = new SailRepository(store);
 		try (var connection = repository.getConnection()) {
@@ -185,7 +202,7 @@ class LmdbPostingFrameTest {
 			connection.commit();
 			connection.begin();
 			for (int i = 0; i < 262144; i++) {
-				String text = (i < 65536 ? "ABC!!!!---" : "xyz-------") + i;
+				String text = (i < decoys ? "ABC!!!!---" : "xyz-------") + i;
 				connection.add(vf.createIRI("urn:i" + i), label, vf.createLiteral(text, "en"));
 			}
 			connection.commit();
@@ -218,7 +235,7 @@ class LmdbPostingFrameTest {
 					for (int n; (n = stream.applyAsInt(batch)) > 0;) {
 						seen += n;
 					}
-					assertThat(seen).isEqualTo(65537);
+					assertThat(seen).isEqualTo(decoys + 1);
 					var partial = new PartialProof();
 					var unproved = view.lexicalCandidateBatches(NEEDLE, lower, partial);
 					int retained = 0;
@@ -264,6 +281,7 @@ class LmdbPostingFrameTest {
 				costs.assertThat(ids).as(expression + " posting IDs").isBetween(1L, 8193L);
 				long avoided = work(plan, "lexicalPostingRangeSkippedIdsActual");
 				costs.assertThat(roots + avoided).as(expression + " accounted roots").isEqualTo(ids);
+				costs.assertThat(ids).as(expression + " unclipped tail and hit page").isEqualTo(1025L + extra);
 				if (decoded && ids > 1025) {
 					costs.assertThat(avoided)
 							.as(expression + " rejected page interiors")
@@ -272,7 +290,9 @@ class LmdbPostingFrameTest {
 					costs.assertThat(avoided).isZero();
 				}
 				costs.assertThat(roots).as(expression + " root probes").isBetween(1L, 8193L);
-				costs.assertThat(skipped * 4096 + ids).as(expression + " full stream").isEqualTo(65537L);
+				long clipped = work(plan, "lexicalPostingClippedIdsActual");
+				costs.assertThat(clipped).as(expression + " clipped IDs").isEqualTo(3072L);
+				costs.assertThat(skipped * 4096 + clipped + ids).as(expression + " full stream").isEqualTo(decoys + 1L);
 				costs.assertThat(skipped).as(expression + " skipped frames").isBetween(14L, 16L);
 				for (boolean grouped : new boolean[] { true, false }) {
 					String sparql = "SELECT " + (grouped ? "?lang " : "") + "(COUNT(*) AS ?n) WHERE {"
@@ -288,7 +308,9 @@ class LmdbPostingFrameTest {
 					reporter.publishEntry(sparql, "frames skipped=" + skippedFrames + ", posting IDs=" + candidates);
 					costs.assertThat(work(execution, metric)).as(sparql).isOne();
 					costs.assertThat(skippedFrames).as(sparql).isBetween(14L, 16L);
-					costs.assertThat(candidates + 4096 * skippedFrames).as(sparql).isEqualTo(65537L);
+					long clippedIds = work(execution, "lexicalPostingClippedIdsActual");
+					costs.assertThat(clippedIds).as(sparql).isEqualTo(clipped);
+					costs.assertThat(candidates + clippedIds + 4096 * skippedFrames).as(sparql).isEqualTo(decoys + 1L);
 					try (var rows = aggregate.evaluate()) {
 						var row = rows.next();
 						assertThat(row.getValue("n").stringValue()).isEqualTo("2");

@@ -102,6 +102,22 @@ final class LmdbNativeLexicalCandidates {
 
 			@Override
 			public LongBinaryOperator postingMaskGap(NativeAdjacency owner, String needle, boolean lowercase) {
+				return maskGap(owner, needle, lowercase, true);
+			}
+
+			@Override
+			public LongBinaryOperator postingRegionGap(NativeAdjacency owner, String needle, boolean lowercase) {
+				return maskGap(owner, needle, lowercase, false);
+			}
+
+			@Override
+			public void clippedPostingIds(int count) {
+				if (observe) {
+					LmdbNativeExplain.addRuntimeMetric(target, "lexicalPostingClippedIdsActual", count);
+				}
+			}
+
+			private LongBinaryOperator maskGap(NativeAdjacency owner, String needle, boolean lowercase, boolean frame) {
 				if (owner != view || lowercase != lower || !needle.equals(recipe.needle())
 						|| raw == null && folded == null) {
 					return null;
@@ -120,7 +136,7 @@ final class LmdbNativeLexicalCandidates {
 						}
 						gap += part;
 					}
-					if (observe && gap == limit) {
+					if (frame && observe && gap == limit) {
 						// Physical entries are not visible row weights. Do not invent filter feedback.
 						LmdbNativeExplain.addRuntimeMetric(target, "lexicalPostingFramesSkippedActual", 1);
 					}

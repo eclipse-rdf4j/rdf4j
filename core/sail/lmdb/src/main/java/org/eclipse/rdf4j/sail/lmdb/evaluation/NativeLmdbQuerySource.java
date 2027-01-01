@@ -1652,6 +1652,17 @@ public interface NativeLmdbQuerySource {
 				return null;
 			}
 
+			/** Repeatable prefix proof for subranges. These checks do not count as skipped frames. */
+			@InternalUseOnly
+			default LongBinaryOperator postingRegionGap(NativeAdjacency owner, String needle, boolean lower) {
+				return null;
+			}
+
+			/** Physical entries excluded at frame edges, independent of complete frame skips. */
+			@InternalUseOnly
+			default void clippedPostingIds(int count) {
+			}
+
 			/** A direct scan may stop early and can use a different driver from the full-drain profile. */
 			@InternalUseOnly
 			default boolean boundedDemand() {

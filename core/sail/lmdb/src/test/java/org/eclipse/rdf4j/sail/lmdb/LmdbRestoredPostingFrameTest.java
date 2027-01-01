@@ -157,7 +157,9 @@ class LmdbRestoredPostingFrameTest {
 				reporter.publishEntry(expression, "restored posting IDs=" + ids + ", skipped frames=" + skipped);
 				assertThat(skipped).as(expression).isBetween(FRAMES - 2L, FRAMES - 1L);
 				assertThat(work(plan, "lexicalProbeRootsActual")).isEqualTo(ids);
-				assertThat(skipped * WIDTH + ids).isEqualTo((long) FRAMES * WIDTH);
+				long clipped = work(plan, "lexicalPostingClippedIdsActual");
+				assertThat(clipped).as(expression).isEqualTo(3072L);
+				assertThat(skipped * WIDTH + clipped + ids).isEqualTo((long) FRAMES * WIDTH);
 			}
 		} finally {
 			repo.shutDown();
@@ -401,6 +403,37 @@ class LmdbRestoredPostingFrameTest {
 		assertThat(batch).containsExactly(expected);
 		assertThat(cursor.applyAsInt(batch)).isZero();
 		assertThat(proof.remaining).isZero();
+
+		// Keep an uncertain interval across both the splice and the unsigned sign crossing.
+		int begin = 8 * WIDTH + 610;
+		int end = begin + 1024;
+		var region = new LmdbTrigramIndex.FrameRange() {
+			@Override
+			public boolean visit(long first, long last, LongConsumer accept) {
+				throw new AssertionError("complete posting needs no hole repair");
+			}
+
+			@Override
+			public boolean excludes(long first, long last) {
+				return Long.compareUnsigned(last, syntheticId(begin)) < 0
+						|| Long.compareUnsigned(first, syntheticId(end)) >= 0;
+			}
+
+			@Override
+			public boolean excludesRegion(long first, long last) {
+				return excludes(first, last);
+			}
+		};
+		var clipped = index.candidateBatches("abc", true, null, region);
+		assertThat(clipped).isNotNull();
+		long[] uncertain = new long[end - begin];
+		for (int i = begin; i < end; i++) {
+			uncertain[i - begin] = syntheticId(i);
+		}
+		Arrays.sort(uncertain);
+		assertThat(clipped.applyAsInt(batch)).isEqualTo(uncertain.length);
+		assertThat(Arrays.copyOf(batch, uncertain.length)).containsExactly(uncertain);
+		assertThat(clipped.applyAsInt(batch)).isZero();
 	}
 
 	private static final class Proof implements NativeAdjacency.LexicalPostingProbe {

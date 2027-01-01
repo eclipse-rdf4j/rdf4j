@@ -2452,6 +2452,11 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	// a remove/reinsert can place the same ID in nonadjacent segments in arbitrary order.
 	interface FrameRange extends VisibleRange {
 		boolean excludes(long first, long last);
+
+		// Frame-only proofs can have state and must not be called for subranges.
+		default boolean excludesRegion(long first, long last) {
+			return false;
+		}
 	}
 
 	private static final class Batches implements LexicalPostingBatches {
@@ -2604,6 +2609,27 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return range != null ? 0 : peers != null ? driverEntries : lists[0].minimumReads();
 		}
 
+		// Search inward from one end of a strictly unsigned-ordered frame. Every
+		// accepted interval includes the endpoint, so an unknown interior is kept.
+		private int excludedEdge(long edge, boolean prefix, int limit) {
+			if (!range.excludesRegion(edge, edge)) {
+				return 0;
+			}
+			int low = 1;
+			int high = limit;
+			while (low < high) {
+				int length = (low + high + 1) >>> 1;
+				boolean excluded = prefix ? range.excludesRegion(edge, driver.id(length - 1))
+						: range.excludesRegion(driver.id(driver.size - length), edge);
+				if (excluded) {
+					low = length;
+				} else {
+					high = length - 1;
+				}
+			}
+			return low;
+		}
+
 		@Override
 		public int applyAsInt(long[] batch) {
 			while (driver.remaining > 0) {
@@ -2617,11 +2643,28 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				}
 				// Only extended drivers are eligible for range skipping. Inspect the endpoints of each
 				// frame before copying or sorting any candidate array.
-				if (range != null && driver.size == POSTING_LIMIT
-						&& range.excludes(driver.id(0), driver.id(driver.size - 1))) {
-					driver.advance();
-					tail = false;
-					continue;
+				int start = 0;
+				int size = driver.size;
+				if (range != null && size == POSTING_LIMIT) {
+					long low = driver.id(0);
+					long high = driver.id(size - 1);
+					if (range.excludes(low, high)) {
+						size = 0;
+					} else if (!(checkpoint instanceof LexicalPostingProbe demand && demand.boundedDemand())) {
+						start = excludedEdge(low, true, size);
+						size -= start;
+						if (size > 0) {
+							size -= excludedEdge(high, false, size);
+						}
+						if (size != POSTING_LIMIT && checkpoint instanceof LexicalPostingProbe probe) {
+							probe.clippedPostingIds(POSTING_LIMIT - size);
+						}
+					}
+					if (size == 0) {
+						driver.advance();
+						tail = false;
+						continue;
+					}
 				}
 				if (peers != null && peers.length != 0) {
 					if (tail && count == 2 && !lists[0].extended() && lists[1].extended()
@@ -2649,9 +2692,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				boolean first = tail;
 				tail = false;
 				int current = driver.remaining;
-				int size = driver.size;
 				for (int j = 0; j < size; j++) {
-					batch[j] = driver.id(j);
+					batch[j] = driver.id(start + j);
 				}
 				driver.advance();
 				if (peers != null) {
