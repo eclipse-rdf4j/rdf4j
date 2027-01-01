@@ -205,6 +205,28 @@ class LmdbScalarPageProofTest {
 					}
 				}
 			}
+			if (text.contains("COUNT(") && work(root, "structuralCountCompletedWorkersActual") > 0) {
+				// On smaller worker budgets the planner can choose a structural count. It reports
+				// clipped page ranges, so bound copied roots directly rather than counting range boundaries.
+				assertThat(trace.toString())
+						.containsPattern("(?m)^\\s*strategy: structuralCount\\((serial|parallel)\\)\\s*$");
+				assertThat(work(root, "structuralCountPagesSkippedActual")).isGreaterThanOrEqualTo(64);
+				assertThat(work(root, "structuralCountRepeatedBoundaryPagesActual")).isZero();
+				assertThat(work(root, "structuralCountCopiedRowsActual")).isBetween(1L, 2048L);
+				assertThat(work(root, "structuralCountBatchRowsActual")).isEqualTo(1);
+				assertThat(work(root, "structuralCountPageNeighborsActual")).isZero();
+				assertThat(work(root, "lexicalScanPagesActual")).isLessThanOrEqualTo(2);
+
+				// Check the same aggregate through the IR page proof regardless of the automatic winner.
+				query = (SailTupleQuery) db.prepareTupleQuery(text);
+				query.setLmdbResultCacheRequested(false);
+				query.setForcedLmdbExecutionStrategy("irAggregate");
+				trace = query.explain(Explanation.Level.Telemetry);
+				root = trace.toGenericPlanNode();
+				try (var rows = query.evaluate()) {
+					assertThat(rows.stream().map(r -> r.getValue("n").stringValue()).toList()).containsExactly("2");
+				}
+			}
 			assertThat(work(root, "nativeIrGeneratedFillEntriesActual")
 					+ work(root, "nativeIrInterpretedFillEntriesActual")).as("%s", trace).isPositive();
 			long skipped = work(root, "lexicalPrefixPagesSkippedActual");
@@ -224,12 +246,15 @@ class LmdbScalarPageProofTest {
 		checkTitlePages(dir, true, "é");
 	}
 
+	// Three hit-bearing shards may hide up to twelve pages. Keep the same geometry for the collision control.
 	@Test
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "4")
 	void orderedSubjectRejectsSameBandDecoysByShard(@TempDir File dir) throws Exception {
 		checkTitlePages(dir, true, "ж");
 	}
 
 	@Test
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "4")
 	void orderedSubjectScansInconclusiveScalarPages(@TempDir File dir) throws Exception {
 		// ж covers the same band as Ж. The second scalar supplies the missing shard hash bit.
 		assertThat(LmdbPageSummaries.scalarHash(0x2ed8)).isEqualTo(LmdbPageSummaries.scalarHash('Ж'));
