@@ -40,6 +40,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.order.StatementOrder;
@@ -299,11 +300,44 @@ class LmdbDirectAdjacencyQueryTest {
 	@Test
 	void readinessReportsAdjacencyMemory() throws IOException {
 		openStore(DirectAdjacencyMode.PREFER, null, null);
-		var metrics = direct.snapshotMetrics();
-		assertThat(sail.getDirectAdjacencyReadinessDescription())
-				.contains("totalChargedBytes=" + metrics.totalChargedBytes,
-						"highWaterBytes=" + metrics.highWaterBytes,
-						"effectiveMaxBytes=" + metrics.effectiveMaxBytes);
+		// Consolidation can change the charge between observations. Model that change without relying on timing.
+		var before = direct.snapshotMetrics();
+		var account = direct.memoryAccount();
+		try (var charge = account.tryCharge(LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA, 720)) {
+			assertThat(charge).isNotNull();
+			String description = sail.getDirectAdjacencyReadinessDescription();
+			var memory = Pattern
+					.compile("totalChargedBytes=([0-9]+), highWaterBytes=([0-9]+), effectiveMaxBytes=([0-9]+),")
+					.matcher(description);
+			assertThat(memory.find()).as(description).isTrue();
+			long total = Long.parseLong(memory.group(1));
+			long peak = Long.parseLong(memory.group(2));
+			long limit = Long.parseLong(memory.group(3));
+			assertThat(limit).isEqualTo(before.effectiveMaxBytes);
+			assertThat(peak).isBetween(before.highWaterBytes, account.highWaterBytes()).isLessThanOrEqualTo(limit);
+			assertThat(total).isBetween(charge.bytes(), peak);
+		}
+	}
+
+	@Test
+	void readinessDistinguishesCurrentMemoryFromHighWater() {
+		// No startup build or writes: only the test reservation changes this adjacency account.
+		var config = new LmdbStoreConfig().setDirectAdjacencyEnabled(true).setDirectAdjacencyBuildOnStart(false);
+		sail = new LmdbStore(dataDir, config);
+		repo = new SailRepository(sail);
+		repo.init();
+		var account = sail.getBackingStore().directAdjacencyStore().memoryAccount();
+		long baseline = account.totalChargedBytes();
+		try (var charge = account.tryCharge(LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA, 8192)) {
+			assertThat(charge).isNotNull();
+			long peak = account.highWaterBytes();
+			assertThat(charge.adjustTo(1024)).isTrue();
+			long live = baseline + charge.bytes();
+			assertThat(live).isPositive().isLessThan(peak);
+			assertThat(peak).isLessThan(account.maxBytes());
+			assertThat(sail.getDirectAdjacencyReadinessDescription()).contains(", totalChargedBytes=" + live
+					+ ", highWaterBytes=" + peak + ", effectiveMaxBytes=" + account.maxBytes() + ",");
+		}
 	}
 
 	@Test
