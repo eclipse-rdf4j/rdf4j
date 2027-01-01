@@ -2130,7 +2130,7 @@ final class LmdbNativeLexicalCandidates {
 	private IntToLongFunction lazyLane;
 	private ProbeWork probes;
 	private boolean checkedBatch;
-	private boolean implicitPrefix;
+	private boolean firstWitness;
 	private long languageKey;
 	private NativeAdjacency.GroupProbe languageGroup;
 	private NativeAdjacency.GroupProbe datatypeGroup;
@@ -5920,7 +5920,8 @@ final class LmdbNativeLexicalCandidates {
 			int size = Math.clamp(posting.minimumPostingReads(), 1, LIMIT);
 			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateScansActual", 1);
 			var result = new LmdbNativeLexicalCandidates(new long[size], new long[size], stream);
-			result.implicitPrefix = start == null && size > 256 && posting.minimumPostingReads() <= LIMIT;
+			result.firstWitness = demand.rows() == 1 && (start == null || start.probe() == Probe.NONE)
+					&& size > 256 && posting.minimumPostingReads() <= LIMIT;
 			return requireLiteral(result, recipe);
 		}
 		long[] ids = view.lexicalCandidates(recipe.needle(), recipe.mode() == CaseMode.LOWER);
@@ -6626,9 +6627,7 @@ final class LmdbNativeLexicalCandidates {
 				}
 				// A short single posting fills its buffer. Try one ID on the first pull,
 				// then resume the same cursor with the ordinary buffer after a residual miss.
-				var output = resolved == null && implicitPrefix && index == 0 && Start.conjunction(filter)
-						? new long[1]
-						: ids;
+				var output = resolved == null && firstWitness && index == 0 ? new long[1] : ids;
 				size = resolved != null ? resolved.readResolved(ids, handles) : batches.applyAsInt(output);
 				if (size == 0) {
 					return false;

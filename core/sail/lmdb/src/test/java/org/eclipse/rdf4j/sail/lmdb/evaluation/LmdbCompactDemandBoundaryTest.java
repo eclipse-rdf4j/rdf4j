@@ -95,6 +95,17 @@ class LmdbCompactDemandBoundaryTest {
 				}
 				assertThat(budget.usedBytes()).isZero();
 			}
+			// A single trigram has no peer intersection to limit its first batch.
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			for (String operation : List.of("SELECT ?o", "ASK")) {
+				String text = operation + " WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), 'ord')) } LIMIT 1";
+				var single = operation.equals("ASK") ? db.prepareBooleanQuery(text) : db.prepareTupleQuery(text);
+				single.setIncludeInferred(false);
+				var plan = single.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				assertThat(metric(plan, "lexicalCompactPostingCursorsActual")).as(text).isOne();
+				assertThat(metric(plan, "lexicalProbeValuesVerifiedActual")).as(text).isOne();
+				assertThat(metric(plan, "lexicalCandidateIdsActual")).as(text).isEqualTo(matches == 256 ? 256L : 1L);
+			}
 		} finally {
 			LmdbNativeHashJoin.queryMemoryOverride = previous;
 			repo.shutDown();
