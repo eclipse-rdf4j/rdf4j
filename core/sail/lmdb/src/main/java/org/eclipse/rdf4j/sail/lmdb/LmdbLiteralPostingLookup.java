@@ -54,7 +54,10 @@ public final class LmdbLiteralPostingLookup {
 		if (local.basePostingKeysVisible()) {
 			touched = null;
 		} else if (local instanceof LmdbDirectNativeAdjacency direct && dualAccessEnabled()
-				&& changes != null && (facts.pairedCorrections != null || facts.partialPair != null)) {
+				&& (changes == null ? facts.characters != null && !facts.characters.hasCompactPostings()
+						: facts.pairedCorrections != null || facts.partialPair != null)) {
+			// Regular postings use physical IDs. A complete exception list lets us test
+			// unchanged IDs against the pinned base without assuming visible rank stability.
 			touched = direct.postingExceptions(reserve);
 			if (touched == null) {
 				return null;
@@ -91,7 +94,7 @@ public final class LmdbLiteralPostingLookup {
 			screen = facts.characters.compactPostings().exclusions(needle, lower);
 		} else if (dualAccessEnabled() && facts.foldedRanks == null
 				&& facts.known == facts.pages && facts.literals == facts.pages
-				&& local.lexicalKeys() == keys && facts.pages == keys.pageCount()
+				&& (touched != null || local.lexicalKeys() == keys) && facts.pages == keys.pageCount()
 				&& facts.characters.covers(local.base.csfBase().quadCount(local.summaryOrdinal(), local.plane))) {
 			screen = facts.characters.foldedExclusions(needle, lower, reserve, false);
 		} else {

@@ -21,6 +21,8 @@ import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -137,26 +139,105 @@ class LmdbLargeBoundProbeTest {
 				}
 			}
 			telemetry.report(report);
-			var query = (SailTupleQuery) writer.prepareTupleQuery(SELECT + "?s <urn:type> <urn:company> . "
-					+ "?s <" + LABEL + "> ?o FILTER(CONTAINS(STR(?o), 'Com')) }");
-			query.setLmdbResultCacheRequested(false);
-			query.setIncludeInferred(false);
-			try (var rows = query.evaluate()) {
-				assertThat(rows.stream().map(row -> row.getValue("o"))).containsExactly(last);
-			}
-			var root = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
-			assertThat(root.getStringMetricActual("nativeDecision.ROW.0")).startsWith("winner=factorizedRows");
-			assertThat(work(root, "lexicalCandidateIdsActual")).isZero();
-			long probes = work(root, "lexicalMembershipProbesActual");
-			assertThat(probes).isGreaterThan(900);
-			assertThat(work(root, "lexicalFoldedTailProbesActual")).isLessThanOrEqualTo(1);
-			assertThat(work(root, "lexicalFoldedFenceMissesActual")).isGreaterThanOrEqualTo(probes - 1);
+			assertSuffix(writer, Suffix.BASE, last);
 			assertThat(report.getLongMetricActual("lexicalFoldedTailProbesActual")).isOne();
 			assertThat(report.getLongMetricActual("lexicalFoldedFenceMissesActual")).isEqualTo(1024);
+
+			direct.eagerFoldingForTest(false);
+			long start = direct.publishedStateForTest().baseRevision();
+			var subject = vf.createIRI("urn:late:1023");
+			var added = vf.createLiteral("Com-new", "en");
+			try (var old = repo.getConnection(); var inserted = repo.getConnection()) {
+				old.begin(IsolationLevels.SNAPSHOT);
+				assertSuffix(old, Suffix.BASE, last);
+				writer.add(subject, label, added);
+				long id = values.getId(added);
+				assertThat(Long.compareUnsigned(id, upper)).isPositive();
+				inserted.begin(IsolationLevels.SNAPSHOT);
+				assertSuffix(inserted, Suffix.TOUCHED, last, added);
+				try (var pin = direct.acquire(start + 1);
+						var view = direct.adjacency(pin, values.getId(label), false, true)) {
+					assertThat(LmdbLiteralPostingLookup.exclusions(view, "com", true, bytes -> false)).isNull();
+					var screen = LmdbLiteralPostingLookup.exclusions(view, "com", true, bytes -> bytes <= 1024);
+					assertThat(screen).isNotNull();
+					assertThat(screen.test(id)).isFalse();
+					assertThat(screen.test(upper)).isFalse();
+					assertThat(screen.test(values.getId(vf.createLiteral("late-1023", "en")))).isTrue();
+				}
+				writer.remove(subject, label, added);
+				assertSuffix(writer, Suffix.CHANGED, last);
+				assertSuffix(inserted, Suffix.TOUCHED, last, added);
+				writer.add(subject, label, added);
+				assertThat(values.getId(added)).isEqualTo(id);
+				assertSuffix(writer, Suffix.CHANGED, last, added);
+
+				// Fold through the deletion, leaving the reinsert in the overlay.
+				direct.consolidatePrefixNowForTest(2);
+				assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + 2);
+				assertThat(direct.publishedStateForTest().overlays().generationCount()).isOne();
+				assertSuffix(writer, Suffix.CHANGED, last, added);
+				assertSuffix(old, Suffix.BASE, last);
+				assertSuffix(inserted, Suffix.TOUCHED, last, added);
+				direct.consolidateNowForTest();
+				assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + 3);
+				assertSuffix(writer, Suffix.CHANGED, last, added);
+				assertSuffix(old, Suffix.BASE, last);
+				assertSuffix(inserted, Suffix.TOUCHED, last, added);
+
+				// Install a fresh posting with the new ID as its tail while the old fence remains pinned.
+				assertThat(direct.rebuildNowForTest()).isTrue();
+				direct.publishedStateForTest().base().awaitLexicalForTest();
+				assertSuffix(writer, Suffix.REBUILT, last, added);
+				assertSuffix(old, Suffix.BASE, last);
+				inserted.rollback();
+				old.rollback();
+			}
 		} finally {
 			repo.shutDown();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private enum Suffix {
+		BASE,
+		TOUCHED,
+		CHANGED,
+		REBUILT
+	}
+
+	private static void assertSuffix(RepositoryConnection connection, Suffix generation, Literal... expected) {
+		var query = (SailTupleQuery) connection.prepareTupleQuery(SELECT + "?s <urn:type> <urn:company> . "
+				+ "?s <" + LABEL + "> ?o FILTER(CONTAINS(STR(?o), 'Com')) }");
+		query.setLmdbResultCacheRequested(false);
+		query.setIncludeInferred(false);
+		try (var rows = query.evaluate()) {
+			assertThat(rows.stream().map(row -> row.getValue("o"))).containsExactlyInAnyOrder(expected);
+		}
+		var root = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+		assertThat(root.getStringMetricActual("nativeDecision.ROW.0")).startsWith("winner=factorizedRows");
+		assertThat(work(root, "lexicalCandidateIdsActual")).isZero();
+		long probes = work(root, "lexicalMembershipProbesActual");
+		long misses = work(root, "lexicalFoldedFenceMissesActual");
+		long tail = work(root, "lexicalFoldedTailProbesActual");
+		if (generation == Suffix.CHANGED) {
+			// Changed keys decline the old fence, then retire the unproductive screen after sampling.
+			assertThat(probes).isEqualTo(64);
+			assertThat(misses).isZero();
+			assertThat(tail).isZero();
+			assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).isEqualTo(1024 + expected.length);
+		} else {
+			assertThat(probes).isGreaterThan(900);
+			if (generation == Suffix.TOUCHED) {
+				assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).isLessThanOrEqualTo(65);
+			}
+			if (generation != Suffix.REBUILT) {
+				assertThat(tail).isLessThanOrEqualTo(1);
+				assertThat(misses).isGreaterThanOrEqualTo(probes - expected.length);
+			} else {
+				assertThat(tail).isGreaterThan(900);
+				assertThat(misses).isZero();
+			}
+		}
 	}
 
 	@Test
