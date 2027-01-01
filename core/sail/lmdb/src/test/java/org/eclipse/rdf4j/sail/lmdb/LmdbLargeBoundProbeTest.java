@@ -97,28 +97,7 @@ class LmdbLargeBoundProbeTest {
 
 			var vf = writer.getValueFactory();
 			var label = vf.createIRI(LABEL);
-			var company = vf.createIRI("urn:company");
-			var type = vf.createIRI("urn:type");
-			for (int i = 0; i < 262144; i++) {
-				if (i % 16384 == 0) {
-					writer.begin();
-				}
-				writer.add(vf.createIRI("urn:label:" + (i / 2)), label,
-						vf.createLiteral((i < 2048 ? "other-" : "com-") + i, "en"));
-				if (i % 16384 == 16383) {
-					writer.commit();
-				}
-			}
-			var last = vf.createLiteral("Com", "en");
-			writer.add(vf.createIRI("urn:a"), label, last);
-			writer.begin();
-			writer.add(vf.createIRI("urn:a"), type, company);
-			for (int i = 0; i < 1024; i++) {
-				var subject = vf.createIRI("urn:late:" + i);
-				writer.add(subject, type, company);
-				writer.add(subject, label, vf.createLiteral("late-" + i, "en"));
-			}
-			writer.commit();
+			var last = seedSuffix(writer);
 			assertThat(direct.rebuildNowForTest()).isTrue();
 			direct.publishedStateForTest().base().awaitLexicalForTest();
 			var values = store.getBackingStore().valueStore();
@@ -216,6 +195,85 @@ class LmdbLargeBoundProbeTest {
 			repo.shutDown();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static Literal seedSuffix(RepositoryConnection writer) {
+		var vf = writer.getValueFactory();
+		var label = vf.createIRI(LABEL);
+		var company = vf.createIRI("urn:company");
+		var type = vf.createIRI("urn:type");
+		for (int i = 0; i < 262144; i++) {
+			if (i % 16384 == 0) {
+				writer.begin();
+			}
+			writer.add(vf.createIRI("urn:label:" + (i / 2)), label,
+					vf.createLiteral((i < 2048 ? "other-" : "com-") + i, "en"));
+			if (i % 16384 == 16383) {
+				writer.commit();
+			}
+		}
+		var last = vf.createLiteral("Com", "en");
+		writer.add(vf.createIRI("urn:a"), label, last);
+		writer.begin();
+		writer.add(vf.createIRI("urn:a"), type, company);
+		for (int i = 0; i < 1024; i++) {
+			var subject = vf.createIRI("urn:late:" + i);
+			writer.add(subject, type, company);
+			writer.add(subject, label, vf.createLiteral("late-" + i, "en"));
+		}
+		writer.commit();
+		return last;
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "false")
+	void repeatedEditsRetainBoundProbesAcrossMappedRestarts(@TempDir File directory) throws Exception {
+		var config = MappedPostingFixture.config(true)
+				.setInlineLiterals(false)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setDirectAdjacencyMaxBytes(512L << 20);
+		var image = directory.toPath().resolve("adjacency.snapshot");
+		for (int pass = 0; pass < 3; pass++) {
+			var original = pass == 0 ? null : LmdbSnapshotFileKey.read(image);
+			var store = new LmdbStore(directory, config);
+			var repo = new SailRepository(store);
+			LmdbAdjacencyMemoryAccount account;
+			try (var writer = repo.getConnection()) {
+				var direct = store.getBackingStore().directAdjacencyStore();
+				account = direct.memoryAccount();
+				var vf = writer.getValueFactory();
+				var added = vf.createLiteral("Com-new", "en");
+				var last = vf.createLiteral("Com", "en");
+				if (pass == 0) {
+					seedSuffix(writer);
+					assertThat(direct.rebuildNowForTest()).isTrue();
+					direct.publishedStateForTest().base().awaitLexicalForTest();
+					assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(image)
+							&& direct.checkpointIdleForTest(), 30, TimeUnit.SECONDS)).isTrue();
+					direct.eagerFoldingForTest(false);
+					var subject = vf.createIRI("urn:late:1023");
+					var label = vf.createIRI(LABEL);
+					writer.add(subject, label, added);
+					writer.remove(subject, label, added);
+					writer.add(subject, label, added);
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				} else {
+					assertThat(direct.buildNowForTest()).isTrue();
+					assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+					var base = direct.publishedStateForTest().base();
+					base.awaitLexicalForTest();
+					assertThat(base.lexicalDiagnostics()).contains("restored+replay");
+				}
+				assertSuffix(writer, Suffix.TOUCHED, last, added);
+			} finally {
+				repo.shutDown();
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+			if (pass > 0) {
+				assertThat(LmdbSnapshotFileKey.read(image)).isEqualTo(original);
+			}
+		}
 	}
 
 	private enum Suffix {
