@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.File;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -68,6 +69,7 @@ class LmdbPendingCensusTest {
 			direct.eagerFoldingForTest(false);
 			direct.publishedStateForTest().base().awaitLexicalForTest();
 			long start = direct.publishedStateForTest().baseRevision();
+			assertThat(store.awaitQueryWarmup(Duration.ofSeconds(30))).isTrue();
 			long initialViews = direct.snapshotMetrics().activeViews;
 			old.begin(IsolationLevels.SNAPSHOT);
 			check(old, "base", ROWS, missed);
