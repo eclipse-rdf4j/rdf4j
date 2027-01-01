@@ -126,14 +126,15 @@ class LmdbFreshPostingAdmissionTest {
 	}
 
 	static void holdBudgetLimitedBuild(LmdbDirectAdjacencyStore direct, boolean borrow) {
-		// The coordinator sizes the runs cache from free heap before the structural scan.
-		// Stale seed allocations must not promote the smaller predicates to priority owners.
-		LmdbSnapshotTestHeap.requireHeadroom();
+		// Structural workers can consume the available heap before the coordinator sizes its run cache.
+		// Keep stale seed allocations from promoting the smaller predicates to priority owners.
+		long workspace = direct.memoryAccount().maxBytes() * (borrow ? 3 : 1);
+		long headroom = Math.min(workspace, Runtime.getRuntime().maxMemory() / 2);
+		LmdbSnapshotTestHeap.requireHeadroom(headroom);
 		ApplierStepping.holdBuildAfterScan(direct);
 		// The posting forecast runs after the scan. Let the fixture's explicit byte hold determine
 		// admission. The wide borrowing case also allocates two writers and a merge before collection.
-		long workspace = direct.memoryAccount().maxBytes() * (borrow ? 3 : 1);
-		LmdbSnapshotTestHeap.requireHeadroom(Math.min(workspace, Runtime.getRuntime().maxMemory() / 2));
+		LmdbSnapshotTestHeap.requireHeadroom(headroom);
 	}
 
 	static void buildFresh(File directory, boolean compact, boolean checkpoint) throws Exception {
