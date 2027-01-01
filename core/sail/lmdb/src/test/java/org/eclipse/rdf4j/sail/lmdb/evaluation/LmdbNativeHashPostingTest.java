@@ -504,10 +504,12 @@ class LmdbNativeHashPostingTest {
 		LmdbNativeHashJoin.queryMemoryOverride = budget;
 	}
 
-	@Test
+	@RestoreSystemProperties
+	@ParameterizedTest
+	@ValueSource(ints = { 0, 16384 })
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
-	void screensSharedObjectBeforeAnotherMandatoryProbe(@TempDir File directory, TestReporter reporter) {
+	void screensSharedObjectBeforeAnotherMandatoryProbe(int unrelated, @TempDir File directory, TestReporter reporter) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -669,6 +671,14 @@ class LmdbNativeHashPostingTest {
 			for (int end : new int[] { 1025, 8192 }) {
 				for (var connection : List.of(actual, generic)) {
 					connection.begin();
+					// Extra unrelated mirror roots can put the much broader label posting first.
+					// They add no bindings. Both orders should still use the selective incoming side.
+					if (start == 1) {
+						for (int i = 0; i < unrelated; i++) {
+							connection.add(vf.createIRI("urn:wide" + i), mirror,
+									vf.createLiteral("unshared " + i, "en"));
+						}
+					}
 					for (int i = start; i < end; i++) {
 						connection.add(vf.createIRI("urn:i" + i), label, vf.createLiteral("Qxzy 0", "en"));
 					}
@@ -703,6 +713,38 @@ class LmdbNativeHashPostingTest {
 						assertThat(metric(expensive, "nativeIrRowsPackedActual")).isEqualTo(widened.size());
 					}
 					assertThat(budget.usedBytes()).isZero();
+				}
+				if (unrelated > 0 && end == 1025) {
+					// One matching mirror ID has thousands of neighbors and no label. The
+					// directory still quotes a tiny posting. Never expand this hot key on mean degree alone.
+					var hot = vf.createLiteral("Qxzy hot", "en");
+					for (var connection : List.of(actual, generic)) {
+						connection.begin();
+						for (int i = 0; i < 8192; i++) {
+							connection.add(vf.createIRI("urn:i" + i), mirror, hot);
+						}
+						connection.commit();
+					}
+					assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+					assertThat(reference(generic, text)).containsExactlyInAnyOrderElementsOf(widened);
+					for (String route : List.of("irKernelInterpreted", "irKernel")) {
+						var full = measuredSharedRows(actual, text, widened, route, reporter);
+						assertThat(full.toString()).contains("nativeExecutionPath=" + route + ",");
+						assertThat(metric(full.toGenericPlanNode(), "nativeIrNeighborValuesCopiedActual"))
+								.isBetween(1L, 4096L);
+						var shortQuery = (SailTupleQuery) actual.prepareTupleQuery(text + " LIMIT 2");
+						shortQuery.setLmdbResultCacheRequested(false);
+						shortQuery.setForcedLmdbExecutionStrategy(route);
+						try (var rows = shortQuery.evaluate()) {
+							assertThat(QueryResults.asList(rows)).hasSize(2).isSubsetOf(widened);
+						}
+						var early = shortQuery.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+						assertThat(metric(early, "nativeIrNeighborValuesCopiedActual")).isBetween(1L, 128L);
+						assertThat(budget.usedBytes()).isZero();
+					}
+					for (var connection : List.of(actual, generic)) {
+						connection.remove(null, mirror, hot);
+					}
 				}
 				start = end;
 			}
@@ -916,6 +958,7 @@ class LmdbNativeHashPostingTest {
 		checkJoinedPositions(directory, true, false, true);
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	@SetSystemProperty(key = LmdbNativeMergeJoin.ENABLED_PROPERTY, value = "false")

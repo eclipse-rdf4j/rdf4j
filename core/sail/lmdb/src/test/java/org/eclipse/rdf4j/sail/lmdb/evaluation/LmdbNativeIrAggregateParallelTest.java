@@ -1323,9 +1323,11 @@ class LmdbNativeIrAggregateParallelTest {
 		assertThat(count("SELECT (COUNT(*) AS ?c)" + driver + str + " }", null)).isEqualTo(66L);
 	}
 
-	@Test
+	@ParameterizedTest
+	@ValueSource(strings = { "?s <urn:type> <urn:company> . ?s <urn:tag> ?tag . ",
+			"?s <urn:tag> ?tag . ?s <urn:type> <urn:company> . " })
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
-	void sharedPostingSurvivesAnotherMandatoryProbe() throws InterruptedException {
+	void sharedPostingSurvivesAnotherMandatoryProbe(String prefix) throws InterruptedException {
 		System.setProperty("rdf4j.lmdb.packedFtree.enabled", "true");
 		System.setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
 		System.setProperty(LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, "true");
@@ -1375,7 +1377,7 @@ class LmdbNativeIrAggregateParallelTest {
 				.contains("lexicalMembershipPagesActual=");
 		assertThat(count(seeded.replace("urn:label", "urn:partial"), LmdbNativeStructuralCount.SERIAL)).isEqualTo(65L);
 		// The physical order reads the label and applies its filter before the sibling tag probe.
-		String body = " WHERE { ?s <urn:type> <urn:company> . ?s <urn:tag> ?tag . " + labels + filter + " }";
+		String body = " WHERE { " + prefix + labels + filter + " }";
 		String grouped = "SELECT ?tag (COUNT(?o) AS ?c)" + body + " GROUP BY ?tag";
 		String select = "SELECT ?s ?o ?tag" + body;
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");

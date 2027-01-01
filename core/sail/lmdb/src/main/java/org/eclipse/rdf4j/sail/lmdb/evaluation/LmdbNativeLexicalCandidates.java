@@ -1763,7 +1763,7 @@ final class LmdbNativeLexicalCandidates {
 
 		// The caller funds one bounded inverse lookup before the first page can advance.
 		private static final int MAX_LABELS = 128;
-		private static final int MAX_SUBJECTS = 1024;
+		static final int MAX_SUBJECTS = 1024;
 		static final long SUBJECT_BYTES = WINDOW_BYTES + 256L + (MAX_LABELS + MAX_SUBJECTS) * Long.BYTES;
 
 		private PageCandidates(long[] subjects) {
