@@ -16747,9 +16747,11 @@ class LmdbSailStore implements SailStore {
 			this.adjacencyEligible = level == null || !level.isCompatibleWith(IsolationLevels.SERIALIZABLE);
 			LmdbAdjacencyReadView acquiredView = null;
 			try {
-				acquiredView = directAdjacency != null && adjacencyEligible
-						? directAdjacency.acquire(snapshotRevision)
-						: null;
+				if (directAdjacency != null && adjacencyEligible) {
+					acquiredView = snapshotScope != null
+							? directAdjacency.acquireForPinnedSnapshot(snapshotRevision)
+							: directAdjacency.acquire(snapshotRevision);
+				}
 				this.adjacencyView = acquiredView;
 				this.adjacencyOpenSnapshot = directAdjacency != null && logger.isInfoEnabled()
 						? directAdjacency.snapshotMetrics()

@@ -132,6 +132,11 @@ class LmdbPinnedLiteralCensusTest {
 					assertThat(direct.bindWildcardAdjacency(current, true, true, null)).isNull();
 					assertThat(direct.adjacency(current, predicate, true, true)).isNull();
 					assertThat(direct.keyDomainCardinality(current, predicate, true, true)).isEmpty();
+					try (var late = repo.getConnection()) {
+						late.begin(IsolationLevels.SNAPSHOT);
+						check(late, "acquired during dirty sink", ROWS, missed);
+						late.rollback();
+					}
 					check(writer, "fresh while dirty", ROWS, missed);
 					check(old, "base while dirty", ROWS, missed);
 					check(middle, "middle while dirty", ROWS + 1, missed);

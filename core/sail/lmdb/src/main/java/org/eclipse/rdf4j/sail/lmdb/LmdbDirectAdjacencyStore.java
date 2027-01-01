@@ -2609,6 +2609,16 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 
 	/** Same-snapshot parallel siblings inherit the parent query lifetime for cross-query promotion accounting. */
 	LmdbAdjacencyReadView acquire(long snapshotRevision, long lifetimeId) {
+		return acquire(snapshotRevision, lifetimeId, false);
+	}
+
+	// An owned read transaction pins a committed triple and dictionary pair. An independent
+	// writer cannot change that pair. The applier must still cover this exact revision.
+	LmdbAdjacencyReadView acquireForPinnedSnapshot(long snapshotRevision) {
+		return acquire(snapshotRevision, 0L, true);
+	}
+
+	private LmdbAdjacencyReadView acquire(long snapshotRevision, long lifetimeId, boolean pinnedSnapshot) {
 		throwIfStrictMaintenanceFailed();
 		if (closed) {
 			return fallback(snapshotRevision, FallbackReason.DISABLED, lifetimeId);
@@ -2616,7 +2626,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		if (options.memoryRefused()) {
 			return fallback(snapshotRevision, FallbackReason.MEMORY_REFUSED, lifetimeId);
 		}
-		if (writeTransactionBlocksAdjacency()) {
+		if (!pinnedSnapshot && writeTransactionBlocksAdjacency()) {
 			return fallback(snapshotRevision, FallbackReason.READ_YOUR_WRITES, lifetimeId);
 		}
 		AdjacencyAcquisition<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet> acquisition = applier
