@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.query.algebra.MathExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
+import org.eclipse.rdf4j.sail.lmdb.LmdbDecodedNativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.LmdbLiteralPostingLookup;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
@@ -44,6 +45,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.BoundDoma
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.MembershipFilter;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.PageCandidates;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.PostingWork;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -99,6 +101,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private MembershipFilter.Scatter optionalScatter;
 	private MembershipFilter sharedExclusions;
 	private boolean valuesDirectory;
+	private boolean valuesListUnavailable;
 	private int sharedFilterId;
 	private NativeLmdbQuerySource.NativeAdjacency peerView;
 	private LmdbNativeStructuralFilter.MaskTree peerMask;
@@ -508,7 +511,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		long predicate = optionalPredicate;
 		optionalPredicate = 0;
 		if (postingSample > 0) {
-			openMandatoryRows(predicate, optionalRows);
+			if (!valuesListUnavailable) {
+				openMandatoryRows(predicate, optionalRows);
+			}
 			// A complete list can cost too much to copy even when probing the directory pays.
 			if (sharedRows == null && valuesDirectory) {
 				var hook = filters[sharedFilterId];
@@ -536,6 +541,180 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			}
 		} catch (IOException failure) {
 			throw new QueryEvaluationException(failure);
+		}
+	}
+
+	/**
+	 * One serial SipDomainProbe reads size before walking its handle. Keep the raw handle and the domain (including
+	 * repeated keys) unchanged. Bind only one wide run, lazily, before returning its first size. The original scalar
+	 * filter remains responsible for all positive rows.
+	 */
+	private final class SparseSubject implements NativeAdjacency {
+		private final NativeAdjacency view;
+		private boolean attempted;
+		private long selected;
+		private long suspended;
+		private long[] ids;
+		private long[] ends;
+		private long[] starts;
+		private int retained;
+		private int lane;
+
+		private SparseSubject(NativeAdjacency view) {
+			this.view = view;
+		}
+
+		@Override
+		public long find(long key) {
+			return view.find(key);
+		}
+
+		@Override
+		public int findBatch(long[] keys, int keyOffset, int count, long[] handles, int runOffset) {
+			return view.findBatch(keys, keyOffset, count, handles, runOffset);
+		}
+
+		@Override
+		public long size(long handle) {
+			if (!attempted) {
+				long degree = view.size(handle);
+				if (degree < 16L * VALUES_POSTING_SAMPLE || optionalPredicate == 0) {
+					return degree;
+				}
+				attempted = true;
+				restrict(handle, degree);
+				if (ids == null) {
+					return degree;
+				}
+			}
+			if (ids != null && handle == selected) {
+				// Do not spend the delayed membership budget on already selected rows.
+				if (optionalPredicate != 0) {
+					suspended = optionalPredicate;
+					optionalPredicate = 0;
+				}
+				return retained == 0 ? 0 : ends[retained - 1];
+			}
+			if (suspended != 0) {
+				optionalPredicate = suspended;
+				suspended = 0;
+			}
+			return view.size(handle);
+		}
+
+		private void restrict(long handle, long degree) {
+			long charge = LmdbNativeLexicalCandidates.Union.BYTES;
+			if (!memory.tryGrowIfAvailable(charge)) {
+				return;
+			}
+			try {
+				var hook = filters[sharedFilterId];
+				long copyLimit = degree / 128L;
+				long[] candidates = LmdbNativeLexicalCandidates.PostingFilter.observedRows(optionalPredicate,
+						hook.source.filter, hook.argSlots[0], scratch, (int) Math.min(Integer.MAX_VALUE, degree),
+						copyLimit);
+				if (candidates == null) {
+					// A smaller seek ceiling may still admit a list for the delayed membership screen.
+					// Otherwise any newly rejected list is at least as large as that screen's demand.
+					valuesListUnavailable = copyLimit >= postingSample - 1;
+					return;
+				}
+				LmdbNativeExplain.addRuntimeMetric(scratch.telemetryTarget, "lexicalIrSubjectRunCopiedIdsActual",
+						candidates.length);
+				if (candidates.length > copyLimit) {
+					return;
+				}
+				long extra = 3L * arrayBytes(candidates.length, Long.BYTES);
+				if (!memory.tryGrowIfAvailable(extra)) {
+					return;
+				}
+				charge += extra;
+				long[] labels = new long[candidates.length];
+				long[] prefix = new long[candidates.length];
+				long[] offsets = new long[candidates.length];
+				// mandatoryRows returns signed-sorted IDs. Rotate at the sign boundary so every
+				// search advances in the physical unsigned order. Keep exact graph multiplicity.
+				int pivot = 0;
+				while (pivot < candidates.length && candidates[pivot] < 0) {
+					pivot++;
+				}
+				long from = 0;
+				long size = 0;
+				int count = 0;
+				int seeks = 0;
+				for (int i = 0; i < candidates.length; i++) {
+					cancellationPoll.run();
+					int at = pivot + i;
+					if (at >= candidates.length) {
+						at -= candidates.length;
+					}
+					long id = candidates[at];
+					if (id == 0 || id == -1L) {
+						return;
+					}
+					if (at > 0 && candidates[at - 1] == id) {
+						continue;
+					}
+					long lo = view.lowerBound(handle, from, id, 0);
+					if (lo < from || lo > degree) {
+						cancellationPoll.run();
+						return;
+					}
+					cancellationPoll.run();
+					long hi = view.lowerBound(handle, lo, id + 1, 0);
+					if (hi < lo || hi > degree) {
+						cancellationPoll.run();
+						return;
+					}
+					seeks += 2;
+					from = hi;
+					if (lo < hi) {
+						labels[count] = id;
+						offsets[count] = lo - size;
+						size += hi - lo;
+						prefix[count++] = size;
+					}
+				}
+				cancellationPoll.run();
+				retained = count;
+				ids = labels;
+				ends = prefix;
+				starts = offsets;
+				selected = handle;
+				charge -= extra;
+				LmdbNativeExplain.addRuntimeMetric(scratch.telemetryTarget, "lexicalIrSubjectRunSeeksActual", seeks);
+			} catch (IOException failure) {
+				throw new QueryEvaluationException(failure);
+			} finally {
+				memory.release(charge);
+			}
+		}
+
+		private int index(long offset) {
+			if (lane >= retained || ends[lane] <= offset || lane > 0 && ends[lane - 1] > offset) {
+				if (lane + 1 < retained && ends[lane] <= offset && ends[lane + 1] > offset) {
+					lane++;
+				} else {
+					int pos = Arrays.binarySearch(ends, 0, retained, offset + 1);
+					lane = pos >= 0 ? pos : ~pos;
+				}
+			}
+			return lane;
+		}
+
+		@Override
+		public long neighborAt(long handle, long offset) {
+			return ids != null && handle == selected ? ids[index(offset)] : view.neighborAt(handle, offset);
+		}
+
+		@Override
+		public long contextAt(long handle, long offset) {
+			return view.contextAt(handle, ids != null && handle == selected ? starts[index(offset)] + offset : offset);
+		}
+
+		@Override
+		public void close() {
+			view.close();
 		}
 	}
 
@@ -670,6 +849,16 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			// Open only when the next ID can use the completed sample.
 			postingSample = VALUES_POSTING_SAMPLE + 1;
 			valuesDirectory = true;
+			var proof = hook.source.filter.capabilities();
+			// Only serial hooks own the original filter array. A worker can see a short slice of a large domain.
+			if (filters == bindings.filterHooks && views.length == 1
+					&& !request.needsKeyEnum && !request.needsNonEmptyKeys
+					&& views[adjacency].runsNeighborOrdered()
+					&& !(views[adjacency] instanceof LmdbDecodedNativeAdjacency)
+					&& proof.effects() == EffectClass.PURE && !proof.fixedPlacement() && !proof.requiresCompleteReads()
+					&& memory.tryGrowIfAvailable(128L)) {
+				views[adjacency] = new SparseSubject(views[adjacency]);
+			}
 			return;
 		}
 		if (views[adjacency].hasDeferredCounts()) {

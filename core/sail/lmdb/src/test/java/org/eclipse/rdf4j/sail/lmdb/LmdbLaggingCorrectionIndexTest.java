@@ -28,6 +28,7 @@ import java.nio.file.Files;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.CancellationException;
@@ -2183,9 +2184,35 @@ class LmdbLaggingCorrectionIndexTest {
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "true")
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.dualAccess", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "4")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.minWorkEstimate", value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.startupWork", value = "0")
 	void eighthCommitThenFoldKeepsOlderReadersExact(@TempDir File directory) throws Exception {
 		disrupted(new File(directory, "append"), Disruption.FOLD_APPEND);
 		disrupted(new File(directory, "remove"), Disruption.FOLD_REMOVE);
+	}
+
+	private static void checkShortWorkerSlices(RepositoryConnection writer, String text, List<Literal> hits) {
+		// The full domain exceeds 64 keys, but each of the four workers sees only a short slice.
+		var values = text.substring(text.indexOf("<urn:item>"), text.indexOf("}"));
+		var expected = new ArrayList<Literal>();
+		for (int i = 0; i < 10; i++) {
+			expected.addAll(hits);
+		}
+		for (String route : List.of("irKernelParallel", "irKernelParallelInterpreted")) {
+			var query = (SailTupleQuery) writer.prepareTupleQuery(text.replace(values, values.repeat(10)));
+			query.setIncludeInferred(false);
+			query.setLmdbResultCacheRequested(false);
+			query.setForcedLmdbExecutionStrategy(route);
+			try (var rows = query.evaluate()) {
+				assertThat(rows.stream().map(row -> row.getValue("o"))).containsExactlyInAnyOrderElementsOf(expected);
+			}
+			var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(work(plan, "nativeIrParallelWorkersWithNonZeroWorkActual")).as(route).isGreaterThan(1);
+			assertThat(work(plan, "lexicalIrSubjectRunSeeksActual")).as(route).isZero();
+			assertThat(work(plan, "lexicalMembershipRowsActual")).as(route).isGreaterThan(290_000);
+		}
 	}
 
 	private static void checkBoundAndEnumerated(NativeAdjacency view, ValueStore values, Literal[] expected)
@@ -2238,14 +2265,123 @@ class LmdbLaggingCorrectionIndexTest {
 			assertThat(work(plan, "nativeRowTermDomainEvaluationsActual")).isLessThan(32);
 			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
 		}
-		checkSkewedIr(writer, text, expected, false);
+		// Same delayed filter decision across many moderate runs, none eligible for a sparse seek.
+		var repeated = text.replace("<urn:other> <urn:other>", "<urn:medium> ".repeat(30));
+		var otherHits = new ArrayList<>(expected);
+		otherHits.removeIf(STABLE::equals);
+		checkSkewedIr(writer, repeated, otherHits, false);
+		checkSkewedIr(writer, repeated.replace("helmet", "bicycle"),
+				Collections.nCopies(30, VF.createLiteral("bicycle 0", "en")), true);
+		checkSoughtIr(writer, text, expected, false);
+		checkInterleavedSoughtPairs(writer);
+		checkCappedLookup(writer, text.replace("helmet", "caravan"));
 		var bicycle = new ArrayList<Literal>();
 		for (int i = 0; i < 581; i++) {
 			var hit = VF.createLiteral("bicycle " + i, "en");
 			bicycle.add(hit);
 			bicycle.add(hit);
 		}
-		checkSkewedIr(writer, text.replace("helmet", "bicycle"), bicycle, true);
+		bicycle.add(VF.createLiteral("bicycle 0", "en"));
+		bicycle.add(VF.createLiteral("bicycle 0", "en"));
+		checkSoughtIr(writer, text.replace("helmet", "bicycle"), bicycle, true);
+		checkShortWorkerSlices(writer, text, expected);
+	}
+
+	private static void checkSoughtIr(RepositoryConnection writer, String text, List<Literal> expected, boolean large) {
+		for (String tier : List.of("Generated", "Interpreted")) {
+			long before = LmdbQueryMemoryManager.process().usedBytes();
+			String strategy = tier.equals("Generated") ? "irKernel" : "irKernelInterpreted";
+			var query = (SailTupleQuery) writer.prepareTupleQuery(text);
+			query.setIncludeInferred(false);
+			query.setLmdbResultCacheRequested(false);
+			query.setForcedLmdbExecutionStrategy(strategy);
+			try (var result = query.evaluate()) {
+				assertThat(result.stream().map(entry -> entry.getValue("o")))
+						.containsExactlyInAnyOrderElementsOf(expected);
+			}
+			var report = query.explain(Explanation.Level.Telemetry);
+			var plan = report.toGenericPlanNode();
+			assertThat(work(plan, "nativeIr" + tier + "FillEntriesActual")).as(tier).isPositive();
+			assertThat(work(plan, "lexicalIrSubjectRunCopiedIdsActual")).as(tier).isPositive();
+			assertThat(work(plan, "lexicalIrSubjectRunSeeksActual")).as(tier).isBetween(1L, large ? 1200L : 32L);
+			assertThat(work(plan, "nativeIrValueFilterEvaluationsActual")).as(tier)
+					.isBetween(1L, large ? 1200L : 32L);
+			assertThat(work(plan, "lexicalMembershipProbesActual")).isZero();
+			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
+			if (large) {
+				continue;
+			}
+			for (boolean limit : List.of(true, false)) {
+				String control = limit ? text + " LIMIT 1" : text.replace("helmet", "prior");
+				var other = (SailTupleQuery) writer.prepareTupleQuery(control);
+				other.setIncludeInferred(false);
+				other.setLmdbResultCacheRequested(false);
+				other.setForcedLmdbExecutionStrategy(strategy);
+				try (var rows = other.evaluate()) {
+					assertThat(rows.stream().count()).isEqualTo(limit ? 1 : 2 * (165000 - 2 * POSITIONS));
+				}
+				var fallback = other.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				assertThat(work(fallback, "lexicalIrSubjectRunSeeksActual")).isZero();
+				assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
+			}
+		}
+	}
+
+	private static void checkCappedLookup(RepositoryConnection writer, String text) {
+		// Still within the ordinary list limit, but above this run's seek ceiling.
+		var expected = VF.createLiteral("caravan 0", "en");
+		for (String tier : List.of("Generated", "Interpreted")) {
+			long before = LmdbQueryMemoryManager.process().usedBytes();
+			var query = (SailTupleQuery) writer.prepareTupleQuery(text);
+			query.setIncludeInferred(false);
+			query.setLmdbResultCacheRequested(false);
+			query.setForcedLmdbExecutionStrategy(tier.equals("Generated") ? "irKernel" : "irKernelInterpreted");
+			try (var result = query.evaluate()) {
+				assertThat(result.stream().map(row -> row.getValue("o"))).containsExactly(expected, expected);
+			}
+			var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(work(plan, "nativeIr" + tier + "FillEntriesActual")).as(tier).isPositive();
+			assertThat(work(plan, "lexicalIrSubjectRunCopiedIdsActual")).as(tier).isZero();
+			assertThat(work(plan, "lexicalIrSubjectRunSeeksActual")).as(tier).isZero();
+			assertThat(work(plan, "lexicalMembershipProbesActual")).as(tier).isGreaterThan(290_000);
+			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
+		}
+	}
+
+	private static void checkInterleavedSoughtPairs(RepositoryConnection writer) {
+		record Pair(IRI subject, Literal object) {
+		}
+		// The wide run crosses multiple fills each time. The short run shares a literal but has
+		// only one occurrence, while OTHER has that literal once in each of two graphs.
+		String text = "SELECT ?s ?o WHERE { VALUES ?s { <urn:other> <urn:medium> <urn:other> "
+				+ "<urn:item> <urn:medium> <urn:other> } "
+				+ "?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'bicycle')) }";
+		var medium = VF.createIRI("urn:medium");
+		var common = VF.createLiteral("bicycle 0", "en");
+		var expected = new ArrayList<Pair>();
+		for (int i = 0; i < 581; i++) {
+			var pair = new Pair(OTHER, VF.createLiteral("bicycle " + i, "en"));
+			expected.addAll(Collections.nCopies(3, pair));
+		}
+		expected.addAll(Collections.nCopies(3, new Pair(OTHER, common)));
+		expected.addAll(Collections.nCopies(2, new Pair(medium, common)));
+		for (String tier : List.of("Generated", "Interpreted")) {
+			long before = LmdbQueryMemoryManager.process().usedBytes();
+			var query = (SailTupleQuery) writer.prepareTupleQuery(text);
+			query.setIncludeInferred(false);
+			query.setLmdbResultCacheRequested(false);
+			query.setForcedLmdbExecutionStrategy(tier.equals("Generated") ? "irKernel" : "irKernelInterpreted");
+			try (var result = query.evaluate()) {
+				assertThat(result.stream().map(row -> new Pair((IRI) row.getValue("s"), (Literal) row.getValue("o"))))
+						.as(tier)
+						.containsExactlyInAnyOrderElementsOf(expected);
+			}
+			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
+			var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(work(plan, "nativeIr" + tier + "FillEntriesActual")).as(tier).isGreaterThan(1);
+			assertThat(work(plan, "lexicalIrSubjectRunSeeksActual")).as(tier).isBetween(1L, 1200L);
+			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
+		}
 	}
 
 	private static void checkSkewedIr(RepositoryConnection writer, String text, List<Literal> expected,
@@ -2266,6 +2402,7 @@ class LmdbLaggingCorrectionIndexTest {
 			assertThat(work(plan, "nativeIr" + tier + "FillEntriesActual")).as(tier).isPositive();
 			assertThat(checked).as(tier).isBetween(1L, directory ? 4095L : 2047L);
 			assertThat(rejects).as(tier).isGreaterThan(290_000);
+			assertThat(work(plan, "lexicalIrSubjectRunSeeksActual")).isZero();
 			assertThat(work(plan, "lexicalDualBoundReadsActual") > 0).as(tier).isEqualTo(directory);
 			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
 		}
@@ -2435,6 +2572,16 @@ class LmdbLaggingCorrectionIndexTest {
 			account = direct.memoryAccount();
 			writer.begin();
 			if (scenario == Disruption.FOLD_APPEND || scenario == Disruption.FOLD_REMOVE) {
+				var medium = VF.createIRI("urn:medium");
+				for (int i = 20_000; i < 30_000; i++) {
+					writer.add(medium, LABEL, prior(i));
+				}
+				writer.add(medium, LABEL, VF.createLiteral("bicycle 0", "en"));
+				writer.add(OTHER, LABEL, VF.createLiteral("bicycle 0", "en"), ITEM);
+				var outside = VF.createIRI("urn:outside");
+				for (int i = 0; i < 1200; i++) {
+					writer.add(i == 0 ? OTHER : outside, LABEL, VF.createLiteral("caravan " + i, "en"));
+				}
 				// A selective directory with too many matches to copy after one sample.
 				for (int i = 0; i < 581; i++) {
 					writer.add(OTHER, LABEL, VF.createLiteral("bicycle " + i, "en"));

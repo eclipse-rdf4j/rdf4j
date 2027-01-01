@@ -934,6 +934,11 @@ final class LmdbNativeLexicalCandidates {
 		// A bounded consumer can also pay for this screen once it has actually missed a long prefix.
 		static long[] observedRows(long predicate, NativeBooleanFilter filter, int slot, RowState row, int probes)
 				throws IOException {
+			return observedRows(predicate, filter, slot, row, probes, LIMIT);
+		}
+
+		static long[] observedRows(long predicate, NativeBooleanFilter filter, int slot, RowState row, int probes,
+				long copyLimit) throws IOException {
 			if (!Start.reorderable(row) || !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
 				return null;
 			}
@@ -941,12 +946,16 @@ final class LmdbNativeLexicalCandidates {
 			if (metadata == null || metadata.scope() == null) {
 				return null;
 			}
-			return observedRows(predicate, filter, slot, row, probes, metadata, anchors(filter, slot));
+			return observedRows(predicate, filter, slot, row, probes, metadata, anchors(filter, slot), copyLimit);
 		}
 
 		private static long[] observedRows(long predicate, NativeBooleanFilter filter, int slot, RowState row,
-				int probes, AccessMetadata metadata, Anchors choices) throws IOException {
+				int probes, AccessMetadata metadata, Anchors choices, long copyLimit) throws IOException {
 			var posting = JoinedPosting.choose(choices, metadata, predicate, filter, slot, row);
+			// Decline before opening the posting. Never truncate a list to the caller's price ceiling.
+			if (posting == null || posting.profile.maximumIds() > copyLimit) {
+				return null;
+			}
 			double residual = LmdbNativeStaticPrior.DEFAULT.coefficient(Feature.INTERPRETED_ROW)
 					+ LmdbNativeStaticPrior.DEFAULT.expected(NativeScalarCosts.additionalFilter(filter));
 			return sharedCost(posting, probes, probes, residual, false) < probes * residual
@@ -1180,7 +1189,7 @@ final class LmdbNativeLexicalCandidates {
 					slot);
 			return recipe == null || search.lowerNeedle && recipe.mode() != CaseMode.LOWER ? null
 					: observedRows(predicate, filter, slot, row, rows, metadata,
-							new Anchors(recipe));
+							new Anchors(recipe), LIMIT);
 		}
 
 		// A full factorized tail batch can pay for a bounded intersection even when neither gram alone
