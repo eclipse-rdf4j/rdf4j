@@ -137,6 +137,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	private LmdbGroupFeatures groupFeatures;
 	private boolean datatypeFunded;
 	private boolean incompletePage;
+	private boolean weightsOnly;
 	private boolean allowTyped;
 	private boolean allowDatatypeOnly;
 	private boolean datatypeOnlyPage;
@@ -392,8 +393,13 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 
 	boolean accumulateLexicalWeights(long id, long weight, LmdbLexicalWeightDelta delta, int predicate, int row)
 			throws IOException {
-		return prepare(id, false) && units <= current.length
-				&& delta.add(predicate, row, current, units, points, weight);
+		weightsOnly = true;
+		try {
+			return prepare(id, false) && units <= current.length
+					&& delta.add(predicate, row, current, units, points, weight);
+		} finally {
+			weightsOnly = false;
+		}
 	}
 
 	boolean reweightPredicate(long id, long delta, LmdbLanguageHistogram histogram, LmdbCharacterSummary summary)
@@ -1088,7 +1094,9 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	}
 
 	private boolean scan(long address, int size, ValueStoreRecordVisitor.Record record, long packed, int length) {
-		if (iri && size > (MAX_UNITS - length) * 3) {
+		// UTF-8 needs at most three bytes per UTF-16 unit. Ordinary page summaries still
+		// need the full scalar count of oversized literals, but signed weights require all units.
+		if ((iri || weightsOnly) && size > (MAX_UNITS - length) * 3) {
 			return false;
 		}
 		// Each UTF-8 byte adds at most one UTF-16 unit. Preserve the cached IRI namespace and both page winners.
@@ -1178,6 +1186,9 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 				count++;
 			}
 			base += chunk;
+			if (weightsOnly && size - base > (MAX_UNITS - length) * 3) {
+				return false;
+			}
 		}
 		if (pending != 0) {
 			return false;
