@@ -425,6 +425,15 @@ final class LmdbNativeLexicalCandidates {
 					Feature.ADJACENCY_PROBE) != null;
 		}
 
+		static Recipe witnessDirectory(RowState row, long predicate, NativeBooleanFilter filter, int slot,
+				int misses) {
+			if (!dualAccessEnabled() || !Start.reorderable(row) || Start.junction(filter, true)
+					|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
+				return null;
+			}
+			return pricedDirectory(row, predicate, filter, slot, misses, false, Feature.MEMBERSHIP_TEST);
+		}
+
 		// A bounded prefix already paid for the cursor. When page masks fail to reject
 		// enough rows, try a selective directory on that same view before retiring it.
 		boolean tryPrefixDirectory(RowState row, long predicate, NativeBooleanFilter filter, int joinedRows) {

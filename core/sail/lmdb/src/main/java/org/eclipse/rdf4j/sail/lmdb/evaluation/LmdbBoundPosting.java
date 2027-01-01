@@ -13,10 +13,16 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.function.LongPredicate;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbLiteralPostingLookup;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.BoundDomains;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.DomainRequest;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.CaseMode;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /** A necessary incoming posting for a single subject's outgoing labels. The original FILTER verifies survivors. */
 final class LmdbBoundPosting implements AutoCloseable {
@@ -33,8 +39,15 @@ final class LmdbBoundPosting implements AutoCloseable {
 	private final Reservation memory;
 	private final long[] ids;
 	private final int slot;
+	private final Directory directory;
+	private int survivors;
+	private int skip;
 
-	private LmdbBoundPosting(Reservation memory, long[] ids, int slot) {
+	private record Directory(NativeProbe probe, NativeAdjacency view, LongPredicate excludes) {
+	}
+
+	private LmdbBoundPosting(Reservation memory, long[] ids, int slot, Directory directory) {
+		this.directory = directory;
 		this.memory = memory;
 		this.ids = ids;
 		this.slot = slot;
@@ -92,12 +105,17 @@ final class LmdbBoundPosting implements AutoCloseable {
 			var ids = LmdbNativeLexicalCandidates.PostingFilter.observedRows(pattern.p.constant, plan.filter,
 					pattern.o.slot, row, demand == Demand.FULL ? (int) rows : MISS_PREFIX);
 			if (ids == null) {
-				return null;
+				if (demand != Demand.WITNESS) {
+					return null;
+				}
+				var bound = directory(plan, row, pattern, memory);
+				retained = bound != null;
+				return bound;
 			}
 			memory.release(bytes - 256L - (long) ids.length * Long.BYTES);
 			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateScansActual", 1);
 			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateIdsActual", ids.length);
-			var posting = new LmdbBoundPosting(memory, ids, pattern.o.slot);
+			var posting = new LmdbBoundPosting(memory, ids, pattern.o.slot, null);
 			retained = true;
 			return posting;
 		} finally {
@@ -107,12 +125,64 @@ final class LmdbBoundPosting implements AutoCloseable {
 		}
 	}
 
+	// A failed prefix can justify bound probes even when a full list would cost more than
+	// those rows. Retain the same snapshot through the final check, including a late witness.
+	private static LmdbBoundPosting directory(FilterPlan plan, RowState row, PatternPlan pattern, Reservation memory)
+			throws IOException {
+		var recipe = LmdbNativeLexicalCandidates.MembershipFilter.witnessDirectory(row, pattern.p.constant,
+				plan.filter, pattern.o.slot, MISS_PREFIX);
+		if (recipe == null) {
+			return null;
+		}
+		// Release the array workspace before borrowing the ordinary membership view.
+		memory.release(memory.bytes() - (65536L + 512));
+		var cancellation = row.cursorCancellation();
+		cancellation.checkpointNow();
+		var probe = row.source.newProbe(cancellation);
+		NativeAdjacency view = null;
+		try {
+			view = probe.adjacency(pattern.p.constant, false);
+			var excludes = LmdbLiteralPostingLookup.exclusions(view, recipe.needle(), recipe.mode() == CaseMode.LOWER,
+					memory::tryGrowIfAvailable);
+			cancellation.checkpointNow();
+			if (excludes != null) {
+				return new LmdbBoundPosting(memory, null, pattern.o.slot, new Directory(probe, view, excludes));
+			}
+		} catch (IOException | RuntimeException | Error failure) {
+			KernelRuntime.rethrowCloseFailureIfNotPrimary(release(view, probe, failure), failure);
+			throw failure;
+		}
+		KernelRuntime.rethrowCloseFailure(release(view, probe, null));
+		return null;
+	}
+
+	private static Throwable release(NativeAdjacency view, NativeProbe probe, Throwable failure) {
+		return KernelRuntime.closeResource(probe, KernelRuntime.closeResource(view, failure));
+	}
+
 	private boolean keep(long id) {
 		return id <= 0 || Arrays.binarySearch(ids, id) >= 0;
 	}
 
 	boolean rejects(RowState row) {
-		return !keep(row.slots[slot]);
+		long id = row.slots[slot];
+		if (directory == null) {
+			return !keep(id);
+		}
+		// A globally selective posting can cover this entire subject. After a long run of survivors,
+		// sample once per block until a proven miss. Skipped probes always run the original FILTER.
+		if (skip > 0) {
+			skip--;
+			return false;
+		}
+		if (id > 0 && directory.excludes.test(id)) {
+			survivors = 0;
+			return true;
+		}
+		if (++survivors >= MISS_PREFIX) {
+			skip = MISS_PREFIX;
+		}
+		return false;
 	}
 
 	void screen(NativeBatch batch, RowState row) {
@@ -170,6 +240,7 @@ final class LmdbBoundPosting implements AutoCloseable {
 
 	@Override
 	public void close() {
-		memory.close();
+		Throwable failure = directory == null ? null : release(directory.view, directory.probe, null);
+		KernelRuntime.rethrowCloseFailure(KernelRuntime.closeResource(memory, failure));
 	}
 }
