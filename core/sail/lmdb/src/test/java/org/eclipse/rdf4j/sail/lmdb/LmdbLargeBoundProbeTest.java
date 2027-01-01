@@ -165,11 +165,22 @@ class LmdbLargeBoundProbeTest {
 					assertThat(screen.test(values.getId(vf.createLiteral("late-1023", "en")))).isTrue();
 				}
 				writer.remove(subject, label, added);
-				assertSuffix(writer, Suffix.CHANGED, last);
+				assertThat(direct.publishedStateForTest().overlays().generationCount()).isEqualTo(2);
+				assertSuffix(writer, Suffix.TOUCHED, last);
 				assertSuffix(inserted, Suffix.TOUCHED, last, added);
 				writer.add(subject, label, added);
 				assertThat(values.getId(added)).isEqualTo(id);
-				assertSuffix(writer, Suffix.CHANGED, last, added);
+				assertThat(direct.publishedStateForTest().overlays().generationCount()).isEqualTo(3);
+				assertSuffix(writer, Suffix.TOUCHED, last, added);
+				try (var pin = direct.acquire(start + 3);
+						var view = direct.adjacency(pin, values.getId(label), false, true)) {
+					var edited = (LmdbDirectNativeAdjacency) view;
+					assertThat(edited.postingExceptions(bytes -> true)).isNull();
+					assertThat(edited.postingExceptions(bytes -> false, true)).isNull();
+					// The same key must escape exclusion through insertion, tombstone and reuse.
+					assertThat(edited.postingExceptions(bytes -> bytes <= 32L + 64L * Long.BYTES, true))
+							.containsSubsequence(id, id, id);
+				}
 
 				// Fold through the deletion, leaving the reinsert in the overlay.
 				direct.consolidatePrefixNowForTest(2);

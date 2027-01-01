@@ -58,7 +58,7 @@ public final class LmdbLiteralPostingLookup {
 						: facts.pairedCorrections != null || facts.partialPair != null)) {
 			// Regular postings use physical IDs. A complete exception list lets us test
 			// unchanged IDs against the pinned base without assuming visible rank stability.
-			touched = direct.postingExceptions(reserve);
+			touched = changes == null ? direct.postingExceptions(reserve, true) : direct.postingExceptions(reserve);
 			if (touched == null) {
 				return null;
 			}

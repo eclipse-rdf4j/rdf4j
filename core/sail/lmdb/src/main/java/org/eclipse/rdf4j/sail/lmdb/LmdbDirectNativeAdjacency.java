@@ -1233,20 +1233,33 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		return baseOnly || baseKeys != null && overlays.preservesRowKeys(snapshotRevision, plane, predicate);
 	}
 
-	// Only a single uncoalesced commit can use this bounded overlay fence. Include
-	// tombstones and all context changes, even when their object is still visible.
 	long[] postingExceptions(LongPredicate reserve) {
+		return postingExceptions(reserve, false);
+	}
+
+	// Include tombstones and all context changes, even when their object is still visible.
+	// Never use a coalesced net change to infer that a physical ID was untouched.
+	long[] postingExceptions(LongPredicate reserve, boolean regularBase) {
 		ensureOpen();
-		if (baseOnly || applicableGenerationCount != 1 || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+		if (baseOnly || applicableGenerationCount == 0 || applicableGenerationCount > (regularBase ? Long.SIZE : 1)
+				|| plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
 			return null;
 		}
-		var generation = overlays.generation(0);
-		long rows = generation.rowCount();
-		if (generation.firstRevision() != generation.revision() || generation.revision() != base.baseRevision() + 1
-				|| rows <= 0) {
+		long rows = 0;
+		long revision = base.baseRevision();
+		for (int i = 0; i < applicableGenerationCount; i++) {
+			var generation = overlays.generation(i);
+			revision++;
+			if (generation.firstRevision() != generation.revision() || generation.revision() != revision
+					|| generation.rowCount() == 0) {
+				return null;
+			}
+			rows += generation.rowCount();
+		}
+		if (applicableGenerationCount > 1 && (revision != snapshotRevision || rows > Long.SIZE)) {
 			return null;
 		}
-		var range = rows > Long.SIZE ? generation.previewIncomingRows(predicate) : null;
+		var range = rows > Long.SIZE ? overlays.generation(0).previewIncomingRows(predicate) : null;
 		if (range != null) {
 			rows = range.visits();
 		}
@@ -1254,10 +1267,16 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 			return null;
 		}
 		long[] ids = new long[(int) rows];
-		for (int i = 0; i < ids.length; i++) {
-			int row = range == null ? i : range.rowAt(i);
-			if (generation.rowPlaneAt(row) == plane && generation.rowPredicateAt(row) == predicate) {
-				ids[i] = generation.rowKeyAt(row);
+		int offset = 0;
+		for (int i = 0; i < applicableGenerationCount; i++) {
+			var generation = overlays.generation(i);
+			long count = range == null ? generation.rowCount() : range.visits();
+			for (int j = 0; j < count; j++) {
+				int row = range == null ? j : range.rowAt(j);
+				if (generation.rowPlaneAt(row) == plane && generation.rowPredicateAt(row) == predicate) {
+					ids[offset] = generation.rowKeyAt(row);
+				}
+				offset++;
 			}
 		}
 		Arrays.sort(ids);
