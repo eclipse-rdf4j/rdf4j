@@ -3788,6 +3788,16 @@ final class NativeExistsPatternCursor implements AutoCloseable {
 	}
 
 	boolean exists() throws IOException {
+		try {
+			return search();
+		} catch (IOException | RuntimeException | Error failure) {
+			// Probe deadlines disable suppression. Close before try-with-resources can discard a real cleanup failure.
+			KernelRuntime.closeCursor(this, failure);
+			throw failure;
+		}
+	}
+
+	private boolean search() throws IOException {
 		int depth = 0;
 		while (!closed && depth >= 0) {
 			// one accept() can drive this backtracking search over arbitrarily many candidate rows; poll or the
