@@ -40,6 +40,7 @@ import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
@@ -1338,8 +1339,17 @@ final class ExistsFilter implements NativeBooleanFilter {
 			}
 			NativeRowDemand previousDemand = row.demand;
 			row.demand = NativeRowDemand.FIRST;
-			try (RowCursor cursor = subPlan.open(row)) {
-				return cursor.next();
+			try {
+				RowCursor cursor = subPlan.open(row);
+				Throwable primary = null;
+				try {
+					return cursor.next();
+				} catch (IOException | RuntimeException | Error failure) {
+					primary = failure;
+					throw failure;
+				} finally {
+					KernelRuntime.closeCursor(cursor, primary);
+				}
 			} finally {
 				row.demand = previousDemand;
 			}

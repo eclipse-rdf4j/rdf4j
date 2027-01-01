@@ -1300,6 +1300,42 @@ class LmdbNativeRowStepIterationTest {
 		assertThat(failure.getSuppressed()).containsExactly(LmdbNativeProbeDeadlineExceeded.INSTANCE);
 	}
 
+	@ParameterizedTest(name = "deadline={0}")
+	@ValueSource(booleans = { true, false })
+	void existsFallbackPreservesCleanupAndRestoresDemand(boolean deadline) {
+		RecordingNativeSource source = new RecordingNativeSource();
+		NativeSlotLayout layout = new NativeSlotLayout(Map.of("object", 0), null);
+		layout.freeze(List.of("object"));
+		RowState row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		assertThat(LmdbNativeAggregateCompiler.initializeRow(row, row.base, source, layout)).isTrue();
+		RuntimeException primary = deadline ? LmdbNativeProbeDeadlineExceeded.INSTANCE
+				: new IllegalArgumentException("filter failure");
+		IllegalStateException cleanup = new IllegalStateException("fallback cleanup");
+		AtomicInteger closes = new AtomicInteger();
+		NativeBooleanFilter filter = new NativeBooleanFilter() {
+			@Override
+			public boolean accept(RowState input) {
+				assertThat(input.demand).isSameAs(NativeRowDemand.FIRST);
+				throw primary;
+			}
+
+			@Override
+			public void close() {
+				closes.incrementAndGet();
+				throw cleanup;
+			}
+		};
+		ValuesPlan values = new ValuesPlan(new ValuesRow[] { new ValuesRow(new int[] { 0 }, new long[] { 10L }) });
+		ExistsFilter exists = new ExistsFilter(new FilterPlan(values, filter, 1L));
+		assertThat(exists.existsPlan).isNull();
+		Throwable failure = catchThrowable(() -> exists.exists(row));
+		assertThat(closes).hasValue(1);
+		assertThat(row.demand).isSameAs(NativeRowDemand.ALL);
+		assertThat(row.lexicalScopeDepth).isZero();
+		assertThat(failure).isSameAs(deadline ? cleanup : primary);
+		assertThat(failure.getSuppressed()).containsExactly(deadline ? primary : cleanup);
+	}
+
 	@Test
 	void nativeExistsFilterUsesBooleanCursorForPatternJoin() {
 		RecordingNativeSource source = new RecordingNativeSource();
