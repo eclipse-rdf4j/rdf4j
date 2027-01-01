@@ -2361,7 +2361,9 @@ final class LmdbNativeFactorizedRows {
 				return collectLexical(row);
 			}
 			openProbe(row);
-			try (PatternCursor cursor = pattern.openRaw(row, probe, probeCursor)) {
+			PatternCursor cursor = pattern.openRaw(row, probe, probeCursor);
+			Throwable failure = null;
+			try {
 				boolean existsOnly = role == ROLE_EXISTS;
 				// without per-quad checks an existence probe needs exactly one record
 				int batchRows = existsOnly && filters.length == 0 && !rejectNullContext ? 1 : BATCH_ROWS;
@@ -2383,6 +2385,7 @@ final class LmdbNativeFactorizedRows {
 							continue;
 						}
 						if (existsOnly) {
+							cursor.finishFillRun();
 							return TailResult.ONE;
 						}
 						count++;
@@ -2392,6 +2395,15 @@ final class LmdbNativeFactorizedRows {
 					return TailResult.EMPTY;
 				}
 				return count == 1L ? TailResult.ONE : new TailResult(count, null);
+			} catch (IOException | RuntimeException | Error problem) {
+				failure = problem;
+				throw problem;
+			} finally {
+				// A shared deadline cannot retain a real iterator failure through try-with-resources.
+				Throwable retained = KernelRuntime.closeResource(cursor, failure);
+				if (retained != failure) {
+					NativeContextClosingIteration.throwFailure(retained);
+				}
 			}
 		}
 
