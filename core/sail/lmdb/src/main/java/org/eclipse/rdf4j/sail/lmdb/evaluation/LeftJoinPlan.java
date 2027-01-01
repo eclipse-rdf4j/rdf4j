@@ -365,12 +365,19 @@ final class LexicalFrameLeftJoinCursor implements RowCursor {
 				right = null;
 				clearProblemValues();
 				if (!rightMatched && observedCount < problemCount) {
-					try (RowCursor independent = rightPlan.open(row)) {
+					RowCursor independent = rightPlan.open(row);
+					Throwable primary = null;
+					try {
 						if (!independent.next()) {
 							restoreProblemValues();
 							fallbackEmitted = true;
 							return true;
 						}
+					} catch (IOException | RuntimeException | Error failure) {
+						primary = failure;
+						throw failure;
+					} finally {
+						KernelRuntime.closeCursor(independent, primary);
 					}
 				} else if (!rightMatched) {
 					restoreProblemValues();

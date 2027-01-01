@@ -12,22 +12,27 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFanOutFactsTest.StatsSource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePlanExecutionProfile.Mode;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbNativeOptionalProblemFrameCostTest {
 
@@ -152,6 +157,79 @@ class LmdbNativeOptionalProblemFrameCostTest {
 			LeftJoinPlan optional = optional(values(1, 1), withScalar(new MaskedRows(0, 1, 0D, 1_000D, 2), 2));
 			assertThat(NativeScalarCosts.additionalForPlan(optional, row, 1L)
 					.expected(Feature.DECODED_ROW)).isEqualTo(1D);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "deadline", "refusal", "ordinary", "cleanDeadline", "cleanRefusal" })
+	void independentRetryRetainsCleanupAfterBoundMiss(String mode) throws IOException {
+		RowState row = row();
+		var manager = LmdbQueryMemoryManager.createForTesting(4L << 20, 4L << 20);
+		var deadline = LmdbNativeProbeDeadline.trippableOnly();
+		var evaluation = new IllegalArgumentException("independent condition");
+		var cleanup = new IllegalStateException("independent close");
+		var closes = new AtomicInteger();
+		try (var ledger = manager.openQuery();
+				var groups = new NativeCountGroupStore(1, new boolean[] { false }, id -> id, null, ledger, 4096);
+				var scope = LmdbNativeProbeDeadline.enter(deadline)) {
+			NativeBooleanFilter filter = new NativeBooleanFilter() {
+				@Override
+				public boolean accept(RowState state) {
+					// Only the independent retry can bind 100 over the original problem value 11.
+					assertThat(closes).hasValue(1);
+					assertThat(state.id(0)).isEqualTo(100L);
+					if (mode.equals("ordinary")) {
+						throw evaluation;
+					}
+					if (mode.equals("refusal") || mode.equals("cleanRefusal")) {
+						try (var held = ledger.reserve(ledger.regularRemainingBytes(), null)) {
+							assertThat(held).isNotNull();
+							try (var replay = new NativeResultReplay(new NativeResultRow.Schema("key"), null,
+									state.cancellation, ledger, false, NativeResultReplay.Mode.CANDIDATE)) {
+								throw new AssertionError("full ledger admitted replay");
+							}
+						}
+					}
+					for (int i = 0; i < 1000; i++) {
+						groups.addSingleCount(i, i, 1);
+					}
+					assertThat(groups.spilledRecords()).isPositive();
+					deadline.trip();
+					LmdbNativeProbeDeadline.poll(0);
+					throw new AssertionError("deadline did not fire");
+				}
+
+				@Override
+				public void close() {
+					if (closes.incrementAndGet() == 2) {
+						groups.close();
+						if (!mode.startsWith("clean")) {
+							throw cleanup;
+						}
+					}
+				}
+			};
+			SlotPlan right = new FilterPlan(values(1, 0), filter, 1L);
+			Throwable failure = catchThrowable(() -> drain(optional(values(1, 1), right), row));
+			assertThat(closes).hasValue(2);
+			assertThat(row.boundMask()).isEqualTo(1L);
+			assertThat(row.id(0)).isEqualTo(11L);
+			assertThat(manager.usedBytes()).isZero();
+			if (mode.equals("cleanDeadline")) {
+				assertThat(failure).isSameAs(LmdbNativeProbeDeadlineExceeded.INSTANCE);
+			} else if (mode.equals("cleanRefusal")) {
+				assertThat(failure).isInstanceOf(KernelRuntime.AllocationDeniedException.class);
+			} else if (mode.equals("ordinary")) {
+				assertThat(failure).isSameAs(evaluation);
+				assertThat(evaluation.getSuppressed()).containsExactly(cleanup);
+			} else {
+				assertThat(failure).isSameAs(cleanup);
+				if (mode.equals("deadline")) {
+					assertThat(cleanup.getSuppressed()).containsExactly(LmdbNativeProbeDeadlineExceeded.INSTANCE);
+				}
+			}
 		} finally {
 			row.memoryScope.close();
 		}
