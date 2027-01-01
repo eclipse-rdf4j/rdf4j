@@ -15,9 +15,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.util.HashSet;
+import java.util.List;
 
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
+import org.eclipse.rdf4j.repository.sail.SailBooleanQuery;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
@@ -25,6 +27,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -166,6 +169,89 @@ class LmdbCompactDemandBoundaryTest {
 		} finally {
 			LmdbNativeHashJoin.queryMemoryOverride = previous;
 			repo.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 0, 898, 899 })
+	void implicitBatchAskPullsOnlyVerifiedPrefix(int match, @TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setInlineLiterals(false)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try (var db = repo.getConnection(); var generic = oracle.getConnection()) {
+			var vf = generic.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var subject = vf.createIRI("urn:subject");
+			var other = vf.createIRI("urn:other");
+			for (var c : List.of(db, generic)) {
+				if (match == 0) {
+					c.add(subject, label, vf.createLiteral("ford", "en"));
+				}
+				c.begin();
+				for (int i = 0; i < 32768; i++) {
+					String prefix = i < 899 ? "for ord" : i < 1500 ? "ord" : i < 2100 ? "for" : "other";
+					if (i != match || i >= 899) {
+						c.add(subject, label, vf.createLiteral(prefix + "-" + i, "en"));
+					}
+				}
+				c.commit();
+				if (match < 899) {
+					c.add(subject, label, vf.createLiteral("ford", "en"));
+					c.add(other, label, vf.createLiteral("ford", "en"));
+					c.add(subject, label, vf.createLiteral("ford", "fr"));
+				}
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String body = " WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'ford')) }";
+			String distinct = "ASK WHERE { { SELECT DISTINCT (STR(?o) AS ?word)" + body;
+			String text = distinct + " LIMIT 1 } }";
+			boolean expected = generic.prepareBooleanQuery(text).evaluate();
+			assertThat(expected).isEqualTo(match < 899);
+			var ask = (SailBooleanQuery) db.prepareBooleanQuery(text);
+			ask.setIncludeInferred(false);
+			ask.setLmdbResultCacheRequested(false);
+			for (long bytes : new long[] { 1L << 24, 128L << 10, 1L << 24 }) {
+				var budget = LmdbQueryMemoryManager.createForTesting(bytes, bytes);
+				LmdbNativeHashJoin.queryMemoryOverride = budget;
+				assertThat(ask.evaluate()).isEqualTo(expected);
+				var explain = ask.explain(Explanation.Level.Telemetry);
+				var plan = explain.toGenericPlanNode();
+				// STR needs its runtime-value workspace even when posting memory is refused.
+				if (bytes == 128L << 10) {
+					assertThat(metric(plan, "lexicalCompactPostingCursorsActual")).isNull();
+					assertThat(metric(plan, "lexicalCandidateIdsActual")).isNull();
+					assertThat(budget.peakUsedBytes()).isPositive().isLessThan(bytes);
+				} else {
+					assertThat(explain.toString()).contains("nativeExecutionPath=batch,");
+					long consumed = Math.min(match + 1L, 899);
+					assertThat(metric(plan, "lexicalProbeValuesVerifiedActual")).isEqualTo(consumed);
+					// A late hit may fill the last batch with both language-tagged terms.
+					assertThat(metric(plan, "lexicalCandidateIdsActual")).isEqualTo(match == 898 ? 900L : consumed);
+					assertThat(metric(plan, "lexicalCompactPostingCursorsActual")).isOne();
+				}
+				assertThat(budget.usedBytes()).isZero();
+			}
+			for (String query : List.of(distinct + " OFFSET 1 LIMIT 1 } }",
+					"ASK WHERE { { SELECT DISTINCT ?o" + body + " OFFSET 1 LIMIT 1 } }",
+					distinct + " ORDER BY ?word LIMIT 1 } }")) {
+				boolean answer = generic.prepareBooleanQuery(query).evaluate();
+				var control = db.prepareBooleanQuery(query);
+				control.setIncludeInferred(false);
+				assertThat(control.evaluate()).as(query).isEqualTo(answer);
+			}
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			try {
+				repo.shutDown();
+			} finally {
+				oracle.shutDown();
+			}
 		}
 	}
 

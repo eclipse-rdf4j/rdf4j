@@ -3524,6 +3524,12 @@ final class LmdbNativeLexicalCandidates {
 	// Scoped to one cursor open. NONE also records a rejected or unavailable alternative.
 	record UnionChoice(Union preferred, Union repair) {
 		private static final UnionChoice NONE = new UnionChoice(null, null);
+
+		// An implicit page filter has no priced Start. Certify a single mandatory driver
+		// only for first-witness demand. Keep compound and unpriced alternatives untouched.
+		static UnionChoice implicit(NativeBooleanFilter filter, RowState row) {
+			return row.remainingDemand().rows() == 1 && !Start.junction(filter, true) ? NONE : null;
+		}
 	}
 
 	// Only commute plain inner patterns with an assured shared subject and a fixed object on the check.
@@ -5884,9 +5890,9 @@ final class LmdbNativeLexicalCandidates {
 		// batch, including any OFFSET. Leave larger requests on the existing array-first path.
 		var demand = row.remainingDemand();
 		if (pageMemory != null && joinMemory == null && choice == UnionChoice.NONE
-				&& start != null && start.probe() == Probe.NONE
 				&& demand.bounded() && demand.rows() > 0 && demand.rows() <= 256
-				&& !Start.junction(start.filter(), true) && LmdbLiteralPostingLookup.compactStream(view)) {
+				&& (start == null || start.probe() == Probe.NONE && !Start.junction(start.filter(), true))
+				&& LmdbLiteralPostingLookup.compactStream(view)) {
 			var stream = openBatches(view, recipe, row, true, null, null);
 			if (!(stream instanceof NativeAdjacency.LexicalPostingBatches posting)) {
 				// The same compact probe also decides array eligibility. Decline before consuming.
