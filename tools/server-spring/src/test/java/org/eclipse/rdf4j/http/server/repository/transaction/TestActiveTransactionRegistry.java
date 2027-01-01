@@ -331,6 +331,44 @@ public class TestActiveTransactionRegistry {
 	}
 
 	@Test
+	public void lookupCrossingTheIdleDeadlineNeverReturnsAClosedTransaction() throws Exception {
+		// Start just before expiry and move across the deadline at successive clock reads. Either the
+		// lookup refreshes a live entry, or it reports an expired one. It must never hand back a closed one.
+		for (int step = 1; step <= 16; step++) {
+			registry.setTicker(ticker);
+			Transaction txn = new Transaction(repository);
+			registry.register(txn);
+			try {
+				ticker.advance(registry.getTimeout(TimeUnit.NANOSECONDS) - 1, TimeUnit.NANOSECONDS);
+				int deadline = step;
+				registry.setTicker(new Ticker() {
+					private int reads;
+
+					@Override
+					public long read() {
+						if (++reads == deadline) {
+							ticker.advance(2, TimeUnit.NANOSECONDS);
+						}
+						return ticker.read();
+					}
+				});
+				try {
+					assertSame(txn, registry.getTransaction(txn.getID()));
+					assertFalse(txn.isClosed(), "lookup returned a closed transaction at clock read " + step);
+				} catch (RepositoryException expired) {
+					assertTrue(txn.isClosed(), "an expired lookup left the transaction open");
+				}
+			} finally {
+				registry.setTicker(ticker);
+				if (!txn.isClosed()) {
+					registry.deregister(txn);
+				}
+				txn.close();
+			}
+		}
+	}
+
+	@Test
 	public void keepsTransactionOpenWhileTheRequestForItIsStillBeingHandled() throws Exception {
 		// the operation outlasts the timeout, and nothing looks at the transaction while it runs
 		Mockito.doAnswer(invocation -> {
