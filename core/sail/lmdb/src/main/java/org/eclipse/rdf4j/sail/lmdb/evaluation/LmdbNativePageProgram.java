@@ -894,6 +894,34 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	}
 
 	@Override
+	public long exactFilterWeight() {
+		// A clipped worker cannot borrow the parent's total. Read the proof from
+		// this binding only, before opening candidates or learning page evidence.
+		if (foldedRecipe == null || scanFilter == null || !foldedRecipe.supportsDefaultLocale()
+				|| view instanceof LmdbNativeKernelPartitions.PageWindowView || view.hasDeferredCounts()) {
+			return -1;
+		}
+		long key = LmdbNativeLexicalCandidates.foldedCountKey(scanFilter, foldedRecipe);
+		long hits = key == 0 ? -1 : view.trigramCount(key);
+		if (hits < 0) {
+			return -1;
+		}
+		long total = view.quadCount();
+		if (total < hits) {
+			return -1;
+		}
+		row.cancellation.check();
+		scanFilter.recordPageOutcome(true, hits);
+		scanFilter.recordPageOutcome(false, total - hits);
+		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIrTrigramTotalsActual", 1);
+		// The cursor reads one root header for a positive witness, outside the ordinary page-test loop.
+		if (hits > 0) {
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIrTrigramWitnessPagesActual", 1);
+		}
+		return hits;
+	}
+
+	@Override
 	public long reducedWeight(long pageOrdinal, AdjacencyPageCursor page) {
 		if (negative != null) {
 			return negative.weight(pageOrdinal, page);

@@ -540,6 +540,30 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 	}
 
 	private boolean advancePageRoot() {
+		if (pageOrdinal < 0) {
+			return false;
+		}
+		if (pageOrdinal == 0 && reducePage && pageProgram != null && !graphSpanAccess) {
+			long weight = pageProgram.exactFilterWeight();
+			if (weight >= 0) {
+				// PageSite.reduce permits only COUNT(*) or COUNT of the bound root for
+				// a filter. The backend consumes a single weighted witness as for a
+				// reduced page. No later pull may restart the underlying enumeration.
+				pageOrdinal = -1;
+				if (weight == 0) {
+					return false;
+				}
+				if (!pages.advance() || pages.rowCount() <= 0) {
+					throw new IllegalStateException("Positive predicate weight without a root");
+				}
+				checkCancelled();
+				pageDecision = 1;
+				root = pages.firstRow();
+				rootQuads = weight;
+				rootReady = true;
+				return true;
+			}
+		}
 		for (;;) {
 			if (pageRow >= 0 && pageRow + 1 < pageRows && selectPageRow(pageRow + 1)) {
 				return exposePageRoot();

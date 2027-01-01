@@ -154,7 +154,22 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 	}
 
 	static boolean eligible(PatternPlan pattern, NativeBooleanFilter filter, long mask, RowState row) {
-		return pattern.fixedPredicateScan() && pattern.p.constant > 0
+		return eligible(pattern, filter, mask, row, false);
+	}
+
+	// Only the posting expander reads individual contexts. Page reductions and
+	// subject sets cannot use a predicate-wide weight for GRAPH ?g.
+	static boolean eligible(LmdbNativeLexicalCandidates.Start start, RowState row) {
+		return eligible(start.labels(), start.filter(), start.mask(), row,
+				start.probe() == LmdbNativeLexicalCandidates.Probe.NONE);
+	}
+
+	private static boolean eligible(PatternPlan pattern, NativeBooleanFilter filter, long mask, RowState row,
+			boolean allowNamed) {
+		boolean named = allowNamed && pattern.namedContextScope && pattern.c.hasSlot() && !pattern.c.isConstant()
+				&& !pattern.contexts.isFixed() && pattern.p.isConstant() && !pattern.hasRepeatedSlot()
+				&& pattern.statementOrder == null && pattern.range == null && mask == (1L << pattern.o.slot);
+		return (named || pattern.fixedPredicateScan()) && pattern.p.constant > 0
 				&& pattern.s.hasSlot() && !pattern.s.isConstant() && pattern.o.hasSlot() && !pattern.o.isConstant()
 				&& (mask == (1L << pattern.o.slot) || mask == (1L << pattern.s.slot))
 				&& !row.encounterOrderRequired && !row.preserveScanDirection && !row.directLmdbSweep
@@ -202,7 +217,8 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 			LmdbNativeLexicalCandidates.Union prefix, NativeLmdbQuerySource source, boolean lastPlane)
 			throws IOException {
 		boolean postingsOnly = start != null || prefix != null;
-		if (!(input instanceof PatternPlan pattern) || !eligible(pattern, filter, mask, row)) {
+		if (!(input instanceof PatternPlan pattern)
+				|| !(start == null ? eligible(pattern, filter, mask, row) : eligible(start, row))) {
 			return null;
 		}
 		boolean bySubject = mask == (1L << pattern.s.slot);
@@ -392,6 +408,7 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 		if ((tick++ & (NativeCancellationToken.POLL_INTERVAL - 1)) == 0) {
 			row.cursorCancellation().checkpointNow();
 		}
+		long graph = LmdbNativeAggregateCompiler.NULL_CONTEXT_ID;
 		if (candidates != null) {
 			while (true) {
 				if (remaining == 0) {
@@ -404,8 +421,17 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 				long handle = candidates.handle();
 				long offset = candidates.weight() - remaining;
 				if (subjects == null) {
-					neighbor = view.neighborAt(handle, offset);
 					remaining--;
+					if (pattern.namedContextScope) {
+						graph = view.contextAt(handle, offset);
+						if (graph == LmdbNativeAggregateCompiler.NULL_CONTEXT_ID) {
+							if ((tick++ & (NativeCancellationToken.POLL_INTERVAL - 1)) == 0) {
+								row.cursorCancellation().checkpointNow();
+							}
+							continue;
+						}
+					}
+					neighbor = view.neighborAt(handle, offset);
 					break;
 				}
 				// EXISTS needs one witness per subject. Avoid materializing a whole run for the first
@@ -440,6 +466,7 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNa
 		}
 		mark = row.mark();
 		if ((pattern.p.bindConstant && !row.bind(pattern.p.slot, pattern.p.constant))
+				|| (pattern.namedContextScope && !row.bind(pattern.c.slot, graph))
 				|| (subjects == null && !row.bind(pattern.o.slot, bySubject ? neighbor : root))
 				|| !row.bind(pattern.s.slot, bySubject ? root : neighbor)) {
 			throw new IllegalStateException("Unexpected bound slot on an unrestricted adjacency scan");

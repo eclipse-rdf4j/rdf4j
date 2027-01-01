@@ -15,17 +15,22 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.File;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.csf.CsfPageTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
+import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -42,11 +47,13 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 class LmdbPartialFoldPricingScopeTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final IRI LABEL = VF.createIRI("urn:label");
+	private static final IRI LEFT = VF.createIRI("urn:left");
+	private static final IRI RIGHT = VF.createIRI("urn:right");
 	private static final String NEEDLE = "東1京";
 
 	@Test
 	void unrelatedSuffixPreservesTheFoldedOfferAcrossLaterEdits(@TempDir File directory) throws Exception {
-		seed(directory);
+		seed(directory, null);
 		var store = new LmdbStore(directory, MappedPostingFixture.config(true)
 				.setInlineLiterals(false)
 				.setValueOverlayEnabled(false));
@@ -63,7 +70,7 @@ class LmdbPartialFoldPricingScopeTest {
 			long start = direct.publishedStateForTest().baseRevision();
 			try (var original = direct.acquire(start)) {
 				var initial = quote(direct, original, predicate);
-				assertThat(initial.maximum).isEqualTo(3);
+				assertThat(initial.offer.maximumIds()).isEqualTo(3);
 				assertThat(initial.literalFraction).isEqualTo(1D);
 				check(db, "urn:s:0", "urn:s:8191");
 
@@ -83,7 +90,7 @@ class LmdbPartialFoldPricingScopeTest {
 				try (var pinned = direct.acquire(start + 2)) {
 					var folded = quote(direct, pinned, predicate);
 					assertThat(folded.literalFraction).isPositive();
-					assertThat(folded.maximum).isEqualTo(4);
+					assertThat(folded.offer.maximumIds()).isEqualTo(4);
 					assertThat(folded.expected).isEqualTo(initial.expected + 1);
 					assertThat(folded.trial.maximumIds()).isEqualTo(initial.trial.maximumIds() + 1);
 					check(db, "urn:s:0", "urn:s:8191", "urn:first");
@@ -94,7 +101,7 @@ class LmdbPartialFoldPricingScopeTest {
 						var live = quote(direct, current, predicate);
 						// Page coordinates are unavailable, but the bounded correction stream is still priced.
 						assertThat(live.literalFraction).isZero();
-						assertThat(live.maximum).isBetween(5L, 8L);
+						assertThat(live.offer.maximumIds()).isBetween(5L, 8L);
 						assertThat(live.expected).isGreaterThan(folded.expected);
 						check(db, "urn:s:0", "urn:s:8191", "urn:first", "urn:last");
 						direct.consolidateNowForTest();
@@ -105,7 +112,7 @@ class LmdbPartialFoldPricingScopeTest {
 					}
 					try (var full = direct.acquire(start + 3)) {
 						var clean = quote(direct, full, predicate);
-						assertThat(clean.maximum).isEqualTo(5);
+						assertThat(clean.offer.maximumIds()).isEqualTo(5);
 						assertThat(clean.expected).isEqualTo(initial.expected + 2);
 						assertThat(clean.literalFraction).isPositive();
 					}
@@ -120,12 +127,123 @@ class LmdbPartialFoldPricingScopeTest {
 		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
 	}
 
+	@Test
+	void graphMoveKeepsTheOfferButRebindsTheVisibleEdge(@TempDir File directory) throws Exception {
+		var oracle = new SailRepository(new MemoryStore());
+		try (var generic = oracle.getConnection()) {
+			var hit = seed(directory, generic);
+			var store = new LmdbStore(directory, MappedPostingFixture.config(true)
+					.setInlineLiterals(false)
+					.setValueOverlayEnabled(false));
+			var repository = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			try (var db = repository.getConnection(); var old = repository.getConnection()) {
+				assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+				var backing = store.getBackingStore();
+				direct = backing.directAdjacencyStore();
+				direct.eagerFoldingForTest(false);
+				assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+				long predicate = backing.valueStore().getId(LABEL);
+				long start = direct.publishedStateForTest().baseRevision();
+				var before = named(generic, false);
+				assertThat(before).hasSize(2);
+				old.begin(IsolationLevels.SNAPSHOT);
+				try (var original = direct.acquire(start)) {
+					var initial = quote(direct, original, predicate);
+					assertThat(initial.offer.maximumIds()).isEqualTo(3);
+					checkGraphs(old, before);
+					var subject = VF.createIRI("urn:s:0");
+					for (var writer : List.of(generic, db)) {
+						writer.begin();
+						writer.remove(subject, LABEL, hit, LEFT);
+						writer.add(subject, LABEL, hit, RIGHT);
+						writer.commit();
+					}
+					settle(direct);
+					var after = named(generic, false);
+					assertThat(after).hasSize(2).isNotEqualTo(before);
+					assertThat(after).extracting(row -> row.getValue("g")).containsExactlyInAnyOrder(LEFT, RIGHT);
+					var state = direct.publishedStateForTest();
+					assertThat(state.baseRevision()).isEqualTo(start);
+					assertThat(state.appliedRevision()).isEqualTo(start + 1);
+					var changes = state.overlays().generation(0);
+					int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+					assertThat(changes.hasRows(incoming, predicate)).isTrue();
+					assertThat(changes.preservesRowWeights(incoming, predicate)).isTrue();
+					try (var live = direct.acquire(start + 1)) {
+						var overlay = quote(direct, live, predicate);
+						// The graph changes neither physical key nor degree. The live cursor still
+						// cannot borrow base page coordinates, so compare posting costs independently.
+						assertThat(overlay.offer).isEqualTo(initial.offer);
+						assertThat(overlay.trial).isEqualTo(initial.trial);
+						assertThat(overlay.expected).isEqualTo(initial.expected);
+						checkGraphs(db, after);
+						checkGraphs(old, before);
+						direct.consolidateNowForTest();
+						var folded = direct.publishedStateForTest().base();
+						folded.awaitLexicalForTest();
+						assertThat(folded.baseRevision()).isEqualTo(start + 1);
+						assertThat(folded.summaries().incomingFoldReads).isZero();
+						assertThat(quote(direct, live, predicate)).isEqualTo(overlay);
+						assertThat(quote(direct, original, predicate)).isEqualTo(initial);
+						try (var current = direct.acquire(start + 1)) {
+							assertThat(quote(direct, current, predicate)).isEqualTo(initial);
+						}
+						checkGraphs(db, after);
+						checkGraphs(old, before);
+						// Same root, same subject, three contexts. Only the two named
+						// edges are solutions, even when the default edge sorts first.
+						for (var writer : List.of(generic, db)) {
+							writer.begin();
+							writer.add(subject, LABEL, hit, LEFT);
+							writer.add(subject, LABEL, hit);
+							writer.commit();
+						}
+						settle(direct);
+						var expanded = named(generic, false);
+						assertThat(expanded).hasSize(3);
+						checkGraphs(db, expanded);
+						checkGraphs(old, before);
+					}
+				} finally {
+					old.rollback();
+				}
+			} finally {
+				repository.shutDown();
+			}
+			assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+		} finally {
+			oracle.shutDown();
+		}
+	}
+
+	private static List<BindingSet> named(RepositoryConnection db, boolean verifyAccess) {
+		var query = (SailTupleQuery) db.prepareTupleQuery("SELECT ?s ?o ?g WHERE { GRAPH ?g { ?s <urn:label> ?o } "
+				+ "FILTER(CONTAINS(STR(?o), '" + NEEDLE + "')) }");
+		query.setIncludeInferred(false);
+		query.setLmdbResultCacheRequested(false);
+		List<BindingSet> result;
+		try (var rows = query.evaluate()) {
+			result = QueryResults.asList(rows);
+		}
+		if (verifyAccess) {
+			checkWork(query, 3L);
+		}
+		return result;
+	}
+
+	private static void checkGraphs(RepositoryConnection db, List<BindingSet> reference) {
+		assertThat(named(db, true)).containsExactlyInAnyOrderElementsOf(reference);
+	}
+
 	private static void settle(LmdbDirectAdjacencyStore direct) throws Exception {
 		assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 		assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
 	}
 
-	private record Quote(double literalFraction, long maximum, LexicalPostingProfile trial, long expected) {
+	private record Quote(double literalFraction, LexicalPostingProfile offer, LexicalPostingProfile trial,
+			long expected) {
 	}
 
 	private static Quote quote(LmdbDirectAdjacencyStore direct, LmdbAdjacencyReadView pin, long predicate) {
@@ -140,7 +258,7 @@ class LmdbPartialFoldPricingScopeTest {
 		assertThat(offer).isNotNull();
 		assertThat(CsfPageTestAccess.decodes()).isEqualTo(decodes);
 		assertThat(CsfPageTestAccess.verifiedOnDemandBytes()).isEqualTo(verified);
-		return new Quote(fraction, offer.maximumIds(), trial.profile(), trial.expectedIds());
+		return new Quote(fraction, offer, trial.profile(), trial.expectedIds());
 	}
 
 	private static void check(RepositoryConnection db, String... subjects) {
@@ -152,15 +270,20 @@ class LmdbPartialFoldPricingScopeTest {
 			assertThat(rows.stream().map(row -> row.getValue("s").stringValue()).toList())
 					.containsExactlyInAnyOrder(subjects);
 		}
-		var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+		checkWork(query, subjects.length + 1L);
+	}
+
+	private static void checkWork(SailTupleQuery query, long candidates) {
+		var explanation = query.explain(Explanation.Level.Telemetry);
+		var plan = explanation.toGenericPlanNode();
 		// A deliberate Unicode fingerprint collision must reach verification but never enter the result.
-		assertThat(work(plan, "lexicalCandidateScansActual")).isOne();
-		assertThat(work(plan, "lexicalCandidateIdsActual")).isEqualTo(subjects.length + 1L);
-		assertThat(work(plan, "lexicalProbeRootsActual")).isEqualTo(subjects.length + 1L);
+		assertThat(work(plan, "lexicalCandidateScansActual")).as("%s", explanation).isOne();
+		assertThat(work(plan, "lexicalCandidateIdsActual")).isEqualTo(candidates);
+		assertThat(work(plan, "lexicalProbeRootsActual")).isEqualTo(candidates);
 		assertThat(work(plan, "dictionaryBatchRootsActual")).isZero();
 	}
 
-	private static void seed(File directory) throws Exception {
+	private static Literal seed(File directory, RepositoryConnection generic) throws Exception {
 		var config = MappedPostingFixture.config(false).setInlineLiterals(false).setValueOverlayEnabled(false);
 		var store = new LmdbStore(directory, config);
 		var repository = new SailRepository(store);
@@ -172,13 +295,25 @@ class LmdbPartialFoldPricingScopeTest {
 		}
 		try (var db = repository.getConnection()) {
 			db.begin();
+			if (generic != null) {
+				generic.begin();
+			}
 			for (int i = 0; i < labels.length; i++) {
 				// Keep a fingerprint collision in the selected stream to exercise residual verification.
 				String start = i == 0 || i == labels.length - 1 ? NEEDLE : i == 1 ? "佯\u0301假" : "!@#";
 				labels[i] = VF.createLiteral(start + prefix + i, "en");
-				db.add(VF.createIRI("urn:s:" + i), LABEL, labels[i]);
+				var subject = VF.createIRI("urn:s:" + i);
+				if (generic == null) {
+					db.add(subject, LABEL, labels[i]);
+				} else {
+					db.add(subject, LABEL, labels[i], LEFT);
+					generic.add(subject, LABEL, labels[i], LEFT);
+				}
 			}
 			db.commit();
+			if (generic != null) {
+				generic.commit();
+			}
 			MappedPostingFixture.checkpoint(directory, store, account, (chars, ids) -> {
 				chars.enableTrigrams(account, new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL),
 						695_154_989L, LmdbTrigramIndex.Alphabet.of(""), false);
@@ -191,5 +326,6 @@ class LmdbPartialFoldPricingScopeTest {
 			repository.shutDown();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+		return labels[0];
 	}
 }

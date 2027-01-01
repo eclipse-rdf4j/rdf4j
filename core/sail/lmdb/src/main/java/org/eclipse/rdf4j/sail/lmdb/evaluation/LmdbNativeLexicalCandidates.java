@@ -2067,8 +2067,9 @@ final class LmdbNativeLexicalCandidates {
 		static final long BYTES = WORKSPACE_BYTES + (long) CAPACITY * Long.BYTES + 512;
 		static final long WINDOW_BYTES = 256;
 		static final long UNION_BYTES = Union.BYTES + WINDOW_BYTES;
-		private final long charge;
-		private final long[] ids;
+		// Only a private, incomplete intersection may grow. Published lists are fixed.
+		private long charge;
+		private long[] ids;
 		private final long[] mask = new long[16];
 		private int size;
 		private boolean rejectionOnly;
@@ -2318,9 +2319,10 @@ final class LmdbNativeLexicalCandidates {
 
 		// No prefix is published. On overflow discard this attempt before consuming
 		// any scan rows. Do not reopen the stream or replace it with its first driver.
-		private boolean collectIntersection(NativeAdjacency view, long predicate, Recipe recipe, RowState row) {
+		private boolean collectIntersection(NativeAdjacency view, long predicate, Recipe recipe, RowState row,
+				KernelRuntime.MemoryAccount memory, int capacity) {
 			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIrIntersectionAttemptsActual", 1);
-			if (!read(view, predicate, recipe, row, true)) {
+			if (!read(view, predicate, recipe, row, memory, capacity)) {
 				return false;
 			}
 			Arrays.sort(ids, 0, size);
@@ -2358,23 +2360,25 @@ final class LmdbNativeLexicalCandidates {
 					boolean attempted = false;
 					int capacity = recipe.needle().length() > 3 ? intersectionCapacity(view, profile, row) : 0;
 					if (capacity > 0) {
-						// Bound the retained list by the scan geometry and 1 MiB. Also fund
-						// the input batch and a temporary array for the primitive sort.
-						long retained = WINDOW_BYTES + 16L + (long) capacity * Long.BYTES;
-						long peak = retained + WORKSPACE_BYTES + (long) capacity * Long.BYTES;
+						// Reserve the first window and its sort scratch. Grow only on observed
+						// survivors, up to the query's geometry limit, before publishing any rows.
+						long retained = WINDOW_BYTES + 16L + (long) CAPACITY * Long.BYTES;
+						long peak = retained + WORKSPACE_BYTES + (long) CAPACITY * Long.BYTES;
 						LmdbNativeExplain.maxRuntimeMetric(row.telemetryTarget,
 								"lexicalIrIntersectionRequestedBytesActual", peak);
 						if (memory.tryReserve(peak)) {
 							attempted = true;
 							boolean complete = false;
+							PageCandidates list = null;
 							try {
-								var list = new PageCandidates(capacity, retained);
-								complete = list.collectIntersection(view, predicate, recipe, row);
+								list = new PageCandidates(CAPACITY, retained);
+								complete = list.collectIntersection(view, predicate, recipe, row, memory, capacity);
 								if (complete) {
 									return list;
 								}
 							} finally {
-								memory.release(complete ? peak - retained : peak);
+								long growth = list == null ? 0 : list.charge - retained;
+								memory.release(peak + 2 * growth - (complete ? list.charge : 0));
 							}
 						} else {
 							LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
@@ -2430,7 +2434,7 @@ final class LmdbNativeLexicalCandidates {
 
 		private static PageCandidates load(NativeAdjacency view, long predicate, Recipe recipe, RowState row) {
 			var result = new PageCandidates();
-			if (!result.read(view, predicate, recipe, row, false)) {
+			if (!result.read(view, predicate, recipe, row, null, CAPACITY)) {
 				return null;
 			}
 			if (!result.rejectionOnly) {
@@ -2470,7 +2474,9 @@ final class LmdbNativeLexicalCandidates {
 			return ids;
 		}
 
-		private boolean read(NativeAdjacency view, long predicate, Recipe recipe, RowState row, boolean streamOnly) {
+		private boolean read(NativeAdjacency view, long predicate, Recipe recipe, RowState row,
+				KernelRuntime.MemoryAccount trial, int capacity) {
+			boolean streamOnly = trial != null;
 			row.cursorCancellation().checkpointNow();
 			boolean lower = recipe.mode() == CaseMode.LOWER;
 			long[] small = streamOnly ? null : view.lexicalCandidates(recipe.needle(), lower);
@@ -2492,6 +2498,9 @@ final class LmdbNativeLexicalCandidates {
 				if (streamOnly && count > 0 && count <= batch.length) {
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIrIntersectionReadIdsActual",
 							count);
+					if (count > ids.length - size && ids.length < capacity && !growIntersection(trial, row)) {
+						return false;
+					}
 				}
 				if (!append(batch, count)) {
 					if (streamOnly) {
@@ -2518,6 +2527,21 @@ final class LmdbNativeLexicalCandidates {
 					return rejectionOnly;
 				}
 			}
+			return true;
+		}
+
+		private boolean growIntersection(KernelRuntime.MemoryAccount memory, RowState row) {
+			// During replacement the old and new arrays coexist. Twice the new
+			// capacity covers both, and later covers the new list and sort scratch.
+			long extra = (long) ids.length * Long.BYTES;
+			LmdbNativeExplain.maxRuntimeMetric(row.telemetryTarget, "lexicalIrIntersectionRequestedBytesActual",
+					charge + WORKSPACE_BYTES + 3 * extra);
+			if (!memory.tryReserve(2 * extra)) {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIrIntersectionRefusalsActual", 1);
+				return false;
+			}
+			charge += extra;
+			ids = Arrays.copyOf(ids, ids.length * 2);
 			return true;
 		}
 
@@ -4503,7 +4527,7 @@ final class LmdbNativeLexicalCandidates {
 
 		private Offer offer(RowState row, boolean paired) {
 			if ((probe != Probe.NONE && probe != Probe.JOIN) || row.remainingDemand().bounded() && !paired
-					|| !LmdbNativePageFilterCursor.eligible(labels, filter, mask, row)
+					|| !LmdbNativePageFilterCursor.eligible(this, row)
 					|| mask != (1L << labels.o.slot)) {
 				return null;
 			}
@@ -4571,8 +4595,7 @@ final class LmdbNativeLexicalCandidates {
 				// price against only the bound probes and their filter evaluations.
 				var prior = LmdbNativeStaticPrior.DEFAULT;
 				probes = (1D + checks) * prior.coefficient(Feature.ADJACENCY_PROBE);
-				filterCost = prior.coefficient(Feature.INTERPRETED_ROW)
-						+ prior.expected(NativeScalarCosts.additionalFilter(filter));
+				filterCost = prior.coefficient(Feature.INTERPRETED_ROW) + prior.expected(residual);
 				// Budget the optional early rejection and the mandatory join independently.
 				// The latter can multiply a label when the fixed object occurs in multiple graphs.
 				if (checks < subjects) {
@@ -4625,7 +4648,7 @@ final class LmdbNativeLexicalCandidates {
 		// Only immutable metadata is available to Optimized explain. Never bind a subject
 		// run or allocate a posting cursor to decide what to report.
 		String preview(RowState row) {
-			if (!LmdbNativePageFilterCursor.eligible(labels, filter, mask, row) || mask != (1L << labels.o.slot)) {
+			if (!LmdbNativePageFilterCursor.eligible(this, row) || mask != (1L << labels.o.slot)) {
 				return null;
 			}
 			var choices = rowAnchors(filter, labels.o.slot, !row.remainingDemand().bounded());
@@ -5131,16 +5154,38 @@ final class LmdbNativeLexicalCandidates {
 
 		GroupedTrial groupedTrial(AccessMetadata metadata, long predicate) {
 			GroupedTrial best = null;
+			int unpriced = 0;
 			for (int i = 0; i < size; i++) {
 				var recipe = options[i];
 				var trial = metadata.lexicalTrialPrice(predicate, recipe.needle(), recipe.mode() == CaseMode.LOWER);
 				if (trial == null || trial.expectedIds() < 0) {
-					// Retain full pricing when any required alternative lacks resident evidence.
-					return null;
+					unpriced |= 1 << i;
+					continue;
 				}
 				if (best == null || trial.expectedIds() < best.quote.expectedIds()
 						|| trial.expectedIds() == best.quote.expectedIds() && earlier(recipe, best.recipe)) {
 					best = new GroupedTrial(recipe, trial);
+				}
+			}
+			if (unpriced == 0) {
+				return best;
+			}
+			if (best == null || best.quote.expectedIds() > LmdbVerifiedPostingSubjects.LIMIT) {
+				// Leave ordinary comparison to choose() without reading any peer twice.
+				return null;
+			}
+			// An unquoted conjunct need not force a second, mapped price for the
+			// resident offer. Compare only missing peers in the same snapshot.
+			// The winning estimate still requires full preflight and residual checks.
+			for (; unpriced != 0; unpriced &= unpriced - 1) {
+				var recipe = options[Integer.numberOfTrailingZeros(unpriced)];
+				var profile = metadata.lexicalPostings(predicate, recipe.needle(), recipe.mode() == CaseMode.LOWER);
+				if (profile == null || profile.maximumIds() < 0) {
+					continue;
+				}
+				long ids = profile.maximumIds();
+				if (ids < best.quote.expectedIds() || ids == best.quote.expectedIds() && earlier(recipe, best.recipe)) {
+					best = new GroupedTrial(recipe, new LexicalPostingTrial(profile, ids, null));
 				}
 			}
 			return best;

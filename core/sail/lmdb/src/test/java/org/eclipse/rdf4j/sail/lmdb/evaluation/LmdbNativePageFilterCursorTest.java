@@ -2413,6 +2413,85 @@ final class LmdbNativePageFilterCursorTest {
 	}
 
 	@Test
+	void selectiveIntersectionPaysOnlyForSurvivingBatches() {
+		checkIntersectionGrowth(15771, 512 * 1024, false);
+		checkIntersectionGrowth(16384, 512 * 1024, false);
+		checkIntersectionGrowth(16385, 512 * 1024, false);
+		checkIntersectionGrowth(118892, 3 * 1024 * 1024, false);
+		checkIntersectionGrowth(131073, 3 * 1024 * 1024, false);
+		checkIntersectionGrowth(65536, 3 * 1024 * 1024, true);
+	}
+
+	private static void checkIntersectionGrowth(int count, long limit, boolean cancel) {
+		var layout = new NativeSlotLayout(Map.of("o", 0), null);
+		layout.freeze(List.of("o"));
+		var source = mock(NativeLmdbQuerySource.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope());
+		when(metadata.lexicalPostings(55L, "helmet", false))
+				.thenReturn(new NativeLmdbQuerySource.LexicalPostingProfile(200000, 200000, 0, 0, 400000));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		var view = mock(NativeAdjacency.class);
+		when(view.keyCount()).thenReturn(64000000L);
+		when(view.pageCount()).thenReturn(68000L);
+		var remaining = new AtomicInteger(count);
+		when(view.lexicalCandidateBatches(eq("helmet"), eq(false), any())).thenReturn(ids -> {
+			if (cancel && remaining.get() < count / 2) {
+				throw new CancellationException();
+			}
+			int n = Math.min(ids.length, remaining.get());
+			for (int i = 0; i < n; i++) {
+				ids[i] = remaining.getAndDecrement();
+			}
+			return n;
+		});
+		var memory = new KernelRuntime.MemoryAccount() {
+			long held;
+			long peak;
+
+			@Override
+			public boolean tryReserve(long bytes) {
+				if (bytes > limit - held) {
+					return false;
+				}
+				held += bytes;
+				peak = Math.max(peak, held);
+				return true;
+			}
+
+			@Override
+			public void release(long bytes) {
+				assertThat(bytes).isBetween(0L, held);
+				held -= bytes;
+			}
+		};
+		var recipe = new LmdbNativeStringMatcher.Recipe("helmet", 6, LmdbNativeStringMatcher.Kind.CONTAINS,
+				LmdbNativeStringMatcher.CaseMode.NONE);
+		if (cancel) {
+			assertThatThrownBy(
+					() -> LmdbNativeLexicalCandidates.PageCandidates.openPages(view, 55, recipe, row, memory))
+							.isInstanceOf(CancellationException.class);
+		} else {
+			var result = LmdbNativeLexicalCandidates.PageCandidates.openPages(view, 55, recipe, row, memory);
+			if (count > 131072 || limit == 512 * 1024 && count > 16384) {
+				assertThat(result).isNull();
+			} else {
+				assertThat(result).isNotNull();
+				assertThat(memory.held).isEqualTo(result.retainedBytes());
+				assertThat(remaining.get()).isZero();
+				for (int i = 0; i < count; i++) {
+					assertThat(result.keys()[i]).isEqualTo(Long.MIN_VALUE + i + 1);
+				}
+				memory.release(result.retainedBytes());
+			}
+		}
+		verify(view).lexicalCandidateBatches(eq("helmet"), eq(false), any());
+		assertThat(memory.peak).isBetween(1L, limit);
+		assertThat(memory.held).isZero();
+	}
+
+	@Test
 	void wildcardCandidatesReleaseBeforeChangingPlanes() {
 		var layout = new NativeSlotLayout(Map.of("o", 0), null);
 		layout.freeze(List.of("o"));

@@ -98,6 +98,15 @@ public interface KernelHooks {
 			return null;
 		}
 
+		/**
+		 * Exact matching quad count across this entire pinned input, or -1 for ordinary traversal. Only the sole root
+		 * filter feeding an unrestricted non-distinct count can consume this proof.
+		 */
+		@InternalUseOnly
+		default long exactFilterWeight() {
+			return -1;
+		}
+
 		/** A single-channel aggregate may also collapse a mixed page into one weighted witness. */
 		default long reducedWeight(long pageOrdinal, AdjacencyPageCursor page) {
 			return -1;

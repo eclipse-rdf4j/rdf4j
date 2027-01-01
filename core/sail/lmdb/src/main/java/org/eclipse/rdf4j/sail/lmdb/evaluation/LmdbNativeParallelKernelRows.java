@@ -271,6 +271,49 @@ final class LmdbNativeParallelKernelRows {
 		return LmdbNativeParallelPipelines.rangePartitionEnabled() ? null : "range-partition-disabled";
 	}
 
+	// Raw range weights become available only after binding. Keep the same FIFO
+	// queue, but avoid opening sibling snapshots which cannot shorten the predicted
+	// drain. Every range gets a new kernel, even when one worker claims several.
+	static int scanWorkers(LmdbRootScanPartition[] partitions, int workers) {
+		// Match the planner's rangePartitionTarget ceiling. A composite source can
+		// return more pieces, in which case avoid an unbounded scheduling search.
+		if (workers <= 2 || partitions.length > 64) {
+			return workers;
+		}
+		double[] rows = new double[partitions.length];
+		for (int i = 0; i < rows.length; i++) {
+			rows[i] = partitions[i].estimatedRows();
+		}
+		var raw = NativeParallelSchedule.forWork(rows, workers).distribution();
+		if (raw == null || raw.total() == 0D) {
+			return workers;
+		}
+		// Even a perfect schedule must process the complete input.
+		int minimum = Math.max(2, (int) Math.ceil(raw.total() / raw.forecast()));
+		if (minimum >= workers) {
+			return workers;
+		}
+		var prior = LmdbNativeStaticPrior.DEFAULT;
+		double setupRows = prior.coefficient(LmdbNativeCostVector.Feature.OPEN)
+				/ prior.coefficient(LmdbNativeCostVector.Feature.SCANNED_ROW);
+		double[] work = new double[partitions.length];
+		for (int i = 0; i < work.length; i++) {
+			work[i] = rows[i] + setupRows;
+		}
+		var adjusted = NativeParallelSchedule.forWork(work, workers).distribution();
+		if (adjusted == null) {
+			return workers;
+		}
+		minimum = Math.max(minimum, (int) Math.ceil(adjusted.total() / adjusted.forecast()));
+		for (int candidate = minimum; candidate < workers; candidate++) {
+			if (NativeParallelSchedule.forWork(work, candidate).distribution().forecast() <= adjusted.forecast()
+					&& NativeParallelSchedule.forWork(rows, candidate).distribution().forecast() <= raw.forecast()) {
+				return candidate;
+			}
+		}
+		return workers;
+	}
+
 	/**
 	 * How many times a {@code HashBuild} preamble is expected to run for one query invocation: this engine creates one
 	 * kernel instance per work unit ({@code threads * RANGES_PER_WORKER} units) and every instance re-drains the build
@@ -430,6 +473,16 @@ final class LmdbNativeParallelKernelRows {
 				return debugDecline(explainTarget, "root-scan-not-splittable");
 			}
 			desiredWorkers = Math.min(scanPartitions.length, desiredWorkers);
+			// Physical entries do not price downstream fanout or private hash
+			// replicas. Limit this adjustment to an automatic, plain full scan.
+			if (quotedReservation != null && rank == null && lowered.kernel.pipeline.size() == 1
+					&& unrestrictedRows(row, emit)
+					&& LmdbNativeForceableStrategies.isNoForcing(LmdbNativeDispatchLoop.activeForcing())) {
+				int retained = scanWorkers(scanPartitions, desiredWorkers);
+				LmdbNativeExplain.addRuntimeMetric(explainTarget, "nativeIrScanWorkerQuoteReductionActual",
+						desiredWorkers - retained);
+				desiredWorkers = retained;
+			}
 		} else if (!composedRoot) {
 			rootKeys = rootAdjacency >= 0 ? queryViews[rootAdjacency].keyCount()
 					: rootDomain >= 0 ? domains.length(rootDomain)
