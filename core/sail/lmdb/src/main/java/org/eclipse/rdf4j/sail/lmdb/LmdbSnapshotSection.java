@@ -270,8 +270,8 @@ final class LmdbSnapshotSection {
 					check(file != null && position % 16384 == 0 && nativeBytes <= file.size() - position);
 					if (skip) {
 						ByteBuffer buffer = ByteBuffer.wrap(chunks.buffer);
-						// Any successfully mapped prefix already contributed to the section hash.
-						long mapped = file.position() - position;
+						// Only eagerly verified prefixes have contributed to the section hash.
+						long mapped = nested.discardDeferredSection() ? 0 : file.position() - position;
 						check(mapped >= 0 && mapped <= nativeBytes && mapped % 16384 == 0);
 						skipped = nativeBytes - mapped;
 						started = System.nanoTime();
@@ -286,7 +286,7 @@ final class LmdbSnapshotSection {
 					}
 				}
 				checkCancelled();
-				check(MessageDigest.isEqual(expected, nested.sectionDigest.digest()));
+				nested.finishSection(expected);
 				if (skip && nativeBytes > 0) {
 					outer.restore.skippedPayloadVerifyNanos += System.nanoTime() - started;
 					outer.restore.skippedPayloadBytes += skipped;

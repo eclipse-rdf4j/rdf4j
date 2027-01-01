@@ -1204,7 +1204,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		int read(int index) {
 			if (nativeOffsets != null) {
 				// One padding byte precedes the first 24-bit entry.
-				return nativeOffsets.data.get(Segment.ENTRY, 3L * index) & 0xffffff;
+				return nativeOffsets.verifiedData().get(Segment.ENTRY, 3L * index) & 0xffffff;
 			}
 			int i = 3 * index;
 			return ((offsets[i] & 255) << 16) | ((offsets[i + 1] & 255) << 8) | (offsets[i + 2] & 255);
@@ -1577,7 +1577,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		boolean complete = false;
 		try {
 			byte[] packed = nativeOffsets == null ? new byte[3 * used] : null;
-			var data = packed == null ? nativeOffsets.data.asSlice(1) : MemorySegment.ofArray(packed);
+			var data = packed == null ? nativeOffsets.verifiedData().asSlice(1) : MemorySegment.ofArray(packed);
 			for (int i = 0; i < used; i++) {
 				if ((i & 16383) == 0) {
 					checkBuild();
@@ -1838,7 +1838,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			// describe work, and neither certifies the number of unique survivors.
 			int events = Math.max(Character.MAX_VALUE, frequency(keys[0]));
 			return new LexicalSegmentEstimate(events,
-					regionBounds.segments + regionBounds.singleSteps(groups.size()) + events);
+					regionBounds.singleWork(groups.size()) + events);
 		}
 
 		// A clipped sibling can dominate the intersection price. A complete window with
@@ -1847,7 +1847,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			if (regionBounds == null || runs != null || keys.length < 2) {
 				return null;
 			}
-			long work = regionBounds.segments + regionBounds.singleSteps(groups.size());
+			long work = regionBounds.singleWork(groups.size());
 			int complete = keys.length - (partialLast(keys) ? 1 : 0);
 			for (int i = 0; i < complete; i++) {
 				int count = regionBounds.entries(keys[i] >>> SHIFT);
@@ -2113,6 +2113,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		private static final int SMALL_BUCKETS = BUCKETS >>> 4;
 		private final Charge charge;
 		private final char[] entries;
+		// Reserve the directory with its owner. Only that owner's immutable, pinned chains are
+		// consulted, and the first price request publishes all counts together.
+		private volatile TreeMap<Long, Segment> pending;
 		private long segments;
 		private long lookups;
 		private long events;
@@ -2125,7 +2128,32 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		// Fold only the price directory. Each cell counts every colliding posting, so
 		// it still bounds any one full fingerprint. Clipped cells never prove a bound.
 		int entries(int bucket) {
+			ensureReady();
 			return entries[bucket & (entries.length - 1)];
+		}
+
+		private void ensureReady() {
+			if (pending != null) {
+				populate();
+			}
+		}
+
+		private synchronized void populate() {
+			if (pending == null) {
+				return;
+			}
+			// Discard any partial prefix, including work from an interrupted first reader.
+			Arrays.fill(entries, (char) 0);
+			segments = lookups = events = 0;
+			for (var head : pending.values()) {
+				for (var part = head; part != null; part = part.next) {
+					checkBuild();
+					if (!include(part)) {
+						throw new IllegalStateException("Invalid restored lexical segment");
+					}
+				}
+			}
+			pending = null;
 		}
 
 		private void count(int bucket) {
@@ -2162,11 +2190,13 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			return at == part.size;
 		}
 
-		long singleSteps(int groups) {
-			return lookups + (long) groups * ((MASK + 1) / Long.SIZE);
+		long singleWork(int groups) {
+			ensureReady();
+			return segments + lookups + (long) groups * ((MASK + 1) / Long.SIZE);
 		}
 
 		LexicalPostingProfile profile(int[] keys, int complete, int groups) {
+			ensureReady();
 			int maximum = Character.MAX_VALUE;
 			long steps = keys.length * lookups + (2L * keys.length - 1) * groups * ((MASK + 1) / Long.SIZE);
 			for (int i = 0; i < complete; ++i) {
@@ -2267,6 +2297,10 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			for (var head : groups.values()) {
 				for (var part = head; part != null; part = part.next) {
 					checkBuild();
+					if (part.slab != null && part.slab.verification != null) {
+						regionBounds.pending = groups;
+						return;
+					}
 					if (!regionBounds.include(part)) {
 						dropRegionBounds();
 						return;
@@ -2279,8 +2313,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		}
 	}
 
-	// Mapping verification already checks every slab. Do not decode the same slabs again on restore
-	// or binary-search each segment for a price. The physical group span is a hard upper bound.
+	// Pricing must not trigger first-use verification by decoding mapped slabs or binary-searching
+	// each segment. The physical group span is a hard upper bound.
 	// Promotion counters may omit the prefix or count aliases, so they only predict expected work.
 	LexicalPostingTrial groupedTrial(String needle) {
 		if (runs != null || groups.isEmpty() || groups.size() > MAX_RESIDUAL_CHECKS || regionBounds != null
@@ -2823,7 +2857,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					out.writeInt(block.ends[i]);
 				}
 				if (block.nativeOffsets != null) {
-					out.append(block.nativeOffsets.data);
+					out.append(block.nativeOffsets.verifiedData());
 					out.finishExtent();
 				} else {
 					out.write(block.offsets);
@@ -2887,7 +2921,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		for (var head : groups.values()) {
 			for (var part = head; part != null; part = part.next) {
 				if (part.slab != null) {
-					out.append(part.slab.data.asSlice(part.offset, Segment.PACKED_BYTES));
+					out.append(part.slab.verifiedData().asSlice(part.offset, Segment.PACKED_BYTES));
 					if (--remaining == 0) {
 						out.finishExtent();
 						remaining = SLOTS;
@@ -2977,9 +3011,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				bytes += runs.first.bytes();
 			}
 		}
-		readGroups(in, priceImmediately);
+		boolean deferred = readGroups(in, priceImmediately);
 		// Without a frequency directory the population is known only after loading all groups.
-		if (priceImmediately && frequencies == null && canPriceRegions() && largeRegions()) {
+		if (priceImmediately && (frequencies == null || deferred) && canPriceRegions() && largeRegions()) {
 			priceRegions(BUCKETS);
 		}
 	}
@@ -3036,14 +3070,15 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			if (in.lexical != null) {
 				protection = in.lexical.track(charge::close, aligned);
 			}
-			return new Slab(charge, arena, in.map(arena, size, protection), protection);
+			var mapping = in.mapPosting(arena, size, protection);
+			return new Slab(charge, arena, mapping.data(), protection, mapping.verification());
 		} catch (IOException | RuntimeException | Error failure) {
 			Slab.release(arena, protection, charge);
 			throw failure;
 		}
 	}
 
-	private void readGroups(LmdbSnapshotInput in, boolean priceImmediately) throws IOException {
+	private boolean readGroups(LmdbSnapshotInput in, boolean priceImmediately) throws IOException {
 		int slots = in.readInt();
 		LmdbSnapshotCodec.check(slots >= 0);
 		int count = Math.ceilDiv(slots, SLOTS);
@@ -3068,7 +3103,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				// usually tell us up front whether a large directory is needed. A heap-only
 				// chain can cross the threshold later, requiring a bounded prefix revisit.
 				int remaining = 4 * MAX_RESIDUAL_CHECKS;
-				boolean watch = priceImmediately && frequencies != null && canPriceRegions();
+				boolean deferred = loaded > 0 && slabs[0].verification != null;
+				boolean watch = priceImmediately && !deferred && frequencies != null && canPriceRegions();
 				if (watch && (size > MAX_RESIDUAL_CHECKS || slots > remaining)) {
 					reserveRegionBounds(BUCKETS);
 					watch = false;
@@ -3111,6 +3147,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					} while (more);
 				}
 				LmdbSnapshotCodec.check(read == slots);
+				return deferred;
 			} finally {
 				for (int i = 0; i < loaded; i++) {
 					slabs[i].release();
@@ -3167,6 +3204,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		private final SlabCharge charge;
 		private final Arena arena;
 		private final MemorySegment data;
+		private final LmdbSnapshotInput.Verification verification;
 		private int used;
 		private long lowestBase;
 		private int ownerOffset;
@@ -3212,6 +3250,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			this.protection = null;
 			this.arena = null;
 			this.data = group.arena.allocate(size, 64);
+			this.verification = null;
 		}
 
 		static Slab restore(LmdbAdjacencyMemoryAccount account, int size, LmdbSnapshotInput in) {
@@ -3249,7 +3288,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			}
 		}
 
-		private Slab(SlabCharge charge, Arena arena, MemorySegment data, ProtectedReservation protection) {
+		private Slab(SlabCharge charge, Arena arena, MemorySegment data, ProtectedReservation protection,
+				LmdbSnapshotInput.Verification verification) {
+			this.verification = verification;
 			this.group = null;
 			this.previous = null;
 			this.protection = protection;
@@ -3278,7 +3319,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 					// The VM's native allocation limit can be below the configured adjacency limit.
 					return null;
 				}
-				var slab = new Slab(charge, arena, data, null);
+				var slab = new Slab(charge, arena, data, null, null);
 				allocated = true;
 				return slab;
 			} finally {
@@ -3293,6 +3334,13 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 		long nativeBytes() {
 			return charge.nativeBytes();
+		}
+
+		private MemorySegment verifiedData() {
+			if (verification != null) {
+				verification.requireVerified();
+			}
+			return data;
 		}
 
 		boolean full() {
@@ -3318,6 +3366,8 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			if (references.decrementAndGet() == 0) {
 				if (group != null) {
 					group.release();
+				} else if (verification != null) {
+					verification.retire(() -> release(arena, protection, charge));
 				} else {
 					release(arena, protection, charge);
 				}
@@ -3410,7 +3460,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			sort();
 			byte[] heap = slab == null ? new byte[PACKED_BYTES] : null;
 			MemorySegment data = slab == null ? MemorySegment.ofArray(heap)
-					: slab.data.asSlice(slab.used, PACKED_BYTES);
+					: slab.verifiedData().asSlice(slab.used, PACKED_BYTES);
 			int at = 0;
 			int out = DIRECTORY;
 			for (int prefix = 0; prefix < 256; prefix++) {
@@ -3442,7 +3492,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 		private int end(int prefix) {
 			if (slab != null) {
-				return slab.data.get(END, offset + 2 * prefix) & 0xffff;
+				return slab.verifiedData().get(END, offset + 2 * prefix) & 0xffff;
 			}
 			return ((packed[2 * prefix] & 255) << 8) | (packed[2 * prefix + 1] & 255);
 		}
@@ -3451,7 +3501,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			int at = DIRECTORY + 3 * i;
 			if (slab != null) {
 				// Include one preceding byte (always inside the directory or prior entry).
-				return slab.data.get(ENTRY, offset + at - 1) & 0xffffff;
+				return slab.verifiedData().get(ENTRY, offset + at - 1) & 0xffffff;
 			}
 			return ((packed[at] & 255) << 16) | ((packed[at + 1] & 255) << 8) | (packed[at + 2] & 255);
 		}
@@ -3771,7 +3821,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				// disjoint tiles and skew, and never load across a bucket end.
 				if (VECTOR && limit - used >= 4 && balancedTile(left, right)) {
 					int tile = LmdbPackedVectorKernel.intersect(block.offsets,
-							block.nativeOffsets == null ? null : block.nativeOffsets.data, at[0], at[1]);
+							block.nativeOffsets == null ? null : block.nativeOffsets.verifiedData(), at[0], at[1]);
 					LmdbVectorSupport.recordPacked();
 					for (int hits = tile & 15; hits != 0; hits &= hits - 1) {
 						int index = at[0] + Integer.numberOfTrailingZeros(hits);
@@ -3837,7 +3887,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		// One padding byte precedes the first 24-bit offset. Keep the checked segment and loop
 		// bounds invariant within each run, stopping just before the original cancellation poll.
 		private int readPositions(long[] ids, int used, int limit) {
-			var data = block.nativeOffsets.data;
+			var data = block.nativeOffsets.verifiedData();
 			int end = at[0] + Math.min(limit - used, ends[0] - at[0]);
 			while (at[0] < end) {
 				int from = at[0];

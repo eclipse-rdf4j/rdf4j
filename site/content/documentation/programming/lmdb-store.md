@@ -562,6 +562,11 @@ Index readiness and checkpoint completion are separate events. If you intend to 
 wait for `Saved LMDB adjacency checkpoint` in the log and then shut down the repository cleanly. Closing early
 can interrupt the save. On the next startup, look for `Restored LMDB adjacency checkpoint` to confirm reuse.
 
+Startup checks the checkpoint metadata and routing information. By default, eligible mapped adjacency bodies
+and lexical posting sections are verified on first use. This can shift I/O to the first query that needs them.
+A failed check blocks access to the affected data. To verify all mapped extents during startup, set
+`-Drdf4j.lmdb.directAdjacency.snapshot.lazyVerification=false`.
+
 The checkpoint belongs to the original LMDB files. A copy or restored backup with different file identities,
 an unclean shutdown, or an incompatible checkpoint format can require rebuilding the index from LMDB.
 To disable checkpoint creation and reuse, start the JVM with

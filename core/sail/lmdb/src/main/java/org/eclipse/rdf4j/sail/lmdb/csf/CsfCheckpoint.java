@@ -16,6 +16,7 @@ import java.io.DataOutput;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.nio.ByteBuffer;
@@ -37,13 +38,15 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.RoutingBudget;
 
 /**
  * Relocatable image of a sealed CSF. The (separately verified) descriptor contains a digest for each contiguous extent.
- * Read each byte through the mapping before turning any offset into an address. Ordinary shard references own these
+ * Authenticate the directory before reading any offset and the body before exposing a page. Shard references own these
  * mappings, including when a fold borrows a single page for a newer version.
  */
 final class CsfCheckpoint {
 	private CsfCheckpoint() {
 	}
 
+	// Neither the inline nor separated legacy count can be MIN_VALUE (even after negation).
+	private static final int SPLIT_DIGEST = Integer.MIN_VALUE;
 	private static final int TARGET_BYTES = 32 << 20;
 	private static final int ALIGNMENT = 16 << 10;
 	private static final int MAX_BYTES = 512 << 20;
@@ -92,6 +95,7 @@ final class CsfCheckpoint {
 		final DigestOutputStream payload;
 		private final byte[] padding;
 		private final boolean direct;
+		private final boolean splitDigest;
 		final byte[] scratch;
 		private final Arena arena = Arena.ofConfined();
 		final MemorySegment page;
@@ -101,10 +105,15 @@ final class CsfCheckpoint {
 		}
 
 		Writer(DataOutput descriptor, OutputStream payload, boolean direct) {
-			this.direct = direct;
-			padding = direct ? null : new byte[ALIGNMENT];
-			scratch = new byte[direct ? ALIGNMENT : CsfShard.snapshotBufferSize()];
-			page = direct ? null : arena.allocate(NativeSlabAllocator.MAX_PAGE_BYTES, Long.BYTES);
+			this(descriptor, payload, direct, false);
+		}
+
+		Writer(DataOutput descriptor, OutputStream payload, boolean direct, boolean splitDigest) {
+			this.splitDigest = splitDigest;
+			this.direct = direct || splitDigest;
+			padding = this.direct ? null : new byte[ALIGNMENT];
+			scratch = new byte[this.direct ? ALIGNMENT : CsfShard.snapshotBufferSize()];
+			page = this.direct ? null : arena.allocate(NativeSlabAllocator.MAX_PAGE_BYTES, Long.BYTES);
 			this.descriptor = descriptor;
 			this.payload = new DigestOutputStream(payload, digest());
 		}
@@ -168,6 +177,9 @@ final class CsfCheckpoint {
 			int total = directLength(routes, used);
 			int prefix = Reader.align(routes + PackedLongVector.READ_TAIL_PADDING);
 			// Negative cardinality prevents an ordinary reader interpreting separated offsets as inline.
+			if (splitDigest) {
+				descriptor.writeInt(SPLIT_DIGEST);
+			}
 			descriptor.writeInt(first - end);
 			descriptor.writeInt(total);
 			descriptor.writeInt(prefix);
@@ -183,6 +195,10 @@ final class CsfCheckpoint {
 			}
 			check(sink.position() == routes);
 			sink.zeros(prefix - routes);
+			if (splitDigest) {
+				sink.flush();
+				descriptor.write(payload.getMessageDigest().digest());
+			}
 			for (int i = first; i < end; i++) {
 				source.shardAt(i).writeBodies(sink);
 			}
@@ -245,12 +261,17 @@ final class CsfCheckpoint {
 			for (int first = 0; first < count;) {
 				checkCancelled();
 				int encoded = descriptor.readInt();
-				int size = direct ? -encoded : encoded;
+				boolean splitDigest = encoded == SPLIT_DIGEST;
+				if (splitDigest) {
+					encoded = descriptor.readInt();
+				}
+				boolean separated = direct || splitDigest;
+				int size = separated ? -encoded : encoded;
 				int bytes = descriptor.readInt();
 				check(size > 0 && size <= count - first && bytes > 0 && bytes <= MAX_BYTES
 						&& bytes % ALIGNMENT == 0 && bytes <= channel.size() - channel.position());
-				int prefix = direct ? descriptor.readInt() : 0;
-				check(!direct || prefix > 0 && prefix < bytes && prefix % ALIGNMENT == 0
+				int prefix = separated ? descriptor.readInt() : 0;
+				check(!separated || prefix > 0 && prefix < bytes && prefix % ALIGNMENT == 0
 						&& channel.position() % ALIGNMENT == 0);
 				// Read the extent descriptor before mapping. We must check the digest before using even the
 				// first header. All domain references come from the verified descriptor.
@@ -264,17 +285,24 @@ final class CsfCheckpoint {
 				}
 				byte[] expected = new byte[32];
 				descriptor.readFully(expected);
-				long metadata = 512L + size * CsfShard.MODELED_JAVA_BYTES;
+				byte[] bodyDigest = null;
+				if (splitDigest) {
+					bodyDigest = new byte[32];
+					descriptor.readFully(bodyDigest);
+				}
+				long metadata = (splitDigest ? 768L : 512L) + size * CsfShard.MODELED_JAVA_BYTES;
 				// Reserve before opening the read-only extent. Mixed headers and accelerators page out
 				// with their neighbours. Only a separately protected prefix needs full native funding.
-				// No bytes are exposed until the entire extent passes verification.
-				var reservation = direct && budget instanceof RoutingBudget routing
+				// Only verified routing bytes may be read before the first page request.
+				var reservation = separated && budget instanceof RoutingBudget routing
 						? routing.reserveMappedRouting(bytes, metadata, bytes - prefix)
 						: reserve(budget.mappedPageCharge(bytes), metadata);
 				LmdbSnapshotInput.requireCsfMemory(reservation != null);
 				try (var region = new Region(reservation)) {
-					MemorySegment extent = region.verified(channel, bytes, expected, digest, descriptor);
-					if (direct) {
+					MemorySegment extent = splitDigest
+							? region.separated(channel, bytes, prefix, expected, bodyDigest, digest, descriptor)
+							: region.verified(channel, bytes, expected, digest, descriptor);
+					if (separated) {
 						var spans = new Spans(extent, prefix);
 						for (int i = 0; i < size; i++) {
 							shards[first + i] = CsfShard.readSeparated(spans, low[i], high[i], roots[i], region);
@@ -407,16 +435,18 @@ final class CsfCheckpoint {
 
 	static final class Spans {
 		MemorySegment route;
-		MemorySegment body;
+		long bodyOffset;
+		long remainingBody;
 
 		Spans(MemorySegment map, int prefix) {
 			route = map.asSlice(0, prefix);
-			body = map.asSlice(prefix);
+			bodyOffset = prefix;
+			remainingBody = map.byteSize() - prefix;
 		}
 
 		void finish() throws IOException {
 			long tail = route.byteSize() - PackedLongVector.READ_TAIL_PADDING;
-			check(tail >= 0 && tail < ALIGNMENT && body.byteSize() < ALIGNMENT);
+			check(tail >= 0 && tail < ALIGNMENT && remainingBody < ALIGNMENT);
 		}
 	}
 
@@ -514,6 +544,11 @@ final class CsfCheckpoint {
 		private Arena arena;
 		private ProtectedReservation protection;
 		private boolean split;
+		private volatile Pending pending;
+		private IOException corrupt;
+
+		private record Pending(MemorySegment body, byte[] expected) {
+		}
 
 		Region(ImmutablePagedQuadCsfIndex.MemoryReservation reservation) {
 			this.reservation = reservation;
@@ -521,12 +556,63 @@ final class CsfCheckpoint {
 
 		MemorySegment verified(FileChannel channel, int bytes, byte[] expected, MessageDigest digest,
 				DataInput descriptor) throws IOException {
-			long begin = System.nanoTime();
 			MemorySegment extent = map(channel, bytes);
+			verify(extent, expected, digest, descriptor, true);
+			return extent;
+		}
+
+		private MemorySegment separated(FileChannel channel, int bytes, int prefix, byte[] routeHash,
+				byte[] bodyHash, MessageDigest digest, DataInput descriptor) throws IOException {
+			var extent = map(channel, bytes);
+			verify(extent.asSlice(0, prefix), routeHash, digest, descriptor, true);
+			var body = extent.asSlice(prefix);
+			if (descriptor instanceof LmdbSnapshotInput input && !input.deferCsfBodies()) {
+				verify(body, bodyHash, digest, descriptor, true);
+			} else {
+				pending = new Pending(body, bodyHash);
+				if (descriptor instanceof LmdbSnapshotInput input) {
+					input.deferredCsfExtent(bytes - prefix);
+				}
+			}
+			return extent;
+		}
+
+		// Every caller owns a shard pin. A failed or interrupted check must never publish a page address.
+		void requireBody() {
+			if (pending != null) {
+				verifyPending();
+			}
+		}
+
+		private synchronized void verifyPending() {
+			var work = pending;
+			if (work == null) {
+				return;
+			}
+			if (corrupt != null) {
+				throw new UncheckedIOException(corrupt);
+			}
+			try {
+				verify(work.body, work.expected, digest(), null, false);
+				pending = null;
+			} catch (InterruptedIOException interrupted) {
+				throw new UncheckedIOException(interrupted);
+			} catch (IOException failure) {
+				corrupt = failure;
+				throw new UncheckedIOException(failure);
+			}
+		}
+
+		private static void verify(MemorySegment extent, byte[] expected, MessageDigest digest, DataInput descriptor,
+				boolean preload) throws IOException {
+			long begin = System.nanoTime();
+			int bytes = Math.toIntExact(extent.byteSize());
 			for (int start = 0; start < bytes; start += 1 << 20) {
 				checkCancelled();
 				var chunk = extent.asSlice(start, Math.min(bytes - start, 1 << 20));
-				chunk.load();
+				if (preload) {
+					chunk.load();
+				}
 				digest.update(chunk.asByteBuffer());
 				if (descriptor instanceof LmdbSnapshotInput input) {
 					input.hashProjectionChunk(chunk);
@@ -537,7 +623,6 @@ final class CsfCheckpoint {
 			if (descriptor instanceof LmdbSnapshotInput input) {
 				input.verifiedCsfExtent(bytes, begin);
 			}
-			return extent;
 		}
 
 		private MemorySegment map(FileChannel channel, int bytes) throws IOException {

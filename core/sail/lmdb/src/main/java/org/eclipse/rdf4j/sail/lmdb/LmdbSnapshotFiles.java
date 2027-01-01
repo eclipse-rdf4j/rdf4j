@@ -183,10 +183,9 @@ final class LmdbSnapshotFiles {
 		long heap = Runtime.getRuntime().maxMemory();
 		long reserve = LmdbAdjacencyMemoryAccount.lexicalHeapReserve(heap,
 				System.getProperty("rdf4j.query.breaker.warn.free.mb"));
-		var root = payload.getParent();
+		var pair = LmdbSnapshotClone.binding(payload.getParent());
 		String[] inputs = { Long.toString(account.maxBytes()), Long.toString(heap), Long.toString(reserve),
-				LmdbSnapshotFileKey.read(root.resolve("triples/data.mdb")).toString(),
-				LmdbSnapshotFileKey.read(root.resolve("values/data.mdb")).toString() };
+				pair.triples(), pair.values() };
 		return bind(configuration, inputs);
 	}
 

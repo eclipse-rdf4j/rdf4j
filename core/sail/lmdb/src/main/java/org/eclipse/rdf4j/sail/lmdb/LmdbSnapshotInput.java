@@ -12,12 +12,16 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.DataInputStream;
+import java.io.DataOutput;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
+import java.io.UncheckedIOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.nio.channels.FileChannel;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.ProtectedReservation;
@@ -40,6 +44,8 @@ public final class LmdbSnapshotInput extends DataInputStream {
 	// One restore thread per image. Nested sections and companion reads share the same counters.
 	// Count work done, including reverified extents on a routing retry, not live mapped capacity.
 	static final class RestoreWork {
+		long deferredCsfBytes;
+		long deferredLexicalBytes;
 		long csfMappedBytes;
 		long lexicalMappedBytes;
 		long postingArenas;
@@ -76,6 +82,7 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		@Override
 		public String toString() {
 			return "csfMappedBytes=" + csfMappedBytes + ", lexicalMappedBytes=" + lexicalMappedBytes
+					+ ", deferredCsfBytes=" + deferredCsfBytes + ", deferredLexicalBytes=" + deferredLexicalBytes
 					+ ", postingArenas=" + postingArenas + ", postingSlabs=" + postingSlabs
 					+ ", mappedVerifyNanos=" + (csfVerifyNanos + lexicalVerifyNanos)
 					+ ", csfVerifyNanos=" + csfVerifyNanos + ", lexicalVerifyNanos=" + lexicalVerifyNanos
@@ -91,6 +98,31 @@ public final class LmdbSnapshotInput extends DataInputStream {
 	}
 
 	final RestoreWork restore;
+	private final boolean lazy = lazyVerification();
+
+	static boolean lazyVerification() {
+		return Boolean.parseBoolean(System.getProperty(LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", "true"));
+	}
+
+	/** Internal CSF codec bridge. Nested sections also require their whole-payload digest. */
+	@InternalUseOnly
+	public static boolean splitCsfDigest(DataOutput descriptor) {
+		return descriptor instanceof LmdbSnapshotOutput out && out.sectionDigest == null && lazyVerification();
+	}
+
+	/** A projection section or protected mapping must be checked before publication. */
+	@InternalUseOnly
+	public boolean deferCsfBodies() {
+		return lazy && sectionDigest == null && lexical == null;
+	}
+
+	/** Record mapped bytes whose digest will be verified on first access. */
+	@InternalUseOnly
+	public void deferredCsfExtent(int bytes) {
+		restore.csfMappedBytes += bytes;
+		restore.deferredCsfBytes += bytes;
+	}
+
 	MessageDigest sectionDigest;
 	private final FileChannel payload;
 	final LmdbRoutingResidency lexical;
@@ -137,11 +169,109 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		restore.csfMappedBytes += bytes;
 	}
 
+	private Verification pending;
+
+	// The format-11 section digest covers the concatenation of all padded slabs.
+	// Verify that unit once before exposing any of its offsets, even after channel close.
+	static final class Verification {
+		private record Piece(MemorySegment extent, byte[] expected) {
+		}
+
+		private final ArrayList<Piece> pieces = new ArrayList<>();
+		private final ArrayList<Runnable> retired = new ArrayList<>();
+		private volatile boolean verified;
+		private boolean awaitingTrailer;
+		private byte[] section;
+		private IOException failure;
+
+		void requireVerified() {
+			if (!verified) {
+				verify();
+			}
+		}
+
+		private synchronized void verify() {
+			if (verified) {
+				return;
+			}
+			if (failure != null) {
+				throw new UncheckedIOException(failure);
+			}
+			try {
+				LmdbSnapshotCodec.check(!awaitingTrailer);
+				var aggregate = section == null ? null : LmdbSnapshotCodec.sha256();
+				for (var piece : pieces) {
+					checkExtent(piece.extent, piece.expected, aggregate);
+				}
+				if (aggregate != null) {
+					LmdbSnapshotCodec.check(MessageDigest.isEqual(section, aggregate.digest()));
+				}
+				verified = true;
+				clear();
+			} catch (InterruptedIOException cancelled) {
+				throw new UncheckedIOException(cancelled);
+			} catch (IOException corrupt) {
+				failure = corrupt;
+				throw new UncheckedIOException(corrupt);
+			}
+		}
+
+		// Keep sibling mappings and their charges together only until the first
+		// verification or final release. Closing an unused index never faults it in.
+		synchronized void retire(Runnable close) {
+			if (verified) {
+				close.run();
+			} else {
+				retired.add(close);
+				if (retired.size() == pieces.size()) {
+					clear();
+				}
+			}
+		}
+
+		private void clear() {
+			pieces.clear();
+			retired.forEach(Runnable::run);
+			retired.clear();
+		}
+	}
+
+	record Mapping(MemorySegment data, Verification verification) {
+	}
+
+	void finishSection(byte[] expected) throws IOException {
+		if (pending == null) {
+			LmdbSnapshotCodec.check(MessageDigest.isEqual(expected, sectionDigest.digest()));
+		} else {
+			pending.section = expected;
+			pending.awaitingTrailer = false;
+			sectionDigest.reset();
+			pending = null;
+		}
+	}
+
+	boolean discardDeferredSection() {
+		if (pending == null) {
+			return false;
+		}
+		pending = null;
+		sectionDigest.reset();
+		return true;
+	}
+
 	MemorySegment map(Arena arena, int size) throws IOException {
 		return map(arena, size, null);
 	}
 
 	MemorySegment map(Arena arena, int size, ProtectedReservation protection) throws IOException {
+		return mapping(arena, size, protection, false).data();
+	}
+
+	Mapping mapPosting(Arena arena, int size, ProtectedReservation protection) throws IOException {
+		return mapping(arena, size, protection, lazy && protection == null);
+	}
+
+	private Mapping mapping(Arena arena, int size, ProtectedReservation protection, boolean defer) throws IOException {
 		LmdbSnapshotCodec.checkCancelled();
 		LmdbSnapshotCodec.check(size > 0 && size == readInt());
 		byte[] expected = new byte[32];
@@ -151,25 +281,38 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		LmdbSnapshotCodec.check(offset % 16384 == 0 && length <= payload.size() - offset);
 		long start = System.nanoTime();
 		var extent = payload.map(FileChannel.MapMode.READ_ONLY, offset, length, arena);
-		var digest = LmdbSnapshotCodec.sha256();
-		for (int i = 0; i < length; i += 1 << 20) {
-			LmdbSnapshotCodec.checkCancelled();
-			var chunk = extent.asSlice(i, Math.min(1 << 20, length - i));
-			chunk.load();
-			digest.update(chunk.asByteBuffer());
+		Verification gate = null;
+		if (defer) {
+			gate = pending == null ? new Verification() : pending;
 			if (sectionDigest != null) {
-				sectionDigest.update(chunk.asByteBuffer());
+				gate.awaitingTrailer = true;
+				pending = gate;
 			}
+			gate.pieces.add(new Verification.Piece(extent, expected));
+			restore.deferredLexicalBytes += length;
+		} else {
+			checkExtent(extent, expected, sectionDigest);
+			restore.lexicalVerifyNanos += System.nanoTime() - start;
 		}
-		LmdbSnapshotCodec.check(MessageDigest.isEqual(expected, digest.digest()));
-		LmdbSnapshotCodec.checkCancelled();
-		restore.lexicalVerifyNanos += System.nanoTime() - start;
 		restore.lexicalMappedBytes += length;
 		if (protection != null) {
 			protection.protect(extent);
 		}
 		payload.position(offset + length);
-		return extent.asSlice(0, size);
+		return new Mapping(extent.asSlice(0, size), gate);
 	}
 
+	private static void checkExtent(MemorySegment extent, byte[] expected, MessageDigest aggregate) throws IOException {
+		var digest = LmdbSnapshotCodec.sha256();
+		for (long i = 0; i < extent.byteSize(); i += 1 << 20) {
+			LmdbSnapshotCodec.checkCancelled();
+			var chunk = extent.asSlice(i, Math.min(1 << 20, extent.byteSize() - i));
+			digest.update(chunk.asByteBuffer());
+			if (aggregate != null) {
+				aggregate.update(chunk.asByteBuffer());
+			}
+		}
+		LmdbSnapshotCodec.check(MessageDigest.isEqual(expected, digest.digest()));
+		LmdbSnapshotCodec.checkCancelled();
+	}
 }

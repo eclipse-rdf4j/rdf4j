@@ -17,14 +17,17 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.Executors;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -44,6 +47,64 @@ class LmdbUnicodeBoundsFallbackTest {
 	private static final String ALIAS = ".+)";
 	private static final long SMALL = 256L + (1 << 14) * Character.BYTES;
 	private static final long FULL = 256L + (1 << 18) * Character.BYTES;
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void reservingPricesDoesNotReadMappedRegions(@TempDir Path directory) throws Exception {
+		var descriptor = new ByteArrayOutputStream();
+		Path file = directory.resolve("postings");
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		LexicalPostingProfile expected;
+		try (var owner = LmdbLexicalAnchors.regions(account, true)) {
+			for (int i = 0; i < 512; i++) {
+				for (int j = 0; j < 600; j++) {
+					add(owner, id(i, j), text(j));
+				}
+			}
+			owner.sealWorker();
+			owner.finishPublication(true);
+			expected = owner.packedProfile(NEEDLE, null);
+			assertThat(expected).isNotNull();
+			try (var data = Files.newOutputStream(file); var out = new LmdbSnapshotOutput(descriptor, data)) {
+				owner.writeSnapshot(out);
+			}
+		}
+		var bytes = Files.readAllBytes(file);
+		assertThat(bytes.length).isPositive();
+		try (var owner = LmdbLexicalAnchors.regions(account, true)) {
+			try (var data = FileChannel.open(file);
+					var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), data)) {
+				owner.readNestedSnapshot(in);
+			}
+			owner.priceRestoredRegions();
+			Thread.currentThread().interrupt();
+			try {
+				assertThatThrownBy(() -> owner.packedProfile(NEEDLE, null)).isInstanceOf(CancellationException.class);
+			} finally {
+				Thread.interrupted();
+			}
+			try (var pool = Executors.newFixedThreadPool(2)) {
+				var first = pool.submit(() -> owner.packedProfile(NEEDLE, null));
+				var second = pool.submit(() -> owner.packedProfile(NEEDLE, null));
+				assertThat(first.get()).isEqualTo(expected);
+				assertThat(second.get()).isEqualTo(expected);
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		bytes[0] ^= 1;
+		Files.write(file, bytes);
+		try (var owner = LmdbLexicalAnchors.regions(account, true)) {
+			try (var data = FileChannel.open(file);
+					var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), data)) {
+				owner.readNestedSnapshot(in);
+			}
+			long before = account.totalChargedBytes();
+			owner.priceRestoredRegions();
+			assertThat(account.totalChargedBytes() - before).isEqualTo(FULL);
+			assertThatThrownBy(() -> owner.packedProfile(NEEDLE, null)).isInstanceOf(UncheckedIOException.class);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
 
 	@Test
 	void restoredPressureRanksRareFifthWindowWithoutChangingMembership(@TempDir Path directory) throws IOException {

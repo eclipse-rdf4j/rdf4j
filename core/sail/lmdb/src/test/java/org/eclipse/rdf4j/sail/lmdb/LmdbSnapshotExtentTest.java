@@ -28,6 +28,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junitpioneer.jupiter.RestoreSystemProperties;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbSnapshotExtentTest {
 	private int rows;
@@ -117,6 +118,45 @@ class LmdbSnapshotExtentTest {
 
 	@Test
 	@RestoreSystemProperties
+	void primarySplitDigestAccountsForExactlyOnePayloadAcrossModes(@TempDir Path root) throws Exception {
+		rows = 16384;
+		predicates = 4;
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		var files = new LmdbSnapshotFiles(root, account);
+		byte[] key = new byte[32];
+		byte[] seal;
+		String property = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification";
+		System.setProperty(property, "true");
+		try (var source = LmdbPagedCsfBaseBuilder.build(new Source(), LmdbAdjacencyCoverage.full(), account,
+				1L << 20, 65536)) {
+			seal = files.save(source, key);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		long total;
+		var work = new LmdbSnapshotFiles.Work();
+		try (var restored = files.load(seal, key, 7, LmdbAdjacencyCoverage.full(), 1L << 20,
+				LmdbNodePredicateOptions.OUTGOING, work)) {
+			// This fixture has only the primary and projection CSFs, without lexical slabs.
+			total = Files.size(root.resolve("adjacency.snapshot")) - LmdbSnapshotFiles.HEADER;
+			assertThat(work.restore.csfMappedBytes).isEqualTo(total);
+			assertThat(work.restore.deferredCsfBytes).isBetween(1L, total - 1);
+			checkRows(restored);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		System.setProperty(property, "false");
+		var eager = new LmdbSnapshotFiles.Work();
+		try (var restored = files.load(seal, key, 7, LmdbAdjacencyCoverage.full(), 1L << 20,
+				LmdbNodePredicateOptions.OUTGOING, eager)) {
+			assertThat(eager.restore.deferredCsfBytes).isZero();
+			assertThat(eager.restore.csfMappedBytes).isEqualTo(total);
+			checkRows(restored);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@RestoreSystemProperties
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", value = "false")
 	void sealedSplitAvoidsSecondPayloadWhileStillVerifyingBothExtents(@TempDir Path root) throws Exception {
 		rows = 16384;
 		predicates = 4;
@@ -189,6 +229,7 @@ class LmdbSnapshotExtentTest {
 	@ParameterizedTest
 	@CsvSource({ "8, 100", "2048, 100", "8, 25", "2048, 25" })
 	@RestoreSystemProperties
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", value = "false")
 	void unchangedExtentGeometryAndSingleBodyPass(int size, int percent, @TempDir Path root) throws Exception {
 		System.setProperty(LmdbAdjacencyMemoryAccount.MAPPED_PAGE_CHARGE_PERCENT, Integer.toString(percent));
 		long headroom = FREE * percent / 100;

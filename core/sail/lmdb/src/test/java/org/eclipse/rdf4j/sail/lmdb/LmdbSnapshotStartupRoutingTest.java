@@ -79,6 +79,8 @@ class LmdbSnapshotStartupRoutingTest {
 		} else {
 			command.add("--illegal-native-access=warn");
 		}
+		// Pin the original inline and routing geometries for the legacy size and fallback assertions.
+		command.add("-D" + PREFIX + "lazyVerification=false");
 		if (split) {
 			command.add("-D" + PREFIX + "splitRouting=true");
 		}

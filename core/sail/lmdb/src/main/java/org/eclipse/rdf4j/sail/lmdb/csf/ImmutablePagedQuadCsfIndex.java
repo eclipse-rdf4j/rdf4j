@@ -2467,7 +2467,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		descriptor.writeInt(predicateCount);
 		descriptor.writeInt(shardCount());
 		descriptor.writeBoolean(routes);
-		try (var target = new CsfCheckpoint.Writer(descriptor, payload, direct)) {
+		// Handover receipts describe the original inline geometry and one complete extent hash.
+		boolean splitDigest = handover == null && LmdbSnapshotInput.splitCsfDigest(descriptor);
+		try (var target = new CsfCheckpoint.Writer(descriptor, payload, direct, splitDigest)) {
 			for (int p = 0; p < partitions; p++) {
 				descriptor.writeInt(partitionSize(p));
 				if (routes) {

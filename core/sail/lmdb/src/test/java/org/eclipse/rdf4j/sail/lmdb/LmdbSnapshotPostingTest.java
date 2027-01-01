@@ -13,11 +13,13 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIOException;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.nio.channels.FileChannel;
@@ -959,6 +961,26 @@ class LmdbSnapshotPostingTest {
 				folded.merge(index);
 			}
 			assertThat(drain(folded.candidates("abcde", null))).isEqualTo(expected);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		var file = root.resolve("payload");
+		var damaged = Files.readAllBytes(file);
+		for (int offset = 0; offset < damaged.length; offset += 16384) {
+			damaged[offset] ^= 1;
+		}
+		Files.write(file, damaged);
+		try (var index = new LmdbLexicalAnchors(account)) {
+			read(descriptor, in -> {
+				index.readSnapshot(in);
+				return index;
+			});
+			assertThatThrownBy(() -> drain(index.candidates("abcde", null))).isInstanceOf(UncheckedIOException.class);
+			// Even a re-save must not read corrupt mapped bytes after the reader has closed.
+			for (int attempt = 0; attempt < 2; attempt++) {
+				try (var copy = new LmdbSnapshotOutput(new ByteArrayOutputStream(), new ByteArrayOutputStream())) {
+					assertThatThrownBy(() -> index.writeSnapshot(copy)).isInstanceOf(UncheckedIOException.class);
+				}
+			}
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}

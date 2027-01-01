@@ -18,16 +18,91 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.io.UncheckedIOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.concurrent.Executors;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbSnapshotSectionMapTest {
+	@Test
+	void deferredSlabsCheckTheirSectionBeforeFirstUse(@TempDir Path root) throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var file = root.resolve("payload");
+		var descriptor = new ByteArrayOutputStream();
+		try (var stream = Files.newOutputStream(file);
+				var writer = new LmdbSnapshotSection.Writer(new LmdbSnapshotOutput(descriptor, stream), account, 7)) {
+			for (int i = 0; i < 2; i++) {
+				writer.write(out -> {
+					for (byte b : new byte[] { 42, 67 }) {
+						out.append(MemorySegment.ofArray(new byte[] { b }));
+						out.finishExtent();
+					}
+				});
+			}
+		}
+		var bytes = descriptor.toByteArray();
+		bytes[bytes.length - 1] ^= 1;
+		var gates = new LmdbSnapshotInput.Verification[2];
+		try (var arena = Arena.ofShared()) {
+			try (var channel = FileChannel.open(file);
+					var outer = new LmdbSnapshotInput(new ByteArrayInputStream(bytes), channel);
+					var reader = new LmdbSnapshotSection.Reader(outer, account, 7)) {
+				for (int index = 0; index < gates.length; index++) {
+					int slot = index;
+					reader.read(in -> {
+						gates[slot] = in.mapPosting(arena, 1, null).verification();
+						assertEquals(gates[slot], in.mapPosting(arena, 1, null).verification());
+					});
+				}
+				assertEquals(channel.size(), outer.restore.deferredLexicalBytes);
+			}
+			Thread.currentThread().interrupt();
+			try {
+				var failure = assertThrows(UncheckedIOException.class, gates[0]::requireVerified);
+				assertEquals(InterruptedIOException.class, failure.getCause().getClass());
+			} finally {
+				Thread.interrupted();
+			}
+			try (var pool = Executors.newFixedThreadPool(2)) {
+				var first = pool.submit(gates[0]::requireVerified);
+				var second = pool.submit(gates[0]::requireVerified);
+				first.get();
+				second.get();
+			}
+			assertThrows(UncheckedIOException.class, gates[1]::requireVerified);
+			assertThrows(UncheckedIOException.class, gates[1]::requireVerified);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.snapshot.lazyVerification", value = "false")
+	void eagerOverrideRejectsCorruptPostingPaddingAtOpen(@TempDir Path root) throws IOException {
+		var descriptor = new ByteArrayOutputStream();
+		var file = root.resolve("payload");
+		try (var payload = Files.newOutputStream(file);
+				var out = new LmdbSnapshotOutput(descriptor, payload)) {
+			out.append(MemorySegment.ofArray(new byte[1]));
+			out.finishExtent();
+		}
+		var bytes = Files.readAllBytes(file);
+		bytes[bytes.length - 1] = 1;
+		Files.write(file, bytes);
+		try (var channel = FileChannel.open(file);
+				var input = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), channel);
+				var arena = Arena.ofShared()) {
+			assertThrows(IOException.class, () -> input.mapPosting(arena, 1, null));
+			assertEquals(0, input.restore.deferredLexicalBytes);
+		}
+	}
+
 	@Test
 	void mappedAndSkippedSectionsShareOnlyTheirOwnReaderCounters(@TempDir Path root) throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);

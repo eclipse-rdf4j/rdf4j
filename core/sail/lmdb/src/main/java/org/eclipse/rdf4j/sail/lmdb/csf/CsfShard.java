@@ -564,7 +564,7 @@ final class CsfShard {
 		return shard;
 	}
 
-	// The whole extent is authenticated before these lengths and signed displacements can be read.
+	// The route prefix is authenticated before these lengths and signed displacements can be read.
 	// Check the exact running position on both streams before publishing any address.
 	static CsfShard readSeparated(CsfCheckpoint.Spans spans, long low, long high, CsfRootDomain domain,
 			CsfCheckpoint.Region region) throws IOException {
@@ -584,10 +584,12 @@ final class CsfShard {
 			long header = start + offset;
 			int removed = CsfPayloadLocator.removedBytes(header);
 			int prefix = CsfPayloadLocator.prefixBytes(header);
+			int displacement = UnsafeAccess.getIntLE(header + CompactCsfPageFormat.FORMAT_HASH_AT);
 			int bytes = UnsafeAccess.getIntLE(header + CompactCsfPageFormat.USED_AT);
 			CsfCheckpoint.check(prefix >= removed + CompactCsfPageFormat.HEADER_BYTES && (prefix & 7) == 0
 					&& (removed & 7) == 0 && bytes >= prefix && bytes <= NativeSlabAllocator.MAX_PAGE_BYTES
-					&& CsfPayloadLocator.payloadBase(header) + prefix == spans.body.address() + body
+					&& displacement != CompactCsfPageFormat.FORMAT_HASH
+					&& offset + displacement + prefix == spans.bodyOffset + body
 					&& (removed == 0 || domain != null));
 			int lookup = UnsafeAccess.getIntLE(header + CompactCsfPageFormat.ACCELERATOR_OFFSET_AT);
 			CsfCheckpoint.check(lookup == 0 || lookup >= prefix && lookup < bytes);
@@ -597,9 +599,10 @@ final class CsfShard {
 			used += bytes - removed;
 		}
 		body += PackedLongVector.READ_TAIL_PADDING;
-		CsfCheckpoint.check(next <= spans.route.byteSize() && body <= spans.body.byteSize());
+		CsfCheckpoint.check(next <= spans.route.byteSize() && body <= spans.remainingBody);
 		spans.route = spans.route.asSlice(next);
-		spans.body = spans.body.asSlice(body);
+		spans.bodyOffset += body - next;
+		spans.remainingBody -= body;
 		long length = next + body;
 		var shard = new CsfShard(start, length, length, used, count, UnsafeAccess.getLongLE(start + 16),
 				UnsafeAccess.getLongLE(start + 24), UnsafeAccess.getLongLE(start + 32),
@@ -711,7 +714,7 @@ final class CsfShard {
 			int heads = pageUniqueRows(page);
 			long start = heads == 0 ? nextRank - 1 : nextRank;
 			nextRank += heads;
-			long header = pageAddress(page);
+			long header = routingHeader(page);
 			if (CsfPayloadLocator.removedBytes(header) == 0) {
 				continue;
 			}
@@ -884,6 +887,15 @@ final class CsfShard {
 	}
 
 	private long pageAddress(int localPage) {
+		long header = routingHeader(localPage);
+		if (reservation instanceof CsfCheckpoint.Region region) {
+			region.requireBody();
+		}
+		return header;
+	}
+
+	// Restore-only root validation reads just the independently authenticated prefix.
+	private long routingHeader(int localPage) {
 		checkPage(localPage);
 		long pageAddress = UnsafeAccess.getLongLE(entry(localPage) + PAGE_ADDRESS_AT);
 		if (pageAddress == 0) {

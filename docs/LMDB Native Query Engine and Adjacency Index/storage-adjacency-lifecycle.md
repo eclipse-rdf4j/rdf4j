@@ -72,14 +72,22 @@ coverage, private temporary repositories and overflow stores skip checkpointing.
    error and retains the lock. Retry close after the writer releases its lease.
 3. At startup the builder pins the native snapshot and checks the clean-close record,
    both file identities, dictionary generation, settings and format. It maps the large
-   native extents read-only, preloads and verifies their contents, reconstructs the
-   directories and applies any verified changes privately before publication.
+   native extents read-only, checks routing data and descriptors, reconstructs the
+   directories and applies verified changes privately before publication.
+   Primary extents with separate routing and body digests defer body verification
+   until the first page access. Mapped posting slabs in a checksummed section
+   are verified together on first use. Older single-digest adjacency extents,
+   projection sections and protected mappings still require upfront verification.
+   A failed deferred check aborts access before returning data from that extent.
+   Use `-Drdf4j.lmdb.directAdjacency.snapshot.lazyVerification=false` for eager checks.
+   The restore log reports `deferredCsfBytes` and `deferredLexicalBytes` as subsets
+   of the mapped byte counts. First access may pay the deferred cost.
 4. Missing evidence, an unclean exit, a gap or overflow in the change log, corruption,
    reused dictionary IDs or insufficient resources can require a fresh build. Queries
    continue to use the normal availability and fallback rules.
 
 The identities of both `triples/data.mdb` and `values/data.mdb` must match the saved
-generation. Replacing either file or restoring a backup under new file identities requires
+generation. Outside the controlled APFS copy procedure below, replacing either file or restoring a backup under new file identities requires
 a new checkpoint, even if the paths and statement counts match. On 64-bit Windows the store
 identifies files by the volume serial number and 128-bit file ID. If the
 filesystem or runtime cannot provide a stable identity, the store rebuilds adjacency
@@ -112,7 +120,31 @@ An in-place rewrite can preserve a file identity and transaction number even whe
 the statements have changed. Those checks cannot establish consistency after such
 an external edit.
 
-For a restore benchmark, build the image on the disposable repository used for that arm,
+#### Offline APFS copies for restore benchmarks
+
+For a trusted, cleanly closed local repository on APFS, the internal helper can
+clone the native databases and checkpoint together. Use the LMDB runtime classpath,
+the repository directory containing `store.properties` and an absent destination
+under an existing, private directory on the same volume.
+
+```sh
+java --enable-native-access=ALL-UNNAMED -cp "$CLASSPATH" \
+  org.eclipse.rdf4j.sail.lmdb.LmdbSnapshotClone "$SOURCE" "$DESTINATION"
+```
+
+The helper locks the source during copying, checks its file inventory before and
+after, omits transient LMDB lock files and publishes the staged copy with a
+`snapshot.clone` receipt. Keep this file with the destination. Its checksum and
+destination identities detect accidental substitution. A writer with access to
+the directory can forge a receipt. Use trusted inputs and keep both repositories
+closed during the operation. The helper rejects unknown files and never falls
+back to a plain copy. A successful copy still needs a valid CLEAN seal, matching
+transactions, dictionary generation, settings and checkpoint checks at open.
+For strict measurements set both `-Drdf4j.lmdb.directAdjacency.snapshot.requireRestore=true`
+and `-Drdf4j.lmdb.directAdjacency.snapshot.requireExistingPostings=true` on the
+destination JVM. Verify zero primary visits and no posting repair.
+
+Alternatively, build the image on the disposable repository used for that arm,
 wait for the save to finish and close cleanly. Reopen **the same repository** without
 replacing its files. Check for `Restored LMDB adjacency checkpoint` and record the replay
 byte count. A fresh process restoring a nonempty base should report `pass3SourceVisits=0`
