@@ -227,8 +227,11 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		} else if (candidateRecipe != null) {
 			var recipe = candidateRecipe;
 			candidateRecipe = null;
-			candidates = LmdbNativeLexicalCandidates.PageCandidates.open(candidateView == null ? view : candidateView,
-					candidatePredicate, recipe, row, candidateMemory);
+			candidates = candidateView == null
+					? LmdbNativeLexicalCandidates.PageCandidates.openPages(view, candidatePredicate, recipe, row,
+							candidateMemory)
+					: LmdbNativeLexicalCandidates.PageCandidates.open(candidateView, candidatePredicate, recipe, row,
+							candidateMemory);
 		} else {
 			return;
 		}

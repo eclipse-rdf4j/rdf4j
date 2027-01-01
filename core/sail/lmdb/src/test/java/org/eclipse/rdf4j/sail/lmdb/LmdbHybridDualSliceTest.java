@@ -553,6 +553,77 @@ class LmdbHybridDualSliceTest {
 	}
 
 	@Test
+	void bufferedRegionsEnumerateHeadsOnceAcrossAContinuationAndShortTail() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var base = CsfFragmentTestSupport.buildFragments(1,
+				List.of(builder -> compactRows(builder, 0, GROUP), builder -> {
+					builder.beginContinuationRow(0, PLANE_INCOMING_EXPLICIT, compactId(GROUP - 1));
+					builder.pair(subject(GROUP, 0), 0);
+					builder.endRow();
+				}, builder -> compactRows(builder, GROUP, WIDE)),
+				(nativeBytes, javaBytes) -> () -> {
+				}); var owner = LmdbCompactLiteralPostings.create(account, WIDE)) {
+			var keys = base.keyDomain(0, PLANE_INCOMING_EXPLICIT);
+			assertEquals(66, keys.pageCount());
+			assertEquals(0, keys.pageUniqueRows(64));
+			assertEquals(17, keys.pageUniqueRows(65));
+			assertEquals(3, LmdbLexicalShardGroups.groupCount(keys));
+			char[] rare = "xyz".toCharArray();
+			char[] common = "abc".toCharArray();
+			int[] hits = { 0, 1023, GROUP - 1, GROUP + 1, WIDE - 1 };
+			for (int i = 0; i < WIDE; i++) {
+				assertTrue(owner.add(compactId(i), Arrays.binarySearch(hits, i) >= 0 ? rare : common, 3));
+			}
+			assertTrue(owner.seal());
+			owner.indexGroups(keys);
+			var expected = owner.candidates("xyz", false);
+			assertArrayEquals(Arrays.stream(hits).mapToLong(LmdbHybridDualSliceTest::compactId).toArray(), expected);
+			var checked = owner.exclusions("xyz", false);
+			var screen = owner.buffered(checked, bytes -> true, null);
+			assertTrue(screen instanceof LmdbCompactLiteralPostings.Buffered);
+			var first = new LmdbPostingGroup(keys, 63, screen, LmdbLexicalIdSort::checkpoint);
+			var continuation = new LmdbPostingGroup(keys, 64, screen, LmdbLexicalIdSort::checkpoint);
+			var tail = new LmdbPostingGroup(keys, 65, screen, LmdbLexicalIdSort::checkpoint);
+			assertEquals(GROUP, first.endOrdinal());
+			assertEquals(GROUP, continuation.firstOrdinal());
+			assertEquals(GROUP, continuation.endOrdinal());
+			assertEquals(GROUP, tail.firstOrdinal());
+			assertEquals(WIDE, tail.endOrdinal());
+			assertFalse(continuation.sameScope(tail));
+
+			// Interleave readers on the same screen and resume inside the first slice.
+			long[] batch = new long[2];
+			assertEquals(2, first.next(batch));
+			assertArrayEquals(Arrays.copyOfRange(expected, 0, 2), batch);
+			assertEquals(0, continuation.next(batch));
+			assertEquals(0, continuation.probes());
+			assertEquals(0, continuation.visited());
+			assertEquals(2, tail.next(batch));
+			assertArrayEquals(Arrays.copyOfRange(expected, 3, 5), batch);
+			assertEquals(1, first.next(batch));
+			assertEquals(expected[2], batch[0]);
+			assertEquals(0, first.next(batch));
+			assertEquals(0, tail.next(batch));
+			assertTrue(first.probes() <= 7 && first.visited() <= 64);
+			assertTrue(tail.probes() <= 6 && tail.visited() <= 20);
+
+			// A touched ID in the tail's internal gap is uncertain in the live view.
+			long edit = compactId(GROUP + 8);
+			var live = owner.buffered((id, range) -> id == edit ? 0 : checked.gap(id, range),
+					bytes -> true, null, new long[] { edit });
+			var changed = new LmdbPostingGroup(keys, 65, live, LmdbLexicalIdSort::checkpoint);
+			int[] ranks = new int[3];
+			assertEquals(3, changed.nextRanks(ranks));
+			assertArrayEquals(new int[] { 1, 8, 16 }, ranks);
+			assertEquals(0, changed.nextRanks(ranks));
+			var pinned = new LmdbPostingGroup(keys, 65, screen, LmdbLexicalIdSort::checkpoint);
+			assertEquals(2, pinned.nextRanks(ranks));
+			assertArrayEquals(new int[] { 1, 16 }, Arrays.copyOf(ranks, 2));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void compactDirectoryChargesOnlyNavigationAndRefundsRefusals() {
 		int roots = GROUP + 128;
 		long limit = 128L << 20;

@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 
 import java.io.File;
 import java.nio.file.Files;
@@ -31,6 +32,7 @@ import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -133,7 +135,13 @@ class LmdbLargeBoundProbeTest {
 			long start = direct.publishedStateForTest().baseRevision();
 			var subject = vf.createIRI("urn:late:1023");
 			var added = vf.createLiteral("Com-new", "en");
-			try (var old = repo.getConnection(); var inserted = repo.getConnection()) {
+			try (var old = repo.getConnection();
+					var inserted = repo.getConnection();
+					var basePin = direct.acquire(start);
+					var before = direct.adjacency(basePin, predicate, false, true)) {
+				long[] global = globalCandidates(before);
+				checkRegional(before, global);
+				checkRegionalPairs(before);
 				old.begin(IsolationLevels.SNAPSHOT);
 				assertSuffix(old, Suffix.BASE, last);
 				writer.add(subject, label, added);
@@ -150,10 +158,12 @@ class LmdbLargeBoundProbeTest {
 					assertThat(screen.test(upper)).isFalse();
 					assertThat(screen.test(values.getId(vf.createLiteral("late-1023", "en")))).isTrue();
 					checkStop(screen, suffix, id);
+					checkRegional(view, global, id);
 				}
 				writer.remove(subject, label, added);
 				assertThat(direct.publishedStateForTest().overlays().generationCount()).isEqualTo(2);
 				checkCurrentStop(direct, predicate, suffix, id);
+				checkCurrentRegion(direct, predicate, global);
 				assertSuffix(writer, Suffix.TOUCHED, last);
 				assertSuffix(inserted, Suffix.TOUCHED, last, added);
 				writer.add(subject, label, added);
@@ -168,6 +178,7 @@ class LmdbLargeBoundProbeTest {
 					// The same key must escape exclusion through insertion, tombstone and reuse.
 					assertThat(edited.postingExceptions(bytes -> bytes == 56L))
 							.containsExactly(id, id, id);
+					checkRegional(view, global, id);
 				}
 
 				checkCurrentStop(direct, predicate, suffix, id);
@@ -176,12 +187,15 @@ class LmdbLargeBoundProbeTest {
 				assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + 2);
 				assertThat(direct.publishedStateForTest().overlays().generationCount()).isOne();
 				checkCurrentStop(direct, predicate, suffix, id);
+				checkCurrentRegion(direct, predicate, global, id);
 				assertSuffix(writer, Suffix.TOUCHED, last, added);
 				assertSuffix(old, Suffix.BASE, last);
 				assertSuffix(inserted, Suffix.TOUCHED, last, added);
 				direct.consolidateNowForTest();
 				assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + 3);
 				checkCurrentStop(direct, predicate, suffix, id);
+				checkCurrentRegion(direct, predicate, global, id);
+				checkRegional(before, global);
 				assertSuffix(writer, Suffix.TOUCHED, last, added);
 				assertSuffix(old, Suffix.BASE, last);
 				assertSuffix(inserted, Suffix.TOUCHED, last, added);
@@ -227,6 +241,13 @@ class LmdbLargeBoundProbeTest {
 					assertThat(live).isNotNull();
 					assertThat(live.test(id)).isFalse();
 					assertThat(live.test(suffix[0])).isTrue();
+					// A point-only screen must keep each unindexed decoy. The removed posting
+					// still passes the screen above, but cannot reappear in a visible page.
+					long[] unknown = new long[65];
+					for (int i = 0; i < unknown.length; i++) {
+						unknown[i] = values.getId(vf.createLiteral("extra-" + i, "en"));
+					}
+					checkRegional(view, global, unknown);
 				}
 				assertSuffix(writer, Suffix.CHANGED, last);
 				assertSuffix(old, Suffix.BASE, last);
@@ -237,6 +258,97 @@ class LmdbLargeBoundProbeTest {
 			repo.shutDown();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static long[] globalCandidates(NativeAdjacency view) {
+		var stream = view.lexicalCandidateBatches("com", true, null);
+		assertThat(stream).isNotNull();
+		// seedSuffix has one unique label per incoming root. Only the first
+		// 2,048 labels and the 1,024 late subjects lack the folded trigram.
+		long[] global = new long[262_144 - 2048 + 1];
+		long[] batch = new long[4096];
+		int count = 0;
+		int n;
+		while ((n = stream.applyAsInt(batch)) > 0) {
+			System.arraycopy(batch, 0, global, count, n);
+			count += n;
+		}
+		assertThat(n).isZero();
+		assertThat(count).isEqualTo(global.length);
+		Arrays.sort(global);
+		return global;
+	}
+
+	private static void checkCurrentRegion(LmdbDirectAdjacencyStore direct, long predicate, long[] global,
+			long... visibleEdits) throws Exception {
+		try (var pin = direct.acquire(direct.publishedStateForTest().appliedRevision());
+				var view = direct.adjacency(pin, predicate, false, true)) {
+			checkRegional(view, global, visibleEdits);
+		}
+	}
+
+	private static void checkRegionalPairs(NativeAdjacency view) throws Exception {
+		// Reuse a single scratch area across full and clipped pages, changing density
+		// in both directions. The oracle evaluates both necessary terms independently.
+		var pair = LmdbPostingGroupIntersection.pages(id -> (id & 128) == 0, id -> (id & 256) == 0,
+				LmdbLexicalIdSort::checkpoint);
+		try (var page = view.openPageCursor()) {
+			assertThat(page.advance()).isTrue();
+			int count = page.rowCount();
+			assertThat(count).isGreaterThan(32);
+			long[] mask = new long[16];
+			for (int n : new int[] { count, 1, 17, 0, count - 1, count }) {
+				int missing = pair.select(page, n, mask);
+				long[] expected = new long[16];
+				int kept = 0;
+				for (int i = 0; i < n; i++) {
+					long id = page.rowAt(i);
+					if ((id & 384) == 384) {
+						expected[i >>> 6] |= 1L << i;
+						kept++;
+					}
+				}
+				assertArrayEquals(expected, mask);
+				assertThat(missing).isEqualTo(n - kept);
+			}
+		}
+	}
+
+	private static void checkRegional(NativeAdjacency view, long[] global, long... visibleEdits) throws Exception {
+		var screen = LmdbLiteralPostingLookup.regional(view, "com", true, bytes -> true,
+				LmdbLexicalIdSort::checkpoint);
+		assertThat(screen).isNotNull();
+		long[] expected = global;
+		if (visibleEdits.length > 0) {
+			expected = Arrays.copyOf(global, global.length + visibleEdits.length);
+			System.arraycopy(visibleEdits, 0, expected, global.length, visibleEdits.length);
+			Arrays.sort(expected);
+		}
+		long[] actual = new long[expected.length];
+		int selected = 0;
+		int rejected = 0;
+		try (var page = view.openPageCursor()) {
+			assertThat(page).isNotNull();
+			long[] mask = new long[1024 / Long.SIZE];
+			while (page.advance()) {
+				int rows = page.rowCount();
+				Arrays.fill(mask, -1L);
+				int dropped = LmdbLiteralPostingLookup.selectPage(screen, page, rows, mask);
+				int start = selected;
+				for (int word = 0; word < mask.length; word++) {
+					for (long bits = mask[word]; bits != 0; bits &= bits - 1) {
+						int row = word * Long.SIZE + Long.numberOfTrailingZeros(bits);
+						actual[selected++] = page.rowAt(row);
+					}
+				}
+				assertThat(dropped).isEqualTo(rows - (selected - start));
+				rejected += dropped;
+			}
+		}
+		assertThat(rejected).isEqualTo(2048 + 1024);
+		assertThat(selected).isEqualTo(expected.length);
+		Arrays.sort(actual);
+		assertArrayEquals(expected, actual);
 	}
 
 	private static void checkSuffixWindows(LmdbDirectAdjacencyStore direct, long predicate, long other,

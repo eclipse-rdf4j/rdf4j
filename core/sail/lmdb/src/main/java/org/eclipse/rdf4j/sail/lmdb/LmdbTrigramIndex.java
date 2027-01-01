@@ -2100,10 +2100,15 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return first;
 		}
 		var second = segmentExclusions(peer);
-		return (PhysicalScreen) (id, range) -> {
+		return new PhysicalPair(first, second);
+	}
+
+	record PhysicalPair(PhysicalScreen first, PhysicalScreen second) implements PhysicalScreen {
+		@Override
+		public long excludedUntil(long id, boolean range) {
 			long gap = first.excludedUntil(id, range);
 			return gap != 0 ? gap : second.excludedUntil(id, range);
-		};
+		}
 	}
 
 	// Worker tails break logical frame alignment. Check each physical run and its two neighbours

@@ -110,6 +110,27 @@ class LmdbLongPostingReductionTest {
 			}
 			long initialBytes = LmdbQueryMemoryManager.process().usedBytes();
 			String where = " WHERE { ?s <urn:label> ?o FILTER(CONTAINS(LCASE(STR(?o)),'" + needle + "')) }";
+			// A positioned SELECT need not drain the oversized driver to build a rejection bitmap.
+			// Keep the independent parallel reduction below as a shared, single-drain control.
+			for (String route : List.of("irKernelInterpreted", "irKernel", "irKernelWildcardInterpreted",
+					"irKernelWildcard")) {
+				String select = route.contains("Wildcard") ? "SELECT ?s ?p ?o" + where.replace("<urn:label>", "?p")
+						: "SELECT ?s ?o" + where;
+				var query = (SailTupleQuery) connection.prepareTupleQuery(select);
+				query.setForcedLmdbExecutionStrategy(route);
+				query.setLmdbResultCacheRequested(false);
+				try (var result = query.evaluate()) {
+					assertThat(result.stream().map(r -> r.getValue("s") + "|" + r.getValue("o")).toList())
+							.containsExactlyInAnyOrderElementsOf(expected);
+				}
+				var explanation = query.explain(Explanation.Level.Telemetry);
+				var root = explanation.toGenericPlanNode();
+				assertThat(explanation.toString()).contains("nativeExecutionPath=" + route + ",");
+				assertThat(work(root, "lexicalRegionalScreensActual")).as(route).isPositive();
+				assertThat(work(root, "lexicalPostingRejectsActual")).as(route).isPositive();
+				assertThat(work(root, "lexicalTrigramPostingDriverVisitsActual")).as(route).isZero();
+				assertThat(LmdbQueryMemoryManager.process().usedBytes()).as(route).isEqualTo(initialBytes);
+			}
 			var checks = new SoftAssertions();
 			for (boolean pending : new boolean[] { false, true }) {
 				var delta = vf.createLiteral(needle + " extra", "en");

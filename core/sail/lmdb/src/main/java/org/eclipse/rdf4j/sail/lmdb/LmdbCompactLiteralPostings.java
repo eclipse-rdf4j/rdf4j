@@ -405,6 +405,16 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			return LmdbLiteralPostingLookup.clipGap(first, stop, touched, changes);
 		}
 
+		// Only the original incoming domain can consume a physical fence.
+		long regionalStop(long id) {
+			long gap = checked.gap(id, true);
+			if (gap == 0 || gap == -1) {
+				return gap;
+			}
+			long stop = clippedStop(id, (int) gap);
+			return stop > id ? stop : -1;
+		}
+
 		// A numeric gap alone cannot certify membership in a compact owner. Consume
 		// duplicates and exact successors only, even when the IDs appear affine.
 		private final class RankWindow {

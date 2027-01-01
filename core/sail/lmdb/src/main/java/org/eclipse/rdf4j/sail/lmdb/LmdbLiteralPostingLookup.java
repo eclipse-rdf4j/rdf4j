@@ -19,6 +19,7 @@ import java.util.function.LongUnaryOperator;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 
 /** Internal bridge for the evaluator. Keep the optional physical shortcut outside the adjacency SPI. */
 @InternalUseOnly
@@ -169,6 +170,10 @@ public final class LmdbLiteralPostingLookup {
 			return reject(id, false) != 0;
 		}
 
+		private ScopedScreen withScreen(LongPredicate feature) {
+			return new ScopedScreen(local, keys, predicate, feature, touched, changes, fenced, edits, partial);
+		}
+
 		private void checkBinding() {
 			if (local.postingGapKeys() != keys || local.summaryPredicate() != predicate) {
 				throw new IllegalStateException("Posting screen used after predicate rebind");
@@ -250,6 +255,73 @@ public final class LmdbLiteralPostingLookup {
 			}
 			return gap != 0;
 		}
+	}
+
+	// An owner rank must never be interpreted as an exclusive physical ID.
+	static long regionalStop(LongPredicate screen, long id) {
+		if (id <= 0) {
+			return id == 0 || !screen.test(id) ? 0 : -1;
+		}
+		if (screen instanceof LmdbCompactLiteralPostings.Buffered buffered) {
+			return buffered.regionalStop(id);
+		}
+		if (screen instanceof ScopedScreen scoped && scoped.screen instanceof LmdbTrigramIndex.PhysicalScreen) {
+			return scoped.reject(id, true);
+		}
+		if (screen instanceof LmdbTrigramIndex.PhysicalScreen physical) {
+			return physical.excludedUntil(id, true);
+		}
+		return screen.test(id) ? -1 : 0;
+	}
+
+	/** Borrow scratch for positioned scans without enumerating the predicate or copying its postings. */
+	public static LongPredicate regional(NativeAdjacency view, String needle, boolean lower, LongPredicate reserve,
+			Runnable checkpoint) {
+		if (!reserve.test(1024)) {
+			return null;
+		}
+		var screen = exclusions(view, needle, lower, reserve);
+		if (screen == null) {
+			return null;
+		}
+		if (screen instanceof ScopedScreen scoped && scoped.screen instanceof LmdbTrigramIndex.PhysicalPair pair
+				&& reserve.test(LmdbPostingGroupIntersection.BYTES)) {
+			// Never unwrap the scope along with the pair. Each side must retain every
+			// uncertain edit, even if a physical fence straddles a recycled ID.
+			return new Regional(screen, null, LmdbPostingGroupIntersection.pages(scoped.withScreen(pair.first()),
+					scoped.withScreen(pair.second()), checkpoint));
+		}
+		return new Regional(screen, new LmdbPostingGroup(screen, checkpoint), null);
+	}
+
+	private record Regional(LongPredicate screen, LmdbPostingGroup single, LmdbPostingGroupIntersection pair)
+			implements LongPredicate {
+		@Override
+		public boolean test(long id) {
+			return screen.test(id);
+		}
+	}
+
+	/** Intersect the bound incoming predicate's visible page with its own necessary posting. */
+	public static int selectPage(LongPredicate screen, AdjacencyPageCursor page, int count, long[] mask) {
+		if (count < 0 || count > page.rowCount() || count > (long) mask.length * Long.SIZE) {
+			throw new IllegalArgumentException("Invalid posting page size");
+		}
+		LmdbPostingGroup cursor;
+		if (screen instanceof Regional region) {
+			if (region.pair != null && count <= 4096) {
+				return region.pair.select(page, count, mask);
+			}
+			cursor = region.single;
+		} else {
+			cursor = null;
+		}
+		if (cursor == null) {
+			cursor = new LmdbPostingGroup(screen, () -> {
+			});
+		}
+		cursor.position(page, count);
+		return cursor.select(mask);
 	}
 
 	// Call only after an exact rejection in the original owner. Both directories

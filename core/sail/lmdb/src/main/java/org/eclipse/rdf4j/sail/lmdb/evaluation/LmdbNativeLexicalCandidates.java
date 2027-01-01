@@ -1886,6 +1886,7 @@ final class LmdbNativeLexicalCandidates {
 		private final LmdbNativePagePredicate groupPredicate;
 		private NativeAdjacency.GroupProbe groupProbe;
 		private long groupSkippedPages;
+		private long rejected;
 
 		WildcardCandidates(NativeLmdbQuerySource.WildcardAdjacency wildcard, Recipe recipe, RowState row,
 				KernelRuntime.MemoryAccount memory) {
@@ -1967,7 +1968,7 @@ final class LmdbNativeLexicalCandidates {
 								&& cost.maximumIds() <= PageCandidates.CAPACITY) {
 							candidates = shared.borrow(view, recipe, row, memory, false);
 						} else {
-							candidates = PageCandidates.open(view, predicate, recipe, row, memory);
+							candidates = PageCandidates.openPages(view, predicate, recipe, row, memory);
 						}
 					}
 				}
@@ -2002,6 +2003,7 @@ final class LmdbNativeLexicalCandidates {
 		private void release() {
 			groupProbe = null;
 			if (candidates != null) {
+				rejected += candidates.rejected();
 				long charge = candidates.charge;
 				candidates = null;
 				memory.release(charge);
@@ -2011,6 +2013,10 @@ final class LmdbNativeLexicalCandidates {
 		@Override
 		public void close() {
 			release();
+			if (rejected != 0) {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingRejectsActual", rejected);
+				rejected = 0;
+			}
 			if (folded != null) {
 				folded = null;
 				memory.release(NativeFoldedProbe.BYTES);
@@ -2207,6 +2213,57 @@ final class LmdbNativeLexicalCandidates {
 			return result;
 		}
 
+		private LongPredicate regional;
+
+		private PageCandidates(LongPredicate regional, long charge) {
+			this.regional = regional;
+			this.charge = charge;
+			rejectionOnly = true;
+			ids = null;
+		}
+
+		// Only scans of this very predicate may use its local gaps. Sibling, reverse
+		// and root-window consumers still require the complete ordered candidate set.
+		static PageCandidates openPages(NativeAdjacency view, long predicate, Recipe recipe, RowState row,
+				KernelRuntime.MemoryAccount memory) {
+			if (recipe.kind() == Kind.CONTAINS && recipe.mode() != CaseMode.UPPER && recipe.supportsDefaultLocale()
+					&& MembershipFilter.dualAccessEnabled()) {
+				var metadata = row.source.accessMetadata();
+				boolean lower = recipe.mode() == CaseMode.LOWER;
+				var profile = metadata == null || metadata.scope() == null ? null
+						: metadata.lexicalPostings(predicate, recipe.needle(), lower);
+				// A small list can be shared across workers. Keep the full-page learning
+				// opportunity for unbounded reductions when the list fits in that workspace.
+				if (profile != null && (profile.maximumIds() > CAPACITY || profile.minimumReads() > CAPACITY
+						|| row.remainingDemand().bounded() && profile.minimumReads() > LIMIT)) {
+					var source = view instanceof LmdbNativeKernelPartitions.PageWindowView window
+							? window.postingSource()
+							: view;
+					long[] held = { 0 };
+					PageCandidates result = null;
+					try {
+						var screen = LmdbLiteralPostingLookup.regional(source, recipe.needle(), lower, bytes -> {
+							if (bytes < 0 || bytes > BYTES - held[0] || !memory.tryReserve(bytes)) {
+								return false;
+							}
+							held[0] += bytes;
+							return true;
+						}, row.cursorCancellation()::checkpointNow);
+						if (screen != null) {
+							LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalRegionalScreensActual", 1);
+							result = new PageCandidates(screen, held[0]);
+							return result;
+						}
+					} finally {
+						if (result == null && held[0] != 0) {
+							memory.release(held[0]);
+						}
+					}
+				}
+			}
+			return open(view, predicate, recipe, row, memory);
+		}
+
 		static PageCandidates open(NativeAdjacency view, long predicate, Recipe recipe, RowState row,
 				KernelRuntime.MemoryAccount memory) {
 			if (!memory.tryReserve(BYTES)) {
@@ -2334,6 +2391,10 @@ final class LmdbNativeLexicalCandidates {
 		long[] select(AdjacencyPageCursor page, int count) {
 			if (count > mask.length * Long.SIZE) {
 				return null;
+			}
+			if (regional != null) {
+				rejected += LmdbLiteralPostingLookup.selectPage(regional, page, count, mask);
+				return mask;
 			}
 			Arrays.fill(mask, 0);
 			if (rejectionOnly) {
