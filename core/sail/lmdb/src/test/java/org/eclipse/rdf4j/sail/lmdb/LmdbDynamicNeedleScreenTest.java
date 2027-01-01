@@ -31,6 +31,9 @@ import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated
@@ -98,6 +101,103 @@ class LmdbDynamicNeedleScreenTest {
 						cancel(writer, "SELECT *" + body, route);
 					}
 					check(writer, reference, "SELECT *" + body.replace("urn:search", "urn:other"), false);
+				}
+			}
+		} finally {
+			repo.shutDown();
+			oracle.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	@RestoreSystemProperties
+	void wideJoinedNeedlesBorrowTheIncomingScreenUntilRebound(boolean decimal, @TempDir File directory)
+			throws Exception {
+		var store = new LmdbStore(directory,
+				MappedPostingFixture.config(true).setInlineLiterals(false).setDirectAdjacencyBuildOnStart(false));
+		var repo = new SailRepository(store);
+		var oracle = new SailRepository(new MemoryStore());
+		LmdbAdjacencyMemoryAccount account;
+		try (var reference = oracle.getConnection(); var writer = repo.getConnection()) {
+			var direct = store.getBackingStore().directAdjacencyStore();
+			account = direct.memoryAccount();
+			for (var db : List.of(reference, writer)) {
+				db.begin();
+				for (int i = 0; i < DECOYS; i++) {
+					db.add(SUBJECT, LABEL, VF.createLiteral(
+							"decoy-" + (decimal ? Integer.toString(i) : Integer.toBinaryString(i)), "en"));
+				}
+				// The predicate-wide posting cannot fit in one request list. None
+				// of these labels belongs to the subject supplying the request.
+				for (int i = 0; i < 4097; i++) {
+					db.add(OTHER, LABEL, VF.createLiteral("xyz-" + i, "en"));
+				}
+				var graph = VF.createIRI("urn:repeat");
+				var hit = VF.createLiteral("XyZ", "en");
+				var term = VF.createLiteral("xyz");
+				db.add(SUBJECT, LABEL, hit);
+				db.add(SUBJECT, LABEL, hit, graph);
+				db.add(SUBJECT, LABEL, VF.createLiteral("ABC", "en"));
+				db.add(SUBJECT, SEARCH, term);
+				db.add(SUBJECT, SEARCH, term, graph);
+				db.add(SUBJECT, SEARCH, VF.createLiteral("abc"));
+				db.commit();
+			}
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			String body = " WHERE { ?s <urn:search> ?needle . ?s <urn:label> ?o . "
+					+ "FILTER(CONTAINS(LCASE(STR(?o)), ?needle)) }";
+			for (String route : List.of("irKernel", "irKernelInterpreted", "irAggregate", "irAggregateInterpreted")) {
+				boolean count = route.startsWith("irAggregate");
+				String text = (count ? "SELECT (COUNT(*) AS ?n)" : "SELECT *") + body;
+				var expected = reference.prepareTupleQuery(text);
+				expected.setIncludeInferred(false);
+				try (var rows = expected.evaluate()) {
+					var truth = QueryResults.asList(rows);
+					if (count) {
+						assertThat(truth.getFirst().getValue("n").stringValue()).isEqualTo("5");
+					} else {
+						assertThat(truth).hasSize(5);
+					}
+					for (boolean enabled : List.of(true, false)) {
+						System.setProperty("rdf4j.lmdb.adjacency.dualAccess", Boolean.toString(enabled));
+						long baseline = LmdbQueryMemoryManager.process().usedBytes();
+						var query = (SailTupleQuery) writer.prepareTupleQuery(text);
+						query.setIncludeInferred(false);
+						query.setLmdbResultCacheRequested(false);
+						query.setForcedLmdbExecutionStrategy(route);
+						try (var result = query.evaluate()) {
+							assertThat(QueryResults.asList(result)).as(route)
+									.containsExactlyInAnyOrderElementsOf(truth);
+						}
+						var report = query.explain(Explanation.Level.Telemetry);
+						assertThat(report.toString()).contains("strategy: " + route);
+						var root = report.toGenericPlanNode();
+						long opened = work(root, "lexicalNeedleDirectoriesActual");
+						long evaluated = work(root, "nativeRowTermDomainEvaluationsActual");
+						if (enabled) {
+							assertThat(opened).as(route).isPositive();
+							long rejected = work(root, "lexicalPostingRejectsActual");
+							assertThat(rejected + evaluated).as(route).isEqualTo(3L * (DECOYS + 2));
+							if (decimal) {
+								// Colliding decimal trigrams must reach the exact residual.
+								assertThat(evaluated).as(route).isGreaterThan(5);
+							} else {
+								assertThat(rejected).as(route).isGreaterThanOrEqualTo(3L * DECOYS);
+							}
+							assertThat(evaluated).as(route).isLessThan(100);
+							if (!count) {
+								cancel(writer, text, route);
+							}
+						} else {
+							assertThat(opened).as(route).isZero();
+							assertThat(evaluated).as(route).isGreaterThanOrEqualTo(DECOYS);
+						}
+						assertThat(LmdbQueryMemoryManager.process().usedBytes()).as(route).isEqualTo(baseline);
+					}
 				}
 			}
 		} finally {

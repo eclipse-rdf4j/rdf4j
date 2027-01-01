@@ -510,6 +510,18 @@ class LmdbNativeHashPostingTest {
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
 	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
 	void screensSharedObjectBeforeAnotherMandatoryProbe(int unrelated, @TempDir File directory, TestReporter reporter) {
+		checkMandatoryProbe(unrelated, false, directory, reporter);
+	}
+
+	@Test
+	@RestoreSystemProperties
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	void reverseProbePricesLargePeerWithFewSharedIds(@TempDir File directory, TestReporter reporter) {
+		checkMandatoryProbe(0, true, directory, reporter);
+	}
+
+	private static void checkMandatoryProbe(int unrelated, boolean sparsePeer, File directory, TestReporter reporter) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -525,7 +537,7 @@ class LmdbNativeHashPostingTest {
 			var graph = vf.createIRI("urn:g");
 			for (var connection : List.of(actual, generic)) {
 				connection.begin();
-				for (int i = 0; i < 8192; i++) {
+				for (int i = 0; i < (sparsePeer ? 16384 : 8192); i++) {
 					var item = vf.createIRI("urn:i" + i);
 					var other = vf.createIRI("urn:j" + i);
 					String prefix = i == 0 || i == 4097 ? "Qxzy " : i == 3 ? "qxz xzy " : "other ";
@@ -547,6 +559,13 @@ class LmdbNativeHashPostingTest {
 						connection.add(item, label, vf.createLiteral("qxzy only " + i));
 					}
 				}
+				if (sparsePeer) {
+					// The mandatory peer contributes a wide candidate list but only the
+					// original three objects can have any subjects in the scanned predicate.
+					for (int i = 0; i < 126; i++) {
+						connection.add(vf.createIRI("urn:peer" + i), mirror, vf.createLiteral("Qxzy peer " + i, "en"));
+					}
+				}
 				var bad = vf.createBNode();
 				connection.add(graph, label, bad);
 				connection.add(graph, mirror, bad);
@@ -564,6 +583,21 @@ class LmdbNativeHashPostingTest {
 			var expected = reference(generic, text);
 			assertThat(expected).hasSize(16);
 			assertThat(expected).filteredOn(row -> row.getValue("tag").stringValue().equals("first 0")).hasSize(8);
+			if (sparsePeer) {
+				for (String route : List.of("irKernelInterpreted", "irKernel")) {
+					var explanation = measuredSharedRows(actual, text, expected, route, reporter);
+					assertThat(explanation.toString()).contains("nativeExecutionPath=" + route + ",");
+					var root = explanation.toGenericPlanNode();
+					long probes = metric(root, "lexicalIrProbePostingIdsActual");
+					assertThat(probes).isBetween(129L, 132L);
+					assertThat(metric(root, "lexicalIrReverseProbesActual")).isEqualTo(probes);
+					assertThat(metric(root, "lexicalIrReverseIdsActual")).isBetween(3L, 6L);
+					assertThat(metric(root, "nativeIrNeighborValuesCopiedActual")).isBetween(1L, 128L);
+					assertThat(metric(root, "nativeIrRowsPackedActual")).isEqualTo(expected.size());
+					assertThat(budget.usedBytes()).isZero();
+				}
+				return;
+			}
 			for (var route : List.of("auto", "irKernelInterpreted", "irKernel")) {
 				var work = measuredSharedRows(actual, text, expected, route, reporter);
 				String path = work.toString();

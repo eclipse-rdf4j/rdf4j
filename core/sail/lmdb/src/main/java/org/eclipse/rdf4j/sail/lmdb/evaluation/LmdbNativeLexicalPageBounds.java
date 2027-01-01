@@ -432,8 +432,10 @@ final class LmdbNativeLexicalPageBounds {
 			return null;
 		}
 		String needle = LmdbNativeScalarExpressionCompiler.simpleStringConstant(call.getArgs().get(1));
-		var operation = needle == null ? null : NativeLexicalOps.contains(needle);
-		if (operation == null || !operation.hasMandatoryTriples()) {
+		// A single trigram also supplies a necessary condition. The positive
+		// count-key shortcut cannot replace residual verification under NOT.
+		if (needle == null || needle.codePointCount(0, needle.length()) < 3
+				|| NativeLexicalOps.contains(needle) == null) {
 			return null;
 		}
 		// Only STR gives a defined simple string on every literal, including

@@ -21,6 +21,7 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.LongPredicate;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.Literal;
@@ -1018,6 +1019,11 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		private long probes;
 		private long rejects;
 		private int opens;
+		private int directories;
+		private NativeLmdbQuerySource.NativeProbe probe;
+		private NativeAdjacency incoming;
+		private LongPredicate directory;
+		private long charged;
 
 		NeedleScreen(long predicate, int slot, int term, int rows,
 				LmdbNativeLexicalCandidates.NeedleValues.Search search) {
@@ -1037,6 +1043,14 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			if (needle != last) {
 				rebind(needle);
 			}
+			if (directory != null) {
+				probes++;
+				if (!directory.test(object)) {
+					return false;
+				}
+				rejects++;
+				return true;
+			}
 			if (ids == null) {
 				return false;
 			}
@@ -1052,15 +1066,18 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 		private void rebind(long needle) {
 			last = needle;
-			if (ids != null) {
+			if (ids != null || directory != null) {
 				// Charge short or ineffective runs against the setup budget. A completed
 				// run that saved a full batch of evaluations pays for its own opening.
 				if (rejects - rejectsAtOpen >= 256) {
 					unproductiveBudget++;
 				}
-				long bytes = arrayBytes(ids.length, Long.BYTES);
 				ids = null;
-				memory.release(bytes);
+				postingHint = 0;
+				var failure = closeDirectory(null);
+				memory.release(charged);
+				charged = 0;
+				KernelRuntime.rethrowCloseFailure(failure);
 			}
 			long workspace = LmdbNativeLexicalCandidates.Union.BYTES;
 			if (unproductiveBudget == 0 || !memory.tryGrowIfAvailable(workspace)) {
@@ -1068,20 +1085,72 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			}
 			unproductiveBudget--;
 			rejectsAtOpen = rejects;
-			long retained = 0;
 			try {
 				scratch.cursorCancellation().checkpointNow();
 				ids = LmdbNativeLexicalCandidates.PostingFilter.boundNeedleRows(predicate, slot,
-						filters[0].source.filter, scratch, rows, search, needle);
+						filters[0].source.filter, scratch, rows, search, needle, this::openDirectory);
 				if (ids != null) {
-					retained = arrayBytes(ids.length, Long.BYTES);
+					charged = arrayBytes(ids.length, Long.BYTES);
+				}
+				if (ids != null || directory != null) {
 					opens++;
 				}
 			} catch (IOException failure) {
 				throw new QueryEvaluationException(failure);
 			} finally {
-				memory.release(workspace - retained);
+				if (ids == null && directory == null) {
+					charged = 0;
+				}
+				memory.release(workspace - charged);
 			}
+		}
+
+		// Reuse the already reserved list workspace. Never carry a screen across
+		// RHS changes, even if two terms have the same normalized spelling.
+		private boolean reserveDirectory(long bytes) {
+			if (bytes < 0 || bytes > LmdbNativeLexicalCandidates.Union.BYTES - charged) {
+				return false;
+			}
+			charged += bytes;
+			return true;
+		}
+
+		private void openDirectory(LmdbNativeStringMatcher.Recipe recipe) {
+			if (!reserveDirectory(65536L + 1024)) {
+				return;
+			}
+			try {
+				var cancellation = scratch.cursorCancellation();
+				cancellation.checkpointNow();
+				probe = scratch.source.newProbe(cancellation);
+				incoming = probe.adjacency(predicate, false);
+				var screen = LmdbLiteralPostingLookup.exclusions(incoming, recipe.needle(),
+						recipe.mode() == LmdbNativeStringMatcher.CaseMode.LOWER, this::reserveDirectory);
+				if (screen != null) {
+					cancellation.checkpointNow();
+					directory = LmdbLiteralPostingLookup.sequential(screen, this::reserveDirectory);
+					directories++;
+					return;
+				}
+			} catch (IOException unavailable) {
+				// No ID was rejected. Retain the ordinary scalar path for this term.
+				KernelRuntime.rethrowCloseFailure(closeDirectory(null));
+				scratch.cursorCancellation().checkpointNow();
+				return;
+			} catch (RuntimeException | Error failure) {
+				KernelRuntime.rethrowCloseFailureIfNotPrimary(closeDirectory(failure), failure);
+				throw failure;
+			}
+			KernelRuntime.rethrowCloseFailure(closeDirectory(null));
+		}
+
+		private Throwable closeDirectory(Throwable failure) {
+			directory = null;
+			failure = KernelRuntime.closeResource(incoming, failure);
+			incoming = null;
+			failure = KernelRuntime.closeResource(probe, failure);
+			probe = null;
+			return failure;
 		}
 	}
 
@@ -1489,8 +1558,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 					hook.source.filter, hook.argSlots[0], row);
 			if (ids != null) {
 				PageCandidates roots = null;
-				if (memory.tryGrowIfAvailable(PageCandidates.SUBJECT_BYTES)) {
-					workspace += PageCandidates.SUBJECT_BYTES;
+				long scratch = first.bySubject ? PageCandidates.subjectBytes(ids.length) : PageCandidates.SUBJECT_BYTES;
+				if (memory.tryGrowIfAvailable(scratch)) {
+					workspace += scratch;
 					roots = first.bySubject ? PageCandidates.subjects(first.predicate, ids, row, rootGuard)
 							: PageCandidates.objects(ids);
 				}
@@ -3392,9 +3462,12 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 						screen.rejects);
 				LmdbNativeExplain.addRuntimeMetric(scratch.telemetryTarget, "lexicalPostingFiltersActual",
 						screen.opens);
+				LmdbNativeExplain.addRuntimeMetric(scratch.telemetryTarget, "lexicalNeedleDirectoriesActual",
+						screen.directories);
 			} catch (RuntimeException | Error problem) {
 				failure = problem;
 			}
+			failure = screen.closeDirectory(failure);
 		}
 		if (sharedRows != null) {
 			var rows = sharedRows;
@@ -3407,7 +3480,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 						rows.adjacency < 0 ? "lexicalMembershipRowsActual" : "lexicalPostingRejectsActual",
 						rows.rejected);
 			} catch (RuntimeException | Error problem) {
-				failure = problem;
+				failure = retainCloseFailure(failure, problem);
 			}
 		}
 		failure = KernelRuntime.closeResource(peerMemory, failure);

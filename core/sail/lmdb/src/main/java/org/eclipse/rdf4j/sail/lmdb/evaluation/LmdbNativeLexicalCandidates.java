@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.Consumer;
 import java.util.function.IntToLongFunction;
 import java.util.function.LongBinaryOperator;
 import java.util.function.LongPredicate;
@@ -1434,11 +1435,11 @@ final class LmdbNativeLexicalCandidates {
 				NeedleValues.Search search) throws IOException {
 			return (row.boundMask() & (1L << search.slot)) == 0 ? null
 					: boundNeedleRows(pattern.p.constant, pattern.o.slot, filter, row, rows, search,
-							row.slots[search.slot]);
+							row.slots[search.slot], null);
 		}
 
 		static long[] boundNeedleRows(long predicate, int slot, NativeBooleanFilter filter, RowState row, int rows,
-				NeedleValues.Search search, long term) throws IOException {
+				NeedleValues.Search search, long term, Consumer<Recipe> directory) throws IOException {
 			if (!Start.reorderable(row) || !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)
 					|| row.hashedExpressionDomains) {
 				return null;
@@ -1457,9 +1458,21 @@ final class LmdbNativeLexicalCandidates {
 			}
 			var recipe = postingRecipe(search.input, search.lowerNeedle ? label.toLowerCase() : label, search.plan,
 					slot);
-			return recipe == null || search.lowerNeedle && recipe.mode() != CaseMode.LOWER ? null
-					: observedRows(predicate, filter, slot, row, rows, metadata,
-							new Anchors(recipe), LIMIT);
+			if (recipe == null || search.lowerNeedle && recipe.mode() != CaseMode.LOWER) {
+				return null;
+			}
+			var ids = observedRows(predicate, filter, slot, row, rows, metadata, new Anchors(recipe), LIMIT);
+			if (ids == null && directory != null && MembershipFilter.dualAccessEnabled()) {
+				// Only the request owner can pin this view across probes. The quote
+				// prices a point lookup, never certifies an ID or truncates a posting.
+				var profile = metadata.lexicalPostings(predicate, recipe.needle(), recipe.mode() == CaseMode.LOWER);
+				if (profile != null && profile.maximumIds() > LIMIT
+						&& MembershipFilter.DirectoryCost.MEMBERSHIP.preferPoints(rows, profile.maximumIds(),
+								row.source.adjacencyKeyDomainCardinality(predicate, false).orElse(0))) {
+					directory.accept(recipe);
+				}
+			}
+			return ids;
 		}
 
 		// A full factorized tail batch can pay for a bounded intersection even when neither gram alone
@@ -2066,6 +2079,12 @@ final class LmdbNativeLexicalCandidates {
 		static final int MAX_SUBJECTS = 1024;
 		static final long SUBJECT_BYTES = WINDOW_BYTES + 256L + (MAX_LABELS + MAX_SUBJECTS) * Long.BYTES;
 
+		// Include all handles while the exact subject list is being collected. A
+		// wide mandatory peer can have very few objects in the scanned predicate.
+		static long subjectBytes(int labels) {
+			return SUBJECT_BYTES + Long.BYTES * (long) Math.max(0, labels - MAX_LABELS);
+		}
+
 		private PageCandidates(long[] subjects) {
 			charge = WINDOW_BYTES + 16L + subjects.length * Long.BYTES;
 			ids = subjects;
@@ -2096,7 +2115,7 @@ final class LmdbNativeLexicalCandidates {
 		// Use only the complete inverse of the enumerated predicate. A posting may have
 		// been selected from a different predicate with unrelated subject IDs.
 		static PageCandidates subjects(long predicate, long[] labels, RowState row, boolean rootGuard) {
-			if (labels.length > MAX_LABELS) {
+			if (labels.length > LIMIT) {
 				return null;
 			}
 			long roots = row.source.adjacencyKeyDomainCardinality(predicate, true).orElse(0);
@@ -2121,7 +2140,9 @@ final class LmdbNativeLexicalCandidates {
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIrReverseProbesActual", labels.length);
 				cancellation.checkpointNow();
 				int count = 0;
-				for (long handle : handles) {
+				for (int i = 0; i < handles.length; i++) {
+					row.cancellation.poll(i);
+					long handle = handles[i];
 					if (handle == NativeAdjacency.NOT_FOUND) {
 						continue;
 					}

@@ -14,8 +14,10 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.util.Arrays;
 import java.util.function.IntUnaryOperator;
 import java.util.function.LongBinaryOperator;
+import java.util.function.LongPredicate;
 import java.util.function.LongUnaryOperator;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbLiteralPostingLookup;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
@@ -73,6 +75,9 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	}
 
 	private long iriHits;
+	private AdjacencyPageCursor languagePage;
+	private long languageWeight;
+	private long languagePages;
 	private long ordinal;
 	private int next;
 	private int rows;
@@ -662,6 +667,10 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		private final int slot;
 		private LmdbNativeStringMatcher.Recipe needle;
 		private LmdbNativeLexicalCandidates.PageCandidates possible;
+		private LmdbNativeStringMatcher.Recipe regionalNeedle;
+		private LongPredicate regional;
+		private long regionalBytes;
+		private long[] regionalMask;
 		private int[] rawMask;
 		private NativeFoldedProbe lowerMask;
 		private long maskPages;
@@ -694,11 +703,27 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 					|| !candidateMemory.tryReserve(BYTES)) {
 				return;
 			}
+			boolean lower = key.mode() == LmdbNativeStringMatcher.CaseMode.LOWER;
 			try {
-				long[] ids = plane.lexicalCandidates(key.needle(),
-						key.mode() == LmdbNativeStringMatcher.CaseMode.LOWER);
+				long[] ids = plane.lexicalCandidates(key.needle(), lower);
 				if (ids != null) {
 					possible = LmdbNativeLexicalCandidates.PageCandidates.objects(ids);
+				}
+				if (possible == null && !plane.hasDeferredCounts() && LmdbLiteralPostingLookup.dualAccessEnabled()) {
+					// Price only. The exclusion proof itself must come from this pinned incoming plane.
+					long bound = ids == null ? -1 : ids.length;
+					if (ids == null) {
+						var metadata = row.source.accessMetadata();
+						var profile = metadata == null ? null
+								: metadata.lexicalPostings(dictionaryPredicate,
+										key.needle(), lower);
+						if (profile != null) {
+							bound = profile.maximumIds();
+						}
+					}
+					if (bound > 0 && bound <= plane.keyCount() / 8) {
+						regionalNeedle = key;
+					}
 				}
 			} finally {
 				candidateMemory.release(possible == null ? BYTES : BYTES - possible.retainedBytes());
@@ -718,6 +743,40 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			} finally {
 				if (lowerMask == null && rawMask == null) {
 					candidateMemory.release(NativeFoldedProbe.BYTES);
+				}
+			}
+		}
+
+		private boolean reserveRegional(long bytes) {
+			if (bytes < 0 || bytes > BYTES - regionalBytes || !candidateMemory.tryReserve(bytes)) {
+				return false;
+			}
+			regionalBytes += bytes;
+			return true;
+		}
+
+		// Delay the directory until a group proof actually leaves an ambiguous page.
+		private void openRegional() {
+			var key = regionalNeedle;
+			regionalNeedle = null;
+			var plane = view instanceof LmdbNativeKernelPartitions.PageWindowView window
+					? window.postingSource()
+					: view;
+			if (!reserveRegional(256)) {
+				return;
+			}
+			try {
+				var screen = LmdbLiteralPostingLookup.regional(plane, key.needle(),
+						key.mode() == LmdbNativeStringMatcher.CaseMode.LOWER, this::reserveRegional,
+						row.cursorCancellation()::checkpointNow);
+				if (screen != null) {
+					regionalMask = new long[16];
+					regional = screen;
+				}
+			} finally {
+				if (regional == null) {
+					candidateMemory.release(regionalBytes);
+					regionalBytes = 0;
 				}
 			}
 		}
@@ -749,12 +808,9 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			if (needle != null) {
 				open();
 			}
-			if (possible == null) {
+			if (possible == null && absent(pageOrdinal)) {
 				// PageWindowView translates the worker-local ordinal. The weight must
 				// come from the clipped cursor even if a whole group is certified.
-				if (!absent(pageOrdinal)) {
-					return -1;
-				}
 				long amount = page.quadCount();
 				if (amount <= 0) {
 					return -1;
@@ -765,7 +821,21 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 				return amount;
 			}
 			int rows = page.rowCount();
-			long[] bits = possible.select(page, rows);
+			long[] bits;
+			if (possible != null) {
+				bits = possible.select(page, rows);
+			} else {
+				if (regionalNeedle != null) {
+					openRegional();
+				}
+				if (regional == null || rows > regionalMask.length * Long.SIZE) {
+					return -1;
+				}
+				// Only proven misses satisfy the negative filter unconditionally. Verify
+				// each possible hit with the original expression and its visible weight.
+				LmdbLiteralPostingLookup.selectPage(regional, page, rows, regionalMask);
+				bits = regionalMask;
+			}
 			if (bits == null) {
 				return -1;
 			}
@@ -798,6 +868,14 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		}
 
 		void close() {
+			if (regional != null) {
+				candidateMemory.release(regionalBytes);
+				regional = null;
+				regionalMask = null;
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "negativeIrRegionalVerificationsActual",
+						verified);
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "negativeIrRegionalPagesActual", pages);
+			}
 			if (rawMask != null || lowerMask != null) {
 				rawMask = null;
 				lowerMask = null;
@@ -819,6 +897,11 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 	public long reducedWeight(long pageOrdinal, AdjacencyPageCursor page) {
 		if (negative != null) {
 			return negative.weight(pageOrdinal, page);
+		}
+		if (languagePage == page && ordinal == pageOrdinal) {
+			languagePage = null;
+			languagePages++;
+			return languageWeight;
 		}
 		boolean folded = foldedRecipe != null && mask != null && page.rowCount() > 0
 				&& page.rowCount() <= mask.length * Long.SIZE;
@@ -1048,6 +1131,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	@Override
 	public int decision(long pageOrdinal, AdjacencyPageCursor page) {
+		languagePage = null;
 		if (negative != null) {
 			// The reduction uses the posting and the page-local weights, never learned bounds.
 			ambiguous++;
@@ -1184,9 +1268,22 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		if (scalarBand != 0) {
 			bounds[12] = 0;
 		}
+		// Do not inherit the language marker when a provider returns shorter bounds.
+		bounds[6] = 0;
 		if (view.readLexicalBounds(pageOrdinal, bounds)) {
 			if (scalarBand != 0 && (bounds[12] & scalarBand) != 0) {
 				return -1;
+			}
+			if (predicate != null && predicate.test() instanceof LmdbNativePagePredicate.Language language) {
+				long weight = language.weight(bounds);
+				if (weight > 0 && weight < page.quadCount()) {
+					// Whole-page bounds have exact multiplicities. Clipped overlay pages
+					// do not supply them. Only reduction may consume a mixed total.
+					languagePage = page;
+					languageWeight = weight;
+					ordinal = pageOrdinal;
+					return 0;
+				}
 			}
 			return predicate == null ? 0 : predicate.test().evaluate(bounds, page);
 		}
@@ -1380,6 +1477,7 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		if (negative != null) {
 			negative.close();
 		}
+		languagePage = null;
 		scanPage = null;
 		learning = null;
 		iriPage = null;
@@ -1432,6 +1530,9 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 		}
 		if (iriHits > 0) {
 			LmdbNativeExplain.addRuntimeMetric(target, "iriPrefixPagesResolvedActual", iriHits);
+		}
+		if (languagePages > 0) {
+			LmdbNativeExplain.addRuntimeMetric(target, "lexicalIrLanguageWeightPagesActual", languagePages);
 		}
 		if (scannedPages > 0) {
 			LmdbNativeExplain.addRuntimeMetric(target, "lexicalScanPagesActual", scannedPages);
