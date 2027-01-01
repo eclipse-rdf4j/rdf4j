@@ -2,7 +2,7 @@
 
 ## Navigation
 
-Check the root and module `pom.xml` for project structure. For Java navigation start with the module root, e.g. `java-nav --root core/sail/lmdb declarations saveJournal`. Use `--root .` for cross-module queries. Pass the worktree root to `cx.read` and group implementation and test methods with `--also`. Verify consequential findings against source and tests.
+Choose the module from its `pom.xml`. Run `cx init core/sail/lmdb` for LMDB or `cx init .` for cross-module lookups. Confirm navigation results against source and tests.
 
 ## Choose a workflow
 

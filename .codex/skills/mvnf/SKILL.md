@@ -5,7 +5,7 @@ description: Run Maven tests in this repo with a consistent workflow, optionally
 
 # mvnf
 
-Run Maven tests with repeatable commands and useful failure pointers.
+After `cx init MODULE --workspace ID`, `cx test SELECTOR` prints a plan only. Run mvnf for verification.
 
 ## Quick start
 
