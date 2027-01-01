@@ -2,7 +2,7 @@
 
 ## Navigation
 
-Choose the module from its `pom.xml`. Run `cx init core/sail/lmdb` for LMDB or `cx init .` for cross-module lookups. Confirm navigation results against source and tests.
+Choose the module from its `pom.xml`. Run `cx init core/sail/lmdb` for LMDB or `cx init .` for cross-module lookups. Use `cx impact` for callers and test leads. Confirm cross-module matches against source and tests.
 
 ## Choose a workflow
 
