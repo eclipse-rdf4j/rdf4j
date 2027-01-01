@@ -288,14 +288,17 @@ public enum ActiveTransactionRegistry {
 
 	public Transaction getTransaction(UUID id) {
 		synchronized (primaryCache) {
-			// A hit checks expiry and refreshes access at the same instant. A separate cleanup followed
-			// by a loading get could expire the entry during the refresh and return a closed transaction.
-			if (secondaryCache.getIfPresent(id) == null) {
-				// Drain expiry notifications first: the listener either keeps a busy transaction or closes it.
-				secondaryCache.cleanUp();
-			}
 			Transaction entry = primaryCache.getIfPresent(id);
-			if (entry == null) {
+			// A live secondary hit checks and refreshes expiry at the same instant. Unknown IDs need no maintenance.
+			if (entry != null && secondaryCache.getIfPresent(id) == null) {
+				// The read may already have delivered the expiry notification. Otherwise let the listener
+				// decide whether to retain a busy transaction or close an idle one before handing it out.
+				if (primaryCache.getIfPresent(id) == entry) {
+					secondaryCache.cleanUp();
+				}
+				entry = primaryCache.getIfPresent(id);
+			}
+			if (entry == null || entry.isClosed()) {
 				throw new RepositoryException("transaction with id " + id.toString() + " not registered.");
 			}
 			return entry;
@@ -312,18 +315,12 @@ public enum ActiveTransactionRegistry {
 	}
 
 	/**
-	 * Resets transaction timeout. If transaction has already timed-out, reinsert the transaction.
-	 *
-	 * @param txn
+	 * Refreshes a registered, open transaction. A request finishing after deregistration must not register it again.
 	 */
 	public void active(Transaction txn) {
 		synchronized (primaryCache) {
-			updateSecondaryCache(txn);
-			Transaction existingTxn = primaryCache.getIfPresent(txn.getID());
-			if (existingTxn == null) {
-				// reinstate transaction that timed-out too soon
-				primaryCache.put(txn.getID(), txn);
-				logger.debug("reinstated transaction {} ", txn.getID());
+			if (primaryCache.getIfPresent(txn.getID()) == txn && !txn.isClosed()) {
+				updateSecondaryCache(txn);
 			}
 		}
 	}
