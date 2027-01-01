@@ -128,6 +128,7 @@ public class TransactionController extends AbstractController implements Disposa
 
 	public TransactionController() throws ApplicationContextException {
 		setSupportedMethods(METHOD_POST, "PUT", "DELETE");
+		ActiveTransactionRegistry.INSTANCE.acquireScheduler();
 	}
 
 	@Override

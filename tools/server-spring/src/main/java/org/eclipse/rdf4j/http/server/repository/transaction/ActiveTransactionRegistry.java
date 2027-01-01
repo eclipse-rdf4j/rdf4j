@@ -15,7 +15,6 @@ import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.http.protocol.Protocol;
@@ -97,10 +96,12 @@ public enum ActiveTransactionRegistry {
 
 	/**
 	 * a scheduler that routinely cleanup the secondary cache there is no other way to remove stale transactions from
-	 * there if remote clients are gone
+	 * there if remote clients are gone. Null while stopped.
 	 */
-	private final ScheduledExecutorService cleaupSecondaryCacheScheduler;
-	private ScheduledFuture<?> cleanupTask;
+	private ScheduledExecutorService cleanupScheduler;
+
+	/** How many callers of {@link #acquireScheduler()} have not yet called {@link #destroyScheduler()}. */
+	private int schedulerUsers;
 
 	private Cache<UUID, Transaction> getSecondaryCache() {
 		return secondaryCache;
@@ -166,19 +167,7 @@ public enum ActiveTransactionRegistry {
 				.expireAfterAccess(timeout, TimeUnit.SECONDS)
 				.ticker(clock)
 				.build();
-		cleaupSecondaryCacheScheduler = Executors.newSingleThreadScheduledExecutor((
-
-				Runnable runnable) -> {
-			Thread thread = Executors.defaultThreadFactory().newThread(runnable);
-			thread.setName("rdf4j-cleanup-stn-scheduler");
-			thread.setDaemon(true);
-			return thread;
-		});
-
-		// timeout + 10% to force cleanup
-		cleanupTask = cleaupSecondaryCacheScheduler.schedule(() -> {
-			cleanUpSecondaryCache();
-		}, timeout + timeout / 10, TimeUnit.SECONDS);
+		startScheduler();
 		logger.debug("secondary cache expire time {} seconds", timeout);
 	}
 
@@ -187,18 +176,47 @@ public enum ActiveTransactionRegistry {
 			logger.debug("performing secondary cache cleanup. {}", getSecondaryCache().size());
 			getSecondaryCache().cleanUp();
 		}
-		cleanupTask = cleaupSecondaryCacheScheduler.schedule(() -> {
-			cleanUpSecondaryCache();
-		}, timeout + timeout / 10, TimeUnit.SECONDS);
 	}
 
-	// stops the secondary cache cleanup scheduler. invoked by TransactionController.destroy()
-	public void destroyScheduler() {
-		if (cleanupTask != null)
-			cleanupTask.cancel(false);
-		cleanupTask = null;
-		cleaupSecondaryCacheScheduler.shutdownNow();
-		logger.debug("ActiveTransactionCache destroy invoked!");
+	/**
+	 * Keeps the cleanup of expired transactions running until the matching call of {@link #destroyScheduler()}, and
+	 * starts it if it was stopped. The registry is shared by everything in the JVM, so each user has to say when it
+	 * starts and stops needing the cleanup.
+	 */
+	synchronized void acquireScheduler() {
+		schedulerUsers++;
+		startScheduler();
+	}
+
+	/**
+	 * Releases the cleanup scheduler, and stops it if nothing else holds it. Invoked by
+	 * TransactionController.destroy().
+	 */
+	public synchronized void destroyScheduler() {
+		if (schedulerUsers > 0) {
+			schedulerUsers--;
+		}
+		if (schedulerUsers == 0 && cleanupScheduler != null) {
+			cleanupScheduler.shutdownNow();
+			cleanupScheduler = null;
+			logger.debug("ActiveTransactionCache destroy invoked!");
+		}
+	}
+
+	private synchronized void startScheduler() {
+		if (cleanupScheduler != null) {
+			return;
+		}
+		cleanupScheduler = Executors.newSingleThreadScheduledExecutor((Runnable runnable) -> {
+			Thread thread = Executors.defaultThreadFactory().newThread(runnable);
+			thread.setName("rdf4j-cleanup-stn-scheduler");
+			thread.setDaemon(true);
+			return thread;
+		});
+
+		// timeout + 10% to force cleanup
+		long interval = Math.max(1, timeout + timeout / 10);
+		cleanupScheduler.scheduleWithFixedDelay(this::cleanUpSecondaryCache, interval, interval, TimeUnit.SECONDS);
 	}
 
 	public long getTimeout(TimeUnit unit) {
@@ -269,6 +287,8 @@ public enum ActiveTransactionRegistry {
 
 	public Transaction getTransaction(UUID id) {
 		synchronized (primaryCache) {
+			// expire first: the lookup below would otherwise close an expired transaction and still return it
+			secondaryCache.cleanUp();
 			Transaction entry = primaryCache.getIfPresent(id);
 			if (entry == null) {
 				throw new RepositoryException("transaction with id " + id.toString() + " not registered.");

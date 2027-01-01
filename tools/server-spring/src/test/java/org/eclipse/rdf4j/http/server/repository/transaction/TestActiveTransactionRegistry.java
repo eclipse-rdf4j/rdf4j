@@ -17,7 +17,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -310,6 +312,68 @@ public class TestActiveTransactionRegistry {
 		assertEquals(0, ActiveTransactionRegistry.parseOperationTimeout("0"));
 		assertEquals(0, ActiveTransactionRegistry.parseOperationTimeout("-5"));
 		assertEquals(0, ActiveTransactionRegistry.parseOperationTimeout("soon"));
+	}
+
+	@Test
+	public void reportsAnExpiredTransactionAsNotRegisteredBeforeTheCleanupRan() throws Exception {
+		Transaction txn = new Transaction(repository);
+		registry.register(txn);
+		try {
+			ticker.advance(registry.getTimeout(TimeUnit.NANOSECONDS) + 1, TimeUnit.NANOSECONDS);
+
+			assertThrows(RepositoryException.class, () -> registry.getTransaction(txn.getID()));
+			assertTrue(txn.isClosed(), "the expired transaction was not closed");
+		} finally {
+			txn.close();
+		}
+	}
+
+	@Test
+	public void startsTheCleanupAgainForAControllerCreatedAfterAllWereDestroyed() throws Exception {
+		stopCleanup();
+
+		TransactionController controller = new TransactionController();
+		try {
+			assertTrue(cleanupThread().isPresent(), "expired transactions are no longer cleaned up");
+		} finally {
+			controller.destroy();
+		}
+	}
+
+	@Test
+	public void keepsCleaningUpUntilTheLastControllerIsDestroyed() throws Exception {
+		stopCleanup();
+		TransactionController first = new TransactionController();
+		TransactionController second = new TransactionController();
+
+		first.destroy();
+		Optional<Thread> cleanup = cleanupThread();
+		assertTrue(cleanup.isPresent(), "destroying one controller stopped the cleanup of the other");
+
+		second.destroy();
+		cleanup.get().join(TimeUnit.SECONDS.toMillis(10));
+		assertFalse(cleanup.get().isAlive(), "the cleanup thread outlived the last controller");
+	}
+
+	/** Releases the cleanup scheduler, which controllers of earlier tests may still hold, until its thread ends. */
+	private void stopCleanup() throws InterruptedException {
+		for (int release = 0; release < 1000; release++) {
+			Optional<Thread> cleanup = cleanupThread();
+			if (cleanup.isEmpty()) {
+				return;
+			}
+			registry.destroyScheduler();
+			cleanup.get().join(10);
+		}
+		fail("the cleanup thread did not stop");
+	}
+
+	private static Optional<Thread> cleanupThread() {
+		return Thread.getAllStackTraces()
+				.keySet()
+				.stream()
+				.filter(thread -> thread.getName().equals("rdf4j-cleanup-stn-scheduler") && thread.isAlive())
+				.findAny();
 	}
 
 	/** An operation timeout that an operation in flight reaches at the given expiry of its transaction. */
