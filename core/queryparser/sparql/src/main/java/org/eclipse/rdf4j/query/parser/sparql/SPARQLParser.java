@@ -53,6 +53,7 @@ import org.eclipse.rdf4j.query.parser.ParsedUpdate;
 import org.eclipse.rdf4j.query.parser.QueryParser;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTAskQuery;
+import org.eclipse.rdf4j.query.parser.sparql.ast.ASTBaseDecl;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTConstructQuery;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTDescribeQuery;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTPrefixDecl;
@@ -143,8 +144,10 @@ public class SPARQLParser implements QueryParser {
 				BaseDeclProcessor.process(uc, baseURI);
 				WildcardProjectionProcessor.process(uc);
 
-				if (uc.getBaseDecl() != null) {
-					baseURI = uc.getBaseDecl().getIRI();
+				List<ASTBaseDecl> baseDecls = uc.jjtGetChildren(ASTBaseDecl.class);
+				if (!baseDecls.isEmpty()) {
+					// the most recent BASE declaration applies to the following operations in the sequence
+					baseURI = baseDecls.get(baseDecls.size() - 1).getIRI();
 				}
 
 				// do a special dance to handle prefix declarations in sequences: if
