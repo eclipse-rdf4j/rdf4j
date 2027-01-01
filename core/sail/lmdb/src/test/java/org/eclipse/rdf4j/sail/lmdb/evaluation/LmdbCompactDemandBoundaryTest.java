@@ -25,6 +25,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -89,6 +90,78 @@ class LmdbCompactDemandBoundaryTest {
 					assertThat(metric(plan, "lexicalResolvedHandlesActual")).isOne();
 				}
 				assertThat(budget.usedBytes()).isZero();
+			}
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			repo.shutDown();
+		}
+	}
+
+	@Test
+	void clipsSmallDemandBeforeEnumeratingWeightedIntersections(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setInlineLiterals(false)
+				.setDirectAdjacencyBuildOnStart(false)
+				.setDirectAdjacencyMaxBytes(256L << 20));
+		var repo = new SailRepository(store);
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try (var db = repo.getConnection()) {
+			var vf = db.getValueFactory();
+			var predicate = vf.createIRI("urn:label");
+			var expected = new HashSet<String>();
+			db.begin();
+			for (int i = 0; i < 32768; i++) {
+				String text = (i < 899 ? "ford" : i < 4096 ? "ord" : i < 8192 ? "for" : "other") + "-" + i;
+				for (int j = 0; j < (i < 899 ? 2 : 1); j++) {
+					var subject = vf.createIRI("urn:subject:" + j);
+					db.add(subject, predicate, vf.createLiteral(text, "en"));
+					if (i < 899) {
+						expected.add(subject.stringValue() + "/" + text);
+					}
+				}
+			}
+			db.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String text = "SELECT ?s ?o WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o), 'ford')) }";
+			for (int demand : new int[] { 10, 256, 257, 0 }) {
+				int limit = Math.min(10, demand);
+				int offset = demand - limit;
+				var query = (SailTupleQuery) db.prepareTupleQuery(text + " LIMIT " + limit + " OFFSET " + offset);
+				query.setIncludeInferred(false);
+				query.setLmdbResultCacheRequested(false);
+				for (long bytes : new long[] { 1L << 24, 1, 1L << 24 }) {
+					var budget = LmdbQueryMemoryManager.createForTesting(bytes, bytes);
+					LmdbNativeHashJoin.queryMemoryOverride = budget;
+					try (var rows = query.evaluate()) {
+						assertThat(rows.stream()
+								.map(row -> row.getValue("s").stringValue() + "/"
+										+ row.getValue("o").stringValue())
+								.toList())
+										.hasSize(limit)
+										.doesNotHaveDuplicates()
+										.isSubsetOf(expected);
+						assertThat(rows.hasNext()).isFalse();
+					}
+					var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+					if (bytes == 1 || demand == 0) {
+						assertThat(metric(plan, "lexicalCandidateIdsActual")).isNull();
+						assertThat(metric(plan, "lexicalCompactPostingCursorsActual")).isNull();
+						if (bytes == 1) {
+							assertThat(budget.peakUsedBytes()).isZero();
+						}
+					} else {
+						assertThat(metric(plan, "lexicalResolvedHandlesActual")).isEqualTo((demand + 1L) / 2);
+						assertThat(metric(plan, "lexicalCandidateIdsActual")).isEqualTo(demand <= 256 ? demand : 899L);
+						if (demand <= 256) {
+							assertThat(metric(plan, "lexicalCompactPostingCursorsActual")).isOne();
+						} else {
+							assertThat(metric(plan, "lexicalCompactPostingCursorsActual")).isNull();
+						}
+					}
+					assertThat(budget.usedBytes()).isZero();
+				}
 			}
 		} finally {
 			LmdbNativeHashJoin.queryMemoryOverride = previous;

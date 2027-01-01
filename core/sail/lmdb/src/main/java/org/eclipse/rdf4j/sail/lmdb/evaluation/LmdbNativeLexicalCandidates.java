@@ -5880,10 +5880,12 @@ final class LmdbNativeLexicalCandidates {
 			Reservation pageMemory, UnionChoice choice) {
 		row.cursorCancellation().checkpointNow();
 		// A clean compact owner can stream even a small intersection. Pull only the requested
-		// prefix and grow through residual misses. No join or alternate driver is preflighted here.
+		// prefix and grow through residual misses. Limit preflight to one compact intersection
+		// batch, including any OFFSET. Leave larger requests on the existing array-first path.
+		var demand = row.remainingDemand();
 		if (pageMemory != null && joinMemory == null && choice == UnionChoice.NONE
 				&& start != null && start.probe() == Probe.NONE
-				&& row.remainingDemand().bounded() && row.remainingDemand().rows() == 1
+				&& demand.bounded() && demand.rows() > 0 && demand.rows() <= 256
 				&& !Start.junction(start.filter(), true) && LmdbLiteralPostingLookup.compactStream(view)) {
 			var stream = openBatches(view, recipe, row, true, null, null);
 			if (!(stream instanceof NativeAdjacency.LexicalPostingBatches posting)) {
