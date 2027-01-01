@@ -69,6 +69,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPosti
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalSegmentEstimate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.OrderedIntegerDomain;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.PairCorrection;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.TrigramWork;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
@@ -4735,6 +4736,27 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		LmdbAdjacencyPlaneStatistics statistics = predicateStatistics(view, predicate);
 		return statistics == null ? OptionalLong.empty()
 				: OptionalLong.of(statistics.keyCount(predicate, plane(bySubject, explicit)));
+	}
+
+	PairCorrection correctedPairCount(LmdbAdjacencyReadView view, long first, long second, Runnable poll) {
+		if (view == null || view.state() == null || view.state().overlays() == null
+				|| view.snapshotRevision() != view.state().appliedRevision()) {
+			return null;
+		}
+		long a = completeBasePredicateOrdinal(view, first, false);
+		long b = completeBasePredicateOrdinal(view, second, false);
+		var rows = view.state().overlays();
+		var base = view.base();
+		if (a < 0 || b < 0 || base.csfBase() == null || !base.relationships().equivalent(a, b)
+				|| !rows.supportsLatestCursor() || rows.latestRowCount() > 4096
+				|| !hasApplicableRows(view, plane(false, true), first)
+						&& !hasApplicableRows(view, plane(false, true), second)) {
+			return null;
+		}
+		try (var left = bindRetainedAdjacency(view, first, a, false, true);
+				var right = bindRetainedAdjacency(view, second, b, false, true)) {
+			return LmdbRelationshipProofs.correctedCount(base.csfBase(), a, rows, first, second, left, right, poll);
+		}
 	}
 
 	boolean hasStoredUnitRelationProof(LmdbAdjacencyReadView view, long first, long second, boolean bySubject) {

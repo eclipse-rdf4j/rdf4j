@@ -16474,6 +16474,14 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public PairCorrection correctedPairCount(long first, long second, Runnable poll) {
+			checkOpen();
+			return explicit && hasStatementsInSource() && directAdjacency != null
+					? directAdjacency.correctedPairCount(exactAdjacencyView(true), first, second, poll)
+					: null;
+		}
+
+		@Override
 		public boolean hasStoredUnitRelationProof(long first, long second, boolean bySubject) {
 			checkOpen();
 			return explicit && hasStatementsInSource() && directAdjacency != null
@@ -18674,6 +18682,13 @@ class LmdbSailStore implements SailStore {
 			return withNativeSourceRead(() -> explicit && hasStatementsInSource() && directEligible()
 					? directAdjacency.estimatedTrigramWork(adjacencyView, predicate, key)
 					: TrigramWork.UNKNOWN);
+		}
+
+		@Override
+		public PairCorrection correctedPairCount(long first, long second, Runnable poll) {
+			return withNativeSourceRead(() -> explicit && hasStatementsInSource() && directEligible()
+					? directAdjacency.correctedPairCount(adjacencyView, first, second, poll)
+					: null);
 		}
 
 		@Override

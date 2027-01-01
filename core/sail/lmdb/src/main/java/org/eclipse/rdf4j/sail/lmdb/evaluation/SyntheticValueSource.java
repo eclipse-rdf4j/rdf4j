@@ -1038,6 +1038,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	}
 
 	@Override
+	public PairCorrection correctedPairCount(long first, long second, Runnable poll) {
+		return synthetic(first) || synthetic(second) ? null : delegate.correctedPairCount(first, second, poll);
+	}
+
+	@Override
 	public boolean hasStoredUnitRelationProof(long first, long second, boolean bySubject) {
 		return !synthetic(first) && !synthetic(second) && delegate.hasStoredUnitRelationProof(first, second, bySubject);
 	}

@@ -513,6 +513,16 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 	private BigInteger execute(RowState row, int workers, String route, StructuralCountKernel.GroupConsumer groups,
 			LmdbInverseChain inverse) throws IOException {
 		row.cancellation.check();
+
+		if (groups == null && inverse == null && canUsePairProof()) {
+			var correction = row.source.correctedPairCount(leaves.getFirst().predicate(), leaves.getLast().predicate(),
+					row.cancellation::check);
+			if (correction != null) {
+				LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "structuralCountCorrectedRootsActual",
+						correction.roots());
+				return BigInteger.valueOf(correction.count());
+			}
+		}
 		var proof = groups == null && inverse == null ? pairProof(row) : null;
 		if (proof != null && (proof.stored || proof.known())) {
 			if (proof.stored) {

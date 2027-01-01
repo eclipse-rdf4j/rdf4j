@@ -766,6 +766,12 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	public PairCorrection correctedPairCount(long first, long second, Runnable poll) {
+		var active = onlyActiveSource();
+		return active == null ? null : active.correctedPairCount(first, second, poll);
+	}
+
+	@Override
 	public boolean hasStoredUnitRelationProof(long first, long second, boolean bySubject) {
 		var active = onlyActiveSource();
 		return active != null && active.hasStoredUnitRelationProof(first, second, bySubject);

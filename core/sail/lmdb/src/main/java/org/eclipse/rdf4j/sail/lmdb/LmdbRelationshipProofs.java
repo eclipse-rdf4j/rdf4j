@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.RowUpdateSource;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.PairCorrection;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -48,6 +49,84 @@ final class LmdbRelationshipProofs {
 	boolean equivalent(long a, long b) {
 		int first = representatives[Math.toIntExact(a)];
 		return first != 0 && first == representatives[Math.toIntExact(b)];
+	}
+
+	// The base certificate proves one match per original pair. Replace the contribution of each
+	// changed incoming key just once, even when both predicates changed in several transactions.
+	static PairCorrection correctedCount(ImmutablePagedQuadCsfIndex csf, long ordinal, LmdbAdjacencyOverlaySet rows,
+			long first, long second, LmdbDirectNativeAdjacency left, LmdbDirectNativeAdjacency right, Runnable poll) {
+		long unchanged = csf.quadCount(ordinal, PLANE_INCOMING_EXPLICIT);
+		long added = 0;
+		int roots = 0;
+		long remaining = 65536;
+		var cursor = rows.latestCursor();
+		var old = new ImmutablePagedQuadCsfIndex.RowCursor(poll);
+		try (var lookup = new ImmutablePagedQuadCsfIndex.LookupCursor()) {
+			for (int i = 0; i < rows.latestRowCount(); i++) {
+				if ((i & 63) == 0) {
+					poll.run();
+				}
+				var entry = cursor.next();
+				var generation = entry.generation();
+				int row = entry.rowIndex();
+				if (generation.rowPlaneAt(row) != PLANE_INCOMING_EXPLICIT) {
+					continue;
+				}
+				long predicate = generation.rowPredicateAt(row);
+				long key = generation.rowKeyAt(row);
+				if (predicate != first && (predicate != second
+						|| rows.findLatest(key, PLANE_INCOMING_EXPLICIT, first) != null)) {
+					continue;
+				}
+				roots++;
+				long ref = csf.findLocalReference(ordinal, PLANE_INCOMING_EXPLICIT, key, lookup);
+				if (ref != 0) {
+					csf.resolve(ref, old);
+					unchanged -= old.edgeCount();
+				}
+				long a = left.find(key);
+				long b = right.find(key);
+				if (a == LmdbDirectNativeAdjacency.NOT_COVERED || b == LmdbDirectNativeAdjacency.NOT_COVERED) {
+					return null;
+				}
+				if (a == LmdbDirectNativeAdjacency.NOT_FOUND || b == LmdbDirectNativeAdjacency.NOT_FOUND) {
+					continue;
+				}
+				long n = left.size(a);
+				long m = right.size(b);
+				if (n > remaining || m > remaining - n) {
+					return null;
+				}
+				remaining -= n + m;
+				// Both dimensions together fit the edge budget, so even all products fit a long.
+				long x = 0;
+				long y = 0;
+				while (x < n && y < m) {
+					long l = left.neighborAt(a, x);
+					long r = right.neighborAt(b, y);
+					int order = Long.compareUnsigned(l, r);
+					long startX = x;
+					long startY = y;
+					if (order <= 0) {
+						do {
+							if ((++x & 1023) == 0) {
+								poll.run();
+							}
+						} while (x < n && left.neighborAt(a, x) == l);
+					}
+					if (order >= 0) {
+						do {
+							if ((++y & 1023) == 0) {
+								poll.run();
+							}
+						} while (y < m && right.neighborAt(b, y) == r);
+					}
+					added += (x - startX) * (y - startY);
+				}
+			}
+		}
+		return unchanged < 0 || added > Long.MAX_VALUE - unchanged ? null
+				: new PairCorrection(unchanged + added, roots);
 	}
 
 	void build(ImmutablePagedQuadCsfIndex csf, LmdbAdjacencyMemoryAccount account,

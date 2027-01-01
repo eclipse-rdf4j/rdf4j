@@ -3730,6 +3730,17 @@ public interface NativeLmdbQuerySource {
 		return TrigramWork.UNKNOWN;
 	}
 
+	/** Exact bag intersection for two unrestricted explicit relations, without asserting equality. */
+	@InternalUseOnly
+	record PairCorrection(long count, int roots) {
+	}
+
+	/** Decline before output if the snapshot does not support bounded correction. */
+	@InternalUseOnly
+	default PairCorrection correctedPairCount(long first, long second, Runnable poll) {
+		return null;
+	}
+
 	/** Cost hint only. The executing pair must still verify the proof on its own bound views. */
 	@InternalUseOnly
 	default boolean hasStoredUnitRelationProof(long first, long second, boolean bySubject) {
