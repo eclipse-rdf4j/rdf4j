@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -327,6 +328,55 @@ public class TestActiveTransactionRegistry {
 			assertTrue(txn.isClosed(), "the expired transaction was not closed");
 		} finally {
 			txn.close();
+		}
+	}
+
+	@Test
+	public void rejectsAClosedTransactionBeforeItIsDeregistered() throws Exception {
+		Transaction txn = new Transaction(repository);
+		registry.register(txn);
+		try {
+			// DELETE closes the transaction before removing its registration.
+			txn.close();
+
+			assertThrows(RepositoryException.class, () -> registry.beginRequest(txn.getID()));
+			assertFalse(txn.hasRequestsInProgress(), "a rejected request must not acquire a pin");
+		} finally {
+			registry.deregister(txn);
+		}
+	}
+
+	@Test
+	public void lateRequestRefreshDoesNotRestoreADeregisteredTransaction() throws Exception {
+		Transaction txn = new Transaction(repository);
+		registry.register(txn);
+		assertSame(txn, registry.beginRequest(txn.getID()));
+		try {
+			// An overlapping DELETE can finish after the first request checked the open flag.
+			registry.deregister(txn);
+			registry.active(txn);
+
+			// Test registry membership, not just lookup rejecting a closed transaction.
+			assertThrows(RepositoryException.class, () -> registry.deregister(txn));
+		} finally {
+			txn.endRequest();
+			txn.close();
+		}
+	}
+
+	@Test
+	public void unknownTransactionDoesNotCleanUpUnrelatedIdleTransactions() throws Exception {
+		stopCleanup();
+		Transaction idle = new Transaction(repository);
+		registry.register(idle);
+		try {
+			ticker.advance(registry.getTimeout(TimeUnit.NANOSECONDS) + 1, TimeUnit.NANOSECONDS);
+
+			assertThrows(RepositoryException.class, () -> registry.getTransaction(UUID.randomUUID()));
+			assertFalse(idle.isClosed(), "an unrelated miss should not run the expiry sweep");
+		} finally {
+			registry.cleanUpSecondaryCache();
+			idle.close();
 		}
 	}
 
