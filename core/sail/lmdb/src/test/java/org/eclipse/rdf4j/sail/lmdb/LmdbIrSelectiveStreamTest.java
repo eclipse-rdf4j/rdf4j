@@ -60,7 +60,12 @@ class LmdbIrSelectiveStreamTest {
 						: i % 16384 == 0 ? "TROMSØ"
 								: i < 27000 ? partial[i % 3] : "other";
 				String wide = i >= 27000 && i < 45000 ? "-band" : i == 45000 ? "-ban" : "";
-				var o = vf.createLiteral(prefix + wide + "-common-" + i, "en");
+				// The 62k driver passes the quarter-domain guard, but traversing all
+				// three nearly identical streams costs more than a regional screen.
+				// Different tails keep the ordered single-pass offer available.
+				String costly = i >= 50000 && i < 112000 ? "-waves"
+						: i == 112000 ? "-wave" : i == 112001 ? "-ave" : "";
+				var o = vf.createLiteral(prefix + wide + costly + "-common-" + i, "en");
 				connection.add(s, label, o);
 				if (i % 16384 == 0) {
 					expected.add(s + "|" + o);
@@ -103,6 +108,10 @@ class LmdbIrSelectiveStreamTest {
 						var root = report.toGenericPlanNode();
 						assertThat(work(root, "lexicalIrIntersectionAttemptsActual")).as(route).isOne();
 						assertThat(work(root, "lexicalIrIntersectionListsActual")).as(route).isOne();
+						assertThat(work(root, "lexicalIrIntersectionQuotedWorkActual")).as(route)
+								.isPositive()
+								.isLessThan(work(root, "lexicalIrRegionalQuotedWorkActual"));
+						assertThat(work(root, "lexicalIrIntersectionReadIdsActual")).as(route).isEqualTo(17);
 						assertThat(work(root, "lexicalCandidateIdsActual")).as(route).isEqualTo(17);
 						assertThat(work(root, "nativeIrValueFilterEvaluationsActual")).as(route).isBetween(16L, 17L);
 						assertThat(work(root, "lexicalCandidatePagesSkippedActual")).as(route).isPositive();
@@ -125,9 +134,28 @@ class LmdbIrSelectiveStreamTest {
 					}
 					var plan = overflow.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 					assertThat(work(plan, "lexicalIrIntersectionOverflowsActual")).isOne();
+					assertThat(work(plan, "lexicalIrIntersectionReadIdsActual")).isBetween(16385L, 18001L);
 					assertThat(work(plan, "lexicalCandidateScansActual")).isZero();
 					assertThat(work(plan, "lexicalBatchAttemptsActual")).isOne();
 					assertThat(work(plan, "lexicalRegionalScreensActual")).isOne();
+
+					var costly = (SailTupleQuery) connection.prepareTupleQuery(QUERY.replace("tromsø", "waves"));
+					costly.setForcedLmdbExecutionStrategy("irKernelInterpreted");
+					costly.setLmdbResultCacheRequested(false);
+					try (var rows = costly.evaluate()) {
+						var ordinals = rows.stream()
+								.mapToInt(r -> Integer.parseInt(r.getValue("s").stringValue().substring(5)))
+								.sorted()
+								.toArray();
+						assertThat(ordinals).containsExactly(IntStream.range(50000, 112000).toArray());
+					}
+					var regional = costly.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+					assertThat(work(regional, "lexicalIrIntersectionQuotedWorkActual"))
+							.isGreaterThan(work(regional, "lexicalIrRegionalQuotedWorkActual"));
+					assertThat(work(regional, "lexicalIrIntersectionCostDeclinesActual")).isOne();
+					assertThat(work(regional, "lexicalIrIntersectionAttemptsActual")).isZero();
+					assertThat(work(regional, "lexicalIrIntersectionReadIdsActual")).isZero();
+					assertThat(work(regional, "lexicalRegionalScreensActual")).isOne();
 					for (boolean limited : List.of(true, false)) {
 						var query = (SailTupleQuery) connection.prepareTupleQuery(limited ? QUERY + " LIMIT 1"
 								: QUERY.replace("tromsø", "common"));
@@ -136,8 +164,10 @@ class LmdbIrSelectiveStreamTest {
 						try (var rows = query.evaluate()) {
 							assertThat(rows.stream().count()).isEqualTo(limited ? 1 : ROWS + 1);
 						}
-						assertThat(work(query.explain(Explanation.Level.Telemetry).toGenericPlanNode(),
-								"lexicalIrIntersectionAttemptsActual")).isZero();
+						var adverse = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+						assertThat(work(adverse, "lexicalIrIntersectionAttemptsActual")).isZero();
+						assertThat(work(adverse, "lexicalIrIntersectionReadIdsActual")).isZero();
+						assertThat(work(adverse, "lexicalIrIntersectionRequestedBytesActual")).isZero();
 					}
 				}
 			}
@@ -166,6 +196,8 @@ class LmdbIrSelectiveStreamTest {
 			}
 			var root = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 			assertThat(work(root, "lexicalIrIntersectionRefusalsActual")).isOne();
+			assertThat(work(root, "lexicalIrIntersectionRequestedBytesActual")).isGreaterThan(320L << 10);
+			assertThat(work(root, "lexicalIrIntersectionReadIdsActual")).isZero();
 			assertThat(work(root, "lexicalIrIntersectionAttemptsActual")).isZero();
 			assertThat(work(root, "lexicalRegionalScreensActual")).isOne();
 			assertThat(manager.usedBytes()).isEqualTo(before);

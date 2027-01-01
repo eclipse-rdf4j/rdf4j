@@ -97,6 +97,129 @@ class LmdbPostingGroupIntersectionTest {
 	}
 
 	@Test
+	void physicalWorkCanOutweighDensityOnEitherSideAndMustBeRechecked() {
+		var page = mock(AdjacencyPageCursor.class);
+		int[] base = { 0 };
+		var rows = new AtomicInteger();
+		when(page.rowCount()).thenReturn(1024);
+		when(page.rowAt(anyInt())).thenAnswer(call -> {
+			rows.incrementAndGet();
+			return base[0] + 1L + call.getArgument(0, Integer.class);
+		});
+		when(page.orderedRowIds()).thenReturn(true);
+		var reads = new int[2];
+		// First the left side skips a long gap but the right has only one survivor.
+		// Then the right skips a gap and the left passes all. Finally both pass all.
+		LmdbTrigramIndex.PhysicalScreen left = (id, range) -> {
+			reads[0]++;
+			return id <= 2048 ? tailFence(id, range) : 0;
+		};
+		LmdbTrigramIndex.PhysicalScreen right = (id, range) -> {
+			reads[1]++;
+			if (id <= 2048) {
+				return id % 1024 == 0 ? 0 : -1;
+			}
+			return id <= 4096 ? tailFence(id, range) : 0;
+		};
+		var telemetry = new LmdbPostingTelemetry();
+		long probes = 0;
+		try (var scope = new LmdbRuntimeProperties(null, telemetry).activateSail()) {
+			var pair = LmdbPostingGroupIntersection.pages(left, right, POLL);
+			long[] mask = new long[16];
+			for (int window = 0; window < 6; window++) {
+				base[0] = window * 1024;
+				rows.set(0);
+				reads[0] = reads[1] = 0;
+				int first = window < 2 ? 1023 : window < 4 ? 960 : 0;
+				assertThat(pair.select(page, 1024, mask)).isEqualTo(first);
+				assertThat(BitSet.valueOf(mask).stream().toArray())
+						.containsExactly(IntStream.range(first, 1024).toArray());
+				probes += reads[0] + reads[1];
+				switch (window) {
+				case 0 -> assertThat(reads).containsExactly(65, 1024);
+				case 1 -> assertThat(reads).containsExactly(65, 64);
+				case 2 -> assertThat(reads).containsExactly(1024, 65);
+				case 3 -> assertThat(reads).containsExactly(64, 65);
+				default -> assertThat(reads).containsExactly(1024, 1024);
+				}
+				if (window == 1 || window == 3) {
+					assertThat(rows.get()).isLessThan(150);
+				}
+			}
+			reads[0] = reads[1] = 0;
+			assertThat(pair.select(page, 1, mask)).isZero();
+			assertThat(BitSet.valueOf(mask).stream().toArray()).containsExactly(0);
+			assertThat(reads).containsExactly(1, 1);
+			probes += 2;
+		}
+		var report = new SingletonSet();
+		report.setRuntimeTelemetryEnabled(true);
+		telemetry.report(report);
+		assertThat(report.getLongMetricActual("lexicalIntersectionProbesActual")).isEqualTo(probes);
+		assertThat(report.getLongMetricActual("lexicalIntersectionDriverChangesActual")).isEqualTo(1L);
+	}
+
+	@Test
+	void gapSearchReadsAndRankCapacityLimitAdaptation() {
+		for (int count : new int[] { 136, 1024 }) {
+			var page = mock(AdjacencyPageCursor.class);
+			when(page.rowCount()).thenReturn(count);
+			when(page.rowAt(anyInt())).thenAnswer(call -> 1L + call.getArgument(0, Integer.class));
+			when(page.orderedRowIds()).thenReturn(true);
+			// At 33 survivors twice the probe count alone predicts 134 work units.
+			// The actual binary search for the first survivor pushes it past 136.
+			// At 129 survivors the scan is cheap but the existing rank buffer is full.
+			int kept = count == 136 ? 33 : 129;
+			int first = count - kept + 1;
+			LmdbTrigramIndex.PhysicalScreen left = (id, range) -> id >= first ? 0 : range ? first : -1;
+			var reads = new AtomicInteger();
+			var pair = LmdbPostingGroupIntersection.pages(left, id -> {
+				reads.incrementAndGet();
+				return false;
+			}, POLL);
+			long[] mask = new long[16];
+			for (int pass = 0; pass < 2; pass++) {
+				assertThat(pair.select(page, count, mask)).isEqualTo(count - kept);
+				assertThat(BitSet.valueOf(mask).stream().toArray())
+						.containsExactly(IntStream.range(first - 1, count).toArray());
+				assertThat(reads.getAndSet(0)).isEqualTo(count);
+			}
+		}
+	}
+
+	@Test
+	void cancellationBeforeLearnedSurvivorProbesLeavesNextPageIndependent() {
+		var page = mock(AdjacencyPageCursor.class);
+		when(page.rowCount()).thenReturn(1024);
+		when(page.rowAt(anyInt())).thenAnswer(call -> 1L + call.getArgument(0, Integer.class));
+		when(page.orderedRowIds()).thenReturn(true);
+		var reads = new AtomicInteger();
+		boolean[] cancel = { false };
+		LmdbTrigramIndex.PhysicalScreen left = (id, range) -> {
+			reads.incrementAndGet();
+			return tailFence(id, range);
+		};
+		var pair = LmdbPostingGroupIntersection.pages(left, id -> false, () -> {
+			if (cancel[0] && reads.get() >= 65) {
+				throw new CancellationException();
+			}
+		});
+		long[] mask = new long[16];
+		assertThat(pair.select(page, 1024, mask)).isEqualTo(960);
+		reads.set(0);
+		cancel[0] = true;
+		assertThatThrownBy(() -> pair.select(page, 1024, mask)).isInstanceOf(CancellationException.class);
+		cancel[0] = false;
+		assertThat(pair.select(page, 961, mask)).isEqualTo(960);
+		assertThat(BitSet.valueOf(mask).stream().toArray()).containsExactly(960);
+	}
+
+	private static long tailFence(long id, boolean range) {
+		long first = ((id - 1) & ~1023L) + 961;
+		return id >= first ? 0 : range ? first : -1;
+	}
+
+	@Test
 	void skewedRankWindowsChangeSidesDuringSingleResultDrains() {
 		try (var base = CsfFragmentTestSupport.buildFragments(1, List.of(b -> rows(b, ORIGIN, ORIGIN + 8192)),
 				(nativeBytes, javaBytes) -> () -> {

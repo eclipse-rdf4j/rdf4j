@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
@@ -70,6 +71,7 @@ class LmdbRegionalNegativeTotalTest {
 			old.begin(IsolationLevels.SNAPSHOT);
 			int misses = ROOTS - ROOTS / 1024 + 2;
 			check(old, NEGATIVE, misses, true);
+			checkLimitedWorkspace(writer, ROOTS + 3, misses);
 			check(writer, "!STRSTARTS(STR(?o), 'com')", ROOTS + 3, false);
 			check(writer, "!CONTAINS(LCASE(STR(?o)), 'com')", misses - 1, false);
 
@@ -98,6 +100,40 @@ class LmdbRegionalNegativeTotalTest {
 			repo.shutDown();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void checkLimitedWorkspace(RepositoryConnection reader, int total, int misses) {
+		// Leave room for the native probe, but less than the probe and 4096-ID posting buffers.
+		var memory = LmdbQueryMemoryManager.process();
+		long initial = memory.usedBytes();
+		var held = new ArrayList<LmdbQueryMemoryManager.QueryLedger>();
+		try {
+			long remaining = memory.maxBytes() - initial - (192L << 10);
+			while (remaining > 0) {
+				var ledger = memory.openQuery();
+				held.add(ledger);
+				long bytes = Math.min(remaining, memory.perQueryMaxBytes());
+				assertThat(ledger.reserveIfAvailable(bytes)).isNotNull();
+				remaining -= bytes;
+			}
+			long charged = memory.usedBytes();
+			var positive = evaluate(reader, "CONTAINS(STR(?o), 'com')", total - misses)
+					.explain(Explanation.Level.Telemetry)
+					.toGenericPlanNode();
+			assertThat(work(positive, "predicateTrigramCountsActual")).isOne();
+			assertThat(work(positive, "predicatePostingCountsActual")).isZero();
+			assertThat(work(positive, "lexicalProbeValuesVerifiedActual")).isZero();
+			check(reader, NEGATIVE, misses, true);
+			// Neither the raw trigram nor its complement proves an endpoint.
+			check(reader, "!STRENDS(STR(?o), 'com')", total, false);
+			// A fresh longer needle has no learned total. Refusing enumeration must
+			// leave the complete input for fallback, including both copies of this hit.
+			evaluate(reader, "CONTAINS(STR(?o), 'comcom0')", 2);
+			assertThat(memory.usedBytes()).isEqualTo(charged);
+		} finally {
+			held.forEach(LmdbQueryMemoryManager.QueryLedger::close);
+		}
+		assertThat(memory.usedBytes()).isEqualTo(initial);
 	}
 
 	private static void check(RepositoryConnection connection, String filter, int expected, boolean exact) {

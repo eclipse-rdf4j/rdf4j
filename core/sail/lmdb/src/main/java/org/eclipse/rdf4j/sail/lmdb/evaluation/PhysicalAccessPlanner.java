@@ -139,6 +139,7 @@ final class PhysicalAccessPlanner {
 		}
 		var choices = alternatives(request, request.row().source.accessMetadata());
 		PhysicalAccessPlan selected = null;
+		LmdbNativeWork.RowBounds bounds = null;
 		double best = Double.NaN;
 		for (var choice : choices) {
 			if (choice.kind() != Kind.LMDB_AUTO && denied.contains(choice.requirement())) {
@@ -151,7 +152,11 @@ final class PhysicalAccessPlanner {
 					|| request.pattern().hasDirectEstimateForBoundMask(request.mask(), request.row().source)
 							? choice.scan().outputRows()
 							: Double.NaN;
-			var bounds = LmdbNativeCostVectors.rowBounds(request.pattern(), request.row(), request.mask());
+			// All legal alternatives implement this occurrence on the same visible input.
+			// Obtain its bounds once, without sampling again for the fallback.
+			if (bounds == null) {
+				bounds = LmdbNativeCostVectors.rowBounds(request.pattern(), request.row(), request.mask());
+			}
 			double price = LmdbNativeStaticPrior.DEFAULT.expected(choice.work(rows, bounds));
 			if (selected == null || Double.isFinite(best) && price < best) {
 				selected = choice;

@@ -35,6 +35,7 @@ final class LmdbPostingGroupIntersection {
 	private int position;
 	private boolean rightFirst;
 	private boolean lastRightFirst;
+	private boolean probeBitmap;
 
 	/** The caller owns the reservation through the last read. A decline leaves both inputs untouched. */
 	static LmdbPostingGroupIntersection open(LmdbPostingGroup left, LmdbPostingGroup right, LongPredicate reserve,
@@ -87,8 +88,12 @@ final class LmdbPostingGroupIntersection {
 		boolean changed = rightFirst != lastRightFirst;
 		lastRightFirst = rightFirst;
 		driver.collect(0, count, checkpoint);
-		// Probe just the surviving occurrences when the driver is sparse.
-		if (!driver.dense) {
+		// A bitmap may still be cheap to enumerate after skipping physical gaps.
+		// Recheck this page before reusing the previous page's choice.
+		if (!driver.dense || (probeBitmap && driver.cheapProbes(count))) {
+			if (driver.dense) {
+				driver.unpackRanks();
+			}
 			int kept = 0;
 			int checks = 0;
 			boolean ordered = page.orderedRowIds();
@@ -111,9 +116,13 @@ final class LmdbPostingGroupIntersection {
 			return count - kept;
 		}
 		peer.collect(0, count, checkpoint);
-		// Both costs are now observable without sampling. A sparse peer would
-		// have needed at most one point check per survivor on the current driver.
-		if (!peer.dense && peer.size < driver.source.probes()) {
+		// Use only full observations to predict the next page. Prefer the cheaper
+		// side when its scan plus probes beats even the other's scan alone.
+		probeBitmap = driver.cheapProbes(count) && driver.probeWork() < peer.scanWork();
+		if (!probeBitmap && peer.dense && peer.cheapProbes(count) && peer.probeWork() < driver.scanWork()) {
+			rightFirst = !rightFirst;
+			probeBitmap = true;
+		} else if (!probeBitmap && !peer.dense && peer.size < driver.source.probes()) {
 			rightFirst = !rightFirst;
 		}
 		if (telemetry != null) {
@@ -240,6 +249,29 @@ final class LmdbPostingGroupIntersection {
 
 		Side(LmdbPostingGroup source) {
 			this.source = source;
+		}
+
+		private long scanWork() {
+			return source.probes() + source.visited();
+		}
+
+		private long probeWork() {
+			// One row read and one peer check per survivor before any peer gap skips.
+			return scanWork() + 2L * size;
+		}
+
+		private boolean cheapProbes(int count) {
+			// Require at least a twofold saving over a full, pointwise scan.
+			return size <= ranks.length && probeWork() <= count;
+		}
+
+		private void unpackRanks() {
+			int out = 0;
+			for (int i = 0; out < size; i++) {
+				for (long word = bits[i]; word != 0; word &= word - 1) {
+					ranks[out++] = i * Long.SIZE + Long.numberOfTrailingZeros(word);
+				}
+			}
 		}
 
 		void reset(AdjacencyPageCursor page, int count) {

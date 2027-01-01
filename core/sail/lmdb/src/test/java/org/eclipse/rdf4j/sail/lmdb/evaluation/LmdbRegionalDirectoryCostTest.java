@@ -84,6 +84,18 @@ class LmdbRegionalDirectoryCostTest {
 	}
 
 	@Test
+	void repeatedLossesOnlyDelayTheNextTrial() {
+		var cost = DirectoryCost.MEMBERSHIP;
+		assertThat(cost.nextRangeProbe(0, ~0, 2048, 0)).isEqualTo(64);
+		assertThat(cost.nextRangeProbe(64, 65, 2048, 1)).isEqualTo(192);
+		assertThat(cost.nextRangeProbe(192, ~192, 2048, 2)).isEqualTo(448);
+		assertThat(cost.nextRangeProbe(448, 704, 2048, 2)).isEqualTo(704);
+		assertThat(cost.nextRangeProbe(704, 704, 2048, 2)).isEqualTo(2048);
+		assertThat(cost.nextRangeProbe(Integer.MAX_VALUE - 64, ~(Integer.MAX_VALUE - 64),
+				Integer.MAX_VALUE, 2)).isEqualTo(Integer.MAX_VALUE);
+	}
+
+	@Test
 	void rangeCreditRequiresObservedAdditionalMisses() {
 		var price = DirectoryCost.MEMBERSHIP;
 		assertThat(price.continueRanges(0)).isFalse();

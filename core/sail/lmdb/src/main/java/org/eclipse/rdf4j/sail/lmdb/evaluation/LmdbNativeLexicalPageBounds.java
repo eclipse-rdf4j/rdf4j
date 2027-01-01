@@ -1060,9 +1060,13 @@ final class LmdbNativeLexicalPageBounds {
 				&& (predicate == null || bySubject && predicate.iriPrefix() == null)) {
 			return null;
 		}
-		long bytes = 65536L + 4096L + (postings ? LmdbNativeStructuralFilter.WORKSPACE_BYTES : 0L)
+		long workspace = (postings ? LmdbNativeStructuralFilter.WORKSPACE_BYTES : 0L)
 				+ (union != null ? union.bytes()
 						: recipe == null ? 0 : LmdbNativeLexicalCandidates.WORKSPACE_BYTES);
+		// An exact weighted total uses only the probe, including when the visible
+		// generation corrects it. Charge enumeration before opening any candidates.
+		boolean deferWorkspace = !distinct && union == null && trigram != 0 && workspace > 0;
+		long bytes = 65536L + 4096L + (deferWorkspace ? 0 : workspace);
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes)) {
 			if (memory == null) {
 				return null;
@@ -1121,6 +1125,9 @@ final class LmdbNativeLexicalPageBounds {
 					// Learned totals and page reductions count statements. Only the verified posting cursor
 					// yields each visible incoming object once, independently of its fanout.
 					long hits = !distinct && union == null && trigram != 0 ? view.trigramCount(trigram) : -1;
+					if (hits < 0 && deferWorkspace && !memory.tryGrowIfAvailable(workspace)) {
+						return null;
+					}
 					if (hits < 0 && (recipe != null || union != null)) {
 						var candidates = union != null ? union.resolve(view, row)
 								: LmdbNativeLexicalCandidates.resolvePage(view, recipe, row,

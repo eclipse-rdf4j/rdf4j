@@ -530,13 +530,20 @@ final class LmdbNativeLexicalCandidates {
 
 			// This schedules a probe only. Never advance the consumer past a possible hit.
 			int nextRangeProbe(int from, int stop, int end) {
+				return nextRangeProbe(from, stop, end, 0);
+			}
+
+			// Repeated isolated misses or survivors favour points. Keep a bounded
+			// opportunity to discover a new cluster within this same input batch.
+			int nextRangeProbe(int from, int stop, int end, int priorLosses) {
 				if (stop == from) {
 					return end;
 				}
 				if (stop > from && continueRanges(stop - from)) {
 					return stop;
 				}
-				return from + Math.min(SAMPLE, end - from);
+				int stride = Math.min(SAMPLE << Math.min(2, priorLosses), PostingFilter.WINDOW);
+				return from + Math.min(stride, end - from);
 			}
 		}
 
@@ -754,18 +761,19 @@ final class LmdbNativeLexicalCandidates {
 			if (regional == null) {
 				regional = new RegionalAccess();
 			}
-			if (join == null) {
-				regional.nextProbe = 0;
-			} else {
-				regional.nextProbe = DirectoryCost.MEMBERSHIP.resumeProbe(regional.fill, join.patternBatchVersion,
-						regional.nextProbe);
-				regional.fill = join.patternBatchVersion;
+			regional.nextProbe = join == null ? 0
+					: DirectoryCost.MEMBERSHIP.resumeProbe(regional.fill,
+							join.patternBatchVersion, regional.nextProbe);
+			if (regional.nextProbe == 0) {
+				regional.losses = 0;
+				regional.fill = join == null ? 0 : join.patternBatchVersion;
 			}
 			return regional;
 		}
 
 		private final class RegionalAccess implements IntToLongFunction, Runnable {
 			private int nextProbe;
+			private int losses;
 			private long fill;
 			private long[] quads;
 			private NativeBatch selection;
@@ -793,7 +801,14 @@ final class LmdbNativeLexicalCandidates {
 				selection = batch;
 				try {
 					int stop = LmdbLiteralPostingLookup.skipSelected(exclusions, this, from, end, this);
-					nextProbe = DirectoryCost.MEMBERSHIP.nextRangeProbe(from, stop, end);
+					nextProbe = DirectoryCost.MEMBERSHIP.nextRangeProbe(from, stop, end, losses);
+					if (stop != from) {
+						boolean profitable = stop > from && nextProbe == stop;
+						losses = profitable ? 0 : Math.min(2, losses + 1);
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, profitable
+								? "lexicalRegionalRangeWinsActual"
+								: "lexicalRegionalPointResumesActual", 1);
+					}
 					return stop;
 				} finally {
 					current = null;
@@ -2252,16 +2267,50 @@ final class LmdbNativeLexicalCandidates {
 		// The quote bounds the driver, not the number of IDs surviving all necessary
 		// windows. A regional point screen can use fewer windows than the stream.
 		// Try the full intersection only on a selective, unrestricted serial scan.
-		private static boolean tryIntersection(NativeAdjacency view, LexicalPostingProfile profile, RowState row) {
-			if (!Start.unrestricted(row) || view instanceof LmdbNativeKernelPartitions.PageWindowView
+		private static int intersectionCapacity(NativeAdjacency view, LexicalPostingProfile profile, RowState row) {
+			if (!Start.unrestricted(row)) {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIrIntersectionDemandDeclinesActual", 1);
+				return 0;
+			}
+			if (view instanceof LmdbNativeKernelPartitions.PageWindowView
 					|| view instanceof LmdbNativeKernelPartitions.KeyWindowView
 					|| view instanceof LmdbNativeKernelPartitions.RunWindowView
 					|| view.hasDeferredCounts() || !profile.independentDriver() || profile.maximumIds() <= CAPACITY
-					|| profile.minimumReads() <= 0 || profile.searchSteps() <= profile.maximumIds()) {
-				return false;
+					|| profile.minimumReads() <= 0 || profile.searchSteps() <= profile.maximumIds()
+					|| profile.sortUnits() < 0) {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIrIntersectionScopeDeclinesActual", 1);
+				return 0;
 			}
 			long keys = view.keyCount();
-			return profile.maximumIds() <= keys / 4 && profile.minimumReads() <= keys;
+			if (profile.maximumIds() > keys / 4 || profile.minimumReads() > keys) {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIrIntersectionDenseDeclinesActual", 1);
+				return 0;
+			}
+
+			// No cursor, dictionary samples or extra page reads for the comparison. The
+			// regional alternative is priced as one membership per visible root. Give
+			// the trial no credit for fewer residual checks or better page locality.
+			// Unknown survival: budget a full first batch sort before attempting, plus
+			// one ordered check per possible retained ID. Never size storage by a quote.
+			int capacity = view.pageCount() >= 4L * CAPACITY ? 8 * CAPACITY : CAPACITY;
+			var prior = LmdbNativeStaticPrior.DEFAULT;
+			double membership = prior.coefficient(Feature.MEMBERSHIP_TEST);
+			double regional = keys * membership;
+			double startup = prior.coefficient(Feature.OPEN)
+					+ profile.minimumReads() * prior.coefficient(Feature.DECODED_ROW)
+					+ profile.searchSteps() * membership
+					+ (profile.sortUnits() + (double) LIMIT * Integer.numberOfTrailingZeros(LIMIT))
+							* prior.coefficient(Feature.SORT_N_LOG2_N);
+			double trial = startup + Math.min(profile.maximumIds(), capacity) * membership;
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIrIntersectionQuotedWorkActual",
+					(long) trial);
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIrRegionalQuotedWorkActual",
+					(long) regional);
+			if (trial >= regional) {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIrIntersectionCostDeclinesActual", 1);
+				return 0;
+			}
+			return capacity;
 		}
 
 		private int seekHint;
@@ -2291,19 +2340,30 @@ final class LmdbNativeLexicalCandidates {
 					&& MembershipFilter.dualAccessEnabled()) {
 				var metadata = row.source.accessMetadata();
 				boolean lower = recipe.mode() == CaseMode.LOWER;
-				var profile = metadata == null || metadata.scope() == null ? null
-						: metadata.lexicalPostings(predicate, recipe.needle(), lower);
+				LexicalPostingProfile profile = null;
+				if (metadata != null && metadata.scope() != null) {
+					profile = metadata.residentResidualPosting(predicate, recipe.needle(), lower);
+					// Larger uncut compact spans may still clip to a small list. Preserve
+					// the execution-time choice, particularly under short demand.
+					if (profile == null || profile.maximumIds() > LIMIT) {
+						profile = metadata.lexicalPostings(predicate, recipe.needle(), lower);
+					} else {
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIrResidentQuotesActual", 1);
+					}
+				}
 				// A small list can be shared across workers. Keep the full-page learning
 				// opportunity for unbounded reductions when the list fits in that workspace.
 				if (profile != null && (profile.maximumIds() > CAPACITY || profile.minimumReads() > CAPACITY
 						|| row.remainingDemand().bounded() && profile.minimumReads() > LIMIT)) {
 					boolean attempted = false;
-					if (recipe.needle().length() > 3 && tryIntersection(view, profile, row)) {
+					int capacity = recipe.needle().length() > 3 ? intersectionCapacity(view, profile, row) : 0;
+					if (capacity > 0) {
 						// Bound the retained list by the scan geometry and 1 MiB. Also fund
 						// the input batch and a temporary array for the primitive sort.
-						int capacity = view.pageCount() >= 4L * CAPACITY ? 8 * CAPACITY : CAPACITY;
 						long retained = WINDOW_BYTES + 16L + (long) capacity * Long.BYTES;
 						long peak = retained + WORKSPACE_BYTES + (long) capacity * Long.BYTES;
+						LmdbNativeExplain.maxRuntimeMetric(row.telemetryTarget,
+								"lexicalIrIntersectionRequestedBytesActual", peak);
 						if (memory.tryReserve(peak)) {
 							attempted = true;
 							boolean complete = false;
@@ -2419,12 +2479,20 @@ final class LmdbNativeLexicalCandidates {
 			}
 			var stream = openBatches(view, recipe, row);
 			if (stream == null) {
+				if (streamOnly) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIrIntersectionUnavailableActual",
+							1);
+				}
 				return false;
 			}
 			long[] batch = new long[LIMIT];
 			int count;
 			while ((count = stream.applyAsInt(batch)) != 0) {
 				row.cursorCancellation().checkpointNow();
+				if (streamOnly && count > 0 && count <= batch.length) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIrIntersectionReadIdsActual",
+							count);
+				}
 				if (!append(batch, count)) {
 					if (streamOnly) {
 						if (count > 0 && count <= batch.length) {
