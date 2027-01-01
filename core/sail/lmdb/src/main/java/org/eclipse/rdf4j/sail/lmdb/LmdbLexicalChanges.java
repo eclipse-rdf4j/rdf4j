@@ -621,7 +621,8 @@ final class LmdbLexicalChanges implements AutoCloseable {
 					base.smallListEntries(), base.sortUnits(), base.searchSteps() + visits + checks, false);
 		}
 		if (incoming.versions == 0) {
-			return profile(source, rows.latestRowCount(), needle, lower);
+			return profile(source, rows.latestRowCount(), needle, lower,
+					partialOverlay(source, incoming) ? incoming : null, false);
 		}
 		return profile(source, incoming.versions, needle, lower, incoming, false);
 	}
@@ -763,17 +764,22 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 		boolean ordered = index.hasCompactPostings();
 		boolean deletionsOnly = source.foldedRanks != null && source.foldedRanks.onlyDeletedCorrections();
-		if (clean && overlayRows == 0 && partialAvailable(source, deletionsOnly)) {
+		if (partialAvailable(source, deletionsOnly) && (clean || partialOverlay(source, incoming))) {
 			var partial = source.partialPair;
 			var tail = partial.indexes().profile(needle, lower);
 			if (tail != null && tail.maximumIds() <= partialLimit(source)) {
 				long visits = tail.maximumIds() + partial.count();
 				long checks = membershipSteps(base.maximumIds(), previous, ordered)
 						+ membershipSteps(visits, previous, true);
-				return new LexicalPostingProfile(base.maximumIds() + Math.min(visits, previous),
+				long sort = (long) overlayRows * (Integer.SIZE - Integer.numberOfLeadingZeros(overlayRows));
+				checks += membershipSteps(base.maximumIds(), overlayRows, ordered)
+						+ membershipSteps(visits, overlayRows, true);
+				return new LexicalPostingProfile(base.maximumIds() + Math.min(visits, previous) + overlayRows,
 						Math.max(1L, base.minimumReads() + tail.minimumReads()),
 						base.smallListEntries() + tail.smallListEntries() + partial.count(),
-						base.sortUnits() + tail.sortUnits(), base.searchSteps() + tail.searchSteps() + visits + checks,
+						base.sortUnits() + tail.sortUnits() + sort,
+						base.searchSteps() + tail.searchSteps() + visits + checks + overlayRows
+								+ traversalSteps(incoming, 1),
 						false);
 			}
 		}
@@ -2025,6 +2031,16 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		}
 	}
 
+	// Stage all touched identities before consulting the folded proof. Keep the same
+	// one-commit bound as direct posting exceptions and never inspect a hidden suffix.
+	private static boolean partialOverlay(Plane source, Incoming incoming) {
+		if (source.partialPair == null || incoming == null || incoming.generations != 1 || incoming.historical()) {
+			return false;
+		}
+		var edit = incoming.rows.generation(0);
+		return edit.firstRevision() == edit.revision() && edit.rowCount() <= Long.SIZE;
+	}
+
 	private static boolean partialAvailable(Plane source, boolean deletionsOnly) {
 		return !deletionsOnly && source.partialPair != null && source.pairedCorrections == null
 				&& source.correctionIndex == null && source.changes != null && !source.changes.derived();
@@ -2138,7 +2154,10 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	// union, and historical readers include only versions visible at their pin.
 	private static CorrectionHits indexedCorrections(Plane source, Incoming incoming, String needle, boolean lower,
 			Runnable checkpoint, int suffix, boolean deletionsOnly) {
-		if (suffix < 0) {
+		boolean partial = partialAvailable(source, deletionsOnly) && partialOverlay(source, incoming);
+		if (partial) {
+			suffix = 0;
+		} else if (suffix < 0) {
 			return null;
 		}
 		int rows = incoming == null ? 0
@@ -2146,8 +2165,9 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		if (rows > BATCH_SIZE - suffix) {
 			return null;
 		}
-		var selection = deletionsOnly ? CorrectionHits.EMPTY
-				: source.correctionIndex.corrections(needle, lower, BATCH_SIZE - rows - suffix, checkpoint);
+		var selection = partial ? partialCorrections(source, needle, lower, checkpoint)
+				: deletionsOnly ? CorrectionHits.EMPTY
+						: source.correctionIndex.corrections(needle, lower, BATCH_SIZE - rows - suffix, checkpoint);
 		if (selection == null) {
 			return null;
 		}

@@ -2182,9 +2182,33 @@ class LmdbLaggingCorrectionIndexTest {
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.previewCorrections", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.dualAccess", value = "true")
 	void eighthCommitThenFoldKeepsOlderReadersExact(@TempDir File directory) throws Exception {
 		disrupted(new File(directory, "append"), Disruption.FOLD_APPEND);
 		disrupted(new File(directory, "remove"), Disruption.FOLD_REMOVE);
+	}
+
+	private static void checkBoundAndEnumerated(NativeAdjacency view, ValueStore values, Literal[] expected)
+			throws Exception {
+		assertThat(candidates(view)).isEqualTo(expected.length);
+		var screen = LmdbLiteralPostingLookup.exclusions(view, "helmet", false, bytes -> true);
+		assertThat(screen).isNotNull();
+		assertThat(screen.test(values.getId(replacement(5)))).isTrue();
+		var remaining = new HashSet<Long>();
+		for (var literal : expected) {
+			remaining.add(values.getId(literal));
+		}
+		var stream = view.lexicalCandidateBatches("helmet", false, null);
+		long[] ids = new long[LmdbLexicalChanges.BATCH_SIZE];
+		for (int n; (n = stream.applyAsInt(ids)) != 0;) {
+			assertThat(n).isBetween(1, ids.length);
+			for (int i = 0; i < n; i++) {
+				assertThat(remaining.remove(ids[i])).isTrue();
+				assertThat(screen.test(ids[i])).isFalse();
+			}
+		}
+		assertThat(remaining).isEmpty();
+		assertThat(LmdbLiteralPostingLookup.exclusions(view, "helmet", false, bytes -> false)).isNull();
 	}
 
 	private static void afterTwoEdits(RepositoryConnection writer, RepositoryConnection reader,
@@ -2271,6 +2295,37 @@ class LmdbLaggingCorrectionIndexTest {
 							.isEqualTo(expected.length);
 					assertThat(work(report, "lexicalCandidateIdsActual")).isEqualTo(expected.length);
 					assertThat(work(report, "lexicalProbeValuesVerifiedActual")).isEqualTo(expected.length);
+					checkBoundAndEnumerated(current, values, expected);
+					// Keep the eighth view pinned. Move an unknown key between graphs, or reintroduce
+					// the removed physical key through a different edge at the ninth revision.
+					writer.begin();
+					if (remove) {
+						writer.add(ITEM, LABEL, LAST, OTHER);
+					} else {
+						writer.remove(ITEM, LABEL, upper, OTHER);
+						writer.add(ITEM, LABEL, upper, ITEM);
+					}
+					writer.commit();
+					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+					assertThat(values.getId(LAST)).isEqualTo(removedId);
+					var ninthExpected = remove ? new Literal[] { STABLE, FIRST, LAST, upper } : expected;
+					var ninthPlan = results(writer, ninthExpected).explain(Explanation.Level.Telemetry)
+							.toGenericPlanNode();
+					assertThat(work(ninthPlan, "lexicalCandidateIdsActual")).isEqualTo(ninthExpected.length);
+					assertThat(work(ninthPlan, "lexicalProbeValuesVerifiedActual")).isEqualTo(ninthExpected.length);
+					results(reader, STABLE, FIRST, LAST, upper);
+					try (var ninth = direct.acquire(start + 9);
+							var changed = direct.adjacency(ninth, predicate, false, true)) {
+						assertThat(ninth.base()).isSameAs(base);
+						if (remove) {
+							assertThatThrownBy(() -> changed.lexicalCandidateBatches("helmet", false, () -> {
+								throw new CancellationException();
+							})).isInstanceOf(CancellationException.class);
+						}
+						checkBoundAndEnumerated(changed, values, ninthExpected);
+						checkBoundAndEnumerated(current, values, expected);
+						assertThat(current.find(removedId) == NativeAdjacency.NOT_FOUND).isEqualTo(remove);
+					}
 					pinned = account.totalChargedBytes();
 					System.out.printf("FOLD8 remove=%s before=%d pinned=%d reads=%d changes=%d indexed=%s "
 							+ "live=%d folded=%d actual=%d verified=%d%n", remove, before, pinned,

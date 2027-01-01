@@ -54,7 +54,7 @@ public final class LmdbLiteralPostingLookup {
 		if (local.basePostingKeysVisible()) {
 			touched = null;
 		} else if (local instanceof LmdbDirectNativeAdjacency direct && dualAccessEnabled()
-				&& changes != null && facts.pairedCorrections != null) {
+				&& changes != null && (facts.pairedCorrections != null || facts.partialPair != null)) {
 			touched = direct.postingExceptions(reserve);
 			if (touched == null) {
 				return null;
@@ -113,7 +113,7 @@ public final class LmdbLiteralPostingLookup {
 		} else {
 			fenced = null;
 		}
-		var partial = touched == null ? facts.partialPair : null;
+		var partial = facts.partialPair;
 		var pair = partial == null ? facts.pairedCorrections : partial.indexes();
 		LongPredicate edits = fenced == null ? null : pairedMisses(pair, needle, lower, reserve);
 		long predicate = local.summaryPredicate();
