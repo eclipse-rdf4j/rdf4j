@@ -1218,7 +1218,9 @@ final class MinusCursor implements FactorizedRowCursor {
 			// emit a row with those variables unbound. Use the cheap existence probe while membership admission warms
 			// up; only the eventual membership build performs the unbound sweep.
 			PatternPlan pattern = (PatternPlan) right;
-			try (PatternCursor cursor = pattern.openRawForExistence(row)) {
+			PatternCursor cursor = pattern.openRawForExistence(row);
+			Throwable primary = null;
+			try {
 				boolean matched = false;
 				long[] quad;
 				// The raw cursor applies neither the named-graph scope nor a repeated variable; binding a quad does.
@@ -1231,6 +1233,11 @@ final class MinusCursor implements FactorizedRowCursor {
 				}
 				membershipProbe.recordDirectResult(matched);
 				return matched;
+			} catch (IOException | RuntimeException | Error failure) {
+				primary = failure;
+				throw failure;
+			} finally {
+				KernelRuntime.closeCursor(cursor, primary);
 			}
 		}
 		boolean adjacencyEligible = adjacencyProbe != null && assuredRight;
@@ -1303,9 +1310,7 @@ final class MinusCursor implements FactorizedRowCursor {
 		NativeRowDemand previousDemand = row.demand;
 		row.demand = NativeRowDemand.FIRST;
 		try {
-			try (RowCursor cursor = right.open(row)) {
-				return cursor.next();
-			}
+			return probeRight(true, 0L);
 		} finally {
 			row.demand = previousDemand;
 			restoreSlots(clearedCount);
@@ -1326,36 +1331,50 @@ final class MinusCursor implements FactorizedRowCursor {
 		NativeRowDemand previousDemand = row.demand;
 		row.demand = leftBoundMask == 0L ? NativeRowDemand.ALL : NativeRowDemand.FIRST;
 		try {
+			return probeRight(false, leftBoundMask);
+		} finally {
+			row.demand = previousDemand;
+			restoreSlots(clearedCount);
+		}
+	}
+
+	private boolean probeRight(boolean correlated, long leftBoundMask) throws IOException {
+		RowCursor cursor = right.open(row);
+		Throwable primary = null;
+		try {
+			if (correlated) {
+				return cursor.next();
+			}
 			// SPARQL MINUS evaluates the right side independently, then tests compatibility per solution. Correlating
 			// shared left values into the right plan is usually a useful semi-join, but is unsound for alternatives
 			// that leave every shared variable unbound: such a row has an empty domain intersection and must not remove
 			// the left row. Iterate until a genuinely compatible right solution is found.
-			try (RowCursor cursor = right.open(row)) {
-				while (cursor.next()) {
-					LmdbNativeProbeDeadline.poll(++probePollTick);
-					row.cancellation.poll(probePollTick);
-					long overlap = leftBoundMask & boundComparisonMask();
-					if (overlap == 0L) {
-						continue;
-					}
-					boolean compatible = true;
-					for (int i = 0; i < sharedSlots.length; i++) {
-						int slot = sharedSlots[i];
-						if ((overlap >>> slot & 1L) != 0L && row.slots[slot] != leftSharedValues[i]
-								&& !sameTermByAuthority(row, row.slots[slot], leftSharedValues[i])) {
-							compatible = false;
-							break;
-						}
-					}
-					if (compatible) {
-						return true;
+			while (cursor.next()) {
+				LmdbNativeProbeDeadline.poll(++probePollTick);
+				row.cancellation.poll(probePollTick);
+				long overlap = leftBoundMask & boundComparisonMask();
+				if (overlap == 0L) {
+					continue;
+				}
+				boolean compatible = true;
+				for (int i = 0; i < sharedSlots.length; i++) {
+					int slot = sharedSlots[i];
+					if ((overlap >>> slot & 1L) != 0L && row.slots[slot] != leftSharedValues[i]
+							&& !sameTermByAuthority(row, row.slots[slot], leftSharedValues[i])) {
+						compatible = false;
+						break;
 					}
 				}
-				return false;
+				if (compatible) {
+					return true;
+				}
 			}
+			return false;
+		} catch (IOException | RuntimeException | Error failure) {
+			primary = failure;
+			throw failure;
 		} finally {
-			row.demand = previousDemand;
-			restoreSlots(clearedCount);
+			KernelRuntime.closeCursor(cursor, primary);
 		}
 	}
 

@@ -1336,6 +1336,85 @@ class LmdbNativeRowStepIterationTest {
 		assertThat(failure.getSuppressed()).containsExactly(deadline ? primary : cleanup);
 	}
 
+	@ParameterizedTest(name = "deadline={0}")
+	@ValueSource(booleans = { true, false })
+	void minusRawPatternPreservesCleanupFailure(boolean deadline) throws IOException {
+		RecordingNativeSource source = new RecordingNativeSource();
+		NativeSlotLayout layout = new NativeSlotLayout(Map.of("subject", 0, "object", 1), null);
+		layout.freeze(List.of("subject", "object"));
+		RowState row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		assertThat(LmdbNativeAggregateCompiler.initializeRow(row, row.base, source, layout)).isTrue();
+		RuntimeException primary = deadline ? LmdbNativeProbeDeadlineExceeded.INSTANCE
+				: new IllegalArgumentException("statement failure");
+		IllegalStateException cleanup = new IllegalStateException("raw pattern cleanup");
+		source.afterStatementNext = () -> {
+			throw primary;
+		};
+		source.afterStatementClose = () -> {
+			throw cleanup;
+		};
+		ValuesPlan left = new ValuesPlan(new ValuesRow[] { new ValuesRow(new int[] { 0 }, new long[] { 10L }) });
+		try (MinusCursor cursor = new MinusCursor(left.open(row), pattern(0, P1, 1), 1L, row)) {
+			assertThat(cursor.membershipProbe).isNotNull();
+			Throwable failure = catchThrowable(cursor::next);
+			assertThat(source.statementCalls).hasValue(1);
+			assertThat(source.closedIterators).hasValue(1);
+			assertThat(row.boundMask()).isEqualTo(1L);
+			assertThat(failure).isSameAs(deadline ? cleanup : primary);
+			assertThat(failure.getSuppressed()).containsExactly(deadline ? primary : cleanup);
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false, deadline", "true, deadline", "false, ordinary", "true, ordinary", "false, match",
+			"true, match" })
+	void namedExistsPreservesCleanupAfterDefaultGraphDecoy(boolean batch, String outcome) {
+		RecordingNativeSource source = new RecordingNativeSource();
+		NativeSlotLayout layout = new NativeSlotLayout(Map.of("subject", 0, "graph", 1), null);
+		layout.freeze(List.of("subject", "graph"));
+		RowState row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		assertThat(LmdbNativeAggregateCompiler.initializeRow(row, row.base, source, layout)).isTrue();
+		row.replaceSlot(0, 10L);
+		StatementPatternExistsFilter filter = new StatementPatternExistsFilter(source, Term.slot(0), Term.constant(P1),
+				Term.unbound(), Term.slot(1), ContextConstraint.UNRESTRICTED, true);
+		boolean deadline = outcome.equals("deadline");
+		boolean match = outcome.equals("match");
+		RuntimeException primary = deadline ? LmdbNativeProbeDeadlineExceeded.INSTANCE
+				: new IllegalArgumentException("statement failure");
+		IllegalStateException cleanup = new IllegalStateException("named graph cleanup");
+		AtomicInteger pulls = new AtomicInteger();
+		source.afterStatementNext = () -> {
+			if (pulls.incrementAndGet() == 2 && !match) {
+				throw primary;
+			}
+		};
+		if (!match) {
+			source.afterStatementClose = () -> {
+				throw cleanup;
+			};
+		}
+		Throwable failure = catchThrowable(() -> {
+			if (batch) {
+				NativeBatch input = new NativeBatch(2, 1);
+				input.set(0, 0, 10L);
+				input.set(1, 0, NativeLmdbQuerySource.UNKNOWN_ID);
+				assertThat(filter.selectBatch(input, new int[] { 0 }, 1, row)).isEqualTo(1);
+			} else {
+				assertThat(filter.accept(row)).isTrue();
+			}
+		});
+		assertThat(source.statementCalls).hasValue(1);
+		assertThat(source.hasCalls).hasValue(0);
+		assertThat(pulls).hasValue(2);
+		assertThat(source.closedIterators).hasValue(1);
+		if (match) {
+			assertThat(failure).isNull();
+		} else {
+			assertThat(failure).isSameAs(deadline ? cleanup : primary);
+			assertThat(failure.getSuppressed()).containsExactly(deadline ? primary : cleanup);
+		}
+	}
+
 	@Test
 	void nativeExistsFilterUsesBooleanCursorForPatternJoin() {
 		RecordingNativeSource source = new RecordingNativeSource();
@@ -2539,6 +2618,7 @@ class LmdbNativeRowStepIterationTest {
 		private final AtomicInteger lazyValueCalls = new AtomicInteger();
 		private final AtomicInteger closedIterators = new AtomicInteger();
 		private Runnable afterStatementNext;
+		private Runnable afterStatementClose;
 
 		private RecordingNativeSource() {
 			this(null, null);
@@ -2608,6 +2688,9 @@ class LmdbNativeRowStepIterationTest {
 					if (!closed) {
 						closed = true;
 						closedIterators.incrementAndGet();
+						if (afterStatementClose != null) {
+							afterStatementClose.run();
+						}
 					}
 				}
 			};

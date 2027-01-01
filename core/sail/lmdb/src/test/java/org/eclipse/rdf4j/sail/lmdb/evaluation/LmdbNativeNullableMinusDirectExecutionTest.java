@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFactorizedQuoteTest.row;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -23,6 +24,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryResults;
@@ -52,6 +54,44 @@ class LmdbNativeNullableMinusDirectExecutionTest {
 			+ "FILTER EXISTS { ?x :anchor :yes MINUS { ?x :anchor :yes . ?s :witness :yes } } }";
 	@TempDir
 	File directory;
+
+	@ParameterizedTest(name = "assured right={0}")
+	@ValueSource(booleans = { true, false })
+	void minusWitnessDeadlinePreservesCleanupAndRestoresBindings(boolean assured) throws Exception {
+		RowState row = row(mock(NativeLmdbQuerySource.class));
+		IllegalStateException cleanup = new IllegalStateException("MINUS cleanup");
+		AtomicInteger closes = new AtomicInteger();
+		NativeBooleanFilter filter = new NativeBooleanFilter() {
+			@Override
+			public boolean accept(RowState input) {
+				assertThat(input.demand).isSameAs(NativeRowDemand.FIRST);
+				assertThat(input.slots[1]).isEqualTo(LmdbNativeAggregateCompiler.UNKNOWN);
+				throw LmdbNativeProbeDeadlineExceeded.INSTANCE;
+			}
+
+			@Override
+			public void close() {
+				closes.incrementAndGet();
+				throw cleanup;
+			}
+		};
+		ValuesRow bound = new ValuesRow(new int[] { 0 }, new long[] { 10L });
+		ValuesRow unbound = new ValuesRow(new int[0], new long[0]);
+		ValuesPlan values = new ValuesPlan(assured ? new ValuesRow[] { bound } : new ValuesRow[] { bound, unbound });
+		FilterPlan right = new FilterPlan(values, filter, 1L);
+		ValuesPlan left = new ValuesPlan(
+				new ValuesRow[] { new ValuesRow(new int[] { 0, 1 }, new long[] { 10L, 20L }) });
+		try (MinusCursor cursor = new MinusCursor(left.open(row), right, 1L, row)) {
+			assertThat(cursor.assuredRightMask).isEqualTo(assured ? 1L : 0L);
+			Throwable failure = catchThrowable(cursor::next);
+			assertThat(closes).hasValue(1);
+			assertThat(row.demand).isSameAs(NativeRowDemand.ALL);
+			assertThat(row.boundMask()).isEqualTo(3L);
+			assertThat(row.slots).startsWith(10L, 20L);
+			assertThat(failure).isSameAs(cleanup);
+			assertThat(failure.getSuppressed()).containsExactly(LmdbNativeProbeDeadlineExceeded.INSTANCE);
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(ints = { 1, 2, 3 })

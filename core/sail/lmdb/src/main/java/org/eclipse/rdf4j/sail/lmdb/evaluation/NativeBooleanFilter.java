@@ -1021,7 +1021,9 @@ final class StatementPatternExistsFilter implements NativeBooleanFilter {
 				return false;
 			}
 			if (namedContextScope && context == UNKNOWN) {
-				try (RecordIterator records = source.statements(subj, pred, obj, context, null, cancellation)) {
+				RecordIterator records = source.statements(subj, pred, obj, context, null, cancellation);
+				Throwable primary = null;
+				try {
 					long[] quad;
 					int probePollTick = 0;
 					while ((quad = records.next()) != null) {
@@ -1033,6 +1035,11 @@ final class StatementPatternExistsFilter implements NativeBooleanFilter {
 						}
 					}
 					return false;
+				} catch (RuntimeException | Error failure) {
+					primary = failure;
+					throw failure;
+				} finally {
+					KernelRuntime.closeCursor(records, primary);
 				}
 			}
 			return source.has(subj, pred, obj, context, null, cancellation);
