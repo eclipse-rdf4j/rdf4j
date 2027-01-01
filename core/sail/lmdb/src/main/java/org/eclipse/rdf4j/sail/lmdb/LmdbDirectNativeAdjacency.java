@@ -1243,13 +1243,21 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		var generation = overlays.generation(0);
 		long rows = generation.rowCount();
 		if (generation.firstRevision() != generation.revision() || generation.revision() != base.baseRevision() + 1
-				|| rows <= 0 || rows > Long.SIZE || !reserve.test(32L + rows * Long.BYTES)) {
+				|| rows <= 0) {
+			return null;
+		}
+		var range = rows > Long.SIZE ? generation.previewIncomingRows(predicate) : null;
+		if (range != null) {
+			rows = range.visits();
+		}
+		if (rows > Long.SIZE || !reserve.test(32L + rows * Long.BYTES)) {
 			return null;
 		}
 		long[] ids = new long[(int) rows];
 		for (int i = 0; i < ids.length; i++) {
-			if (generation.rowPlaneAt(i) == plane && generation.rowPredicateAt(i) == predicate) {
-				ids[i] = generation.rowKeyAt(i);
+			int row = range == null ? i : range.rowAt(i);
+			if (generation.rowPlaneAt(row) == plane && generation.rowPredicateAt(row) == predicate) {
+				ids[i] = generation.rowKeyAt(row);
 			}
 		}
 		Arrays.sort(ids);

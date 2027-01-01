@@ -36,6 +36,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @Isolated
@@ -159,6 +160,13 @@ class LmdbPartialPairRestartTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.dualAccess", value = "true")
 	void cancelledSeventhAdditionStaysSelectiveAcrossReinsertion(@TempDir File directory) throws Exception {
 		build(directory, configuration(), Restart.CANCEL);
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 63, 64 })
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.dualAccess", value = "true")
+	void boundsLiveExceptionsByIncomingVisits(int fillers, @TempDir File directory) throws Exception {
+		build(directory, configuration(), Restart.CANCEL, false, fillers);
 	}
 
 	@Test
@@ -464,6 +472,11 @@ class LmdbPartialPairRestartTest {
 
 	private static void build(File directory, LmdbStoreConfig config, Restart scenario, boolean reopenCancelled)
 			throws Exception {
+		build(directory, config, scenario, reopenCancelled, 0);
+	}
+
+	private static void build(File directory, LmdbStoreConfig config, Restart scenario, boolean reopenCancelled,
+			int fillers) throws Exception {
 		boolean delete = scenario.delete();
 		int more = scenario.additions.length;
 		var store = new LmdbStore(directory, config);
@@ -627,23 +640,54 @@ class LmdbPartialPairRestartTest {
 				try (var folded = direct.acquire(start + 10);
 						var prior = direct.adjacency(folded, predicate, false, true)) {
 					assertThat(prior.find(restored)).isEqualTo(NativeAdjacency.NOT_FOUND);
+					// One outgoing row plus an incoming row per literal, including EXTRA.
+					writer.begin();
+					for (int i = 0; i < fillers; i++) {
+						writer.add(owner(MISS), LABEL, VF.createLiteral("filler value " + i, "nb"), ITEM);
+					}
 					writer.add(owner(MISS), LABEL, EXTRA, ITEM);
+					writer.commit();
 					assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 					assertThat(ids.getId(EXTRA)).isEqualTo(restored);
 					var live = Arrays.copyOf(expected, expected.length + 1);
 					live[expected.length] = EXTRA;
-					verify(writer, live, live.length);
+					if (fillers == 0) {
+						verify(writer, live, live.length);
+					} else {
+						results(writer, live);
+					}
 					try (var latest = direct.acquire(start + 11);
 							var current = direct.adjacency(latest, predicate, false, true)) {
 						assertThat(latest.base()).isSameAs(folded.base());
 						assertThat(merged.partialPair.unknown(restored)).isTrue();
 						assertThat(merged.partialPair.unknown(miss)).isFalse();
 						assertThat(current.size(current.find(restored))).isOne();
+						var directView = (LmdbDirectNativeAdjacency) current;
+						long[] charged = { 0 };
+						var keys = directView.postingExceptions(bytes -> {
+							charged[0] += bytes;
+							return true;
+						});
 						var screen = LmdbLiteralPostingLookup.exclusions(current, "helmet", false, bytes -> true);
-						assertThat(screen).isNotNull();
-						assertThat(screen.test(miss)).isTrue();
-						for (var hit : live) {
-							assertThat(screen.test(ids.getId(hit))).isFalse();
+						if (fillers == 64) {
+							assertThat(charged[0]).isZero();
+							assertThat(keys).isNull();
+							assertThat(screen).isNull();
+						} else {
+							if (fillers == 63) {
+								assertThat(keys).hasSize(64);
+								assertThat(charged[0]).isEqualTo(544);
+								assertThat(directView.postingExceptions(bytes -> false)).isNull();
+							}
+							assertThat(screen).isNotNull();
+							assertThat(screen.test(miss)).isTrue();
+							for (var hit : live) {
+								assertThat(screen.test(ids.getId(hit))).isFalse();
+							}
+							for (int i = 0; i < fillers; i++) {
+								assertThat(screen.test(ids.getId(VF.createLiteral("filler value " + i, "nb"))))
+										.isFalse();
+							}
 						}
 						assertThat(prior.find(restored)).isEqualTo(NativeAdjacency.NOT_FOUND);
 					}

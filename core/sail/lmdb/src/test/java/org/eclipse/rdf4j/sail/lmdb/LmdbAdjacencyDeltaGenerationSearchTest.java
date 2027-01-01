@@ -13,12 +13,15 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
 import java.util.List;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPublishedState.AdjacencyServingState;
 import org.junit.jupiter.api.Test;
 import org.junitpioneer.jupiter.RestoreSystemProperties;
 
@@ -196,6 +199,78 @@ class LmdbAdjacencyDeltaGenerationSearchTest {
 				assertThat(pair.rowAt(1)).isEqualTo(count - 1);
 			}
 		}
+	}
+
+	@Test
+	void postingExceptionsFenceTombstonesAcrossPackedOffsetLimit() {
+		int packedLimit = (1 << 21) - 1;
+		checkPostingOffsets(packedLimit, false);
+		checkPostingOffsets(packedLimit + 1, true);
+	}
+
+	private static void checkPostingOffsets(int count, boolean span) {
+		// Keep only primitive columns. The generation also charges a distinct-count column and
+		// a transient predicate sort buffer. Construct one generation at a time.
+		var account = new LmdbAdjacencyMemoryAccount(1L << 27);
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		long[] keys = new long[count];
+		byte[] planes = new byte[count];
+		long[] predicates = new long[count];
+		long[] runs = new long[count];
+		for (int i = 0; i < count; i++) {
+			keys[i] = i + 1L;
+			planes[i] = (byte) incoming;
+			predicates[i] = 3;
+		}
+		predicates[0] = predicates[count - 2] = predicates[count - 1] = 1;
+		predicates[1] = predicates[count - 3] = 2;
+		try (var baseArena = new LmdbAdjacencyArena(REGION_BYTES);
+				var catalog = LmdbAdjacencyArenaCatalog.of(baseArena)) {
+			var delta = new LmdbAdjacencyArena(REGION_BYTES);
+			var contexts = LmdbAdjacencyContextCatalog.base(delta, new long[0]);
+			var encoder = LmdbAdjacencyRunCodec.writingEncoder(contexts, delta);
+			encoder.accept(100L, 0L);
+			// Leave the penultimate row a tombstone. It must still escape negative posting proofs.
+			runs[0] = runs[count - 1] = encoder.finish().rootRef;
+			var generation = new LmdbAdjacencyDeltaGeneration(8L, delta, catalog.appendRetained(delta),
+					account.tryCharge(MemoryKind.DELTA, delta.capacityBytes()),
+					account.tryCharge(MemoryKind.JAVA_METADATA, LmdbAdjacencyDeltaGeneration.modeledJavaBytes(count)),
+					keys, planes, predicates, runs);
+			var overlays = new LmdbAdjacencyOverlaySet(new LmdbAdjacencyDeltaGeneration[] { generation }, contexts,
+					new long[0]);
+			try {
+				var base = mock(LmdbInMemoryAdjacencyIndex.class);
+				when(base.baseRevision()).thenReturn(7L);
+				var state = new LmdbAdjacencyPublishedState(1L, base, overlays, null, 8L, Long.MAX_VALUE,
+						AdjacencyServingState.ROW_EXACT, 7L, LmdbAdjacencyPlaneStatistics.empty());
+				try (var view = LmdbAdjacencyReadView.exact(8L, state, null);
+						var adjacency = new LmdbDirectNativeAdjacency(view, 1L, -1L, incoming,
+								new LmdbAdjacencyArenaCatalog[] { catalog, generation.catalog() }, contexts,
+								Runnable::run)) {
+					var range = generation.previewIncomingRows(1L);
+					assertThat(range.span()).isEqualTo(span);
+					assertThat(range.visits()).isEqualTo(span ? count : 3);
+					assertThat(range.rowAt(0)).isZero();
+					assertThat(range.rowAt(range.visits() - 2)).isEqualTo(count - 2);
+					assertThat(range.rowAt(range.visits() - 1)).isEqualTo(count - 1);
+					if (span) {
+						assertThat(adjacency.postingExceptions(bytes -> {
+							throw new AssertionError("unbounded span requested " + bytes + " bytes");
+						})).isNull();
+					} else {
+						assertThat(adjacency.postingExceptions(bytes -> bytes == 32L + 3L * Long.BYTES))
+								.containsExactly(1L, count - 1L, count);
+					}
+					adjacency.rebind(2L, -1L);
+					assertThat(adjacency.postingExceptions(bytes -> false)).isNull();
+					assertThat(adjacency.postingExceptions(bytes -> bytes == 32L + 2L * Long.BYTES))
+							.containsExactly(2L, count - 2L);
+				}
+			} finally {
+				overlays.release();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	@Test
