@@ -162,10 +162,10 @@ class LmdbValuesDualAccessTest {
 					check(writer, reference, text.replace("e-6", "474"), true);
 					limited(writer, text);
 				} else {
-					// The query may opt in after this snapshot was built without a directory.
+					// Query-time opt-in must use the existing feature, without rebuilding a directory.
 					System.setProperty("rdf4j.lmdb.adjacency.dualAccess", "true");
 					try {
-						check(writer, reference, text, false);
+						check(writer, reference, text, true);
 					} finally {
 						System.setProperty("rdf4j.lmdb.adjacency.dualAccess", "false");
 					}
@@ -214,9 +214,20 @@ class LmdbValuesDualAccessTest {
 							long probes = work(root, "lexicalMembershipProbesActual");
 							long reads = work(root, "lexicalDualBoundReadsActual")
 									+ work(root, "lexicalDualEmptyGroupsActual");
+							long carried = work(root, "lexicalDualCarriedMissesActual");
 							long calls = work(root, "nativeIrValueFilterEvaluationsActual");
 							String shape = route + " n=" + count + " needle=" + needle + " skew=" + skew;
-							System.out.printf("DA3price %s probes=%d reads=%d calls=%d%n", shape, probes, reads, calls);
+							System.out.printf("DA3price %s probes=%d reads=%d carried=%d calls=%d%n",
+									shape, probes, reads, carried, calls);
+							long sorted = work(root, "lexicalSortedMembershipProbesActual");
+							costs.assertThat(reads + carried + sorted).as(shape).isEqualTo(probes);
+							if (needle.equals("000") && count > 65) {
+								costs.assertThat(work(root, "lexicalDirectoryEnumerationsActual")).as(shape).isOne();
+								costs.assertThat(sorted).as(shape).isEqualTo(count - 64L);
+							}
+							if (skew) {
+								costs.assertThat(carried).as(shape).isZero();
+							}
 							boolean worthwhile = count > 65 && !needle.equals("helme");
 							costs.assertThat(attempts).as(shape).isEqualTo(worthwhile ? 1L : 0L);
 							if (!worthwhile) {
@@ -229,7 +240,8 @@ class LmdbValuesDualAccessTest {
 								costs.assertThat(probes).as(shape).isEqualTo(64L);
 								costs.assertThat(calls).as(shape).isEqualTo(count);
 							} else {
-								costs.assertThat(reads).as(shape).isEqualTo(count);
+								costs.assertThat(probes).as(shape).isEqualTo(count);
+								costs.assertThat(reads).as(shape).isBetween(1L, 32L);
 								costs.assertThat(calls).as(shape).isEqualTo(truth.size());
 							}
 							assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(baseline);
@@ -282,6 +294,7 @@ class LmdbValuesDualAccessTest {
 			assertThat(work(plan, "lexicalIrDirectoryAttemptsActual")).isZero();
 			assertThat(work(plan, "lexicalMembershipProbesActual")).isZero();
 			assertThat(work(plan, "lexicalDualBoundReadsActual")).isZero();
+			assertThat(work(plan, "lexicalDualCarriedMissesActual")).isZero();
 			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(baseline);
 		}
 	}
@@ -309,17 +322,21 @@ class LmdbValuesDualAccessTest {
 				assertThat(report.toString())
 						.contains("strategy: " + (strategy.equals("auto") ? "irKernel" : strategy));
 				long reads = work(root, "lexicalDualBoundReadsActual") + work(root, "lexicalDualEmptyGroupsActual");
+				long carried = work(root, "lexicalDualCarriedMissesActual");
 				long probes = work(root, "lexicalMembershipProbesActual");
 				long calls = work(root, "nativeIrValueFilterEvaluationsActual");
 				long terms = work(root, "nativeRowTermDomainEvaluationsActual");
-				System.out.printf("DA3 %s tag=%s numeric=%s dual=%s reads=%d probes=%d calls=%d terms=%d%n",
-						strategy, text.contains("urn:type"), text.contains("'474'"), dual, reads, probes, calls, terms);
+				System.out.printf("DA3 %s tag=%s numeric=%s dual=%s reads=%d carried=%d probes=%d calls=%d terms=%d%n",
+						strategy, text.contains("urn:type"), text.contains("'474'"), dual, reads, carried, probes,
+						calls,
+						terms);
 				if (!strategy.equals("auto")) {
 					String tier = strategy.endsWith("Interpreted") ? "Interpreted" : "Generated";
 					assertThat(work(root, "nativeIr" + tier + "FillEntriesActual")).as(strategy).isPositive();
 				}
 				if (dual) {
-					assertThat(reads).as(strategy).isGreaterThan(750);
+					assertThat(reads + carried).as(strategy).isEqualTo(probes);
+					assertThat(reads).as(strategy).isBetween(1L, 32L);
 					assertThat(probes).as(strategy).isGreaterThan(750);
 					assertThat(calls).as(strategy).isEqualTo(truth.size());
 					if (strategy.equals("irKernelInterpreted")) {
@@ -332,7 +349,7 @@ class LmdbValuesDualAccessTest {
 						assertThatThrownBy(rows::next).isInstanceOf(QueryInterruptedException.class);
 					}
 				} else {
-					assertThat(reads + probes).isZero();
+					assertThat(reads + carried + probes).isZero();
 					assertThat(calls).isGreaterThan(1024);
 				}
 				assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(baseline);

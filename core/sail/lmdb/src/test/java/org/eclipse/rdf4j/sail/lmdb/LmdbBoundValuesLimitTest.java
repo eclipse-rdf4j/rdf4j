@@ -107,6 +107,7 @@ class LmdbBoundValuesLimitTest {
 				assertThat(report.toString())
 						.contains("strategy: " + (strategy.equals("auto") ? "irKernel" : strategy));
 				long reads = work(root, "lexicalDualBoundReadsActual") + work(root, "lexicalDualEmptyGroupsActual");
+				long carried = work(root, "lexicalDualCarriedMissesActual");
 				long probes = work(root, "lexicalMembershipProbesActual");
 				long terms = work(root, "nativeRowTermDomainEvaluationsActual");
 				assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(baseline);
@@ -115,8 +116,9 @@ class LmdbBoundValuesLimitTest {
 						: "nativeIrGeneratedFillEntriesActual")).isPositive();
 				assertThat(calls).as("%s", report).isEqualTo(truth.size());
 				assertThat(terms).as("%s probes=%d reads=%d", strategy, probes, reads).isLessThan(256L);
-				assertThat(reads).isEqualTo(4098L);
-				assertThat(probes).isEqualTo(reads);
+				assertThat(probes).isEqualTo(4098L);
+				assertThat(probes).isEqualTo(reads + carried);
+				assertThat(reads).isBetween(1L, 8L);
 				assertThat(work(root, "lexicalIrDirectoryAttemptsActual")).isOne();
 				try (var partial = query.evaluate()) {
 					assertThat(partial.hasNext()).isTrue();
@@ -163,6 +165,7 @@ class LmdbBoundValuesLimitTest {
 					var root = report.toGenericPlanNode();
 					assertThat(work(root, "lexicalIrDirectoryAttemptsActual")).isZero();
 					assertThat(work(root, "lexicalDualBoundReadsActual")).isZero();
+					assertThat(work(root, "lexicalDualCarriedMissesActual")).isZero();
 					assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(before);
 					if (nullable) {
 						assertThat(report.toString()).contains("strategy: batch");

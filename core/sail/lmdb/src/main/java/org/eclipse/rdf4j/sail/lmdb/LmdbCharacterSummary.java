@@ -477,9 +477,9 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 		}
 	}
 
-	LongPredicate foldedExclusions(String needle, boolean lower, LongPredicate reserve, boolean mixedWeightsProven) {
-		return trigrams == null || mixedRoots != 0 && !mixedWeightsProven || compact != null || weight <= 0 ? null
-				: trigrams.foldedExclusions(needle, lower, reserve);
+	LongPredicate foldedExclusions(String needle, boolean lower, LongPredicate reserve, boolean correctionsGuarded) {
+		return trigrams == null || mixedRoots != 0 && !correctionsGuarded || compact != null || weight <= 0 ? null
+				: trigrams.boundExclusions(needle, lower, reserve);
 	}
 
 	boolean hasTrigrams() {

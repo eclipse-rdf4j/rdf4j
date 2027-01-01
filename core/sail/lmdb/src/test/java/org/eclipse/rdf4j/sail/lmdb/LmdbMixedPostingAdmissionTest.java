@@ -737,6 +737,21 @@ class LmdbMixedPostingAdmissionTest {
 				}
 				assertThat(mixed.changes).as("bounded resource corrections at fresh publication").isNotNull();
 				assertThat(mixed.changes.exceptionCount()).isEqualTo(exceptions);
+				long predicate = values.getId(vf.createIRI("urn:mixed"));
+				try (var pin = direct.acquire(base.baseRevision());
+						var view = direct.adjacency(pin, predicate, false, true)) {
+					var local = LmdbLiteralPostingLookup.exclusions(view, "helmet", true, bytes -> true);
+					assertThat(local).isNotNull();
+					for (int i = 0; i < exceptions; i++) {
+						assertThat(local.test(mixed.changes.keyAt(i))).isFalse();
+					}
+					long target = values.getId(vf.createLiteral("helmet-target"));
+					if (target <= 0) {
+						target = values.getId(vf.createLiteral("helmet-target", "no"));
+					}
+					assertThat(target).isPositive();
+					assertThat(local.test(target)).isFalse();
+				}
 				assertThat(second.toString()).contains("LEXICAL_CANDIDATES");
 				assertThat(second.toGenericPlanNode().getLongMetricActual("lexicalCandidateIdsActual"))
 						.isEqualTo(1L + exceptions);

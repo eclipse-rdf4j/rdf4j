@@ -3717,6 +3717,7 @@ final class LmdbNativePackedFtree {
 		final PatternRuntime[] constantPatterns;
 		final EdgeRuntime[] primaryEdges;
 		private long postingRejects;
+		private long directoryRejects;
 		final EdgeRuntime[][] constraintEdges;
 		final UnaryRuntime[][] unaryRuntimes;
 		final WitnessRuntime[][] witnessRuntimes;
@@ -4622,8 +4623,12 @@ final class LmdbNativePackedFtree {
 				return node.directFilter.test(value);
 			}
 			EdgeRuntime edge = primaryEdges[node.ordinal];
-			if (edge != null && edge.postingFilter != null && edge.postingFilter.rejects(value)) {
-				postingRejects++;
+			if (edge != null && edge.rejects(row, value)) {
+				if (edge.postingFilter != null) {
+					postingRejects++;
+				} else {
+					directoryRejects++;
+				}
 				node.filters[0].filter.recordPageOutcome(false, 1);
 				return false;
 			}
@@ -4696,6 +4701,10 @@ final class LmdbNativePackedFtree {
 				if (postingRejects != 0) {
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingRejectsActual",
 							postingRejects);
+				}
+				if (directoryRejects != 0) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipRejectedRowsActual",
+							directoryRejects);
 				}
 				if (failure instanceof RuntimeException problem)
 					throw problem;
@@ -5489,12 +5498,15 @@ final class LmdbNativePackedFtree {
 	}
 
 	static final class EdgeRuntime extends PatternRuntime {
+		private static final int SHORT_RUN_SAMPLE = 64;
 		final EdgePlan plan;
 		final ContextSpan scanSpan = new ContextSpan();
 		final NativeLmdbQuerySource.NativeAdjacency.BoundRunCursor cursor;
 		final boolean ordered;
 		private boolean checkedPosting;
 		private LmdbNativeLexicalCandidates.PostingFilter postingFilter;
+		private int shortRuns;
+		private LmdbNativeLexicalCandidates.MembershipFilter directory;
 		BorrowedFactorBatch.Source borrowedSource;
 		boolean borrowedSourceOpened;
 		BorrowedFactorBatch packedGroups;
@@ -5545,15 +5557,48 @@ final class LmdbNativePackedFtree {
 			long size = bind(parent);
 			if (size >= RUN_COPY_WINDOW && !checkedPosting && node.constraintEdges.length == 0) {
 				checkPosting(node, row, RUN_COPY_WINDOW, false);
+			} else if (size > 0 && !checkedPosting && node.filters.length == 1 && shortRuns < SHORT_RUN_SAMPLE
+					&& ++shortRuns == SHORT_RUN_SAMPLE && node.constraintEdges.length == 0 && screenable(node)
+					&& !row.remainingDemand().bounded()
+					&& LmdbNativeLexicalCandidates.MembershipFilter.dualAccessEnabled()
+					&& LmdbNativeValueRunExtrema.unrestricted(pattern)
+					&& LmdbNativeLexicalCandidates.anchors(node.filters[0].filter, node.slot) != null) {
+				// Many short fibers never reach the single-run threshold. Share one bound
+				// directory across this edge only, retaining the original filter on survivors.
+				directory = LmdbNativeLexicalCandidates.MembershipFilter.openBoundDirectory(
+						pattern.p.constant, node.slot, node.filters[0].filter, row);
 			}
 			return size;
 		}
 
+		private boolean rejects(RowState row, long value) {
+			if (postingFilter != null) {
+				return postingFilter.rejects(value);
+			}
+			if (directory == null) {
+				return false;
+			}
+			boolean reject = directory.rejects(row, value);
+			if (directory.sparseRejections()) {
+				directory.close();
+				directory = null;
+			}
+			return reject;
+		}
+
+		private boolean screenable(NodePlan node) {
+			return bySubject && pattern.o.slot == node.slot && node.directFilter == null
+					&& node.filters.length == 1 && node.filters[0].mask == (1L << node.slot)
+					&& node.unary.length == 0 && node.witnesses.length == 0;
+		}
+
 		private void checkPosting(NodePlan node, RowState row, int probes, boolean jointMisses) throws IOException {
 			checkedPosting = true;
-			if (bySubject && pattern.o.slot == node.slot && node.directFilter == null
-					&& node.filters.length == 1 && node.filters[0].mask == (1L << node.slot)
-					&& node.unary.length == 0 && node.witnesses.length == 0) {
+			if (directory != null) {
+				directory.close();
+				directory = null;
+			}
+			if (screenable(node)) {
 				postingFilter = jointMisses
 						? LmdbNativeLexicalCandidates.PostingFilter.openJointMisses(pattern,
 								node.filters[0].filter, row, probes)
@@ -5639,7 +5684,7 @@ final class LmdbNativePackedFtree {
 		}
 
 		void close() {
-			try (var posting = postingFilter) {
+			try (var posting = postingFilter; var membership = directory) {
 				if (cursor != null)
 					cursor.close();
 			} finally {

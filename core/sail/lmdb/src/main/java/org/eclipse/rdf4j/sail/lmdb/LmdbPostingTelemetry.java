@@ -32,6 +32,7 @@ final class LmdbPostingTelemetry {
 	private int dualOffset;
 	private int dualSize;
 	private long dualEnumerated;
+	private long dualFenceEntries;
 	private long dualBoundReads;
 	private long dualEmptyGroups;
 	private long dualEmptyRangeRows;
@@ -68,7 +69,7 @@ final class LmdbPostingTelemetry {
 	}
 
 	// Diagnostic identity only. Never retain a payload or use this token to establish correctness.
-	synchronized void slice(long[] owner, int start, int end, int enumerated) {
+	synchronized void slice(Object owner, int start, int end, int enumerated) {
 		if (dualOwner == 0) {
 			dualOwner = 1L + Integer.toUnsignedLong(System.identityHashCode(owner));
 			dualOffset = start;
@@ -81,9 +82,16 @@ final class LmdbPostingTelemetry {
 		}
 	}
 
+	// A range borrows one successor from its probed slice. Keep that physical
+	// visit in the total while distinguishing it from enumerating the list.
+	synchronized void fenceEntry() {
+		dualEnumerated++;
+		dualFenceEntries++;
+	}
+
 	// Attribute only the first compact owner's local cuts. Never combine ordinals
 	// from different owners. The identity token is diagnostic and cannot pin storage.
-	synchronized void region(long[] owner, long bit, boolean absent, int skipped) {
+	synchronized void region(Object owner, long bit, boolean absent, int skipped) {
 		long token = 1L + Integer.toUnsignedLong(System.identityHashCode(owner));
 		if (regionOwner == 0) {
 			regionOwner = token;
@@ -200,6 +208,7 @@ final class LmdbPostingTelemetry {
 			target.setLongMetricActual("lexicalDualOffsetActual", dualOffset);
 			target.setLongMetricActual("lexicalDualSizeActual", dualSize);
 			target.setLongMetricActual("lexicalDualEnumeratedActual", dualEnumerated);
+			target.setLongMetricActual("lexicalDualFenceEntriesActual", dualFenceEntries);
 			target.setLongMetricActual("lexicalDualBoundReadsActual", dualBoundReads);
 			target.setLongMetricActual("lexicalDualEmptyGroupsActual", dualEmptyGroups);
 			target.setLongMetricActual("lexicalDualEmptyRangeRowsActual", dualEmptyRangeRows);

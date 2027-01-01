@@ -15,6 +15,7 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.function.LongPredicate;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 
@@ -693,6 +694,40 @@ final class LmdbDigitPostings implements AutoCloseable {
 
 	long[] candidates(Probe probe) {
 		long[] result = new long[probe.entries + probe.otherEntries];
+		int unique = collect(probe, result);
+		return unique == result.length ? result : Arrays.copyOf(result, unique);
+	}
+
+	// Worker chunks are unordered and delta-coded without seek points. Decode once under
+	// the same combined 4096-entry ceiling as enumeration. Larger published regions support
+	// direct positioning and never enter this scratch path.
+	LmdbTrigramIndex.PhysicalScreen boundExclusions(String needle, int width, int limit, boolean allowRegion,
+			LongPredicate reserve) {
+		var probe = probe(needle, width, limit);
+		if (probe == null) {
+			var region = allowRegion ? large(needle) : null;
+			return region != null && reserve.test(256L) ? region::excludedUntil : null;
+		}
+		int entries = probe.entries + probe.otherEntries;
+		if (!reserve.test(256L + 2L * Long.BYTES * entries)) {
+			return null;
+		}
+		LmdbLexicalIdSort.checkpoint();
+		long[] ids = new long[entries];
+		int size = collect(probe, ids);
+		return (id, range) -> {
+			int at = Arrays.binarySearch(ids, 0, size, id);
+			if (at >= 0) {
+				return 0;
+			}
+			if (!range || id <= 0) {
+				return -1;
+			}
+			return ~at == size ? Long.MAX_VALUE : ids[~at];
+		};
+	}
+
+	private int collect(Probe probe, long[] result) {
 		int split = sorted(probe.key, result, 0);
 		int end = probe.otherEntries == 0 ? split : sorted(probe.otherKey, result, split);
 		int unique = 0;
@@ -714,7 +749,7 @@ final class LmdbDigitPostings implements AutoCloseable {
 			}
 			result[unique++] = id;
 		}
-		return unique == result.length ? result : Arrays.copyOf(result, unique);
+		return unique;
 	}
 
 	private int sorted(int key, long[] result, int start) {

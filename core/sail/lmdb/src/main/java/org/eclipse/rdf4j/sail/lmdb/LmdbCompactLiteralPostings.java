@@ -209,11 +209,17 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		return exclusions(needle, lower, false);
 	}
 
+	// A clean directory uses its exact slice, including for a singleton. Without
+	// cuts, fall back to the owner's ordered feature only on an enabled query.
+	GapScreen boundExclusions(String needle, boolean lower, boolean dual) {
+		return dual ? exclusions(needle, lower, slices == null && !singleGroup) : null;
+	}
+
 	GapScreen exclusions(String needle, boolean lower, boolean allowWholeFeature) {
 		var directory = slices;
-		// After a corrected snapshot is restored the live page cuts need not match these ranks.
-		// Search the original packed feature directly. The caller guards all changed identities.
-		if (directory == null && !singleGroup && (!allowWholeFeature || packed == null)) {
+		// A wider, refused, or restored directory need not have reusable cuts.
+		// Only the original owner's ranks may fence a walk. The caller clips edits.
+		if (directory == null && !singleGroup && !allowWholeFeature) {
 			return null;
 		}
 		var driver = probe(needle, lower, true);
@@ -226,7 +232,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		// owner can reuse its one global rank regardless of which shard contains it.
 		int soleRank = !singleGroup && allowWholeFeature && driver.size == 1 ? rankAt(driver.start) : -1;
 		if (soleRank >= 0 && telemetry != null) {
-			telemetry.slice(packed, driver.start, driver.start + 1, 1);
+			telemetry.slice(payload(), driver.start, driver.start + 1, 1);
 		}
 		return new GapScreen() {
 			private int hits;
@@ -286,7 +292,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				if (driver.size == 0 || (driver.groups & bit) == 0) {
 					if (telemetry != null) {
 						telemetry.emptyGroup();
-						telemetry.region(packed, bit, true, 0);
+						telemetry.region(payload(), bit, true, 0);
 					}
 					return interval(rank, fence) | Long.MIN_VALUE;
 				}
@@ -295,19 +301,19 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				int next = soleRank;
 				if (soleRank < 0) {
 					if (telemetry != null) {
-						telemetry.slice(packed, start, end, 0);
-						telemetry.region(packed, bit, false, 0);
+						telemetry.slice(payload(), start, end, 0);
+						telemetry.region(payload(), bit, false, 0);
 					}
 					next = locate(start, end, rank, fence);
 					if (range && telemetry != null && position < end && next != rank) {
-						telemetry.slice(packed, start, end, 1);
+						telemetry.fenceEntry();
 					}
 				}
 				if (next != rank) {
 					return interval(rank, next < rank ? fence : next);
 				}
 				int peer = driver.peerFeature;
-				if (peer < 0) {
+				if (peer < 0 && driver.peerSize == 0) {
 					return 0;
 				}
 				// Sample the second, fourth and every eighth driver hit. After a useful
@@ -316,24 +322,38 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				if (seen != 2 && seen != 4 && (seen & 7) != 0) {
 					return 0;
 				}
-				int other = directory == null ? (int) packed[peer] : directory.firstOffset(peer, bit);
-				int limit = directory != null ? directory.endOffset(peer, bit)
-						: peer + 1 == features ? used : (int) packed[peer + 1];
-				if (limit - other <= 8L * (end - start) && missing(rank, other, limit, telemetry)) {
-					hits = 1;
-					return -1;
+				int other;
+				int limit;
+				if (directory != null) {
+					other = directory.firstOffset(peer, bit);
+					limit = directory.endOffset(peer, bit);
+				} else if (packed != null) {
+					other = (int) packed[peer];
+					limit = peer + 1 == features ? used : (int) packed[peer + 1];
+				} else {
+					other = driver.peer;
+					limit = other + driver.peerSize;
 				}
-				return 0;
+				if (limit - other > 8L * (end - start)) {
+					return 0;
+				}
+				if (telemetry != null) {
+					telemetry.slice(payload(), other, limit, 0);
+				}
+				int at = rankLowerBound(other, limit, rank);
+				int peerRank = at == limit ? fence : rankAt(at);
+				if (peerRank == rank) {
+					return 0;
+				}
+				hits = 1;
+				// This mandatory peer excludes the interval even when the driver is dense.
+				// Leave the driver's seek position intact and clip edits in Buffered as usual.
+				if (range && telemetry != null && at < limit) {
+					telemetry.fenceEntry();
+				}
+				return interval(rank, peerRank);
 			}
 		};
-	}
-
-	private boolean missing(int rank, int start, int end, LmdbPostingTelemetry telemetry) {
-		if (telemetry != null) {
-			telemetry.slice(packed, start, end, 0);
-		}
-		int at = rankLowerBound(start, end, rank);
-		return at == end || rankAt(at) != rank;
 	}
 
 	LongPredicate buffered(GapScreen checked, LongPredicate reserve,
@@ -343,16 +363,9 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 
 	LongPredicate buffered(GapScreen checked, LongPredicate reserve,
 			LmdbLexicalChanges changes, long[] touched) {
-		int shift = strideShift();
-		// Restored corrections have no reusable group cuts. The sealed owner still
-		// provides exact ranks for bounded walks over a packed whole feature.
-		boolean corrected = changes != null || touched != null;
-		boolean whole = slices == null && packed != null && !singleGroup && corrected;
-		// The ordered walker checks each subsequent ID against its exact owner rank
-		// when a stride is unavailable, including before the first correction.
-		return whole || slices != null
-				? new Buffered(checked, reserve, shift, changes, touched)
-				: checked;
+		// Whole features and indexed slices share the same rank checks. The walker
+		// never infers an ID's membership from its physical distance alone.
+		return checked == null ? null : new Buffered(checked, reserve, strideShift(), changes, touched);
 	}
 
 	// The scalar screen guards the pinned predicate. Use only original owner ranks.
@@ -488,7 +501,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				if (gap < 0) {
 					telemetry.emptyGroupRows(i - 1);
 				}
-				telemetry.region(packed, slices == null ? 1L : 1L << slices.group(firstRank), false, i - 1);
+				telemetry.region(payload(), slices == null ? 1L : 1L << slices.group(firstRank), false, i - 1);
 			}
 			return from + i;
 		}
@@ -1446,6 +1459,10 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		}
 	}
 
+	private Object payload() {
+		return packed == null ? entries : packed;
+	}
+
 	private int rankAt(int index) {
 		if (packed == null) {
 			return entries[index] & ordinalMask;
@@ -1462,11 +1479,10 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 
 	private void copyIds(Probe probe, int start, long[] target, int out, int count) {
 		if (slices == null || count == 0) {
-			if (singleGroup && count > 0) {
+			if (count > 0) {
 				var telemetry = LmdbRuntimeProperties.active().postingTelemetry;
 				if (telemetry != null) {
-					int f = probe.feature;
-					telemetry.slice(packed, (int) packed[f], f + 1 == features ? used : (int) packed[f + 1], count);
+					telemetry.slice(payload(), probe.start, probe.start + probe.size, count);
 				}
 			}
 			copyRange(start, target, out, count);
@@ -1940,14 +1956,35 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		}
 		// A broad physical span can hide a cheap intersection across nonadjacent groups.
 		boolean broad = size > LmdbLexicalChanges.BATCH_SIZE && size > roots / 2;
-		if (size == roots || broad && (single || slices == null || peerFeature < 0)) {
+		if (size == roots || broad && (slices == null || peerFeature < 0)) {
 			return null;
 		}
 		long searches = 2L * probes * (Integer.SIZE - Integer.numberOfLeadingZeros(used));
 		if (single) {
+			if (broad) {
+				// A broad driver can still make a cheap bound screen when most groups
+				// lack another mandatory window. Read offsets only, never the payload.
+				long entries = 0;
+				for (long remaining = groups; remaining != 0; remaining &= remaining - 1) {
+					long bit = Long.lowestOneBit(remaining);
+					entries += slices.sliceSize(driverFeature, bit);
+					if (entries > LmdbLexicalChanges.BATCH_SIZE || entries > roots / 2) {
+						return null;
+					}
+				}
+			}
+			if (packed == null) {
+				// Raw features have no directory index. Reuse the two already bounded
+				// entry intervals rather than searching the feature keys per request.
+				return new Probe(start, size, peer, peerSize == roots ? 0 : peerSize, searches, -1, -1,
+						groups, size, size);
+			}
 			// Preserve the complete driver. Prefer a mandatory window at the opposite
 			// endpoint over an overlapping interior gram, ignoring repeated fingerprints.
 			int other = driverFeature == lastWindow ? firstWindow : lastWindow;
+			if (other == driverFeature) {
+				other = peerFeature;
+			}
 			int complement = other == driverFeature || size == 0 || groups == 0 ? -1 : other;
 			return new Probe(start, size, 0, 0, searches, driverFeature, complement, groups, size, size);
 		}
@@ -2175,7 +2212,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			int count = 0;
 			int work = 0;
 			long groups = remainingGroups;
-			var telemetry = slices == null && !singleGroup ? null : LmdbRuntimeProperties.active().postingTelemetry;
+			var telemetry = LmdbRuntimeProperties.active().postingTelemetry;
 			while (left < probe.size && right < probe.peerSize && count < limit) {
 				int leftEnd = probe.size;
 				int rightEnd = probe.peerSize;
@@ -2211,7 +2248,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 					}
 				}
 				if (telemetry != null && left > begin) {
-					telemetry.slice(packed, offset, leftEnd + probe.start, left - begin);
+					telemetry.slice(payload(), offset, leftEnd + probe.start, left - begin);
 				}
 				if (left == leftEnd || right == rightEnd) {
 					left = leftEnd;

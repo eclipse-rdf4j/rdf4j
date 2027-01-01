@@ -892,7 +892,10 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			}
 			return;
 		}
-		if (views[adjacency].hasDeferredCounts()) {
+		// Deferred outgoing counts do not invalidate the pinned incoming ID
+		// directory. For a full drain its opener fences all edited identities
+		// or declines. Keep short-demand setup on the stable-domain path.
+		if (views[adjacency].hasDeferredCounts() && demand.bounded()) {
 			return;
 		}
 		if (demand.bounded()) {
@@ -1011,6 +1014,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		private int unproductiveBudget = 64;
 		private long rejectsAtOpen;
 		private long[] ids;
+		private int postingHint;
 		private long probes;
 		private long rejects;
 		private int opens;
@@ -1037,7 +1041,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 				return false;
 			}
 			probes++;
-			if (Arrays.binarySearch(ids, object) >= 0) {
+			int at = LmdbNativeLexicalCandidates.postingPosition(ids, ids.length, postingHint, object);
+			postingHint = at;
+			if (at < ids.length && ids[at] == object) {
 				return false;
 			}
 			rejects++;
@@ -1510,6 +1516,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private static final class SharedRows implements PageProgram {
 		private final int filterId;
 		private final long[] ids;
+		private int postingHint;
 		private final int adjacency;
 		private final PageCandidates roots;
 		private long probes;
@@ -1544,7 +1551,9 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 		private boolean rejects(long id) {
 			probes++;
-			if (Arrays.binarySearch(ids, id) >= 0) {
+			int at = LmdbNativeLexicalCandidates.postingPosition(ids, ids.length, postingHint, id);
+			postingHint = at;
+			if (at < ids.length && ids[at] == id) {
 				return false;
 			}
 			rejected++;

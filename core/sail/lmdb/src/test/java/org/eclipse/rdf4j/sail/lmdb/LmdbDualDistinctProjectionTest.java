@@ -51,7 +51,7 @@ class LmdbDualDistinctProjectionTest {
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.dualAccess", value = "false")
-	void missingDirectoryKeepsDistinctFilter(@TempDir File directory) throws Exception {
+	void queryOptInAfterConstructionUsesExistingPayload(@TempDir File directory) throws Exception {
 		verify(directory, false);
 	}
 
@@ -79,10 +79,6 @@ class LmdbDualDistinctProjectionTest {
 			direct.awaitCompactionForTest();
 			direct.publishedStateForTest().base().awaitLexicalForTest();
 
-			// A query can opt in after construction. A missing directory must still decline safely.
-			if (!directoryBuilt) {
-				System.setProperty("rdf4j.lmdb.adjacency.dualAccess", "true");
-			}
 			var values = new StringBuilder("SELECT DISTINCT ?o WHERE { VALUES ?s { <urn:a> ");
 			for (int i = 10000; i < 11023; i++) {
 				values.append("<urn:miss").append(i).append("> ");
@@ -93,7 +89,11 @@ class LmdbDualDistinctProjectionTest {
 			values.append("<urn:miss60000> } ");
 			for (String tag : List.of("", "?s <urn:type> <urn:item> . ")) {
 				String text = values + tag + "?s <" + RDFS.LABEL + "> ?o FILTER(CONTAINS(LCASE(STR(?o)), 'e-6')) }";
-				check(writer, reference, text, softly, directoryBuilt, false);
+				if (!directoryBuilt && tag.isEmpty()) {
+					check(writer, reference, text, softly, false, false);
+					System.setProperty("rdf4j.lmdb.adjacency.dualAccess", "true");
+				}
+				check(writer, reference, text, softly, true, false);
 				if (directoryBuilt && tag.isEmpty()) {
 					check(writer, reference, text.replace("DISTINCT ?o", "DISTINCT (?o AS ?label)"), softly, true,
 							false);
@@ -115,7 +115,7 @@ class LmdbDualDistinctProjectionTest {
 	}
 
 	private static void check(RepositoryConnection writer, RepositoryConnection reference, String text,
-			SoftAssertions softly, boolean directoryBuilt, boolean limited) {
+			SoftAssertions softly, boolean enabled, boolean limited) {
 		var expected = reference.prepareTupleQuery(text);
 		expected.setIncludeInferred(false);
 		var bag = reference.prepareTupleQuery(text.replace("SELECT DISTINCT", "SELECT"));
@@ -144,11 +144,12 @@ class LmdbDualDistinctProjectionTest {
 				var root = report.toGenericPlanNode();
 				long probes = work(root, "lexicalMembershipProbesActual");
 				long reads = work(root, "lexicalDualBoundReadsActual") + work(root, "lexicalDualEmptyGroupsActual");
+				long carried = work(root, "lexicalDualCarriedMissesActual");
 				long calls = work(root, "nativeIrValueFilterEvaluationsActual");
 				long attempts = work(root, "lexicalIrDirectoryAttemptsActual");
-				String phase = route + " directory=" + directoryBuilt + " limited=" + limited + " alias="
+				String phase = route + " directory=" + enabled + " limited=" + limited + " alias="
 						+ text.contains("?label") + " tag=" + text.contains("urn:type") + " probes=" + probes
-						+ " reads=" + reads
+						+ " reads=" + reads + " carried=" + carried
 						+ " filters=" + calls + " attempts=" + attempts;
 				if (route.equals("auto")) {
 					softly.assertThat(report.toString()).as(phase).contains("strategy: irKernel");
@@ -157,16 +158,17 @@ class LmdbDualDistinctProjectionTest {
 					var tier = route.endsWith("Interpreted") ? "Interpreted" : "Generated";
 					softly.assertThat(work(root, "nativeIr" + tier + "FillEntriesActual")).as(phase).isPositive();
 				}
-				if (limited || !directoryBuilt) {
-					softly.assertThat(probes + reads).as(phase).isZero();
-					softly.assertThat(attempts).as(phase).isEqualTo(limited ? 0 : 1);
-					if (!directoryBuilt) {
+				if (limited || !enabled) {
+					softly.assertThat(probes + reads + carried).as(phase).isZero();
+					softly.assertThat(attempts).as(phase).isZero();
+					if (!enabled) {
 						softly.assertThat(calls).as(phase).isGreaterThan(1024);
 					}
 				} else {
 					softly.assertThat(attempts).as(phase).isOne();
 					softly.assertThat(calls).as(phase).isBetween(1L, 13L);
-					softly.assertThat(reads).as(phase).isGreaterThan(750);
+					softly.assertThat(reads + carried).as(phase).isEqualTo(probes);
+					softly.assertThat(reads).as(phase).isBetween(1L, 32L);
 					softly.assertThat(probes).as(phase).isGreaterThan(750);
 				}
 				try (var rows = query.evaluate()) {

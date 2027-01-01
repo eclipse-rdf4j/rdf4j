@@ -18,6 +18,22 @@ import org.junit.jupiter.api.Test;
 
 class LmdbRegionalDirectoryCostTest {
 	@Test
+	void adaptiveIntersectionRewindsAndPreservesDuplicatePositions() {
+		long[] ids = { Long.MIN_VALUE, -2, -1, 0, 1, 3, 3, 3, 4, 5, 6, 7, 8, 10, Long.MAX_VALUE };
+		for (int size = 0; size <= ids.length; size++) {
+			for (int hint = 0; hint <= ids.length; hint++) {
+				for (long id : new long[] { Long.MIN_VALUE, -3, -1, 0, 1, 2, 3, 5, 8, 9, 11, Long.MAX_VALUE }) {
+					int expected = 0;
+					while (expected < size && ids[expected] < id) {
+						expected++;
+					}
+					assertThat(LmdbNativeLexicalCandidates.postingPosition(ids, size, hint, id)).isEqualTo(expected);
+				}
+			}
+		}
+	}
+
+	@Test
 	void resumeCooldownOnlyInsideTheSameFill() {
 		var price = DirectoryCost.MEMBERSHIP;
 		int next = price.nextRangeProbe(10, ~10, 256);

@@ -703,8 +703,8 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 			if (first && posting == null && batch.selectedCount >= 64
 					&& (sharedLabels == null || readMask == (1L << labels.o.slot))
 					&& LmdbNativeValueRunExtrema.unrestricted(labels)) {
-				exclusions = LmdbNativeLexicalCandidates.MembershipFilter.openBatchExclusions(labels.p.constant,
-						labels.o.slot, filter, row, sharedLabels == null);
+				exclusions = LmdbNativeLexicalCandidates.MembershipFilter.openExclusions(labels.p.constant,
+						labels.o.slot, filter, row);
 			}
 			if (wildcard != null && exclusions == null) {
 				exclusions = wildcard.openBatch(batch, filter, row);

@@ -126,6 +126,7 @@ class LmdbValuesDualCountTest {
 				var root = report.toGenericPlanNode();
 				long probes = work(root, "lexicalMembershipProbesActual");
 				long reads = work(root, "lexicalDualBoundReadsActual") + work(root, "lexicalDualEmptyGroupsActual");
+				long carried = work(root, "lexicalDualCarriedMissesActual");
 				boolean selective = dual && count == 1033 && needle.equals("e-6") && !distinct;
 				if (!route.equals("auto")) {
 					assertThat(report.toString()).contains("strategy: " + route);
@@ -136,7 +137,7 @@ class LmdbValuesDualCountTest {
 					if (selective) {
 						assertThat(calls).as(name).isBetween(1L, 11L);
 					} else {
-						assertThat(probes + reads).as(name).isZero();
+						assertThat(probes + reads + carried).as(name).isZero();
 					}
 				} else if (selective) {
 					assertThat(report.toString()).contains("IN_MEMORY_ADJACENCY");
@@ -144,7 +145,10 @@ class LmdbValuesDualCountTest {
 				}
 				if (selective) {
 					assertThat(probes).as(name).isEqualTo(1033);
-					assertThat(reads).as(name).isEqualTo(probes);
+					assertThat(reads + carried).as(name).isEqualTo(probes);
+					if (!route.equals("auto")) {
+						assertThat(reads).as(name).isBetween(1L, 32L);
+					}
 				}
 				assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(baseline);
 			}

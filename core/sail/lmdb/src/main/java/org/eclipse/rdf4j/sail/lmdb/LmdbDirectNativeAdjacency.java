@@ -1293,6 +1293,50 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		return baseOnly || baseKeys != null && overlays.preservesRowKeys(snapshotRevision, plane, predicate);
 	}
 
+	// A large edit should not require a second copy of the incoming row directory.
+	// Prove uninterrupted capture at this cutoff once. Newer generations must
+	// never decide a historical lookup, even for a subsequently recycled ID.
+	LongPredicate livePostingTouches(LongPredicate reserve) {
+		ensureOpen();
+		if (baseOnly || applicableGenerationCount == 0 || plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+			return null;
+		}
+		var versions = overlays;
+		int count = applicableGenerationCount;
+		boolean latest = count == versions.generationCount();
+		if (!latest && count > Long.SIZE) {
+			return null;
+		}
+		long expected = base.baseRevision();
+		long visits = 0;
+		long bound = predicate;
+		int incoming = plane;
+		for (int i = 0; i < count; i++) {
+			var part = versions.generation(i);
+			if (part.firstRevision() != ++expected || part.revision() != expected || part.rowCount() == 0) {
+				return null;
+			}
+			var range = part.incomingCorrectionRows(bound);
+			if (range != null) {
+				visits += range.visits();
+			}
+		}
+		if (expected != snapshotRevision || visits <= Long.SIZE && count <= Long.SIZE || !reserve.test(64L)) {
+			return null;
+		}
+		if (latest) {
+			return id -> versions.findLatest(id, incoming, bound) != null;
+		}
+		return id -> {
+			for (int i = count - 1; i >= 0; i--) {
+				if (versions.generation(i).find(id, incoming, bound) != LmdbAdjacencyDeltaGeneration.NO_VERSION) {
+					return true;
+				}
+			}
+			return false;
+		};
+	}
+
 	// Include tombstones and context changes. A coalesced net change cannot
 	// prove that a physical ID was untouched between two publications.
 	long[] postingExceptions(LongPredicate reserve) {

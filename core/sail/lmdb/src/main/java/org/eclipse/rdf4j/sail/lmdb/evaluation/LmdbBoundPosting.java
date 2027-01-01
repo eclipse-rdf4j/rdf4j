@@ -12,7 +12,6 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
-import java.util.Arrays;
 import java.util.function.LongPredicate;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbLiteralPostingLookup;
@@ -38,6 +37,7 @@ final class LmdbBoundPosting implements AutoCloseable {
 	private static final int MAX_SURVIVORS = 4096;
 	private final Reservation memory;
 	private final long[] ids;
+	private int postingHint;
 	private final int slot;
 	private final Directory directory;
 	private int survivors;
@@ -164,7 +164,12 @@ final class LmdbBoundPosting implements AutoCloseable {
 	}
 
 	private boolean keep(long id) {
-		return id <= 0 || Arrays.binarySearch(ids, id) >= 0;
+		if (id <= 0) {
+			return true;
+		}
+		int at = LmdbNativeLexicalCandidates.postingPosition(ids, ids.length, postingHint, id);
+		postingHint = at;
+		return at < ids.length && ids[at] == id;
 	}
 
 	boolean rejects(RowState row) {

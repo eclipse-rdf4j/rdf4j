@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntPredicate;
 import java.util.function.LongConsumer;
+import java.util.function.LongPredicate;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
@@ -57,6 +58,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 	private static final int CAPACITY = 2048;
 	private static final int MAX_RESIDUAL_CHECKS = 256;
 	private static final int MAX_PRICED_BLOCKS = 2048;
+	private static final int DIRECT_BLOCK_LIMIT = 8;
 	private final TreeMap<Long, Segment> groups = new TreeMap<>();
 	private final LmdbAdjacencyMemoryAccount account;
 	private final AtomicInteger owners = new AtomicInteger(1);
@@ -1187,6 +1189,37 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			return bucket == 0 ? 0 : ends[bucket - 1];
 		}
 
+		boolean overlaps(long low, long high, long base) {
+			int at = Arrays.binarySearch(bases, low);
+			if (at < 0) {
+				at = ~at;
+			}
+			if (at < bases.length && bases[at] == base) {
+				at++;
+			}
+			return at < bases.length && bases[at] <= high;
+		}
+
+		int nextOffset(long base, int offset, int bucket) {
+			int group = Arrays.binarySearch(bases, base);
+			if (group < 0) {
+				return MASK + 1;
+			}
+			int position = group << SHIFT | offset;
+			int low = start(bucket);
+			int high = ends[bucket];
+			while (low < high) {
+				int mid = (low + high) >>> 1;
+				if (read(mid) < position) {
+					low = mid + 1;
+				} else {
+					high = mid;
+				}
+			}
+			int hit = low < ends[bucket] ? read(low) : -1;
+			return hit >>> SHIFT == group ? hit & MASK : MASK + 1;
+		}
+
 		long bytes() {
 			return charge.bytes() + (nativeOffsets == null ? 0 : nativeOffsets.charge.bytes());
 		}
@@ -1724,6 +1757,229 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		return keys == null ? null : new Selection(keys, checkpoint, visible);
 	}
 
+	// Successor alternatives and fingerprint collisions can only add survivors.
+	// The caller still evaluates the original filter.
+	LongPredicate boundExclusions(String needle) {
+		return boundExclusions(needle, false);
+	}
+
+	// A standalone point probe does not borrow a pinned view.
+	LongPredicate boundExclusions(String needle, boolean visibleIds) {
+		if (!tryRetain()) {
+			return null;
+		}
+		try {
+			var screen = boundExclusions(needle, visibleIds, bytes -> bytes <= 256);
+			return screen == null ? null : id -> {
+				if (!tryRetain()) {
+					return false;
+				}
+				try {
+					return screen.test(id);
+				} finally {
+					close();
+				}
+			};
+		} finally {
+			close();
+		}
+	}
+
+	// Borrow the immutable owner under the caller's snapshot pin. The same query reservation
+	// owns the optional block directory until the screen is released.
+	LmdbTrigramIndex.PhysicalScreen boundExclusions(String needle, boolean visibleIds, LongPredicate reserve) {
+		if (needle == null || needle.length() > Long.SIZE || owners.get() == 0) {
+			return null;
+		}
+		int[] keys = selectKeys(needle, null, visibleIds);
+		if (keys == null) {
+			return null;
+		}
+		int complete = keys.length - (partialLast(keys) ? 1 : 0);
+		int blocks = 0;
+		for (var run = runs; run != null; run = run.next) {
+			if (run.first == null) {
+				return null;
+			}
+			for (var block = run.first; block != null; block = block.next) {
+				LmdbLexicalIdSort.checkpoint();
+				if (++blocks == Integer.MAX_VALUE) {
+					return null;
+				}
+			}
+		}
+		// Include sort scratch as well as one reference and one fence per block.
+		boolean indexed = blocks > DIRECT_BLOCK_LIMIT;
+		if (!reserve.test(indexed ? 1024L + 32L * blocks : 256L)) {
+			return null;
+		}
+		var directory = indexed ? new BoundBlocks(runs, blocks) : null;
+		return (id, range) -> excludesBound(id, keys, complete, directory, range);
+	}
+
+	// Workers may share group bases and may overlap without having identical ranges. Subtree
+	// maxima prune disjoint block chains without transposing or copying a single posting.
+	private static final class BoundBlocks {
+		private final Block[] sorted;
+		private final long[] last;
+
+		BoundBlocks(Run runs, int count) {
+			sorted = new Block[count];
+			last = new long[count];
+			int at = 0;
+			for (var run = runs; run != null; run = run.next) {
+				for (var block = run.first; block != null; block = block.next) {
+					sorted[at++] = block;
+				}
+			}
+			Arrays.sort(sorted, (a, b) -> Long.compare(a.bases[0], b.bases[0]));
+			index(0, count);
+		}
+
+		private long index(int from, int to) {
+			if (from == to) {
+				return Long.MIN_VALUE;
+			}
+			int mid = (from + to) >>> 1;
+			long[] bases = sorted[mid].bases;
+			long limit = Math.max(index(from, mid), index(mid + 1, to));
+			last[mid] = Math.max(bases[bases.length - 1], limit);
+			return last[mid];
+		}
+
+		int next(int from, int to, long base, int offset, int bucket) {
+			int mid = (from + to) >>> 1;
+			if (from == to || sorted[from].bases[0] > base || last[mid] < base) {
+				return MASK + 1;
+			}
+			if ((mid & 63) == 0) {
+				LmdbLexicalIdSort.checkpoint();
+			}
+			int found = sorted[mid].nextOffset(base, offset, bucket);
+			if (found != offset) {
+				found = Math.min(found, next(from, mid, base, offset, bucket));
+			}
+			return found == offset ? found : Math.min(found, next(mid + 1, to, base, offset, bucket));
+		}
+
+		boolean overlaps(int from, int to, long low, long high, long base) {
+			int mid = (from + to) >>> 1;
+			return from < to && sorted[from].bases[0] <= high && last[mid] >= low
+					&& (sorted[mid].overlaps(low, high, base) || overlaps(from, mid, low, high, base)
+							|| overlaps(mid + 1, to, low, high, base));
+		}
+	}
+
+	private long excludesBound(long id, int[] keys, int complete, BoundBlocks directory, boolean range) {
+		if (id == 0 || owners.get() == 0 || missing) {
+			return 0;
+		}
+		long base = groupBase(id);
+		int offset = (int) (id >>> offsetShift(id)) & MASK;
+		var head = groups.get(base);
+		for (int i = 0; i < keys.length; i++) {
+			if (i == complete && unknownAt(base, offset)) {
+				return 0;
+			}
+			int entry = (keys[i] & ~MASK) | offset;
+			int next = MASK + 1;
+			int parts = 0;
+			for (var part = head; part != null && next != offset; part = part.next) {
+				if ((++parts & 63) == 0) {
+					LmdbLexicalIdSort.checkpoint();
+				}
+				next = Math.min(next, part.nextOffset(entry));
+			}
+			if (next != offset && runs != null) {
+				int bucket = entry >>> SHIFT;
+				next = Math.min(next, directory == null ? packedNext(base, offset, bucket)
+						: directory.next(0, directory.sorted.length, base, offset, bucket));
+			}
+			if (next != offset) {
+				return range && id > 0 ? fence(directory, id, base, next, i == complete) : -1;
+			}
+		}
+		return 0;
+	}
+
+	// Physical tags interleave. Within one aligned ordinary band, every possible group
+	// base belongs to one of these two short intervals, even for wider core literals.
+	private long fence(BoundBlocks directory, long id, long base, int next, boolean partial) {
+		long band = id & (-1L << (SHIFT + 8));
+		int coreShift = ValueIds.CORE_LITERAL_ORDINAL_SHIFT;
+		long core = id & (-1L << (SHIFT + coreShift));
+		if (overlaps(directory, band, band + 255, base)
+				|| overlaps(directory, core, core + (1L << coreShift) - 1, base)) {
+			return -1;
+		}
+		long last = band | ((1L << (SHIFT + 8)) - 1);
+		long stop = last == Long.MAX_VALUE ? last : last + 1;
+		if (next <= MASK) {
+			stop = Math.min(stop, restoreId(base, next));
+		}
+		if (partial) {
+			if (gapCount <= 0) {
+				return -1;
+			}
+			for (int i = 0; i < gapCount; i++) {
+				if (restoreId(gaps[i], gapSize() - 1) >= id) {
+					stop = Math.min(stop, gaps[i]);
+				}
+			}
+		}
+		return stop > id ? stop : -1;
+	}
+
+	private boolean overlaps(BoundBlocks directory, long low, long high, long base) {
+		Long first = groups.ceilingKey(low);
+		if (first != null && first == base) {
+			first = groups.higherKey(base);
+		}
+		if (first != null && first <= high) {
+			return true;
+		}
+		if (directory != null) {
+			return directory.overlaps(0, directory.sorted.length, low, high, base);
+		}
+		for (var run = runs; run != null; run = run.next) {
+			for (var block = run.first; block != null; block = block.next) {
+				if (block.overlaps(low, high, base)) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	private boolean unknownAt(long base, int offset) {
+		if (!uncertainGroup(base)) {
+			return false;
+		}
+		if (gapCount <= 0) {
+			return (unknownTiles & (1L << (offset >>> TILE_SHIFT))) != 0;
+		}
+		long start = restoreId(base, offset & -gapSize());
+		for (int i = 0; i < gapCount; i++) {
+			if (gaps[i] == start) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private int packedNext(long base, int offset, int bucket) {
+		int next = MASK + 1;
+		for (var run = runs; run != null; run = run.next) {
+			for (var block = run.first; block != null; block = block.next) {
+				next = Math.min(next, block.nextOffset(base, offset, bucket));
+				if (next == offset) {
+					return next;
+				}
+			}
+		}
+		return next;
+	}
+
 	// Defer a visibility walk until the other directories have had a chance to
 	// offer a complete stream. Select and report each window exactly once.
 	private record GroupPeer(LmdbLexicalAnchors owner, int key, long steps) {
@@ -1991,8 +2247,12 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		return ((int) (id >>> offsetShift(id)) & MASK) >>> 6;
 	}
 
+	private boolean uncertainGroup(long base) {
+		return base >= firstUnknown && base <= lastUnknown && (unknownGroups & groupBit(base)) != 0;
+	}
+
 	private boolean includeUnknown(long base, long[] target) {
-		if (base < firstUnknown || base > lastUnknown || (unknownGroups & groupBit(base)) == 0) {
+		if (!uncertainGroup(base)) {
 			return false;
 		}
 		if (gapCount > 0) {
@@ -3504,6 +3764,33 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				return slab.verifiedData().get(ENTRY, offset + at - 1) & 0xffffff;
 			}
 			return ((packed[at] & 255) << 16) | ((packed[at + 1] & 255) << 8) | (packed[at + 2] & 255);
+		}
+
+		private int nextOffset(int entry) {
+			if (!sealed) {
+				// An unfinished head has at most CAPACITY entries, in insertion order.
+				int next = MASK + 1;
+				for (int i = 0; i < size; i++) {
+					if (ids[i] >= entry && ((ids[i] ^ entry) & ~MASK) == 0) {
+						next = Math.min(next, ids[i] & MASK);
+					}
+				}
+				return next;
+			}
+			int start = 0;
+			int limit = size;
+			if (ids == null) {
+				int prefix = (entry >>> 24) ^ 128;
+				start = prefix == 0 ? 0 : end(prefix - 1);
+				limit = end(prefix);
+				entry &= 0xffffff;
+			}
+			int at = lowerBound(start, limit, entry);
+			if (at == limit) {
+				return MASK + 1;
+			}
+			int hit = ids == null ? suffix(at) : ids[at];
+			return ((hit ^ entry) & ~MASK) == 0 ? hit & MASK : MASK + 1;
 		}
 
 		private int occurrences(int key) {

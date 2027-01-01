@@ -39,6 +39,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private static final int ASCII_LETTERS = 52;
 	private static final int MAX_EXTRA = 76;
 	private static final int POSTING_LIMIT = 4096;
+	private static final int MAX_PROBE_DIRECTORY = 128;
 	private static final int LINEAR_SEEK_STEPS = 16;
 	// Bound the number of batches revisited by a probe, independent of the shared memory account.
 	private static final int MAX_BATCHES = 16;
@@ -1882,42 +1883,180 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		return first == 0 ? null : new SmallLists(first, scratch, bound, entries, sorting);
 	}
 
-	// Borrow complete folded lists on the pinned base. A failed offer leaves the
-	// caller's ordinary filter intact. Keep even the largest lookup directory bounded.
+	// Borrow the smallest complete short posting, including a wildcard or mixed
+	// window. The same selector supplies the enumeration path. Empty proofs are
+	// handled by that path, before opening a directory.
+	LongPredicate boundExclusions(String needle, boolean lower, LongPredicate reserve) {
+		return exclusions(needle, lower, reserve, true);
+	}
+
 	LongPredicate foldedExclusions(String needle, boolean lower, LongPredicate reserve) {
+		return exclusions(needle, lower, reserve, false);
+	}
+
+	private LongPredicate exclusions(String needle, boolean lower, LongPredicate reserve, boolean local) {
 		needle = postingNeedle(needle, lower);
-		if (!compatible || !hasText() || needle == null || needle.length() < 3 || needle.length() > Long.SIZE) {
+		if (!compatible || needle == null || needle.length() < (local ? 2 : 3)
+				|| needle.length() > Long.SIZE) {
 			return null;
 		}
-		// Leave complete small lists (including proven empty windows) to the ordinary
-		// membership path. A positive here still needs the original full expression.
-		if (needle.length() > 3 && smallLists(new SmallWindows(needle)) != null) {
+		if (local && excludesFiveDigitRun(needle)) {
+			if (!reserve.test(256L)) {
+				return null;
+			}
+			return (PhysicalScreen) (id, range) -> range && id > 0 ? Long.MAX_VALUE : -1;
+		}
+		if (!hasText()) {
+			return local && digits != null
+					? digits.boundExclusions(needle, digitWidth, POSTING_LIMIT, true, reserve)
+					: null;
+		}
+		var windows = new SmallWindows(needle);
+		int best = -1;
+		int size = Integer.MAX_VALUE;
+		for (int position; (position = windows.next()) >= 0;) {
+			if (windows.size == 0) {
+				return null;
+			}
+			if (windows.size < size) {
+				best = position;
+				size = windows.size;
+			}
+		}
+		if (local && digits != null && needle.length() >= digitWidth) {
+			var digit = digits.boundExclusions(needle, digitWidth, Math.min(POSTING_LIMIT, size - 1), best < 0,
+					reserve);
+			if (digit != null) {
+				return digit;
+			}
+		}
+		if (best < 0) {
+			return sealedExclusions(needle, reserve, local);
+		}
+		if (!local) {
 			return null;
 		}
+		var block = blocks[best >>> SHIFT];
+		int slot = best & (WIDTH - 1);
+		var list = block.postings[slot];
+		if (list != null && list.older != null) {
+			return splicedExclusions(list, reserve);
+		}
+		if (list != null && !list.ordered()) {
+			return unorderedSuffix(list, reserve);
+		}
+		if (!reserve.test(256L)) {
+			return null;
+		}
+		LmdbLexicalIdSort.checkpoint();
+		if (list != null) {
+			return segmentExclusions(list);
+		}
+		int start = slot * LIMIT;
+		int end = start + size;
+		return (PhysicalScreen) (id, range) -> {
+			long stop = Long.MAX_VALUE;
+			for (int i = start; i < end; i++) {
+				long candidate = block.ids[i];
+				if (candidate == id) {
+					return 0;
+				}
+				if (range && candidate > id && candidate < stop) {
+					stop = candidate;
+				}
+			}
+			return range ? stop : -1;
+		};
+	}
+
+	private LongPredicate sealedExclusions(String needle, LongPredicate reserve, boolean local) {
 		var lists = new Posting[4];
 		int count = sealedAnchors(needle, lists).count();
 		if (count == 0) {
-			return null;
-		}
-		var driver = lists[0];
-		if (!driver.extended()) {
-			if (driver.older != null) {
+			if (!local) {
 				return null;
 			}
-			if (needle.length() != 3) {
-				return count == 2 ? boundedPair(driver, lists[1], reserve) : null;
+			// Some identifiers and non-Latin terms have no ordinary folded
+			// window. Consult only a certified selection on this pinned owner.
+			var anchor = anchors == null ? null : anchors.boundExclusions(needle, true, reserve);
+			if (anchor == null && mixedRegions != null) {
+				anchor = mixedRegions.boundExclusions(needle, true, reserve);
 			}
+			return anchor;
+		}
+		var driver = lists[0];
+		if (local && driver.older == null && !driver.ordered()) {
+			return unorderedSuffix(driver, reserve);
+		}
+		if (driver.older == null && needle.length() > 3 && count > 1) {
+			for (int i = 1; i < count; i++) {
+				if (usefulPeer(driver, lists[i])) {
+					return boundedPair(driver, lists[i], reserve);
+				}
+			}
+		}
+		// A bounded multi-window driver without a useful peer loses the all-hit
+		// control. Preserve the existing price refusal for redundant windows.
+		if (!driver.extended() && needle.length() != 3 && (!local || count > 1)) {
+			return null;
 		}
 		if (driver.older != null) {
 			return splicedExclusions(driver, reserve);
 		}
 		// orderedFrames certifies only the sealed prefix. A backstep or overlap
 		// in the remaining live batch would invalidate a negative binary probe.
-		if (driver.sealed.count > POSTING_LIMIT || !driver.ordered()
-				|| !reserve.test(256L + Long.BYTES * (long) driver.sealed.count)) {
+		if (!driver.ordered() || !reserve.test(256L + directoryBytes(driver))) {
 			return null;
 		}
 		return segmentExclusions(driver);
+	}
+
+	// A worker can append an overlapping tail to an otherwise ordered chain.
+	// Borrow the entire ordered prefix and normalize only the disordered suffix.
+	// This is a union, so a rejection requires absence on both sides.
+	private static PhysicalScreen unorderedSuffix(Posting driver, LongPredicate reserve) {
+		var prefix = driver.sealed;
+		int size = driver.size;
+		while (prefix != null && !prefix.ordered) {
+			if (size > (MAX_BATCHES - 1) * POSTING_LIMIT) {
+				return null;
+			}
+			size += POSTING_LIMIT;
+			prefix = prefix.previous;
+		}
+		if (!reserve.test(256L + (long) size * Long.BYTES)) {
+			return null;
+		}
+		LmdbLexicalIdSort.checkpoint();
+		long[] tail = new long[size];
+		driver.copyTo(tail);
+		int out = driver.size;
+		for (var block = driver.sealed; block != prefix; block = block.previous) {
+			LmdbLexicalIdSort.checkpoint();
+			for (int i = 0; i < POSTING_LIMIT; i++) {
+				tail[out++] = block.id(i);
+			}
+		}
+		Arrays.sort(tail);
+		var head = prefix;
+		return (id, range) -> {
+			int at = Arrays.binarySearch(tail, id);
+			if (at >= 0) {
+				return 0;
+			}
+			long stop = ~at < tail.length ? positiveFence(tail[~at]) : Long.MAX_VALUE;
+			var block = head == null ? null : head.covering(id);
+			if (block != null) {
+				int hit = block.orderedSearch(id);
+				if (hit > 0) {
+					return 0;
+				}
+				if (range) {
+					stop = Math.min(stop, positiveFence(block.id(~hit)));
+				}
+			}
+			return range ? stop : -1;
+		};
 	}
 
 	// A physical gap never represents compact ranks. A scalar rejection returns
@@ -1940,18 +2079,24 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	// Each folded window is necessary, but neither proves a match. Avoid probing a
 	// much broader peer or two likely redundant lists. Equal fences only decline
 	// this optional screen and never certify membership.
+	private static boolean usefulPeer(Posting driver, Posting peer) {
+		return peer.older == null && peer.batches() <= 4L * driver.batches()
+				&& (driver.entries() != peer.entries() || driver.sealed.base != peer.sealed.base
+						|| driver.id(driver.size - 1) != peer.id(peer.size - 1))
+				&& peer.ordered();
+	}
+
+	private static long directoryBytes(Posting part) {
+		return part.sealed == null || part.sealed.count > MAX_PROBE_DIRECTORY ? 0
+				: Long.BYTES * (long) part.sealed.count;
+	}
+
 	private static LongPredicate boundedPair(Posting driver, Posting peer, LongPredicate reserve) {
-		if (peer.older != null || peer.extended() || peer.batches() > 4 * driver.batches()
-				|| driver.entries() == peer.entries() && driver.sealed.base == peer.sealed.base
-						&& driver.id(driver.size - 1) == peer.id(peer.size - 1)
-				|| !driver.ordered() || !peer.ordered()) {
-			return null;
-		}
-		if (!reserve.test(256L + Long.BYTES * (long) driver.sealed.count)) {
+		if (!driver.ordered() || !reserve.test(256L + directoryBytes(driver))) {
 			return null;
 		}
 		var first = segmentExclusions(driver);
-		if (!reserve.test(320L + Long.BYTES * (long) peer.sealed.count)) {
+		if (!reserve.test(320L + directoryBytes(peer))) {
 			return first;
 		}
 		var second = segmentExclusions(peer);
@@ -1965,19 +2110,18 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	// before borrowing independent block directories, with one bounded reservation for all of them.
 	private static PhysicalScreen splicedExclusions(Posting driver, LongPredicate reserve) {
 		int count = 0;
-		int blocks = 0;
+		long directory = 0;
 		for (var part = driver; part != null; part = part.older) {
-			int local = part.sealed == null ? 0 : part.sealed.count;
-			if (++count > 32 || local > POSTING_LIMIT - blocks || !part.ordered()) {
+			if (++count > 32 || !part.ordered()) {
 				return null;
 			}
-			blocks += local;
+			directory += directoryBytes(part);
 			var older = part.older;
 			if (older != null && Long.compareUnsigned(older.id(older.size - 1), part.firstLocalId()) >= 0) {
 				return null;
 			}
 		}
-		if (!reserve.test(256L + 256L * count + Long.BYTES * (long) blocks)) {
+		if (!reserve.test(256L + 256L * count + directory)) {
 			return null;
 		}
 		var probes = new PhysicalScreen[count];
@@ -2008,8 +2152,10 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	}
 
 	private static PhysicalScreen segmentExclusions(Posting driver, long last) {
-		var blocks = new LmdbLexicalPostingBlock[driver.sealed == null ? 0 : driver.sealed.count];
-		for (var block = driver.sealed; block != null; block = block.previous) {
+		LmdbLexicalIdSort.checkpoint();
+		boolean linked = driver.sealed != null && driver.sealed.count > MAX_PROBE_DIRECTORY;
+		var blocks = new LmdbLexicalPostingBlock[linked || driver.sealed == null ? 0 : driver.sealed.count];
+		for (var block = linked ? null : driver.sealed; block != null; block = block.previous) {
 			if (Thread.currentThread().isInterrupted()) {
 				throw new CancellationException();
 			}
@@ -2027,7 +2173,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 					high = mid;
 				}
 			}
-			var block = low == blocks.length ? null : blocks[low];
+			var block = linked ? driver.sealed.covering(id) : low == blocks.length ? null : blocks[low];
 			boolean excluded = block != null ? Long.compareUnsigned(id, block.base) < 0
 					: Long.compareUnsigned(id, last) > 0 || Long.compareUnsigned(id, driver.id(0)) < 0;
 			if (telemetry != null) {
@@ -3563,12 +3709,8 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			if (sealed == null) {
 				return id(0);
 			}
-			var page = sealed;
-			while (page.previous != null) {
-				LmdbLexicalIdSort.checkpoint();
-				page = page.previous;
-			}
-			return page.base;
+			LmdbLexicalIdSort.checkpoint();
+			return sealed.oldest().base;
 		}
 
 		private long localEntries() {

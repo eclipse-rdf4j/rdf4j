@@ -222,7 +222,11 @@ class LmdbLargeBoundProbeTest {
 				try (var pin = direct.acquire(direct.publishedStateForTest().appliedRevision());
 						var view = (LmdbDirectNativeAdjacency) direct.adjacency(pin, predicate, false, true)) {
 					assertThat(view.postingExceptions(bytes -> true)).isNull();
-					assertThat(LmdbLiteralPostingLookup.exclusions(view, "com", true, bytes -> true)).isNull();
+					assertThat(LmdbLiteralPostingLookup.exclusions(view, "com", true, bytes -> false)).isNull();
+					var live = LmdbLiteralPostingLookup.exclusions(view, "com", true, bytes -> true);
+					assertThat(live).isNotNull();
+					assertThat(live.test(id)).isFalse();
+					assertThat(live.test(suffix[0])).isTrue();
 				}
 				assertSuffix(writer, Suffix.CHANGED, last);
 				assertSuffix(old, Suffix.BASE, last);
@@ -445,12 +449,11 @@ class LmdbLargeBoundProbeTest {
 		long carried = work(root, "lexicalFoldedCarriedMissesActual");
 		long tail = work(root, "lexicalFoldedTailProbesActual");
 		if (generation == Suffix.CHANGED) {
-			// Changed keys decline the old fence, then retire the unproductive screen after sampling.
-			assertThat(probes).isEqualTo(64);
+			// Live point checks can use the posting but cannot carry a gap over an edit.
+			assertThat(probes).isGreaterThan(900);
 			assertThat(carried).isZero();
-			assertThat(misses).isZero();
-			assertThat(tail).isZero();
-			assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).isEqualTo(1024 + expected.length);
+			assertThat(misses + tail).isGreaterThan(900);
+			assertThat(work(root, "nativeRowTermDomainEvaluationsActual")).isLessThanOrEqualTo(65);
 		} else {
 			assertThat(probes).isGreaterThan(900);
 			if (generation == Suffix.TOUCHED) {
@@ -585,7 +588,11 @@ class LmdbLargeBoundProbeTest {
 				assertThat(screen.test(hit)).isFalse();
 				try (var current = direct.acquire(direct.publishedStateForTest().appliedRevision());
 						var updated = direct.adjacency(current, predicate, false, true)) {
-					assertThat(LmdbLiteralPostingLookup.exclusions(updated, "com", true, bytes -> true)).isNull();
+					var mixedScreen = LmdbLiteralPostingLookup.exclusions(updated, "com", true, bytes -> true);
+					assertThat(mixedScreen).isNotNull();
+					assertThat(mixedScreen.test(values.getId(vf.createIRI("urn:com")))).isFalse();
+					assertThat(mixedScreen.test(hit)).isFalse();
+					assertThat(mixedScreen.test(decoy)).isTrue();
 				}
 			}
 			assertThat(joinedLabels(writer)).containsExactlyInAnyOrder("Com", "Com", "urn:com");

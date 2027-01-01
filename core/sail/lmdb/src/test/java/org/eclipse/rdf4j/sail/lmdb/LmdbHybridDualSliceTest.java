@@ -308,6 +308,106 @@ class LmdbHybridDualSliceTest {
 	}
 
 	@Test
+	void complementaryMissCarriesOnlyToTheNextPeerInTheSameGroup() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var terms = new String[1665];
+		Arrays.fill(terms, 0, 256, "bar");
+		terms[256] = "bar-arn";
+		Arrays.fill(terms, 257, 512, "barn");
+		Arrays.fill(terms, 512, 1024, "arn");
+		Arrays.fill(terms, 1024, 1280, "barn");
+		Arrays.fill(terms, 1280, 1536, "bar");
+		Arrays.fill(terms, 1536, 1664, "barn");
+		terms[1664] = "arn";
+		try (var base = CsfFragmentTestSupport.buildFragments(1,
+				List.of(b -> compactRows(b, 0, 1024), b -> compactRows(b, 1024, 1536),
+						b -> compactRows(b, 1536, terms.length)),
+				(nativeBytes, javaBytes) -> () -> {
+				}); var owner = LmdbCompactLiteralPostings.create(account, terms.length)) {
+			for (int i = 0; i < terms.length; i++) {
+				assertTrue(owner.add(compactId(i), terms[i].toCharArray(), terms[i].length()));
+			}
+			assertTrue(owner.seal());
+			var keys = base.keyDomain(0, PLANE_INCOMING_EXPLICIT);
+			assertEquals(3, LmdbLexicalShardGroups.groupCount(keys));
+			owner.indexGroups(keys);
+			for (boolean lower : List.of(false, true)) {
+				var telemetry = new LmdbPostingTelemetry();
+				try (var scope = new LmdbRuntimeProperties(null, telemetry).activate()) {
+					var screen = owner.buffered(owner.exclusions("barn", lower), bytes -> true, null);
+					assertFalse(screen.test(compactId(0)));
+					assertEquals(256, LmdbLiteralPostingLookup.skipSelected(screen, LmdbHybridDualSliceTest::compactId,
+							1, 512, () -> {
+							}));
+					var node = new SingletonSet();
+					node.setRuntimeTelemetryEnabled(true);
+					telemetry.report(node);
+					assertEquals(3L, node.getLongMetricActual("lexicalDualBoundReadsActual"));
+					assertEquals(1L, node.getLongMetricActual("lexicalDualEnumeratedActual"));
+					assertEquals(254L, node.getLongMetricActual("lexicalDualRangeRowsActual"));
+					assertEquals(0L, node.getLongMetricActual("lexicalDualEmptyRangeRowsActual"));
+					// Both windows occur at rank 256, but only the exact residual rules it out.
+					assertFalse(screen.test(compactId(256)));
+					var survivors = IntStream.range(256, 512).filter(i -> !screen.test(compactId(i)));
+					assertArrayEquals(IntStream.range(257, 512).toArray(),
+							survivors.filter(i -> terms[i].contains("barn")).toArray());
+				}
+				var sequential = new LmdbPostingTelemetry();
+				try (var scope = new LmdbRuntimeProperties(null, sequential).activate()) {
+					var points = owner.buffered(owner.exclusions("barn", lower), bytes -> true, null);
+					var window = LmdbLiteralPostingLookup.sequential(points, bytes -> true);
+					assertFalse(window.test(compactId(0)));
+					for (int i = 1; i < 256; i++) {
+						assertTrue(window.test(compactId(i)));
+					}
+					assertFalse(window.test(compactId(256)));
+					var node = new SingletonSet();
+					node.setRuntimeTelemetryEnabled(true);
+					sequential.report(node);
+					assertEquals(254L, node.getLongMetricActual("lexicalDualCarriedMissesActual"));
+				}
+				var hits = new LmdbPostingTelemetry();
+				try (var scope = new LmdbRuntimeProperties(null, hits).activate()) {
+					var dense = owner.buffered(owner.exclusions("barn", lower), bytes -> true, null);
+					for (int i = 1024; i < 1280; i++) {
+						assertFalse(dense.test(compactId(i)));
+					}
+					var node = new SingletonSet();
+					node.setRuntimeTelemetryEnabled(true);
+					hits.report(node);
+					// Only the second, fourth and every eighth hit should pay for the peer.
+					assertEquals(256L + 34, node.getLongMetricActual("lexicalDualBoundReadsActual"));
+					assertEquals(0L, node.getLongMetricActual("lexicalDualEnumeratedActual"));
+				}
+				// This time the peer ends before the cluster. The next group starts with a hit.
+				var tail = owner.buffered(owner.exclusions("barn", lower), bytes -> true, null);
+				assertFalse(tail.test(compactId(1407)));
+				assertEquals(1536, LmdbLiteralPostingLookup.skipSelected(tail, LmdbHybridDualSliceTest::compactId,
+						1408, 1664, () -> {
+						}));
+				assertFalse(tail.test(compactId(1536)));
+				var refused = owner.buffered(owner.exclusions("barn", lower), bytes -> false, null);
+				assertFalse(refused.test(compactId(0)));
+				assertEquals(2, LmdbLiteralPostingLookup.skipSelected(refused, LmdbHybridDualSliceTest::compactId,
+						1, 512, () -> {
+							throw new AssertionError("refused range");
+						}));
+				assertFalse(refused.test(compactId(257)));
+				var checked = owner.exclusions("barn", lower);
+				long edit = compactId(128);
+				var live = owner.buffered((id, range) -> id == edit ? 0 : checked.gap(id, range),
+						bytes -> true, null, new long[] { edit });
+				assertFalse(live.test(compactId(0)));
+				assertEquals(128, LmdbLiteralPostingLookup.skipSelected(live, LmdbHybridDualSliceTest::compactId,
+						1, 512, () -> {
+						}));
+				assertFalse(live.test(edit));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void affineRankPredictionsMustMatchTheCompleteId() {
 		int roots = 8192;
 		for (int stride : new int[] { 1, 2, 64 }) {
@@ -428,6 +528,12 @@ class LmdbHybridDualSliceTest {
 			var screen = owner.exclusions("barn", true);
 			assertNotNull(screen);
 			assertFalse(screen.test(compactId(roots)));
+			var sorted = owner.buffered(screen, bytes -> true, null);
+			assertEquals(32, LmdbLiteralPostingLookup.skipSelected(sorted, LmdbHybridDualSliceTest::compactId,
+					1, 257, () -> {
+					}));
+			assertFalse(sorted.test(compactId(32)));
+			assertEquals(retained, account.totalChargedBytes());
 			var absent = owner.exclusions("xyz", true);
 			assertNotNull(absent);
 			assertTrue(absent.test(compactId(0)));
@@ -472,6 +578,12 @@ class LmdbHybridDualSliceTest {
 				owner.indexGroups(keys);
 				assertEquals(before, account.totalChargedBytes());
 				assertTrue(owner.exclusions("xyz", false) == null);
+				var fallback = owner.boundExclusions("xyz", false, true);
+				assertNotNull(fallback);
+				assertFalse(fallback.test(compactId(32)));
+				assertTrue(fallback.test(compactId(33)));
+				assertFalse(fallback.test(compactId(roots)));
+				assertEquals(before, account.totalChargedBytes());
 				assertArrayEquals(expected, owner.candidates("xyz", false));
 			}
 			owner.indexGroups(keys);
@@ -597,10 +709,94 @@ class LmdbHybridDualSliceTest {
 				} else {
 					assertEquals(original, owner.bytes());
 					assertTrue(probe == null);
+					// The owner is still ordered even when group 64 cannot fit the presence word.
+					assertNull(owner.boundExclusions("barn", true, false));
+					var whole = owner.boundExclusions("barn", true, true);
+					assertNotNull(whole);
+					var sorted = owner.buffered(whole, bytes -> true, null);
+					assertEquals(roots - 1, LmdbLiteralPostingLookup.skipSelected(sorted,
+							LmdbHybridDualSliceTest::compactId, roots - 128, roots, () -> {
+							}));
+					assertFalse(sorted.test(compactId(roots - 1)));
+					assertFalse(sorted.test(compactId(roots)));
+					long edit = compactId(roots - 64);
+					var live = owner.buffered((id, range) -> id == edit ? 0 : whole.gap(id, range),
+							bytes -> true, null, new long[] { edit });
+					assertEquals(roots - 64, LmdbLiteralPostingLookup.skipSelected(live,
+							LmdbHybridDualSliceTest::compactId, roots - 128, roots, () -> {
+							}));
+					assertFalse(live.test(edit));
+					assertEquals(original, owner.bytes());
 				}
 			}
 			assertEquals(0, account.totalChargedBytes());
 		}
+	}
+
+	@Test
+	void tinyUnpackedOwnerSharesItsPayloadAndChecksBothWindows() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		String[] labels = { "bar", "bar", "bar-arn", "barn", "arn", "arn", "arn", "zzz" };
+		try (var owner = LmdbCompactLiteralPostings.create(account, labels.length)) {
+			for (int i = 0; i < labels.length; i++) {
+				assertTrue(owner.add(compactId(i), labels[i].toCharArray(), labels[i].length()));
+			}
+			assertTrue(owner.seal());
+			long retained = owner.bytes();
+			// There is no packed header to consult while planning.
+			assertNull(owner.residentSmallPosting("bar", true));
+			var enumeration = new LmdbPostingTelemetry();
+			var early = new SingletonSet();
+			early.setRuntimeTelemetryEnabled(true);
+			try (var scope = new LmdbRuntimeProperties(null, enumeration).activate()) {
+				assertArrayEquals(new long[] { compactId(0), compactId(1), compactId(2), compactId(3) },
+						owner.candidates("bar", true));
+				enumeration.report(early);
+			}
+			assertTrue(early.getLongMetricActual("lexicalDualOwnerActual") > 0);
+			var bound = new LmdbPostingTelemetry();
+			try (var scope = new LmdbRuntimeProperties(null, bound).activate()) {
+				var screen = owner.boundExclusions("barn", true, true);
+				assertNotNull(screen);
+				assertFalse(screen.test(compactId(0)));
+				assertTrue(screen.test(compactId(1)));
+				assertFalse(screen.test(compactId(2))); // Separated grams need the original residual.
+				assertFalse(screen.test(compactId(3)));
+				assertTrue(screen.test(compactId(4)));
+				assertFalse(screen.test(compactId(labels.length)));
+				var late = new SingletonSet();
+				late.setRuntimeTelemetryEnabled(true);
+				bound.report(late);
+				for (String metric : List.of("lexicalDualOwnerActual", "lexicalDualOffsetActual",
+						"lexicalDualSizeActual")) {
+					assertEquals(early.getLongMetricActual(metric), late.getLongMetricActual(metric));
+				}
+				assertEquals(4L, late.getLongMetricActual("lexicalDualSizeActual"));
+			}
+			assertArrayEquals(new long[] { compactId(2), compactId(3) }, owner.candidates("barn", true));
+			assertEquals(retained, owner.bytes());
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void repeatedEndpointUsesAnIndependentInteriorPeer() {
+		var account = new LmdbAdjacencyMemoryAccount(8L << 20);
+		try (var owner = LmdbCompactLiteralPostings.create(account, 1024)) {
+			for (int i = 0; i < 1024; i++) {
+				String value = i < 255 ? "bar" : i == 255 ? "barbar" : "arba";
+				assertTrue(owner.add(compactId(i), value.toCharArray(), value.length()));
+			}
+			assertTrue(owner.seal());
+			assertNotNull(owner.residentSmallPosting("barbar", false));
+			var screen = owner.buffered(owner.boundExclusions("barbar", false, true), bytes -> true, null);
+			assertFalse(screen.test(compactId(0)));
+			assertEquals(255, LmdbLiteralPostingLookup.skipSelected(screen, LmdbHybridDualSliceTest::compactId,
+					1, 257, () -> {
+					}));
+			assertFalse(screen.test(compactId(255)));
+		}
+		assertEquals(0, account.totalChargedBytes());
 	}
 
 	@Test
@@ -772,6 +968,12 @@ class LmdbHybridDualSliceTest {
 			assertNull(owner.profile("barns", true));
 			owner.indexGroups(keys);
 			costly.indexGroups(keys);
+			var local = owner.boundExclusions("barns", true, true);
+			assertNotNull(local);
+			assertTrue(local.test(compactId(256)));
+			assertTrue(local.test(compactId(40 * 256)));
+			assertFalse(local.test(compactId(roots - 1)));
+			assertNull(costly.boundExclusions("barn", true, true));
 			assertNull(costly.profile("barn", true));
 			assertNull(costly.candidateBatches("barn", true, null, true));
 			assertNull(owner.candidates("bar", true));

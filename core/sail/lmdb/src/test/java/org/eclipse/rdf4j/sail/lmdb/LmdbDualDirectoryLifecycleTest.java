@@ -89,7 +89,7 @@ class LmdbDualDirectoryLifecycleTest {
 						assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
 						assertThat(base.lexicalDiagnostics()).contains("lexical=restored")
 								.doesNotContain("+replay", "postingRepairReads=");
-						check(db, reference, text, grow ? 12 : 11, "mapped restart", true);
+						check(db, reference, text, grow ? 12 : 11, "mapped restart");
 					}
 				} finally {
 					repo.shutDown();
@@ -135,7 +135,7 @@ class LmdbDualDirectoryLifecycleTest {
 			before.begin(IsolationLevels.SNAPSHOT);
 			truth.begin(IsolationLevels.SNAPSHOT);
 			try {
-				check(before, truth, text, 9, "initial", true);
+				check(before, truth, text, 9, "initial");
 				for (var connection : List.of(db, reference)) {
 					connection.begin();
 					connection.remove(VF.createIRI("urn:miss60000"), RDFS.LABEL, hit);
@@ -145,7 +145,7 @@ class LmdbDualDirectoryLifecycleTest {
 					connection.commit();
 				}
 				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
-				check(db, reference, text, 7, "replacement", false);
+				check(db, reference, text, 7, "replacement");
 				for (var connection : List.of(db, reference)) {
 					connection.begin();
 					connection.add(VF.createIRI("urn:miss60000"), RDFS.LABEL, hit, VF.createIRI("urn:g"));
@@ -158,7 +158,7 @@ class LmdbDualDirectoryLifecycleTest {
 					connection.commit();
 				}
 				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
-				check(db, reference, text, grow ? 12 : 11, "reinsert", false);
+				check(db, reference, text, grow ? 12 : 11, "reinsert");
 				direct.consolidateNowForTest();
 				var state = direct.publishedStateForTest();
 				state.base().awaitLexicalForTest();
@@ -166,8 +166,8 @@ class LmdbDualDirectoryLifecycleTest {
 				assertThat(state.overlays()).isNull();
 				assertThat(old.test(priorHit)).isFalse();
 				assertThat(old.test(decoy)).isTrue();
-				check(before, truth, text, 9, "pinned before fold", true);
-				check(db, reference, text, grow ? 12 : 11, "after fold", true);
+				check(before, truth, text, 9, "pinned before fold");
+				check(db, reference, text, grow ? 12 : 11, "after fold");
 			} finally {
 				truth.rollback();
 				before.rollback();
@@ -178,7 +178,7 @@ class LmdbDualDirectoryLifecycleTest {
 	}
 
 	private static void check(RepositoryConnection db, RepositoryConnection reference, String text, int expected,
-			String phase, boolean directory) {
+			String phase) {
 		long baseline = LmdbQueryMemoryManager.process().usedBytes();
 		var query = (SailTupleQuery) db.prepareTupleQuery(text);
 		query.setIncludeInferred(false);
@@ -192,14 +192,16 @@ class LmdbDualDirectoryLifecycleTest {
 		}
 		var root = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 		long reads = work(root, "lexicalDualBoundReadsActual") + work(root, "lexicalDualEmptyGroupsActual");
+		long carried = work(root, "lexicalDualCarriedMissesActual");
 		long probes = work(root, "lexicalMembershipProbesActual");
 		long calls = work(root, "nativeIrValueFilterEvaluationsActual");
-		System.out.printf("DA5 %s rows=%d reads=%d probes=%d filters=%d%n", phase, expected, reads, probes, calls);
-		if (directory) {
-			assertThat(reads).as(phase).isGreaterThan(750);
-			assertThat(probes).as(phase).isGreaterThan(750);
-			assertThat(calls).as(phase).isEqualTo(expected);
-		}
+		System.out.printf("DA5 %s rows=%d reads=%d carried=%d probes=%d filters=%d%n", phase, expected, reads,
+				carried, probes, calls);
+		assertThat(reads + carried).as(phase).isBetween(1000L, probes);
+		assertThat(reads).as(phase).isPositive().isLessThan(100);
+		assertThat(carried).as(phase).isGreaterThan(750);
+		assertThat(probes).as(phase).isGreaterThan(750);
+		assertThat(calls).as(phase).isEqualTo(expected);
 		assertThat(LmdbQueryMemoryManager.process().usedBytes()).as(phase).isEqualTo(baseline);
 	}
 }

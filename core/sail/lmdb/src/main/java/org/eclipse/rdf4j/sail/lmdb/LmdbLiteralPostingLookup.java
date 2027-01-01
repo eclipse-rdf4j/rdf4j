@@ -55,6 +55,7 @@ public final class LmdbLiteralPostingLookup {
 		var owner = LmdbLexicalChanges.postings(facts);
 		boolean physical = owner != null && !owner.hasCompactPostings() && facts.foldedRanks == null;
 		long[] touched;
+		LongPredicate live = null;
 		boolean keysVisible = local.basePostingKeysVisible();
 		if (keysVisible) {
 			touched = null;
@@ -66,7 +67,7 @@ public final class LmdbLiteralPostingLookup {
 			// Live touches must take precedence over every sealed correction.
 			// The same revision and visit bounds apply on either side of a fold.
 			touched = direct.postingExceptions(reserve);
-			if (touched == null) {
+			if (touched == null && (live = direct.livePostingTouches(reserve)) == null) {
 				return null;
 			}
 		} else {
@@ -81,7 +82,7 @@ public final class LmdbLiteralPostingLookup {
 			// A sealed correction may recycle an old ID. Only the unmodified IDs can be screened.
 			boolean dual = dualAccessEnabled();
 			boolean large = changes.exceptionCount() > LmdbLexicalChanges.BATCH_SIZE;
-			if (changes.derived() || large && !dual) {
+			if ((changes.derived() || large) && !dual) {
 				return null;
 			}
 			if (owner.hasCompactPostings()) {
@@ -89,22 +90,20 @@ public final class LmdbLiteralPostingLookup {
 			} else if (dual && physical) {
 				// Corrected enumeration and bound probes use the same original physical IDs.
 				// The exception directory below covers edits independently of their count or new rank.
-				boolean mixed = !large && facts.mixedWeightsProven && facts.known == facts.pages
-						&& physicalKeys && facts.pages == keys.pageCount();
-				if (!large && !mixed && !changes.boundedLiteralExceptions()) {
-					return null;
-				}
-				screen = owner.foldedExclusions(needle, lower, reserve, mixed);
+				// As in correctedBatches, the posting covers literals and the signed
+				// exception directory supplies every uncovered key. A length or weight
+				// proof is neither used nor implied by this ID-only exclusion.
+				screen = owner.foldedExclusions(needle, lower, reserve, true);
 			} else {
 				return null;
 			}
 		} else if (facts.characters == null) {
 			return null;
 		} else if (facts.characters.hasCompactPostings()) {
-			screen = facts.characters.compactPostings().exclusions(needle, lower);
+			screen = facts.characters.compactPostings().boundExclusions(needle, lower, dualAccessEnabled());
 		} else if (dualAccessEnabled() && facts.foldedRanks == null
 				&& facts.known == facts.pages && facts.literals == facts.pages
-				&& (touched != null || physicalKeys) && facts.pages == keys.pageCount()
+				&& (touched != null || live != null || physicalKeys) && facts.pages == keys.pageCount()
 				&& facts.characters.covers(local.base.csfBase().quadCount(local.summaryOrdinal(), local.plane))) {
 			screen = facts.characters.foldedExclusions(needle, lower, reserve, false);
 		} else {
@@ -131,6 +130,15 @@ public final class LmdbLiteralPostingLookup {
 		LongPredicate edits = fenced == null ? null : pairedMisses(pair, needle, lower, reserve);
 		var checked = new ScopedScreen(local, keys, local.summaryPredicate(), screen, touched, changes, fenced, edits,
 				partial);
+		if (live != null) {
+			// A point proof does not authorize carrying a rejection across an untested
+			// edit. Do not expose either rank or physical range capability here.
+			LongPredicate touches = live;
+			return id -> {
+				checked.checkBinding();
+				return !touches.test(id) && checked.test(id);
+			};
+		}
 		if (screen instanceof LmdbCompactLiteralPostings.GapScreen
 				&& owner.hasCompactPostings() && dualAccessEnabled() && (touched != null || local.lexicalKeys() == keys)
 				&& facts.pages == keys.pageCount()

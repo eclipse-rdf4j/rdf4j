@@ -42,6 +42,98 @@ class LmdbLargeFoldedDualAccessTest {
 	private static final String FEATURE = "com";
 
 	@Test
+	void shortListsBorrowTheSameIdsWithoutAnEnumerationBuffer() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		for (int count : new int[] { 1, 4, 5, FRAME }) {
+			try (var index = LmdbTrigramIndex.createWorker(account,
+					new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL).fixedFolded(true), ROOTS,
+					LmdbTrigramIndex.Alphabet.of(""), false)) {
+				var text = FEATURE.toCharArray();
+				for (int i = 0; i < count; i++) {
+					index.add(id(i), text, text.length, 1);
+				}
+				index.sealWorker();
+				index.finishPublication();
+				var global = index.candidates(FEATURE, true);
+				assertEquals(count, global.length);
+				assertNull(index.boundExclusions(FEATURE, true, bytes -> false));
+				var local = index.boundExclusions(FEATURE, true, bytes -> bytes <= 256);
+				assertNotNull(local);
+				for (long hit : global) {
+					assertFalse(local.test(hit));
+					assertTrue(local.test(hit + 128));
+				}
+			}
+			assertEquals(0, account.totalChargedBytes());
+		}
+	}
+
+	@Test
+	void longChainSeeksAcrossSignAndBlockBoundariesWithoutDirectory() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		int size = 131 * FRAME + 3;
+		long first = Long.MIN_VALUE - 256L * (65 * FRAME + 1);
+		try (var index = LmdbTrigramIndex.createWorker(account,
+				new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL).fixedFolded(true), size * 4L,
+				LmdbTrigramIndex.Alphabet.of(""), false)) {
+			var text = FEATURE.toCharArray();
+			for (int i = 0; i < size; i++) {
+				index.add(first + 256L * i + ValueIds.T_LITERAL, text, text.length, 1);
+			}
+			index.sealWorker();
+			index.finishPublication();
+			var head = index.orderedFrames(FEATURE, true, size);
+			assertNotNull(head);
+			assertEquals(131, head.count);
+			var local = index.boundExclusions(FEATURE, true, bytes -> bytes == 256);
+			assertNotNull(local);
+			for (var block = head; block != null; block = block.previous) {
+				assertSame(block, head.covering(block.base));
+				assertSame(block, head.covering(block.last));
+				assertSame(block, head.covering(block.base - 1));
+				assertFalse(local.test(block.base));
+				assertFalse(local.test(block.last));
+				assertTrue(local.test(block.last - 128));
+				if (block.previous == null) {
+					assertSame(block, head.oldest());
+				}
+			}
+			assertNull(head.covering(head.last + 1));
+			assertFalse(local.test(first + 256L * (size - 1) + ValueIds.T_LITERAL));
+			assertTrue(local.test(first + 256L * size + ValueIds.T_LITERAL));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void threeNecessaryWindowsRetainSelectivePeerAfterRedundantPrefix() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var index = LmdbTrigramIndex.createWorker(account,
+				new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL).fixedFolded(true), ROOTS,
+				LmdbTrigramIndex.Alphabet.of(""), false)) {
+			var prefix = "abcd".toCharArray();
+			var tail = "cde".toCharArray();
+			int n = FRAME * 2;
+			for (int i = 0; i < n * 2; i++) {
+				var text = i < n ? prefix : tail;
+				index.add(id(i), text, text.length, 1);
+			}
+			index.add(id(n * 2), "abcde".toCharArray(), 5, 1);
+			index.sealWorker();
+			index.finishPublication();
+			var single = index.boundExclusions("abcde", true, bytes -> bytes < 320);
+			var both = index.boundExclusions("abcde", true, bytes -> true);
+			assertNotNull(single);
+			assertNotNull(both);
+			assertFalse(single.test(id(0)));
+			assertTrue(both.test(id(0)));
+			assertTrue(both.test(id(n)));
+			assertFalse(both.test(id(2 * n)));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void boundSearchBorrowsTheEnumeratedBlocksAcrossShortShards() {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
 		assertFalse(LmdbCompactLiteralPostings.supportsDomain(ROOTS));
@@ -248,11 +340,18 @@ class LmdbLargeFoldedDualAccessTest {
 			for (int rank = 0; rank < ROOTS; rank++) {
 				index.add(id(rank), text, text.length, 1);
 			}
-			// A backstep can no longer support even one negative. Retain ordinary verification.
+			// A backstep invalidates a single ordered walk. The bound path can union the two portions.
 			index.add(id(10), text, text.length, 1);
 			index.sealWorker();
 			index.finishPublication();
 			assertNull(index.foldedExclusions(FEATURE, true, bytes -> true));
+			assertNull(index.boundExclusions(FEATURE, true, bytes -> false));
+			var union = index.boundExclusions(FEATURE, true, bytes -> bytes < 1024);
+			assertNotNull(union);
+			assertFalse(union.test(id(10)));
+			assertFalse(union.test(id(FRAME + 1)));
+			assertFalse(union.test(id(ROOTS - 1)));
+			assertTrue(union.test(id(ROOTS + 1)));
 		}
 		assertEquals(0, account.totalChargedBytes());
 	}

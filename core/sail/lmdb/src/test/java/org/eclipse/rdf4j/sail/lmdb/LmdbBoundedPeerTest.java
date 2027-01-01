@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -93,13 +94,33 @@ class LmdbBoundedPeerTest {
 					assertThat(memory.usedBytes()).isZero();
 					var both = LmdbLiteralPostingLookup.exclusions(view, "bank", true, n -> true);
 					assertThat(both).isNotNull();
+					// Isolate direct probes from automatic reuse. Each left-only ID
+					// reaches the peer and every right-only ID misses the driver.
+					var telemetry = new LmdbPostingTelemetry();
+					try (var ignored = new LmdbRuntimeProperties(null, telemetry).activate()) {
+						var point = LmdbLiteralPostingLookup.exclusions(view, "bank", true, n -> true);
+						for (int i = 0; i < 1024; i++) {
+							assertThat(point.test((i & 1) == 0 ? left : right)).isTrue();
+						}
+						var node = new SingletonSet();
+						node.setRuntimeTelemetryEnabled(true);
+						telemetry.report(node);
+						long probes = node.getLongMetricActual("lexicalFoldedFenceMissesActual")
+								+ node.getLongMetricActual("lexicalFoldedBlockProbesActual")
+								+ node.getLongMetricActual("lexicalFoldedTailProbesActual");
+						assertThat(probes).isGreaterThan(1024).isEqualTo(1536);
+					}
 					if (pass == 1) {
 						writer.add(vf.createIRI("urn:b"), label, vf.createIRI("urn:bank"));
 						assertThat(direct.rebuildNowForTest()).isTrue();
 						direct.publishedStateForTest().base().awaitLexicalForTest();
 						try (var current = direct.acquire(direct.publishedStateForTest().appliedRevision());
 								var changed = direct.adjacency(current, predicate, false, true)) {
-							assertThat(LmdbLiteralPostingLookup.exclusions(changed, "bank", true, n -> true)).isNull();
+							var mixedScreen = LmdbLiteralPostingLookup.exclusions(changed, "bank", true, bytes -> true);
+							assertThat(mixedScreen).isNotNull();
+							assertThat(mixedScreen.test(values.getId(vf.createIRI("urn:bank")))).isFalse();
+							assertThat(mixedScreen.test(hit)).isFalse();
+							assertThat(mixedScreen.test(left)).isTrue();
 						}
 					}
 					assertThat(both.test(left)).isTrue();
@@ -141,13 +162,18 @@ class LmdbBoundedPeerTest {
 		long calls = work(plan, "nativeRowTermDomainEvaluationsActual");
 		long probes = work(plan, "lexicalFoldedFenceMissesActual") + work(plan, "lexicalFoldedBlockProbesActual")
 				+ work(plan, "lexicalFoldedTailProbesActual");
-		System.out.printf("EDGE needle=%s force=%b calls=%d probes=%d%n", needle, force, calls, probes);
+		long carried = work(plan, "lexicalFoldedCarriedMissesActual") + work(plan, "lexicalFoldedRangeRowsActual");
+		System.out.printf("EDGE needle=%s force=%b calls=%d probes=%d carried=%d%n", needle, force, calls, probes,
+				carried);
 		assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(reserved);
 		if (all) {
 			assertThat(probes).isZero();
+			assertThat(carried).isZero();
 		} else {
 			assertThat(calls).isLessThanOrEqualTo(4);
-			assertThat(probes).isGreaterThan(1024);
+			assertThat(probes).isPositive();
+			assertThat(probes + carried).isGreaterThan(1024);
+			assertThat(carried).isPositive();
 		}
 	}
 

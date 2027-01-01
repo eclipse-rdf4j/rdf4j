@@ -133,15 +133,18 @@ class LmdbFactorizedValuesDualTest {
 			var root = report.toGenericPlanNode();
 			assertThat(report.toString()).contains("strategy: factorizedRows");
 			long reads = work(root, "lexicalDualBoundReadsActual") + work(root, "lexicalDualEmptyGroupsActual");
+			long carried = work(root, "lexicalDualCarriedMissesActual");
 			long probes = work(root, "lexicalMembershipProbesActual");
 			long terms = work(root, "nativeRowTermDomainEvaluationsActual");
 			long attempts = work(root, "lexicalFactorizedDirectoryAttemptsActual");
 			if (dual && !limit && count >= 129 && needle.equals("e-6")) {
 				assertThat(attempts).isOne();
 				assertThat(terms).as("verify only surviving objects").isEqualTo(truth.size());
-				assertThat(probes).isEqualTo(reads);
+				assertThat(probes).isEqualTo(reads + carried);
+				assertThat(reads).isBetween(1L, 16L);
+				assertThat(carried).isGreaterThanOrEqualTo(count - 16L);
 				if (count == 1033) {
-					assertThat(reads).isEqualTo(1033);
+					assertThat(probes).isEqualTo(1033);
 					try (var rows = query.evaluate()) {
 						rows.next();
 						assertThat(CooperativeCancellation.forward(rows)).isTrue();
@@ -150,7 +153,7 @@ class LmdbFactorizedValuesDualTest {
 				}
 			} else {
 				assertThat(attempts).isZero();
-				assertThat(reads).isZero();
+				assertThat(reads + carried).isZero();
 			}
 			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(baseline);
 		}

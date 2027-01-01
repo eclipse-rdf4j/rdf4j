@@ -128,11 +128,14 @@ class LmdbFactorizedDualAccessTest {
 		long calls = work(root, "nativeRowTermDomainEvaluationsActual");
 		long groups = work(root, "lexicalDualEmptyGroupsActual");
 		long reads = work(root, "lexicalDualBoundReadsActual");
+		long carried = work(root, "lexicalDualCarriedMissesActual");
 		if (dual && needle.equals("helmet")) {
 			assertThat(calls).isLessThanOrEqualTo(6);
 			assertThat(probes).isGreaterThanOrEqualTo(65_536);
-			assertThat(groups).isGreaterThan(60_000);
-			assertThat(reads).isBetween(1L, 4096L);
+			assertThat(groups).isPositive();
+			assertThat(carried).isGreaterThan(60_000);
+			assertThat(groups + reads).isLessThan(4096L);
+			assertThat(reads).isPositive();
 			assertThat(work(root, "lexicalCandidateIdsActual")).isZero();
 			try (var rows = query.evaluate()) {
 				rows.next();
@@ -141,7 +144,7 @@ class LmdbFactorizedDualAccessTest {
 			}
 			assertThat(LmdbQueryMemoryManager.process().usedBytes()).isEqualTo(baseline);
 		} else {
-			assertThat(groups + reads).isZero();
+			assertThat(groups + reads + carried).isZero();
 			if (needle.equals("helmet")) {
 				assertThat(probes).isZero();
 				assertThat(calls).isEqualTo(2L * (65_536 + 3));

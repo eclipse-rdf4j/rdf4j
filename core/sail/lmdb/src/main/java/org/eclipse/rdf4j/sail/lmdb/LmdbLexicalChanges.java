@@ -374,10 +374,6 @@ final class LmdbLexicalChanges implements AutoCloseable {
 		return keys.length != 0 && boundedExceptionsOfKind(ValueIds.TERM_KIND_BNODE);
 	}
 
-	boolean boundedLiteralExceptions() {
-		return boundedExceptionsOfKind(ValueIds.TERM_KIND_LITERAL);
-	}
-
 	private boolean boundedExceptionsOfKind(int kind) {
 		if (prefix != null || gaps != null || keys.length > BATCH_SIZE) {
 			return false;

@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -263,6 +264,11 @@ class LmdbUnicodeRegionTest {
 			add(index, 7, "🚀-1 🚀-1");
 			publish(index);
 			assertIds(index, "東1京", false, 1, 2);
+			var local = index.boundExclusions("東1京", false, bytes -> true);
+			assertNotNull(local);
+			assertFalse(local.test(id(1)));
+			assertFalse(local.test(id(2)));
+			assertTrue(local.test(id(3)));
 			assertIds(index, "佯\u0301假", false, 1, 2);
 			assertIds(index, "e\u0301💡", false, 3);
 			assertIds(index, "é💡!", false, 4);
@@ -362,6 +368,14 @@ class LmdbUnicodeRegionTest {
 			}
 			assertEquals(65_539, seen);
 			assertEquals(Set.of(id(hole), id(hole + 1)), visits);
+			var local = index.boundExclusions("東1京", false, bytes -> true);
+			assertNotNull(local);
+			for (int ordinal = 1; ordinal <= 65_537; ordinal++) {
+				assertFalse(local.test(id(ordinal)));
+			}
+			assertFalse(local.test(id(hole)));
+			assertFalse(local.test(id(hole + 1)));
+			assertTrue(local.test(id(hole + 64)));
 		}
 		assertEquals(0L, account.totalChargedBytes());
 	}

@@ -150,9 +150,19 @@ class LmdbDualHashMergeTest {
 			return;
 		}
 		assertThat(evaluations).isLessThan(300L);
-		assertThat(reads).isGreaterThan(750L);
-		assertThat(metric(root, "lexicalMembershipProbesActual")).isEqualTo(1025);
-		assertThat(metric(root, "lexicalDualEnumeratedActual")).isZero();
+		// One exclusion may now consume a whole sorted interval including both tags.
+		// Check every rejected row, the residual work and the physical reads separately.
+		long rejected = metric(root, "lexicalMembershipRejectedRowsActual");
+		long ranges = metric(root, "lexicalDualRangeRowsActual");
+		long probes = metric(root, "lexicalMembershipProbesActual");
+		assertThat(rejected).isEqualTo(2052L - (needle.equals("474") ? 6 : 226));
+		assertThat(metric(root, "lexicalPostingBatchSkipsActual")).isBetween(ranges, rejected);
+		assertThat(ranges).isGreaterThan(750L);
+		assertThat(probes).isBetween(1L, 299L);
+		assertThat(reads).isBetween(1L, 299L);
+		long fences = metric(root, "lexicalDualFenceEntriesActual");
+		assertThat(fences).isBetween(1L, reads);
+		assertThat(metric(root, "lexicalDualEnumeratedActual") - fences).isZero();
 		try (var rows = query.evaluate()) {
 			rows.next();
 			assertThat(CooperativeCancellation.forward(rows)).isTrue();

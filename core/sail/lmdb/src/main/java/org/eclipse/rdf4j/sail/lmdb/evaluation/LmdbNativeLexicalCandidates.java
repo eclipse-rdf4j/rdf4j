@@ -192,6 +192,34 @@ final class LmdbNativeLexicalCandidates {
 		return stream;
 	}
 
+	// A rising request stream merges with the posting in place. An isolated jump or
+	// reversal pays for a point seek. The hint never proves absence by itself, even
+	// on a rebind. Use the first equal entry so repeated IDs share a verification bit.
+	static int postingPosition(long[] ids, int size, int hint, long id) {
+		int high = size;
+		int low = 0;
+		if (hint > 0 && hint <= size && ids[hint - 1] >= id) {
+			high = hint - 1;
+		} else if (hint >= 0 && hint <= size) {
+			low = hint;
+			for (int i = 0; i < 4; i++) {
+				if (low == size || ids[low] >= id) {
+					return low;
+				}
+				low++;
+			}
+		}
+		while (low < high) {
+			int mid = (low + high) >>> 1;
+			if (ids[mid] < id) {
+				low = mid + 1;
+			} else {
+				high = mid;
+			}
+		}
+		return low;
+	}
+
 	/** Exact learned outcomes on a mandatory object slot. Stage batch decisions until every row is covered. */
 	static final class MembershipFilter implements AutoCloseable {
 		private static final int SAMPLE = 64;
@@ -215,6 +243,9 @@ final class LmdbNativeLexicalCandidates {
 		private int directoryCountdown = -1;
 		private int memoSize;
 		private int postingSize = -1;
+		private int postingHint;
+		private NativeBooleanFilter adaptiveFilter;
+		private long adaptivePredicate;
 		private boolean postingAttempted;
 		private LongPredicate exclusions;
 		private long bufferedSurvivor;
@@ -305,20 +336,15 @@ final class LmdbNativeLexicalCandidates {
 		// filter for every possible match. No prior learning or complete coverage is needed.
 		static MembershipFilter openExclusions(long predicate, int slot, NativeBooleanFilter filter, RowState row)
 				throws IOException {
-			return openBatchExclusions(predicate, slot, filter, row, false);
-		}
-
-		static MembershipFilter openBatchExclusions(long predicate, int slot, NativeBooleanFilter filter,
-				RowState row, boolean freshObject) throws IOException {
 			return row.remainingDemand().bounded() ? null
 					: openJoinedExclusions(predicate, slot, filter, row,
-							freshObject && dualAccessEnabled() ? Scope.GROUPS_OR_DIRECTORY : Scope.GROUPS);
+							dualAccessEnabled() ? Scope.GROUPS_OR_DIRECTORY : Scope.GROUPS);
 		}
 
 		// Fresh object producers can screen IDs even if the whole plane fits in a single group.
 		static MembershipFilter openBoundDirectory(long predicate, int slot, NativeBooleanFilter filter, RowState row)
 				throws IOException {
-			var screen = openBatchExclusions(predicate, slot, filter, row, true);
+			var screen = openExclusions(predicate, slot, filter, row);
 			if (screen != null && !screen.hasBoundDirectory()) {
 				screen.close();
 				return null;
@@ -341,7 +367,8 @@ final class LmdbNativeLexicalCandidates {
 		// Unlike a whole batch, this view is also useful after a sustained run of OPTIONAL probes.
 		static MembershipFilter openJoinedExclusions(long predicate, int slot, NativeBooleanFilter filter, RowState row)
 				throws IOException {
-			return openJoinedExclusions(predicate, slot, filter, row, Scope.GROUPS);
+			return openJoinedExclusions(predicate, slot, filter, row,
+					!row.remainingDemand().bounded() && dualAccessEnabled() ? Scope.GROUPS_OR_DIRECTORY : Scope.GROUPS);
 		}
 
 		private static MembershipFilter openJoinedExclusions(long predicate, int slot, NativeBooleanFilter filter,
@@ -395,7 +422,8 @@ final class LmdbNativeLexicalCandidates {
 				cancellation.checkpointNow();
 				// Ask for a stable directory first. On a direct overlay even pageCount()
 				// could construct a merged domain, while a position lookup must decline.
-				boolean correctedIdsOnly = scope != Scope.ANY && view != null && view.hasDeferredCounts();
+				boolean correctedIdsOnly = view != null && view.hasDeferredCounts()
+						&& (scope != Scope.ANY || exclusionsOnly && capacity == 0 && dualAccessEnabled());
 				// A wide hash or merge batch can justify direct ID probes even when the
 				// entire incoming plane is shorter than one group. Borrow the view only once.
 				boolean positioned = view != null && scope != Scope.ANY && !correctedIdsOnly;
@@ -406,7 +434,8 @@ final class LmdbNativeLexicalCandidates {
 					var membership = new MembershipFilter(mask, memory, probe, view, capacity, slot, exclusionsOnly);
 					// Corrections do not preserve page coordinates. Use only an exhaustive
 					// list or an ID-only screen that guards every changed identity.
-					if (correctedIdsOnly && membership.tinyPosting(row, predicate, filter) >= 0) {
+					if (correctedIdsOnly && canOpenJoinedExclusions(filter, row)
+							&& membership.tinyPosting(row, predicate, filter) >= 0) {
 						return membership;
 					} else {
 						if (exclusionsOnly && capacity == 0 && dualAccessEnabled() && !row.remainingDemand().bounded()
@@ -418,6 +447,10 @@ final class LmdbNativeLexicalCandidates {
 									membership.exclusions = LmdbLiteralPostingLookup.exclusions(view,
 											recipe.needle(), recipe.mode() == CaseMode.LOWER,
 											memory::tryGrowIfAvailable);
+									if (membership.exclusions != null && !membership.postingAttempted) {
+										membership.adaptiveFilter = filter;
+										membership.adaptivePredicate = predicate;
+									}
 									if (scope == Scope.ANY && membership.exclusions != null) {
 										membership.directoryCountdown = JOIN_PREFIX;
 									}
@@ -587,7 +620,7 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		boolean hasBoundDirectory() {
-			return exclusions != null;
+			return exclusions != null || postingSize >= 0;
 		}
 
 		// Skipped batch entries advance the join without advancing the scalar sample.
@@ -668,6 +701,7 @@ final class LmdbNativeLexicalCandidates {
 
 		private int loadTinyPosting(RowState row, long predicate, NativeBooleanFilter filter) {
 			postingAttempted = true;
+			adaptiveFilter = null;
 			var choices = anchors(filter, slot);
 			var metadata = choices == null ? null : row.source.accessMetadata();
 			if (metadata == null || metadata.scope() == null) {
@@ -701,6 +735,7 @@ final class LmdbNativeLexicalCandidates {
 				// Keep the directory as fallback until the replacement is complete.
 				exclusions = null;
 				postingSize = size;
+				directoryCountdown = -1;
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
 				return size;
 			} finally {
@@ -804,6 +839,10 @@ final class LmdbNativeLexicalCandidates {
 				// Credit these rejections toward retirement without counting them as scalar probes.
 				// Otherwise the remaining probes disproportionately sample possible matches.
 				samples += next - start;
+				if (next - start >= SAMPLE) {
+					// A single buffered skip is not a sample of independent point probes.
+					adaptiveFilter = null;
+				}
 				LmdbNativeExplain.addRuntimeMetric(join.row.telemetryTarget, "lexicalPostingBatchSkipsActual",
 						next - start);
 				// The whole remaining batch was rejected. Only seek across a gap between
@@ -819,7 +858,12 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		boolean outsidePosting(long id, int size) {
-			return id > 0 && Arrays.binarySearch(memo, 0, size, id) < 0;
+			if (id <= 0) {
+				return false;
+			}
+			int at = postingPosition(memo, size, postingHint, id);
+			postingHint = at;
+			return at == size || memo[at] != id;
 		}
 
 		boolean rejects(RowState row, long id) {
@@ -837,6 +881,14 @@ final class LmdbNativeLexicalCandidates {
 			// Adjacent graph contexts share an object, but contribute one solution each.
 			// A miss may bypass a second lookup. It must never bypass the original filter.
 			if (id != previous) {
+				// Once a full window of probes has justified the directory, compare
+				// a complete small enumeration on the same pin. Change representation
+				// only before consuming a new request, never after a buffered proof.
+				if (adaptiveFilter != null && !directoryChecked && (productiveExclusions || samples >= SAMPLE)
+						&& misses * 2L <= samples && !row.remainingDemand().bounded()
+						&& loadTinyPosting(row, adaptivePredicate, adaptiveFilter) >= 0) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalDirectoryEnumerationsActual", 1);
+				}
 				// A sorted posting occupies the memo for the rest of its lifetime. Both
 				// representations retain the same cancellation, feedback and retirement checks.
 				int index = postingSize < 0 ? PostingFilter.find(memo, id) : -1;
@@ -852,6 +904,9 @@ final class LmdbNativeLexicalCandidates {
 				if (directoryCountdown > 0) {
 					directoryCountdown--;
 					return 0;
+				}
+				if (postingSize >= 0) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalSortedMembershipProbesActual", 1);
 				}
 				if (directoryChecked) {
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalBufferedSurvivorsReusedActual", 1);
@@ -928,9 +983,13 @@ final class LmdbNativeLexicalCandidates {
 					: null;
 			for (int i = 0; i < batch.selectedCount; i++) {
 				row.cancellation.poll(i);
-				int stop = access == null ? i : access.advance(row, null, batch, i, batch.selectedCount);
+				int stop = access == null || exclusions == null ? i
+						: access.advance(row, null, batch, i, batch.selectedCount);
 				if (stop > i) {
 					samples += stop - i;
+					if (stop - i >= SAMPLE) {
+						adaptiveFilter = null;
+					}
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingBatchSkipsActual", stop - i);
 					i = stop - 1;
 				} else {
@@ -948,6 +1007,8 @@ final class LmdbNativeLexicalCandidates {
 				}
 			}
 			if (kept < batch.selectedCount) {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipRejectedRowsActual",
+						batch.selectedCount - kept);
 				filter.recordPageOutcome(false, batch.selectedCount - kept);
 				batch.selectedCount = kept;
 			}
@@ -1062,6 +1123,7 @@ final class LmdbNativeLexicalCandidates {
 		// Shared hash keys use an owned sorted ID prefix instead of a lossy bit set.
 		private final long[] storage;
 		private final int sortedSize;
+		private int sortedHint;
 		private int occupied;
 		private final Reservation memory;
 
@@ -1623,7 +1685,7 @@ final class LmdbNativeLexicalCandidates {
 				row.cancellation.poll(i);
 				int physical = batch.selection[i];
 				long id = batch.get(slot, physical);
-				int index = id > 0 ? Arrays.binarySearch(storage, 0, sortedSize, id) : -1;
+				int index = id > 0 ? sortedIndex(id) : -1;
 				long bit = index < 0 ? 0 : 1L << index;
 				boolean passes;
 				if ((known & bit) == 0) {
@@ -1702,7 +1764,13 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		boolean rejects(long id) {
-			return sortedSize < 0 ? rejects(storage, id) : Arrays.binarySearch(storage, 0, sortedSize, id) < 0;
+			return sortedSize < 0 ? rejects(storage, id) : sortedIndex(id) < 0;
+		}
+
+		private int sortedIndex(long id) {
+			int at = postingPosition(storage, sortedSize, sortedHint, id);
+			sortedHint = at;
+			return at < sortedSize && storage[at] == id ? at : -1;
 		}
 
 		private static boolean rejects(long[] bits, long id) {

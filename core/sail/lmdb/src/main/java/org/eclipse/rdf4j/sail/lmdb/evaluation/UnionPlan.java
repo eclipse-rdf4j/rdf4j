@@ -379,6 +379,9 @@ final class FilterCursor implements FactorizedRowCursor {
 					if (membership != null && arg instanceof JoinCursor join && join.patternRight == membershipLabels
 							&& join.replaySlots == null) {
 						postingJoin = join;
+					} else if (membership != null) {
+						// A buffered join already carries gap proofs across its selected rows.
+						membership.enableSequentialAccess();
 					}
 					membershipLabels = null;
 				}
@@ -516,8 +519,17 @@ final class FilterCursor implements FactorizedRowCursor {
 		}
 
 		private MembershipFilter open(NativeBooleanFilter filter, RowState row) throws IOException {
-			return votes < JoinedPosting.SAMPLE / 4 ? null
-					: MembershipFilter.openJoinedExclusions(predicate, objectSlot, filter, row);
+			if (votes < JoinedPosting.SAMPLE / 4) {
+				return null;
+			}
+			if (row.remainingDemand().bounded()) {
+				return MembershipFilter.openJoinedExclusions(predicate, objectSlot, filter, row);
+			}
+			var screen = MembershipFilter.openExclusions(predicate, objectSlot, filter, row);
+			if (screen != null) {
+				screen.enableSequentialAccess();
+			}
+			return screen;
 		}
 	}
 

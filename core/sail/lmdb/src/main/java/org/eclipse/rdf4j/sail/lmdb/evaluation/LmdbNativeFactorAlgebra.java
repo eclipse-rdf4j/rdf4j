@@ -139,7 +139,7 @@ final class LmdbNativeFactorAlgebra {
 			}
 			LmdbNativeFactorCursor input = open(filter.arg, row);
 			try {
-				return LmdbNativeFactorRows.restrict(input, filter.filter, row, reads);
+				return LmdbNativeFactorRows.restrict(input, filter, row, reads);
 			} catch (RuntimeException | Error failure) {
 				closeSuppressing(input, failure);
 				throw failure;

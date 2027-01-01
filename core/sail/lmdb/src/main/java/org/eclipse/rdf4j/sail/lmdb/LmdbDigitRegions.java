@@ -293,6 +293,38 @@ final class LmdbDigitRegions implements AutoCloseable {
 			return new LexicalPostingProfile(size, size, 0, 0, 0, false);
 		}
 
+		private long idAt(int position) {
+			long offset = 0;
+			int at = (position + 1) * width;
+			for (int j = 0; j < width; j++) {
+				offset = offset << 8 | (data[--at] & 255L);
+			}
+			return first + (offset << shift);
+		}
+
+		// Publication sorts signed IDs before packing. Compare reconstructed IDs to preserve
+		// alignment, including tags that differ only in low bits and lists crossing zero.
+		long excludedUntil(long id, boolean range) {
+			int low = 0;
+			int high = size;
+			while (low < high) {
+				int mid = (low + high) >>> 1;
+				if (idAt(mid) < id) {
+					low = mid + 1;
+				} else {
+					high = mid;
+				}
+			}
+			if (low == size) {
+				return range && id > 0 ? Long.MAX_VALUE : -1;
+			}
+			long next = idAt(low);
+			if (next == id) {
+				return 0;
+			}
+			return range && id > 0 ? next : -1;
+		}
+
 		// Borrowed from the pinned view, like the ordinary trigram batches. Abandonment needs no close.
 		LexicalPostingBatches open(Runnable checkpoint) {
 			return new LexicalPostingBatches() {
@@ -315,12 +347,7 @@ final class LmdbDigitRegions implements AutoCloseable {
 								LmdbDigitRegions.checkpoint();
 							}
 						}
-						long offset = 0;
-						int at = ++next * width;
-						for (int j = 0; j < width; j++) {
-							offset = offset << 8 | (data[--at] & 255L);
-						}
-						batch[i] = first + (offset << shift);
+						batch[i] = idAt(next++);
 					}
 					// A failed checkpoint cannot consume an unreturned prefix.
 					if (position == 0 && count != 0) {

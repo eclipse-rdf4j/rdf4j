@@ -46,6 +46,9 @@ final class LmdbLexicalPostingBlock {
 	private final int width;
 	private final boolean packed;
 	final LmdbLexicalPostingBlock previous;
+	// Non-owning shortcut within the same retained chain. Reconstructed at seal
+	// time, including restore. No persisted address or independent lifetime.
+	private final LmdbLexicalPostingBlock jump;
 	final long bytes;
 	final int count;
 	final long last;
@@ -197,6 +200,11 @@ final class LmdbLexicalPostingBlock {
 			LmdbLexicalPostingBlock previous, boolean ascending, Slab slab, MemorySegment offsets) {
 		charge = new LmdbAdjacencySharedCharge(reservation);
 		this.previous = previous;
+		// Combine two adjacent equal spans with this link (1, 3, 7, ...).
+		// Construction is constant work and uses the existing block header budget.
+		var middle = previous == null ? null : previous.jump;
+		jump = middle != null && middle.jump != null
+				&& previous.count - middle.count == middle.count - middle.jump.count ? middle.jump : previous;
 		this.slab = slab;
 		this.offsets = offsets;
 		this.width = width;
@@ -481,6 +489,30 @@ final class LmdbLexicalPostingBlock {
 		}
 		Objects.checkFromToIndex(0, end, BATCH_SIZE);
 		return searchPacked(target, end, false);
+	}
+
+	LmdbLexicalPostingBlock oldest() {
+		var block = this;
+		while (block.jump != null) {
+			block = block.jump;
+		}
+		return block;
+	}
+
+	// Return the earliest block whose unsigned upper fence covers the target.
+	// Descend through a skipped span only if it straddles the lower bound.
+	LmdbLexicalPostingBlock covering(long target) {
+		if (!ordered) {
+			throw new IllegalStateException("Unordered posting chain");
+		}
+		if (Long.compareUnsigned(last, target) < 0) {
+			return null;
+		}
+		var block = this;
+		while (block.previous != null && Long.compareUnsigned(block.previous.last, target) >= 0) {
+			block = Long.compareUnsigned(block.jump.last, target) >= 0 ? block.jump : block.previous;
+		}
+		return block;
 	}
 
 	// A complete ordered block has no duplicate IDs. A hit needs no further bound check.
