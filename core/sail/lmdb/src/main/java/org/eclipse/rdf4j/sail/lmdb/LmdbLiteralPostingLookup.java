@@ -50,12 +50,13 @@ public final class LmdbLiteralPostingLookup {
 			return null;
 		}
 		var changes = facts.changes;
+		var owner = LmdbLexicalChanges.postings(facts);
+		boolean physical = owner != null && !owner.hasCompactPostings() && facts.foldedRanks == null;
 		long[] touched;
 		if (local.basePostingKeysVisible()) {
 			touched = null;
 		} else if (local instanceof LmdbDirectNativeAdjacency direct && dualAccessEnabled()
-				&& (changes == null ? facts.characters != null && !facts.characters.hasCompactPostings()
-						: facts.pairedCorrections != null || facts.partialPair != null)) {
+				&& (physical || changes != null && (facts.pairedCorrections != null || facts.partialPair != null))) {
 			// Regular postings use physical IDs. A complete exception list lets us test
 			// unchanged IDs against the pinned base without assuming visible rank stability.
 			touched = changes == null ? direct.postingExceptions(reserve, true) : direct.postingExceptions(reserve);
@@ -73,18 +74,17 @@ public final class LmdbLiteralPostingLookup {
 			if (changes.derived() || large && !dual) {
 				return null;
 			}
-			var owner = LmdbLexicalChanges.postings(facts);
 			if (owner.hasCompactPostings()) {
 				screen = owner.compactPostings().exclusions(needle, lower, dual);
-			} else if (large && facts.foldedRanks == null) {
-				// Use the same original ID postings as corrected enumeration, declining mixed owners.
-				// Only screen unchanged IDs. No rank translation or page coordinates survive the fold.
-				screen = owner.foldedExclusions(needle, lower, reserve, false);
-			} else if (dual && (facts.mixedWeightsProven || facts.lookupRanks() != null) && facts.foldedRanks == null
-					&& facts.known == facts.pages && local.lexicalKeys() == keys && facts.pages == keys.pageCount()) {
-				// A preserved rank domain proves unchanged membership only. Mixed owners still
-				// need their own coverage proof and must bypass every exceptional ID below.
-				screen = owner.foldedExclusions(needle, lower, reserve, facts.mixedWeightsProven);
+			} else if (dual && physical) {
+				// Corrected enumeration and bound probes use the same original physical IDs.
+				// The exception directory below covers edits independently of their count or new rank.
+				boolean mixed = !large && facts.mixedWeightsProven && facts.known == facts.pages
+						&& local.lexicalKeys() == keys && facts.pages == keys.pageCount();
+				if (!large && !mixed && !changes.boundedLiteralExceptions()) {
+					return null;
+				}
+				screen = owner.foldedExclusions(needle, lower, reserve, mixed);
 			} else {
 				return null;
 			}
@@ -132,7 +132,6 @@ public final class LmdbLiteralPostingLookup {
 			}
 			return screen.test(id);
 		};
-		var owner = LmdbLexicalChanges.postings(facts);
 		if (touched == null && owner.hasCompactPostings() && dualAccessEnabled() && local.lexicalKeys() == keys
 				&& facts.pages == keys.pageCount()
 				&& (changes != null || facts.known == facts.pages && facts.literals == facts.pages)) {

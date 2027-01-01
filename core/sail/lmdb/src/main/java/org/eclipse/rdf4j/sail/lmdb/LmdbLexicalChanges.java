@@ -371,11 +371,19 @@ final class LmdbLexicalChanges implements AutoCloseable {
 	}
 
 	boolean onlyBlankNodeExceptions() {
-		if (prefix != null || gaps != null || keys.length == 0 || keys.length > BATCH_SIZE) {
+		return keys.length != 0 && boundedExceptionsOfKind(ValueIds.TERM_KIND_BNODE);
+	}
+
+	boolean boundedLiteralExceptions() {
+		return boundedExceptionsOfKind(ValueIds.TERM_KIND_LITERAL);
+	}
+
+	private boolean boundedExceptionsOfKind(int kind) {
+		if (prefix != null || gaps != null || keys.length > BATCH_SIZE) {
 			return false;
 		}
 		for (long key : keys) {
-			if (ValueIds.termKind(key) != ValueIds.TERM_KIND_BNODE) {
+			if (ValueIds.termKind(key) != kind) {
 				return false;
 			}
 		}

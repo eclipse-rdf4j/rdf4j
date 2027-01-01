@@ -186,12 +186,12 @@ class LmdbLargeBoundProbeTest {
 				direct.consolidatePrefixNowForTest(2);
 				assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + 2);
 				assertThat(direct.publishedStateForTest().overlays().generationCount()).isOne();
-				assertSuffix(writer, Suffix.CHANGED, last, added);
+				assertSuffix(writer, Suffix.TOUCHED, last, added);
 				assertSuffix(old, Suffix.BASE, last);
 				assertSuffix(inserted, Suffix.TOUCHED, last, added);
 				direct.consolidateNowForTest();
 				assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + 3);
-				assertSuffix(writer, Suffix.CHANGED, last, added);
+				assertSuffix(writer, Suffix.TOUCHED, last, added);
 				assertSuffix(old, Suffix.BASE, last);
 				assertSuffix(inserted, Suffix.TOUCHED, last, added);
 
@@ -199,6 +199,15 @@ class LmdbLargeBoundProbeTest {
 				assertThat(direct.rebuildNowForTest()).isTrue();
 				direct.publishedStateForTest().base().awaitLexicalForTest();
 				assertSuffix(writer, Suffix.REBUILT, last, added);
+				// Two commits with 66 rows exceed the bounded multi-generation fence.
+				writer.remove(subject, label, added);
+				writer.begin();
+				var other = vf.createIRI("urn:unrelated");
+				for (int i = 0; i < 32; i++) {
+					writer.add(vf.createIRI("urn:other:" + i), other, vf.createLiteral("other-" + i));
+				}
+				writer.commit();
+				assertSuffix(writer, Suffix.CHANGED, last);
 				assertSuffix(old, Suffix.BASE, last);
 				inserted.rollback();
 				old.rollback();
