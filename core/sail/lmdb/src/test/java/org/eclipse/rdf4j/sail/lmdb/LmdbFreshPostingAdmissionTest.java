@@ -14,7 +14,6 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.spy;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -62,7 +61,7 @@ class LmdbFreshPostingAdmissionTest {
 	}
 
 	private static void rebuild(File directory, boolean cancel) throws Exception {
-		var account = spy(new LmdbAdjacencyMemoryAccount(512L << 20));
+		var account = LmdbTestMemoryAccounts.unrecorded(512L << 20);
 		var store = new LmdbStore(directory, options().setDirectAdjacencyEnabled(false));
 		var repository = new SailRepository(store);
 		try (var connection = repository.getConnection()) {

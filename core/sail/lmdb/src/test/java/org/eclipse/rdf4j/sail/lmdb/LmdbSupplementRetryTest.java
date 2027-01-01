@@ -25,7 +25,6 @@ import static org.mockito.ArgumentMatchers.longThat;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 import java.util.BitSet;
@@ -132,7 +131,7 @@ class LmdbSupplementRetryTest {
 	}
 
 	private static void check(Mode mode) throws Exception {
-		var account = spy(new LmdbAdjacencyMemoryAccount(2 * Runtime.getRuntime().maxMemory()));
+		var account = LmdbTestMemoryAccounts.unrecorded(2 * Runtime.getRuntime().maxMemory());
 		var readers = new AtomicInteger();
 		var directory = new AtomicLong();
 		var pressureStage = new AtomicInteger();
@@ -142,14 +141,15 @@ class LmdbSupplementRetryTest {
 			doReturn(false).when(account).recoverPublication(anyLong(), any(), eq("posting-repair-directory"));
 		}
 		doAnswer(invocation -> {
+			var owner = (LmdbAdjacencyMemoryAccount) invocation.getMock();
 			long bytes = invocation.getArgument(0);
 			if (readers.get() == 1) {
 				directory.compareAndSet(0, bytes);
 			}
 			if (mode == Mode.TIGHT && bytes == directory.get() && pressureStage.compareAndSet(1, 2)) {
 				// One directory fits. A second directory cannot overlap this unrelated reservation.
-				var charge = account.tryCharge(MemoryKind.BASE,
-						account.availableBytes() - account.lexicalPublicationBytes() - bytes + 1);
+				var charge = owner.tryCharge(MemoryKind.BASE,
+						owner.availableBytes() - owner.lexicalPublicationBytes() - bytes + 1);
 				assertNotNull(charge);
 				sibling.set(charge);
 				return invocation.callRealMethod();
@@ -158,7 +158,7 @@ class LmdbSupplementRetryTest {
 			if (bytes == 3968 && pressureStage.compareAndSet(0, 1)
 					|| bytes == directory.get() && (pressureStage.compareAndSet(1, 2)
 							|| pressureStage.get() == 2 && mode == Mode.PERSISTENT)) {
-				try (var pressure = account.tryCharge(MemoryKind.BUILD_COUNTERS,
+				try (var pressure = owner.tryCharge(MemoryKind.BUILD_COUNTERS,
 						Runtime.getRuntime().maxMemory() / 2)) {
 					assertNotNull(pressure);
 					return invocation.callRealMethod();
@@ -239,8 +239,9 @@ class LmdbSupplementRetryTest {
 				assertEquals(HITS, seen.cardinality());
 			}
 		} finally {
-			if (sibling.get() != null) {
-				sibling.get().close();
+			var held = sibling.getAndSet(null);
+			if (held != null) {
+				held.close();
 			}
 		}
 		assertEquals(0, account.totalChargedBytes());

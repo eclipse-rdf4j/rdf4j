@@ -14,7 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.framework;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -91,10 +91,21 @@ class LmdbMixedPostingAdmissionTest {
 
 	private static void mixedRecovery(File directory, boolean pressure, long overlap) throws Exception {
 		seed(directory, false, false, true);
+		long max = Runtime.getRuntime().maxMemory();
+		// Only the forecast and guarded budget are scripted. Recording every allocation
+		// would keep its invocation history reachable through the child-to-parent link.
+		var account = LmdbTestMemoryAccounts.unrecorded(2 * max);
+		try {
+			mixedRecovery(directory, pressure, overlap, account, max);
+		} finally {
+			framework().clearInlineMock(account);
+		}
+	}
+
+	private static void mixedRecovery(File directory, boolean pressure, long overlap,
+			LmdbAdjacencyMemoryAccount account, long max) throws Exception {
 		var store = new LmdbStore(directory, options().setDirectAdjacencyEnabled(false));
 		var repo = new SailRepository(store);
-		long max = Runtime.getRuntime().maxMemory();
-		var account = spy(new LmdbAdjacencyMemoryAccount(2 * max));
 		try (var c = repo.getConnection()) {
 			var backing = store.getBackingStore();
 			var values = backing.valueStore();

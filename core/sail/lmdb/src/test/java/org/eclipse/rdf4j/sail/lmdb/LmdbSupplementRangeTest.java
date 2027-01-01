@@ -21,7 +21,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.longThat;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 import java.util.BitSet;
@@ -74,7 +73,7 @@ class LmdbSupplementRangeTest {
 	private static void check(Mode mode) throws Exception {
 		int group = mode == Mode.DISJOINT ? 16 : 24;
 		assumeTrue(LmdbLexicalBuildCoordinator.repairWorkerLimit() >= 3);
-		var account = spy(new LmdbAdjacencyMemoryAccount(2 * Runtime.getRuntime().maxMemory()));
+		var account = LmdbTestMemoryAccounts.unrecorded(2 * Runtime.getRuntime().maxMemory());
 		var readers = new AtomicInteger();
 		var closed = new AtomicInteger();
 		var phase = new ThreadLocal<Boolean>();
@@ -82,13 +81,14 @@ class LmdbSupplementRangeTest {
 		var allocated = new AtomicLong();
 		var requests = new AtomicInteger();
 		doAnswer(invocation -> {
+			var source = (LmdbAdjacencyMemoryAccount) invocation.getMock();
 			long bytes = invocation.getArgument(0);
 			if (phase.get() != null && bytes == 3968) {
 				// Refuse one raw block on each original range.
 				phase.remove();
 				damaged.incrementAndGet();
-				synchronized (account) {
-					try (var pressure = account.tryCharge(MemoryKind.BUILD_COUNTERS,
+				synchronized (source) {
+					try (var pressure = source.tryCharge(MemoryKind.BUILD_COUNTERS,
 							Runtime.getRuntime().maxMemory() / 2)) {
 						assertNotNull(pressure);
 						return invocation.callRealMethod();
@@ -101,7 +101,7 @@ class LmdbSupplementRangeTest {
 				// Model deferred reclamation using cumulative search allocation requests
 				// after the three workers drain, independently of JVM collection timing.
 				if (mode == Mode.PRESSURE && allocated.get() > 60L << 20) {
-					try (var pressure = account.tryCharge(MemoryKind.BUILD_COUNTERS,
+					try (var pressure = source.tryCharge(MemoryKind.BUILD_COUNTERS,
 							Runtime.getRuntime().maxMemory() / 2)) {
 						assertNotNull(pressure);
 						return invocation.callRealMethod();

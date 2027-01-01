@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
@@ -51,8 +52,13 @@ class LmdbLexicalWorkerPipelineTest {
 				LmdbStoreFormat.forNewStore(config), false);
 		try (var index = index()) {
 			var account = spy(new LmdbAdjacencyMemoryAccount(128L << 20));
-			build(store, index, false, reporter, 1, account);
-			verify(account).tryReserveLexicalScratch(LmdbAsciiGramBuffer.WORKER_BYTES);
+			try {
+				build(store, index, false, reporter, 1, account);
+				verify(account).tryReserveLexicalScratch(LmdbAsciiGramBuffer.WORKER_BYTES);
+			} finally {
+				// Recorded charge arguments can retain this account through their owner.
+				clearInvocations(account);
+			}
 		} finally {
 			store.close();
 		}

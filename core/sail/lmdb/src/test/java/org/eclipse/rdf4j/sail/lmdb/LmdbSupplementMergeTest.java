@@ -21,7 +21,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.longThat;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 import java.util.BitSet;
@@ -68,7 +67,7 @@ class LmdbSupplementMergeTest {
 
 	private static void check(Mode mode) throws Exception {
 		assumeTrue(LmdbLexicalBuildCoordinator.repairWorkerLimit() >= 3);
-		var account = spy(new LmdbAdjacencyMemoryAccount(2 * Runtime.getRuntime().maxMemory()));
+		var account = LmdbTestMemoryAccounts.unrecorded(2 * Runtime.getRuntime().maxMemory());
 		var readers = new AtomicInteger();
 		var closed = new AtomicInteger();
 		var held = new AtomicReference<LmdbAdjacencyMemoryAccount.Charge>();
