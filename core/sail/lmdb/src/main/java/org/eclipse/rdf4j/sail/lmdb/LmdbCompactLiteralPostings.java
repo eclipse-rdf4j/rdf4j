@@ -1831,6 +1831,9 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			return new Probe(0, 0, 0, 0, (long) probes * (Integer.SIZE - Integer.numberOfLeadingZeros(features)), -1,
 					-1, 0, 0, 0);
 		}
+		// Clipping can make a previously balanced intersection look skewed. In that case
+		// retain the reciprocal fence check even for a driver shortened to one batch.
+		boolean balanced = peerSize <= 8L * size;
 		// Clip the outer fences first. The two-list cursor skips interior gaps.
 		if (!single && slices != null && driverFeature >= 0) {
 			start = slices.firstOffset(driverFeature, groups);
@@ -1874,7 +1877,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				}
 				// The driver's new endpoints can fall deep inside a gap of the peer.
 				// Tighten each fence once without walking the intervening posting entries.
-				if (start < end && end - start > LmdbLexicalChanges.BATCH_SIZE) {
+				if (start < end && (balanced || end - start > LmdbLexicalChanges.BATCH_SIZE)) {
 					int low = rankAt(start);
 					int high = rankAt(end - 1);
 					searches += 2;

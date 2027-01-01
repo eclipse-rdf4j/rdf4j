@@ -580,6 +580,41 @@ class LmdbHybridDualSliceTest {
 	}
 
 	@Test
+	void groupClippingPreservesBalancedWindowPrecisionInBothDirections() {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		int roots = 16 * 256;
+		var fragments = new ArrayList<Consumer<Builder>>();
+		for (int i = 0; i < roots; i += 256) {
+			int first = i;
+			fragments.add(builder -> compactRows(builder, first, first + 256));
+		}
+		try (var base = CsfFragmentTestSupport.buildFragments(1, fragments, (nativeBytes, javaBytes) -> () -> {
+		})) {
+			var domain = base.keyDomain(0, PLANE_INCOMING_EXPLICIT);
+			assertEquals(16, LmdbLexicalShardGroups.groupCount(domain));
+			for (boolean reversed : new boolean[] { false, true }) {
+				try (var owner = LmdbCompactLiteralPostings.create(account, roots)) {
+					for (int rank = 0; rank < roots; rank++) {
+						int i = reversed ? roots - 1 - rank : rank;
+						// Only groups 0 and 10 share both windows. One stray "for" at the
+						// edge traps 39 "ord" rows inside the first pair of rank fences.
+						String label = i == 0 ? "for" : i < 40 ? "ord" : i < 43 ? "ford" : i <= 2560 ? "for" : "ord";
+						assertTrue(owner.add(compactId(rank), label.toCharArray(), label.length()));
+					}
+					assertTrue(owner.seal());
+					int first = reversed ? roots - 43 : 40;
+					long[] expected = { compactId(first), compactId(first + 1), compactId(first + 2) };
+					assertArrayEquals(expected, owner.candidates("ford", false));
+					owner.indexGroups(domain);
+					assertEquals(3, owner.profile("ford", false).maximumIds());
+					assertArrayEquals(expected, owner.candidates("ford", false));
+				}
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void broadWindowsOnlyPayForCheapCommonGroups() {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
 		int roots = 64 * 256;
