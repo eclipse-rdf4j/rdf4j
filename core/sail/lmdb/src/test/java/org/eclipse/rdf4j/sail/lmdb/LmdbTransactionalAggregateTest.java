@@ -25,6 +25,7 @@ import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CharacterMeasure;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -33,6 +34,80 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 
 @SetSystemProperty(key = LmdbDirectAdjacencyOptions.SYNCHRONOUS_MAINTENANCE_PROPERTY, value = "true")
 class LmdbTransactionalAggregateTest {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void correctsOneThousandAndFourStatementTrace(boolean defer, @TempDir File directory) throws Exception {
+		seed(directory);
+		var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true).setInlineLiterals(false));
+		var repo = new SailRepository(store);
+		var vf = SimpleValueFactory.getInstance();
+		var label = vf.createIRI("urn:label");
+		var fixture = vf.createIRI("urn:fixture");
+		var subject = vf.createIRI("urn:subject");
+		var previous = vf.createLiteral("other1", "en");
+		LmdbAdjacencyMemoryAccount account;
+		try (var old = repo.getConnection(); var writer = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(45, TimeUnit.SECONDS)).isTrue();
+			var direct = store.getBackingStore().directAdjacencyStore();
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			account = direct.memoryAccount();
+			direct.eagerFoldingForTest(false);
+			long start = direct.publishedStateForTest().baseRevision();
+			old.begin(IsolationLevels.SNAPSHOT);
+			check(old, 131072, "before trace");
+			writer.begin();
+			writer.remove(subject, label, previous);
+			writer.add(subject, label, vf.createLiteral("Com NOVISTAR COMPANY W6", "en"));
+			writer.add(fixture, vf.createIRI("urn:alt"), previous);
+			writer.add(fixture, vf.createIRI("urn:type"), vf.createIRI("urn:entity"));
+			writer.add(fixture, vf.createIRI("urn:country"), vf.createIRI("urn:countryValue"));
+			for (int i = 1; i <= 999; i++) {
+				writer.add(vf.createIRI("urn:s" + i), label, vf.createLiteral("Com W6 edited company " + i, "nb"));
+			}
+			writer.commit();
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start);
+			assertThat(direct.publishedStateForTest().overlays().generationCount()).isOne();
+			checkTrace(writer, "live");
+			check(old, 131072, "pin after trace");
+			old.rollback();
+			var values = store.getBackingStore().valueStore();
+			long predicate = values.getId(label);
+			var readers = values.getTxnManager();
+			try (var hold = defer ? readers.reserveReadTxnPinnedFamily(TxnManager.POOL_SIZE - 1) : null) {
+				direct.consolidateNowForTest();
+				if (defer) {
+					try (var pin = direct.acquire(start + 1);
+							var rows = direct.adjacency(pin, predicate, false, true)) {
+						assertThat(pin.base().lacksSummaries()).isTrue();
+						assertThat(pin.base().summaries().incomingFoldReads).isZero();
+						long key = ((long) 'c' << 42) + ((long) 'o' << 21) + 'm' + 1;
+						assertThat(rows.trigramCount(key)).isEqualTo(131072 + 999);
+						assertThat(rows.trigramCount(Long.MIN_VALUE | ((long) 'c' << 42) | ((long) '.' << 21) | 'm'))
+								.isEqualTo(131072 + 999);
+						assertThat(rows.lexicalCharacterSum('a', CharacterMeasure.BEFORE)).isEqualTo(17982);
+						assertThat(rows.lexicalCharacterSum('a', CharacterMeasure.AFTER)).isEqualTo(5886);
+						assertThat(rows.lexicalCharacterSum('a', CharacterMeasure.ENDS)).isZero();
+					}
+				}
+			}
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(start + 1);
+			assertThat(direct.publishedStateForTest().base().lacksSummaries()).isFalse();
+			checkTrace(writer, "settled");
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void checkTrace(RepositoryConnection connection, String phase) {
+		check(connection, 131072 + 999, phase);
+		for (var operation : new String[] { "dot", "after", "before", "ends" }) {
+			scalar(connection, operation, phase, 999, 5886, 17982, 0);
+		}
+	}
+
 	@ParameterizedTest
 	@ValueSource(strings = { "dot", "after", "before", "ends" })
 	void signedScalarMeasures(String operation, @TempDir File directory) throws Exception {
