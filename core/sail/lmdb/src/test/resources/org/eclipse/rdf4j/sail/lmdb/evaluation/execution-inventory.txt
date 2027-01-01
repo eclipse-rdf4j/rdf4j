@@ -100,6 +100,7 @@ adapter LmdbNativeKernelBindings.BoundFactorCursor
 adapter LmdbNativeKernelBindings.BoundProjectionCursor
 adapter LmdbNativeKernelExecution.FusedRuntimeRowCursor
 adapter LmdbNativeKernelExecution.KernelRowCursor
+adapter LmdbNativeKernelHooks.SparseSubject
 adapter LmdbNativeKernelInterpreter
 adapter LmdbNativeKernelPartitions.KeyWindowView
 adapter LmdbNativeKernelPartitions.NodeDomainIntersectionWindow
@@ -272,7 +273,7 @@ branch LmdbNativeKernelHooks.bindInnerFilter Emit FilterValue Probe
 branch LmdbNativeKernelHooks.bindLabelPeer BindAlias Emit Exists Exists FilterValue LeftProbe Probe Probe ScanQuad SipDomainProbe
 branch LmdbNativeKernelHooks.bindNeedle BindAlias EnumerateAdjKeys EnumerateDomain EnumerateDomain FilterEntryCompatible FilterValue Probe Probe ScanQuad
 branch LmdbNativeKernelHooks.bindPostingSibling Emit
-branch LmdbNativeKernelHooks.bindValuesDirectory BindAlias Emit Emit EnumerateDomain FilterValue Probe ProbeClose SipDomainProbe
+branch LmdbNativeKernelHooks.bindValuesDirectory BindAlias Emit Emit Emit EnumerateDomain FilterValue Probe ProbeClose SipDomainProbe
 branch LmdbNativeKernelHooks.countFilter Aggregate EnumerateAdjKeys
 branch LmdbNativeKernelHooks.incomingFilter EnumerateAdjKeys FilterValue Probe
 branch LmdbNativeKernelHooks.mandatoryProbeSuffix Probe
