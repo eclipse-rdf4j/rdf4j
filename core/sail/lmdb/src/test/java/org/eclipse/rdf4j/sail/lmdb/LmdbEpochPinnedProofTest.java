@@ -131,6 +131,7 @@ class LmdbEpochPinnedProofTest {
 					if (exact) {
 						direct.eagerFoldingForTest(false);
 						replace(reader, true);
+						assertThat(reopened.getBackingStore().valueStore().allowsAdjacencyCheckpoint()).isTrue();
 						replace(truth, true);
 						AdjacencyEngagementTestAccess.awaitAppliedHead(reopened);
 						direct.consolidateNowForTest();
@@ -156,6 +157,11 @@ class LmdbEpochPinnedProofTest {
 		var when = VF.createIRI("urn:when");
 		var date = VF.createLiteral("1970-01-01T04:39:37.217Z", CoreDatatype.XSD.DATETIME);
 		db.begin();
+		// Keep the mixed literals alive outside both query predicates. Reusing a reclaimed ID on the
+		// second replacement intentionally invalidates the checkpoint required by the strict reopen.
+		var keep = VF.createIRI("urn:keep");
+		db.add(keep, keep, VF.createLiteral("invalid"));
+		db.add(keep, keep, VF.createLiteral(16777216.0f));
 		for (int i = 0; i < 256; i++) {
 			var subject = VF.createIRI("urn:row" + i);
 			db.add(subject, when, date);

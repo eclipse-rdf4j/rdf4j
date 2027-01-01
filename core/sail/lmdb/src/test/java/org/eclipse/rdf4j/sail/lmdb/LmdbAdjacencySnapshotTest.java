@@ -1132,11 +1132,16 @@ class LmdbAdjacencySnapshotTest {
 			var newPredicate = vf.createIRI("urn:p:other");
 			c.begin();
 			c.add(subject, newPredicate, label, graph);
+			// Keep the new predicate and graph referenced across the cancellation. Recycling either
+			// ID would correctly invalidate the checkpoint instead of testing journal replay.
+			c.add(RDF.BAG, newPredicate, label, graph);
 			c.remove(subject, RDF.FIRST, vf.createLiteral("東京 1", "en"), RDF.BAG);
 			c.add(subject, RDF.FIRST, label, RDF.BAG);
 			c.commit();
 			c.remove(subject, newPredicate, label, graph);
 			c.add(subject, newPredicate, label, graph);
+			c.remove(RDF.BAG, newPredicate, label, graph);
+			assertThat(store.getBackingStore().valueStore().allowsAdjacencyCheckpoint()).isTrue();
 			direct.awaitCommitCleanupForTest();
 		} finally {
 			repo.shutDown();
