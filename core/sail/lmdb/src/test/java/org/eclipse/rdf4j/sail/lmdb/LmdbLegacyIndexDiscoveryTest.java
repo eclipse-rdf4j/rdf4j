@@ -80,12 +80,6 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.util.lmdb.LMDB;
 import org.lwjgl.util.lmdb.MDBVal;
 import org.mockito.MockedStatic;
-import org.slf4j.LoggerFactory;
-
-import ch.qos.logback.classic.Level;
-import ch.qos.logback.classic.Logger;
-import ch.qos.logback.classic.spi.ILoggingEvent;
-import ch.qos.logback.core.read.ListAppender;
 
 /** Legacy index discovery is checked against authentic 6.1.0 and 6.1.1 generations. */
 class LmdbLegacyIndexDiscoveryTest {
@@ -1027,23 +1021,34 @@ class LmdbLegacyIndexDiscoveryTest {
 	}
 
 	/** 6.1.0 stops writing an index that is no longer listed, but leaves its table on disk. */
+	@ParameterizedTest
+	@ValueSource(strings = { "spoc,posc", "spoc,cspo" })
+	void anIdenticalUnconfiguredIndexCanStillBeRemoved(String indexes) throws Exception {
+		extract("v2-610-explicit-statements.zip", directory);
+		assertStatementsInEveryIndex(4, indexes, "spoc,posc,ospc");
+		assertThat(LmdbCompatibilityFixtures.nativeTripleEntryCount(directory, "ospcospc")).isEqualTo(4);
+	}
+
 	@Test
-	void tableOfAnIndexNoLongerListedIsNotRead() throws Exception {
+	void anOmittedIndexWithADifferentCountCannotBeDiscarded() throws Exception {
 		extract("v2-610-explicit-statements.zip", directory);
 		writeToListedIndexes(false, "spoc", "posc");
-		Logger logger = (Logger) LoggerFactory.getLogger(LegacyStoreDiscovery.class);
-		ListAppender<ILoggingEvent> appender = new ListAppender<>();
-		appender.start();
-		logger.addAppender(appender);
-		try {
-			assertStatementsInEveryIndex(5, "spoc,posc", "spoc,posc");
-		} finally {
-			logger.detachAppender(appender);
+		assertListRejectedWithoutMutation("ospc", "different record counts");
+		assertListRejectedWithoutMutation("spoc,posc", "different record counts");
+	}
+
+	@Test
+	void inferredIndexDivergenceIsNotHiddenByIdenticalExplicitStatements() throws Exception {
+		extract("v2-610-explicit-statements.zip", directory);
+		Path triples = directory.resolve("triples");
+		List<byte[]> keys = readNativeKeys(triples, TripleIndex.nativeDatabaseName("spoc", true));
+		for (String spec : List.of("spoc", "posc", "ospc")) {
+			long[] quad = decodeSpocKey(keys.get(spec.equals("ospc") ? 1 : 0));
+			nativePutTriple(triples, TripleIndex.nativeDatabaseName(spec, false),
+					ByteBuffer.wrap(encodeIndexKey(spec, quad)));
 		}
-		assertThat(appender.list).as("only the first start clears a table").singleElement().satisfies(event -> {
-			assertThat(event.getLevel()).isEqualTo(Level.WARN);
-			assertThat(event.getFormattedMessage()).contains("{posc=5, spoc=5}").contains("{ospc=4}");
-		});
+		assertListRejectedWithoutMutation("ospc", "different quads");
+		assertListRejectedWithoutMutation("spoc,posc", "different quads");
 	}
 
 	/** Equal record counts do not show that an index which is listed again was maintained in the meantime. */
@@ -1051,36 +1056,21 @@ class LmdbLegacyIndexDiscoveryTest {
 	void outdatedIndexThatIsListedAgainIsRefused() throws Exception {
 		extract("v2-610-explicit-statements.zip", directory);
 		writeToListedIndexes(true, "spoc", "posc");
-		var before = snapshot(directory);
-		SailRepository outdated = new SailRepository(new LmdbStore(directory.toFile(),
-				new LmdbStoreConfig("spoc,posc,ospc").setInlineLiterals(false)));
-		try {
-			assertThat(assertThrows(RuntimeException.class, outdated::init)).rootCause()
-					.hasMessageContaining("ospc")
-					.hasMessageContaining("last used");
-		} finally {
-			outdated.shutDown();
-		}
-		assertThat(snapshot(directory)).isEqualTo(before);
-
-		SailRepository repository = new SailRepository(new LmdbStore(directory.toFile(),
-				new LmdbStoreConfig("spoc,posc").setInlineLiterals(false)));
-		try (var connection = repository.getConnection()) {
-			assertThat(connection.size()).isEqualTo(4);
-		} finally {
-			repository.shutDown();
-		}
+		assertListRejectedWithoutMutation("spoc,posc,ospc", "hold different statements");
+		assertListRejectedWithoutMutation("ospc", "different quads");
+		assertListRejectedWithoutMutation("spoc,posc", "different quads");
+		// cspo does not yet exist; the rebuild still drops posc and ospc after creating it.
+		assertListRejectedWithoutMutation("spoc,cspo", "different quads");
 	}
 
 	/** 6.1.0 does not fill an index that is added to the list, and no record on disk tells which index is complete. */
 	@Test
-	void incompleteIndexIsRefusedWithInstructionsThatRecoverTheStore() throws Exception {
+	void incompleteIndexCannotBeRecoveredByGuessingAnotherList() throws Exception {
 		extract("v2-610-explicit-statements.zip", directory);
 		writeToListedIndexes(false, "spoc", "posc");
 
 		assertListRejectedWithoutMutation("spoc,posc,ospc", "{ospc=4, posc=5, spoc=5}");
-		assertStatementsInEveryIndex(5, "spoc,posc", "spoc,posc,ospc");
-		assertThat(LmdbCompatibilityFixtures.nativeTripleEntryCount(directory, "ospcospc")).isEqualTo(5);
+		assertListRejectedWithoutMutation("spoc,posc", "different record counts");
 	}
 
 	@Test
@@ -1101,11 +1091,11 @@ class LmdbLegacyIndexDiscoveryTest {
 	@ParameterizedTest
 	@CsvSource(nullValues = "none", delimiter = '|', value = {
 			"false | none      | {ospc=1, posc=4, spoc=5}",
-			"false | spoc,posc | {posc=4, spoc=5}",
-			"false | spoc,ospc | {ospc=1, spoc=5}",
+			"false | spoc,posc | {ospc=1, posc=4, spoc=5}",
+			"false | spoc,ospc | {ospc=1, posc=4, spoc=5}",
 			"true  | none      | {ospc=1, posc=4, spoc=4}",
-			"true  | spoc,posc | indexes posc and spoc hold different statements",
-			"true  | spoc,ospc | {ospc=1, spoc=4}" })
+			"true  | spoc,posc | {ospc=1, posc=4, spoc=4}",
+			"true  | spoc,ospc | {ospc=1, posc=4, spoc=4}" })
 	void savedDefaultListDoesNotShowWhichIndexesWereMaintained(boolean replace, String indexes, String difference)
 			throws Exception {
 		extract("v2-610-explicit-terms.zip", directory);
@@ -1116,7 +1106,7 @@ class LmdbLegacyIndexDiscoveryTest {
 		writeToListedIndexes(replace, "spoc", "ospc");
 
 		assertListRejectedWithoutMutation(indexes, difference);
-		assertStatementsInEveryIndex(replace ? 4 : 5, "spoc", "spoc,posc,ospc");
+		assertListRejectedWithoutMutation("spoc", "different record counts");
 	}
 
 	/** 6.1.0 creates a table for every listed index, so it never ran with a list of which a table is missing. */
@@ -1126,7 +1116,7 @@ class LmdbLegacyIndexDiscoveryTest {
 		writeToListedIndexes(false, "posc", "ospc");
 
 		assertListRejectedWithoutMutation("spoc,cspo", "{ospc=5, posc=5, spoc=4}");
-		assertStatementsInEveryIndex(5, "posc,ospc", "spoc,cspo");
+		assertListRejectedWithoutMutation("posc,ospc", "different record counts");
 	}
 
 	/**

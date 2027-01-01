@@ -228,6 +228,17 @@ including for an intentionally empty namespace set, the native snapshot is autho
 Likewise, once an index manifest exists, its committed index set takes precedence over stale `store.properties` index
 settings. Use an explicit `LmdbStoreConfig` index setting when you intend to request a reindex.
 
+RDF4J 6.1 did not record which statement indexes it maintained after a configuration change. On the first open of
+such a store, a shorter index list does not select a recovery source. If tables would be removed, RDF4J first checks
+that the existing indexes contain exactly the same explicit and inferred quads, even if the request also adds a new
+index. This one-time check can
+lengthen startup on large stores. If indexes disagree, the open is refused before any of them are cleared.
+
+For recovery, keep the original store offline. Use separate copies with the original RDF4J 6.1 binary, verified
+index-configuration history, and a trusted backup or application record to establish the intended contents. Export
+the verified dataset and restore it to a new store; preserve named graphs and any required inferred statements,
+namespaces and repository settings. Do not take a union of the available indexes: it can resurrect committed deletes.
+
 The test suite opens and reads a pre-change store with the new code. It does not establish that older RDF4J versions
 can open a store after these native metadata records have been written, or that downgrading in place is safe. Keep a
 pre-upgrade backup or export, and test any rollback by restoring to a separate copy. Continue to back up the complete
