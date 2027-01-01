@@ -176,8 +176,13 @@ summarize legacy `target/` reports or another workspace's reports.
 
 ## Concurrency and cleanup limits
 
-For independent warm LMDB batches, six workspaces gave the highest throughput on the measured host.
-Two gave shorter median job times. Avoid filling slots when one result blocks the next step.
+Run `python3 .codex/skills/mvnf/scripts/mvnf_audit.py LOG...` on retained single-run console logs.
+It groups by run ID, excludes conflicting copies and separates prerequisite reuse from direct verification.
+Check failures against intended red cases and original reports. Inspect drift before retrying a clean install.
+Keep the same workspace and batch compatible selectors. Never bypass receipt checks.
+
+The six-workspace result measures warm build throughput only. Two gave shorter median job times.
+The global worker limit still applies.
 
 Remeasure from a disposable, clean checkout with a seeded offline cache and fixed toolchain.
 Run `python3 .codex/skills/mvnf/scripts/mvnf_concurrency.py OUT LmdbNumericWindowOrderTest LmdbLatePostingChainTest`
