@@ -287,6 +287,9 @@ class LmdbShiftedPostingRepairTest {
 	}
 
 	private static void verify(File directory, Edit edit, boolean repair) throws Exception {
+		// Each repair or clean restore admits the optional masks independently. Keep discarded
+		// allocations from the previous store out of the positive coverage fixture.
+		LmdbSnapshotTestHeap.requireHeadroom(128L << 20);
 		var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true));
 		var repo = new SailRepository(store);
 		LmdbDirectAdjacencyStore direct;

@@ -553,6 +553,8 @@ class LmdbNativeHashPostingTest {
 				connection.add(graph, tag, vf.createLiteral("tag"));
 				connection.commit();
 			}
+			// The join-order comparison requires resident postings for both label and mirror.
+			AdjacencyEngagementTestAccess.requireSearchHeadroom(14L << 20);
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			var budget = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
 			LmdbNativeHashJoin.queryMemoryOverride = budget;
@@ -684,6 +686,7 @@ class LmdbNativeHashPostingTest {
 					}
 					connection.commit();
 				}
+				AdjacencyEngagementTestAccess.requireSearchHeadroom(14L << 20);
 				assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 				var widened = reference(generic, text);
 				assertThat(widened).hasSize(16 + 7 * (end - 1));
@@ -732,6 +735,7 @@ class LmdbNativeHashPostingTest {
 						}
 						connection.commit();
 					}
+					AdjacencyEngagementTestAccess.requireSearchHeadroom(14L << 20);
 					assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 					assertThat(reference(generic, text)).containsExactlyInAnyOrderElementsOf(widened);
 					for (String route : List.of("irKernelInterpreted", "irKernel")) {

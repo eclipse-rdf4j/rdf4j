@@ -44,6 +44,8 @@ class LmdbPostingLanguageDatatypeTest {
 	void postingConjunctRejectsGroupsBeforeVerifyingValues(@TempDir File directory) throws Exception {
 		seed(directory);
 		for (boolean restored : List.of(false, true)) {
+			// Both the fresh build and the mapped reopen must admit the optional postings.
+			LmdbSnapshotTestHeap.requireHeadroom(128L << 20);
 			var store = new LmdbStore(directory, MappedPostingFixture.config(true));
 			var repository = new SailRepository(store);
 			try (var connection = repository.getConnection()) {

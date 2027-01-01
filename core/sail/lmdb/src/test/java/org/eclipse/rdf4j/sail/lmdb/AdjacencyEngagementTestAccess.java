@@ -66,6 +66,11 @@ public final class AdjacencyEngagementTestAccess {
 		return new LmdbDirectNativeAdjacency.DirectPageCursor(page, LmdbStoreFormat.forNewStore(new LmdbStoreConfig()));
 	}
 
+	/** Require room for both the posting build and publication before testing a funded search path. */
+	public static void requireSearchHeadroom(long bytes) {
+		LmdbSnapshotTestHeap.requireSearchHeadroom(bytes);
+	}
+
 	/** Exercise the ordinary scan when the optional membership allocation is refused on this fixture's store. */
 	public static void refuseLexicalSearch(LmdbStore store) {
 		adjacency(store).memoryAccount().refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.LEXICAL_SEARCH);
