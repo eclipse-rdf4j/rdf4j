@@ -14,7 +14,7 @@ After `cx init MODULE --workspace ID`, `cx test SELECTOR` prints a plan only. Ru
 - Run a unit test class or method (module auto-detected):
   - `python3 .codex/skills/mvnf/scripts/mvnf.py ShaclSailTest`
   - `python3 .codex/skills/mvnf/scripts/mvnf.py ShaclSailTest#testSomething`
-- For independent simple unit selectors in one module, use a single offline batch. Use bare `Class#method` even for injected parameters. Each selector needs a fresh passing case. The check accepts reported signatures such as `method(File)` and `method(int, boolean)[1]`.
+- Batch two or more independent simple selectors in one module offline. Use bare `Class#method` even for injected parameters. Each selector needs a fresh passing case. The check accepts reported signatures such as `method(File)` and `method(int, boolean)[1]`.
   - `python3 .codex/skills/mvnf/scripts/mvnf.py --workspace model-a core/model --batch SimpleIRITest SimpleBNodeTest`
 - For nested classes, patterns or individual parameterized invocations, use a quoted Surefire selector and check individual reports.
   - `python3 .codex/skills/mvnf/scripts/mvnf.py core/model -- '-Dtest=SimpleIRITest,SimpleBNodeTest' -DskipITs`
