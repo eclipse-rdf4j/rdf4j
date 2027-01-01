@@ -118,7 +118,8 @@ class LmdbRejectedPagePostingTest {
 						String text = "SELECT ?s ?o WHERE { ?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'" + n + "')) }";
 						var query = (SailTupleQuery) c.prepareTupleQuery(text);
 						query.setLmdbResultCacheRequested(false);
-						var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+						var explanation = query.explain(Explanation.Level.Telemetry);
+						var plan = explanation.toGenericPlanNode();
 						long ids = work(plan, "lexicalCandidateIdsActual");
 						long skipped = work(plan, "lexicalPostingRangeSkippedIdsActual");
 						long finds = work(plan, "lexicalProbeStreamFindsActual");
@@ -127,6 +128,11 @@ class LmdbRejectedPagePostingTest {
 								"posting restored=%s needle=%s hits=%d ids=%d skipped=%d finds=%d verified=%d%n",
 								restored, n, expected.cardinality(), ids, skipped, finds, verified);
 						assertThat(plan.getStringMetricActual("nativeDecision.ROW.0"))
+								.as(() -> "restored=" + restored + " needle=" + n
+										+ " batches=" + (view.lexicalCandidateBatches(n, false, null) != null)
+										+ " searchHeapRefusals=" + direct.memoryAccount().searchHeapRefusals()
+										+ " searchBudgetRefusals=" + direct.memoryAccount().searchBudgetRefusals()
+										+ " " + direct.publicationDiagnostics() + "\n" + explanation.toJson())
 								.startsWith("winner=nestedLoop(lexical)");
 						if (n.equals("ØЖ東م2026")) {
 							// Four exceeds the number of matches. All candidates must be accounted for.
