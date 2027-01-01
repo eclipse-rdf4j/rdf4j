@@ -130,6 +130,35 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 				correction);
 	}
 
+	static NativeLmdbQuerySource.PairCorrection pendingPair(SlotPlan input, AggregateSpec[] aggregates, RowState row) {
+		if (aggregates.length != 1 || !aggregates[0].isWildcardCount() || aggregates[0].distinct) {
+			return null;
+		}
+		if (input instanceof MergeOrderedJoinPlan merge) {
+			input = merge.join;
+		}
+		SlotPlan left;
+		SlotPlan right;
+		if (input instanceof MultiJoinPlan join && join.children.length == 2 && join.filters.length == 0) {
+			left = join.children[0];
+			right = join.children[1];
+		} else if (input instanceof JoinPlan join) {
+			left = join.left;
+			right = join.right;
+		} else {
+			return null;
+		}
+		if (!(left instanceof PatternPlan a) || !(right instanceof PatternPlan b)
+				|| !Builder.unrestricted(a) || !Builder.unrestricted(b)
+				|| !a.s.hasSlot() || !a.o.hasSlot() || !b.s.hasSlot() || !b.o.hasSlot() || a.s.slot == a.o.slot
+				|| a.s.slot != b.s.slot || a.o.slot != b.o.slot || a.p.constant == b.p.constant
+				|| !LmdbNativeStructuralPlan.cleanInput(row)
+				|| row.source.adjacencyKeyDomainCardinality(a.p.constant, false).isPresent()) {
+			return null;
+		}
+		return row.source.correctedPairCount(a.p.constant, b.p.constant, row.cancellation::check);
+	}
+
 	static LmdbNativeStructuralCount tryCreate(SlotPlan input, int[] groups, AggregateSpec[] aggregates, RowState row) {
 		if (groups.length != 0 || aggregates.length != 1 || aggregates[0].kind != AggKind.COUNT
 				|| input instanceof PatternPlan || !LmdbNativeStructuralPlan.cleanInput(row)) {

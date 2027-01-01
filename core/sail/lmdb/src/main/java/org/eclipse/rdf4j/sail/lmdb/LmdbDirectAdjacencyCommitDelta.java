@@ -1353,6 +1353,16 @@ final class LmdbDirectAdjacencyCommitDelta {
 			return revision;
 		}
 
+		int collectIncomingKeys(long first, long second, long[] keys, int count) {
+			for (int i = 0; i < size; i++) {
+				if (planes[i] == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+						&& (rawPredicates[i] == first || rawPredicates[i] == second)) {
+					keys[count++] = rawKeys[i];
+				}
+			}
+			return count;
+		}
+
 		long rowCount() {
 			return size;
 		}

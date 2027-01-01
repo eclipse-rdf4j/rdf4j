@@ -2321,6 +2321,16 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				|| requiresSerialDispatch() || requiresOpaqueEncounterOrder()) {
 			return null;
 		}
+		// Pending corrections may seek into the pinned store. Only attempt them during execution,
+		// before dispatch or output, so a refused correction still has the full strategy inventory.
+		if (SlotPlan.encounterOrderReplaySafe(arg)) {
+			var pending = LmdbNativeWeightedTree.pendingPair(arg, aggregates, row);
+			if (pending != null) {
+				LmdbNativeExplain.addObservedMetric(explainTarget, "structuralCountCorrectedRootsActual",
+						pending.roots());
+				return BigInteger.valueOf(pending.count());
+			}
+		}
 		var plan = LmdbNativeStructuralPlan.tryCreate(arg, groupSlots, aggregates, row);
 		if (plan != null && plan.leaves().size() == 1) {
 			var total = LmdbNativeStructuralCount.degreeSquare(row, plan.leaves(), plan.expression());

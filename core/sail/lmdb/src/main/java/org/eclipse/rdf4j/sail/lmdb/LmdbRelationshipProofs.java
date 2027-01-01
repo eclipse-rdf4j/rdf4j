@@ -17,12 +17,15 @@ import static org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPlane.PLANE_OUTGOING_EXPL
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.Arrays;
 import java.util.concurrent.CancellationException;
 import java.util.function.LongUnaryOperator;
 
+import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
+import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.RowUpdateSource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.PairCorrection;
@@ -39,6 +42,8 @@ final class LmdbRelationshipProofs {
 	// search only loses optional proofs. Keep unmatched predicates available to later peers.
 	private static final int MAX_CANDIDATES = 8;
 	private static final int MAX_OVERLAPS = 32;
+	private static final int MAX_CORRECTION_ROWS = 512;
+	private static final int MAX_SEEK_DEGREE = 256;
 	private final int[] representatives;
 	// Not persisted. A new base owns its own totals and never retains the source index.
 	private long[] overlaps;
@@ -139,18 +144,146 @@ final class LmdbRelationshipProofs {
 				: new PairCorrection(unchanged + added, roots);
 	}
 
+	// A sealed pending table identifies touched rows, not their contents. Replace each affected
+	// incoming fiber from the same pinned transaction, including already applied overlay rows.
+	static PairCorrection pendingCount(LmdbAdjacencyReadView view, long first, long second, TripleStore store,
+			Txn txn, LmdbAdjacencyMemoryAccount account, Runnable poll) {
+		if (!view.servesSnapshot() || view.fullyApplied() || first <= 0 || second <= 0 || first == second
+				|| view.snapshotRevision() != txn.snapshotRevision() || view.base().csfBase() == null
+				|| store.statementAccessResiduals(txn, StatementOrder.S, -1, first, 1, -1) != 0) {
+			return null;
+		}
+		var state = view.state();
+		var rows = state.overlays();
+		long limit = rows == null ? 0 : rows.latestRowCount();
+		if (limit > MAX_CORRECTION_ROWS || state.pending().length > MAX_CORRECTION_ROWS
+				|| rows != null && !rows.supportsLatestCursor()) {
+			return null;
+		}
+		long revision = state.appliedRevision();
+		for (var table : state.pending()) {
+			if (table.revision() != ++revision || table.rowCount() > MAX_CORRECTION_ROWS - limit) {
+				return null;
+			}
+			limit += table.rowCount();
+		}
+		if (revision != view.snapshotRevision()) {
+			return null;
+		}
+		var base = view.base();
+		long a = base.bindPredicate(first);
+		long b = base.bindPredicate(second);
+		if (a < 0 || b < 0) {
+			return null;
+		}
+		var proofs = base.relationships();
+		var csf = base.csfBase();
+		boolean unit = proofs.equivalent(a, b);
+		long unchanged = unit ? csf.quadCount(a, PLANE_INCOMING_EXPLICIT) : proofs.overlap(a, b);
+		if (unchanged < 0) {
+			return null;
+		}
+		long bytes = 4096L + (2L * MAX_SEEK_DEGREE + limit) * Long.BYTES;
+		try (var scratch = account.tryCharge(MemoryKind.BUILD_COUNTERS, bytes)) {
+			if (scratch == null) {
+				return null;
+			}
+			long[] keys = new long[(int) limit];
+			int size = 0;
+			if (rows != null) {
+				var cursor = rows.latestCursor();
+				for (int i = 0; i < rows.latestRowCount(); i++) {
+					var entry = cursor.next();
+					var generation = entry.generation();
+					int row = entry.rowIndex();
+					long predicate = generation.rowPredicateAt(row);
+					if (generation.rowPlaneAt(row) == PLANE_INCOMING_EXPLICIT
+							&& (predicate == first || predicate == second)) {
+						keys[size++] = generation.rowKeyAt(row);
+					}
+				}
+			}
+			for (var table : state.pending()) {
+				size = table.collectIncomingKeys(first, second, keys, size);
+			}
+			Arrays.sort(keys, 0, size);
+			// A weighted base row can also be a hub. Check the old degrees before decoding
+			// either neighbor stream, even when the pending replacement is small.
+			var budget = new Budget(poll, MAX_SEEK_DEGREE);
+			long[] left = new long[MAX_SEEK_DEGREE];
+			long[] right = new long[MAX_SEEK_DEGREE];
+			long added = 0;
+			int roots = 0;
+			try (var old = new BaseRows(poll)) {
+				for (int i = 0; i < size; i++) {
+					if (i != 0 && keys[i] == keys[i - 1]) {
+						continue;
+					}
+					poll.run();
+					long key = keys[i];
+					if (key <= 0) {
+						return null;
+					}
+					long removed = old.product(csf, a, b, key, unit, budget);
+					if (removed < 0 || removed > unchanged) {
+						return null;
+					}
+					unchanged -= removed;
+					roots++;
+					int n = subjects(store, txn, first, key, left, poll);
+					int m = n <= 0 ? 0 : subjects(store, txn, second, key, right, poll);
+					if (n < 0 || m < 0) {
+						return null;
+					}
+					long contribution = budget.product(n, m, x -> left[(int) x], y -> right[(int) y]);
+					if (contribution < 0) {
+						return null;
+					}
+					added += contribution;
+				}
+			}
+			return added > Long.MAX_VALUE - unchanged ? null : new PairCorrection(unchanged + added, roots);
+		}
+	}
+
+	private static int subjects(TripleStore store, Txn txn, long predicate, long object, long[] output, Runnable poll) {
+		try (var cursor = store.getTriples(txn, StatementOrder.S, -1, predicate, object, -1, true)) {
+			int count = 0;
+			long[] quad;
+			while ((quad = cursor.next()) != null) {
+				if ((count & 63) == 0) {
+					poll.run();
+				}
+				if (count == output.length || count != 0 && Long.compareUnsigned(output[count - 1], quad[0]) > 0) {
+					return -1;
+				}
+				output[count++] = quad[0];
+			}
+			return count;
+		} catch (IOException error) {
+			throw new UncheckedIOException(error);
+		}
+	}
+
 	// One budget shared across old and new products, including every pair retained by a fold.
 	private static final class Budget {
 		private final Runnable poll;
 		private int roots = 4096;
 		private long remaining = 65536;
 
+		private final long maxDegree;
+
 		Budget(Runnable poll) {
+			this(poll, Long.MAX_VALUE);
+		}
+
+		Budget(Runnable poll, long maxDegree) {
 			this.poll = poll;
+			this.maxDegree = maxDegree;
 		}
 
 		long product(long n, long m, LongUnaryOperator left, LongUnaryOperator right) {
-			if (n > remaining || m > remaining - n) {
+			if (n > maxDegree || m > maxDegree || n > remaining || m > remaining - n) {
 				return -1;
 			}
 			remaining -= n + m;

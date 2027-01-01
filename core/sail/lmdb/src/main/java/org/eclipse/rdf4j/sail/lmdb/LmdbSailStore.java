@@ -18764,9 +18764,20 @@ class LmdbSailStore implements SailStore {
 
 		@Override
 		public PairCorrection correctedPairCount(long first, long second, Runnable poll) {
-			return withNativeSourceRead(() -> explicit && hasStatementsInSource() && directEligible()
-					? directAdjacency.correctedPairCount(adjacencyView, first, second, poll)
-					: null);
+			return withNativeSourceRead(() -> {
+				if (!explicit || !hasStatementsInSource() || !directEligible()) {
+					return null;
+				}
+				if (adjacencyView.fullyApplied()) {
+					return directAdjacency.correctedPairCount(adjacencyView, first, second, poll);
+				}
+				if (!pinnedReadOnlySnapshot() || directAdjacency.options().mode() != DirectAdjacencyMode.PREFER) {
+					return null;
+				}
+				var result = LmdbRelationshipProofs.pendingCount(adjacencyView, first, second, tripleStore, txn,
+						directAdjacency.memoryAccount(), poll);
+				return txn.version() == pinnedTxnVersion ? result : null;
+			});
 		}
 
 		@Override
