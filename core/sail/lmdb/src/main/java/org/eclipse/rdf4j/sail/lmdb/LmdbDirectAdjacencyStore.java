@@ -4753,7 +4753,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	PairCorrection correctedPairCount(LmdbAdjacencyReadView view, long first, long second, Runnable poll) {
-		if (view == null || view.state() == null || view.state().overlays() == null
+		if (view == null || view.state() == null
 				|| view.snapshotRevision() != view.state().appliedRevision()) {
 			return null;
 		}
@@ -4761,15 +4761,21 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		long b = completeBasePredicateOrdinal(view, second, false);
 		var rows = view.state().overlays();
 		var base = view.base();
-		if (a < 0 || b < 0 || base.csfBase() == null || !base.relationships().equivalent(a, b)
-				|| !rows.supportsLatestCursor() || rows.latestRowCount() > 4096
-				|| !hasApplicableRows(view, plane(false, true), first)
-						&& !hasApplicableRows(view, plane(false, true), second)) {
+		if (a < 0 || b < 0 || base.csfBase() == null) {
+			return null;
+		}
+		var proofs = base.relationships();
+		long count = proofs.overlap(a, b);
+		if (rows == null || !hasApplicableRows(view, plane(false, true), first)
+				&& !hasApplicableRows(view, plane(false, true), second)) {
+			return count < 0 ? null : new PairCorrection(count, 0);
+		}
+		if (count < 0 && !proofs.equivalent(a, b) || !rows.supportsLatestCursor() || rows.latestRowCount() > 4096) {
 			return null;
 		}
 		try (var left = bindRetainedAdjacency(view, first, a, false, true);
 				var right = bindRetainedAdjacency(view, second, b, false, true)) {
-			return LmdbRelationshipProofs.correctedCount(base.csfBase(), a, rows, first, second, left, right, poll);
+			return proofs.correctedCount(base.csfBase(), a, b, rows, first, second, left, right, poll);
 		}
 	}
 

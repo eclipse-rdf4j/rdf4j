@@ -518,8 +518,12 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 			var correction = row.source.correctedPairCount(leaves.getFirst().predicate(), leaves.getLast().predicate(),
 					row.cancellation::check);
 			if (correction != null) {
-				LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "structuralCountCorrectedRootsActual",
-						correction.roots());
+				if (correction.roots() == 0) {
+					LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "structuralCountFoldedOverlapActual", 1);
+				} else {
+					LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "structuralCountCorrectedRootsActual",
+							correction.roots());
+				}
 				return BigInteger.valueOf(correction.count());
 			}
 		}

@@ -13,6 +13,8 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.util.concurrent.CancellationException;
@@ -27,6 +29,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
@@ -49,8 +52,10 @@ class LmdbAsymmetricPairCountTest {
 				.setDirectAdjacencyMaxBytes(1L << 28));
 		var repository = new SailRepository(store);
 		var vf = SimpleValueFactory.getInstance();
+		LmdbAdjacencyMemoryAccount account;
 		try {
 			repository.init();
+			account = store.getBackingStore().directAdjacencyStore().memoryAccount();
 			try (var connection = repository.getConnection()) {
 				connection.begin(IsolationLevels.NONE);
 				for (int i = 0; i < ROOTS; i++) {
@@ -83,6 +88,7 @@ class LmdbAsymmetricPairCountTest {
 				String body = "?s <" + RDF.FIRST + "> ?o . ?s <" + RDF.REST + "> ?o";
 				assertThat(check(connection, body, ROOTS - 1, null))
 						.containsPattern("\"structuralCountCorrectedRootsActual\"\\s*:\\s*1001\\b");
+				long firstHead = store.getBackingStore().getTripleStore().getDataRevision();
 				try (var old = repository.getConnection()) {
 					old.begin(IsolationLevels.SNAPSHOT);
 					check(old, body, ROOTS - 1, "structuralCount(serial)");
@@ -109,19 +115,53 @@ class LmdbAsymmetricPairCountTest {
 					var partial = direct.publishedStateForTest();
 					assertThat(partial.baseRevision()).isEqualTo(start + 1);
 					assertThat(partial.overlays()).isNotNull();
+					assertThat(partial.base().relationships().retainedBytes()).isPositive();
+					// The removal and the additions of the first transaction are distinct physical revisions.
+					assertThat(check(connection, body, ROOTS + 5, "structuralCount(serial)"))
+							.containsPattern("\"structuralCountCorrectedRootsActual\"\\s*:\\s*1001\\b")
+							.doesNotContain("structuralCountRangesActual", "structuralCountEquivalentRelationsActual");
+					direct.consolidatePrefixNowForTest(1);
+					assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(firstHead);
+					var backing = store.getBackingStore();
+					long first = backing.valueStore().getId(RDF.FIRST);
+					long second = backing.valueStore().getId(RDF.REST);
+					try (var pin = direct.acquire(backing.getTripleStore().getDataRevision())) {
+						var overlap = direct.correctedPairCount(pin, first, second, () -> {
+						});
+						assertThat(overlap).isNotNull();
+						assertThat(overlap.count()).isEqualTo(ROOTS + 5);
+						assertThat(overlap.roots()).isEqualTo(2);
+					}
 					check(old, body, ROOTS - 1, "structuralCount(serial)");
 					assertThat(check(connection, body, ROOTS + 5, "structuralCount(serial)"))
-							.doesNotContain("structuralCountEquivalentRelationsActual");
+							.containsPattern("\"structuralCountCorrectedRootsActual\"\\s*:\\s*2\\b")
+							.doesNotContain("structuralCountRangesActual", "structuralCountEquivalentRelationsActual");
 					old.rollback();
 				}
 				AdjacencyEngagementTestAccess.foldHead(store);
 				assertThat(check(connection, body, ROOTS + 5, "structuralCount(serial)"))
-						.doesNotContain("structuralCountCorrectedRootsActual",
+						.contains("structuralCountFoldedOverlapActual")
+						.doesNotContain("structuralCountCorrectedRootsActual", "structuralCountRangesActual",
 								"structuralCountEquivalentRelationsActual");
+				try (var pin = direct.acquire(store.getBackingStore().getTripleStore().getDataRevision())) {
+					var previous = pin.base().relationships();
+					assertThat(previous.retainedBytes()).isPositive();
+					connection.remove(vf.createIRI("urn:subject:0"), RDF.FIRST, vf.createLiteral("new 0", "en"),
+							vf.createIRI("urn:g"));
+					AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+					assertThat(check(connection, body, ROOTS + 2, "structuralCount(serial)"))
+							.containsPattern("\"structuralCountCorrectedRootsActual\"\\s*:\\s*1\\b");
+					AdjacencyEngagementTestAccess.foldHead(store);
+					assertThat(check(connection, body, ROOTS + 2, null))
+							.contains("structuralCountFoldedOverlapActual")
+							.doesNotContain("structuralCountRangesActual", "structuralCountEquivalentRelationsActual");
+					assertThat(previous.retainedBytes()).isPositive();
+				}
 			}
 		} finally {
 			repository.shutDown();
 		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	@Test
@@ -168,8 +208,113 @@ class LmdbAsymmetricPairCountTest {
 			String body = "?s <" + RDF.FIRST + "> ?o . ?s <" + RDF.REST + "> ?o";
 			assertThat(check(connection, body, degree - 1, "structuralCount(serial)"))
 					.doesNotContain("structuralCountCorrectedRootsActual");
+			AdjacencyEngagementTestAccess.foldHead(store);
+			assertThat(direct.publishedStateForTest().base().relationships().retainedBytes()).isZero();
+			assertThat(check(connection, body, degree - 1, "structuralCount(serial)"))
+					.doesNotContain("structuralCountFoldedOverlapActual", "structuralCountEquivalentRelationsActual");
 		} finally {
 			repository.shutDown();
+		}
+	}
+
+	@Test
+	void pressuredFoldDeclinesOnlyTheOverlap() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var budget = LmdbAdjacencyCsfMemoryBudget.incremental(account);
+		long object = ValueIds.createId(ValueIds.T_LITERAL, 1);
+		long subject = ValueIds.createId(ValueIds.T_URI, 2);
+		try (var before = relation(budget, subject, object, false);
+				var after = relation(budget, subject, object, true)) {
+			var prior = new LmdbRelationshipProofs(2);
+			prior.build(before, account, null, null);
+			assertThat(prior.equivalent(0, 1)).isTrue();
+			var updates = mock(ImmutablePagedQuadCsfIndex.RowUpdateSource.class);
+			when(updates.size()).thenReturn(1);
+			when(updates.partitionAt(0)).thenReturn(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			when(updates.rowAt(0)).thenReturn(object);
+			long baseline = account.totalChargedBytes();
+			long refusals = account.refusedCount();
+			account.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.JAVA_METADATA);
+			try {
+				var refused = new LmdbRelationshipProofs(2);
+				refused.build(after, account, prior, updates, before);
+				assertThat(refused.equivalent(0, 1)).isFalse();
+				assertThat(refused.overlap(0, 1)).isNegative();
+				assertThat(refused.retainedBytes()).isZero();
+				assertThat(account.refusedCount()).isGreaterThan(refusals);
+				assertThat(account.totalChargedBytes()).isEqualTo(baseline);
+			} finally {
+				account.clearRefusalForTest();
+			}
+			var admitted = new LmdbRelationshipProofs(2);
+			try {
+				admitted.build(after, account, prior, updates, before);
+				assertThat(admitted.equivalent(0, 1)).isFalse();
+				assertThat(admitted.overlap(1, 0)).isEqualTo(2);
+				assertThat(admitted.retainedBytes()).isPositive();
+				assertThat(account.totalChargedBytes()).isEqualTo(baseline + admitted.retainedBytes());
+			} finally {
+				admitted.release();
+			}
+			assertThat(account.totalChargedBytes()).isEqualTo(baseline);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void cancelsFoldAfterFirstOverlap() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var budget = LmdbAdjacencyCsfMemoryBudget.incremental(account);
+		long object = ValueIds.createId(ValueIds.T_LITERAL, 1);
+		long subject = ValueIds.createId(ValueIds.T_URI, 2);
+		try (var before = relation(budget, subject, object, false, 3);
+				var after = relation(budget, subject, object, true, 3)) {
+			var prior = new LmdbRelationshipProofs(3);
+			prior.build(before, account, null, null);
+			var candidate = new LmdbRelationshipProofs(3);
+			var updates = mock(ImmutablePagedQuadCsfIndex.RowUpdateSource.class);
+			when(updates.size()).thenReturn(1);
+			when(updates.partitionAt(0)).thenReturn(LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			when(updates.rowAt(0)).thenAnswer(call -> {
+				if (candidate.overlap(0, 2) == 2) {
+					Thread.currentThread().interrupt();
+				}
+				return object;
+			});
+			long baseline = account.totalChargedBytes();
+			try {
+				assertThatThrownBy(() -> candidate.build(after, account, prior, updates, before))
+						.isInstanceOf(CancellationException.class);
+				assertThat(Thread.currentThread().isInterrupted()).isTrue();
+				assertThat(candidate.retainedBytes()).isZero();
+				assertThat(candidate.overlap(0, 2)).isNegative();
+				assertThat(account.totalChargedBytes()).isEqualTo(baseline);
+			} finally {
+				Thread.interrupted();
+				candidate.release();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static ImmutablePagedQuadCsfIndex relation(ImmutablePagedQuadCsfIndex.MemoryBudget budget, long subject,
+			long object, boolean duplicate) {
+		return relation(budget, subject, object, duplicate, 2);
+	}
+
+	private static ImmutablePagedQuadCsfIndex relation(ImmutablePagedQuadCsfIndex.MemoryBudget budget, long subject,
+			long object, boolean duplicate, int predicates) {
+		try (var builder = ImmutablePagedQuadCsfIndex.streamingBuilder(predicates, budget, budget, 1 << 18,
+				ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE)) {
+			for (int p = 0; p < predicates; p++) {
+				builder.beginRow(p, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, object);
+				builder.pair(subject, 0);
+				if (duplicate && p == 0) {
+					builder.pair(subject, 1);
+				}
+				builder.endRow();
+			}
+			return builder.finishIndex();
 		}
 	}
 

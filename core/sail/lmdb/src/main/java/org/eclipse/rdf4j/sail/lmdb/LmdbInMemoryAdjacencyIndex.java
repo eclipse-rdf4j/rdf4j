@@ -83,7 +83,8 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 
 	void buildRelationships(LmdbAdjacencyMemoryAccount account, LmdbInMemoryAdjacencyIndex previous,
 			ImmutablePagedQuadCsfIndex.RowUpdateSource updates) {
-		relationships.build(csfBase, account, previous == null ? null : previous.relationships, updates);
+		relationships.build(csfBase, account, previous == null ? null : previous.relationships, updates,
+				previous == null ? null : previous.csfBase);
 	}
 
 	private Map<DegreeDirection, LmdbAdjacencyDegreeSynopsis> degreeSynopses = Map.of();
@@ -1441,6 +1442,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		}
 		bytes = saturatingAdd(bytes, contextCatalog.ownedBytes());
 		bytes = saturatingAdd(bytes, metadataCharge.bytes());
+		bytes = saturatingAdd(bytes, relationships.retainedBytes());
 		bytes = saturatingAdd(bytes, planeStatistics.summaryBytes());
 		if (planeKinds != null) {
 			bytes = saturatingAdd(bytes, planeKinds.charge.bytes());
@@ -1863,6 +1865,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			cancelLexical();
 			boolean lastPhysical = physicalOwners == null || physicalOwners.decrementAndGet() == 0;
 			if (lastPhysical) {
+				relationships.release();
 				degreeSynopses.values().forEach(LmdbAdjacencyDegreeSynopsis::close);
 				if (retainedDegreeDirectory != null) {
 					retainedDegreeDirectory.close();

@@ -18,6 +18,8 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.concurrent.CancellationException;
+import java.util.function.LongUnaryOperator;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
@@ -36,14 +38,18 @@ final class LmdbRelationshipProofs {
 	// Shared object domains can put many unrelated predicates in one bucket. Bounding the
 	// search only loses optional proofs. Keep unmatched predicates available to later peers.
 	private static final int MAX_CANDIDATES = 8;
+	private static final int MAX_OVERLAPS = 32;
 	private final int[] representatives;
+	// Not persisted. A new base owns its own totals and never retains the source index.
+	private long[] overlaps;
+	private Charge retained;
 
 	LmdbRelationshipProofs(int predicates) {
 		representatives = new int[predicates];
 	}
 
 	static long bytes(long predicates) {
-		return (32L + Integer.BYTES * predicates + 7L) & -8L;
+		return (40L + Integer.BYTES * predicates + 7L) & -8L;
 	}
 
 	boolean equivalent(long a, long b) {
@@ -51,17 +57,45 @@ final class LmdbRelationshipProofs {
 		return first != 0 && first == representatives[Math.toIntExact(b)];
 	}
 
-	// The base certificate proves one match per original pair. Replace the contribution of each
+	long retainedBytes() {
+		return retained == null ? 0 : retained.bytes();
+	}
+
+	void release() {
+		if (retained != null) {
+			retained.close();
+			retained = null;
+		}
+	}
+
+	private static long pair(long a, long b) {
+		return Math.min(a, b) << 32 | Math.max(a, b);
+	}
+
+	long overlap(long a, long b) {
+		if (overlaps != null && a != b) {
+			long key = pair(a, b);
+			for (int i = 0; i < overlaps.length && overlaps[i] != 0; i += 2) {
+				if (overlaps[i] == key) {
+					return overlaps[i + 1];
+				}
+			}
+		}
+		return -1;
+	}
+
+	// Start from a certified unit relation or a prior fold's weighted overlap. Replace each
 	// changed incoming key just once, even when both predicates changed in several transactions.
-	static PairCorrection correctedCount(ImmutablePagedQuadCsfIndex csf, long ordinal, LmdbAdjacencyOverlaySet rows,
+	PairCorrection correctedCount(ImmutablePagedQuadCsfIndex csf, long ordinal, long other,
+			LmdbAdjacencyOverlaySet rows,
 			long first, long second, LmdbDirectNativeAdjacency left, LmdbDirectNativeAdjacency right, Runnable poll) {
-		long unchanged = csf.quadCount(ordinal, PLANE_INCOMING_EXPLICIT);
+		boolean unit = equivalent(ordinal, other);
+		long unchanged = unit ? csf.quadCount(ordinal, PLANE_INCOMING_EXPLICIT) : overlap(ordinal, other);
 		long added = 0;
 		int roots = 0;
-		long remaining = 65536;
+		var budget = new Budget(poll);
 		var cursor = rows.latestCursor();
-		var old = new ImmutablePagedQuadCsfIndex.RowCursor(poll);
-		try (var lookup = new ImmutablePagedQuadCsfIndex.LookupCursor()) {
+		try (var old = new BaseRows(poll)) {
 			for (int i = 0; i < rows.latestRowCount(); i++) {
 				if ((i & 63) == 0) {
 					poll.run();
@@ -79,11 +113,11 @@ final class LmdbRelationshipProofs {
 					continue;
 				}
 				roots++;
-				long ref = csf.findLocalReference(ordinal, PLANE_INCOMING_EXPLICIT, key, lookup);
-				if (ref != 0) {
-					csf.resolve(ref, old);
-					unchanged -= old.edgeCount();
+				long oldCount = old.product(csf, ordinal, other, key, unit, budget);
+				if (oldCount < 0 || oldCount > unchanged) {
+					return null;
 				}
+				unchanged -= oldCount;
 				long a = left.find(key);
 				long b = right.find(key);
 				if (a == LmdbDirectNativeAdjacency.NOT_COVERED || b == LmdbDirectNativeAdjacency.NOT_COVERED) {
@@ -94,43 +128,102 @@ final class LmdbRelationshipProofs {
 				}
 				long n = left.size(a);
 				long m = right.size(b);
-				if (n > remaining || m > remaining - n) {
+				long contribution = budget.product(n, m, x -> left.neighborAt(a, x), y -> right.neighborAt(b, y));
+				if (contribution < 0) {
 					return null;
 				}
-				remaining -= n + m;
-				// Both dimensions together fit the edge budget, so even all products fit a long.
-				long x = 0;
-				long y = 0;
-				while (x < n && y < m) {
-					long l = left.neighborAt(a, x);
-					long r = right.neighborAt(b, y);
-					int order = Long.compareUnsigned(l, r);
-					long startX = x;
-					long startY = y;
-					if (order <= 0) {
-						do {
-							if ((++x & 1023) == 0) {
-								poll.run();
-							}
-						} while (x < n && left.neighborAt(a, x) == l);
-					}
-					if (order >= 0) {
-						do {
-							if ((++y & 1023) == 0) {
-								poll.run();
-							}
-						} while (y < m && right.neighborAt(b, y) == r);
-					}
-					added += (x - startX) * (y - startY);
-				}
+				added += contribution;
 			}
 		}
 		return unchanged < 0 || added > Long.MAX_VALUE - unchanged ? null
 				: new PairCorrection(unchanged + added, roots);
 	}
 
+	// One budget shared across old and new products, including every pair retained by a fold.
+	private static final class Budget {
+		private final Runnable poll;
+		private int roots = 4096;
+		private long remaining = 65536;
+
+		Budget(Runnable poll) {
+			this.poll = poll;
+		}
+
+		long product(long n, long m, LongUnaryOperator left, LongUnaryOperator right) {
+			if (n > remaining || m > remaining - n) {
+				return -1;
+			}
+			remaining -= n + m;
+			long added = 0;
+			// Both dimensions together fit the edge budget, so even all products fit a long.
+			long x = 0;
+			long y = 0;
+			while (x < n && y < m) {
+				long l = left.applyAsLong(x);
+				long r = right.applyAsLong(y);
+				int order = Long.compareUnsigned(l, r);
+				long startX = x;
+				long startY = y;
+				if (order <= 0) {
+					do {
+						if ((++x & 1023) == 0) {
+							poll.run();
+						}
+					} while (x < n && left.applyAsLong(x) == l);
+				}
+				if (order >= 0) {
+					do {
+						if ((++y & 1023) == 0) {
+							poll.run();
+						}
+					} while (y < m && right.applyAsLong(y) == r);
+				}
+				added += (x - startX) * (y - startY);
+			}
+			return added;
+		}
+	}
+
+	private static final class BaseRows implements AutoCloseable {
+		private final ImmutablePagedQuadCsfIndex.LookupCursor lookup = new ImmutablePagedQuadCsfIndex.LookupCursor();
+		private final ImmutablePagedQuadCsfIndex.RowCursor left;
+		private final ImmutablePagedQuadCsfIndex.RowCursor right;
+
+		BaseRows(Runnable poll) {
+			left = new ImmutablePagedQuadCsfIndex.RowCursor(poll);
+			right = new ImmutablePagedQuadCsfIndex.RowCursor(poll);
+		}
+
+		long product(ImmutablePagedQuadCsfIndex csf, long a, long b, long key, boolean unit, Budget budget) {
+			long x = csf.findLocalReference(a, PLANE_INCOMING_EXPLICIT, key, lookup);
+			if (x == 0) {
+				return 0;
+			}
+			csf.resolve(x, left);
+			if (unit) {
+				return left.edgeCount();
+			}
+			long y = csf.findLocalReference(b, PLANE_INCOMING_EXPLICIT, key, lookup);
+			if (y == 0) {
+				return 0;
+			}
+			csf.resolve(y, right);
+			return budget.product(left.edgeCount(), right.edgeCount(), left::neighborAt, right::neighborAt);
+		}
+
+		@Override
+		public void close() {
+			lookup.close();
+		}
+	}
+
 	void build(ImmutablePagedQuadCsfIndex csf, LmdbAdjacencyMemoryAccount account,
 			LmdbRelationshipProofs prior, RowUpdateSource updates) {
+		build(csf, account, prior, updates, null);
+	}
+
+	void build(ImmutablePagedQuadCsfIndex csf, LmdbAdjacencyMemoryAccount account,
+			LmdbRelationshipProofs prior, RowUpdateSource updates, ImmutablePagedQuadCsfIndex before) {
 		int n = representatives.length;
 		if (n < 2) {
 			return;
@@ -204,8 +297,147 @@ final class LmdbRelationshipProofs {
 					heads[bucket] = p + 1;
 				}
 			}
+			if (before != null && prior != null) {
+				carryOverlaps(before, csf, prior, changes, heads, next, account);
+			}
 			logger.debug("Explicit relationship proofs: changedRoots={}, fullComparisons={}",
 					changes == null ? 0 : changes.checked, fullComparisons);
+		}
+	}
+
+	// Reuse the equality builder's scratch as chains of old equivalence classes. Never compare all
+	// predicate pairs. Previously funded pairs have priority over new splits.
+	private void carryOverlaps(ImmutablePagedQuadCsfIndex before, ImmutablePagedQuadCsfIndex after,
+			LmdbRelationshipProofs prior, Changes changes, int[] heads, int[] next,
+			LmdbAdjacencyMemoryAccount account) {
+		var budget = new Budget(() -> {
+			if (Thread.currentThread().isInterrupted()) {
+				throw new CancellationException();
+			}
+		});
+		boolean split = false;
+		Arrays.fill(heads, 0);
+		for (int p = 0; p < prior.representatives.length; p++) {
+			if ((p & 1023) == 0) {
+				budget.poll.run();
+			}
+			int group = prior.representatives[p];
+			if (group != 0) {
+				split |= changes.starts[p] != 0;
+				next[p] = heads[group - 1];
+				heads[group - 1] = p + 1;
+			}
+		}
+		if (!split && prior.overlaps == null) {
+			return;
+		}
+		try (var old = new BaseRows(budget.poll); var current = new BaseRows(budget.poll)) {
+			var fold = new Fold(before, after, old, current, changes, budget);
+			if (prior.overlaps != null) {
+				for (int i = 0; i < prior.overlaps.length && prior.overlaps[i] != 0; i += 2) {
+					int a = (int) (prior.overlaps[i] >>> 32);
+					int b = (int) prior.overlaps[i];
+					if (!fold.offer(a, b, prior.overlaps[i + 1], false, account)) {
+						return;
+					}
+				}
+			}
+			for (int a = 0; a < prior.representatives.length; a++) {
+				if ((a & 1023) == 0) {
+					budget.poll.run();
+				}
+				int group = prior.representatives[a];
+				if (group == 0 || changes.starts[a] == 0) {
+					continue;
+				}
+				long count = before.quadCount(a, PLANE_INCOMING_EXPLICIT);
+				for (int b = heads[group - 1] - 1; b >= 0; b = next[b] - 1) {
+					if (!fold.offer(a, b, count, true, account)) {
+						return;
+					}
+				}
+			}
+		} catch (RuntimeException | Error failure) {
+			release();
+			overlaps = null;
+			throw failure;
+		} finally {
+			if (overlaps != null && overlaps[0] == 0) {
+				release();
+				overlaps = null;
+			}
+		}
+	}
+
+	private final class Fold {
+		private final ImmutablePagedQuadCsfIndex before;
+		private final ImmutablePagedQuadCsfIndex after;
+		private final BaseRows old;
+		private final BaseRows current;
+		private final Changes changes;
+		private final Budget budget;
+		private int slots;
+		private int attempts;
+
+		Fold(ImmutablePagedQuadCsfIndex before, ImmutablePagedQuadCsfIndex after, BaseRows old, BaseRows current,
+				Changes changes, Budget budget) {
+			this.before = before;
+			this.after = after;
+			this.old = old;
+			this.current = current;
+			this.changes = changes;
+			this.budget = budget;
+		}
+
+		// No slot is visible until both sides of the changed-key union have been exhausted.
+		boolean offer(int a, int b, long count, boolean unit, LmdbAdjacencyMemoryAccount account) {
+			budget.poll.run();
+			if (slots == MAX_OVERLAPS || ++attempts > 4 * MAX_OVERLAPS) {
+				return false;
+			}
+			if (a == b || equivalent(a, b) || unit && b < a && changes.starts[b] != 0) {
+				return true;
+			}
+			if (retained == null) {
+				retained = account.tryCharge(MemoryKind.JAVA_METADATA, 32L + MAX_OVERLAPS * 16L);
+				if (retained == null) {
+					return false;
+				}
+				overlaps = new long[2 * MAX_OVERLAPS];
+			}
+			int i = changes.starts[a] - 1;
+			int j = changes.starts[b] - 1;
+			long added = 0;
+			while (changes.present(i, a) || changes.present(j, b)) {
+				budget.poll.run();
+				if (--budget.roots < 0) {
+					return false;
+				}
+				int order = !changes.present(i, a) ? 1
+						: !changes.present(j, b) ? -1
+								: Long.compareUnsigned(changes.updates.rowAt(i), changes.updates.rowAt(j));
+				long key = order <= 0 ? changes.updates.rowAt(i++) : changes.updates.rowAt(j);
+				if (order >= 0) {
+					j++;
+				}
+				long removed = old.product(before, a, b, key, unit, budget);
+				if (removed < 0 || removed > count) {
+					return false;
+				}
+				long product = current.product(after, a, b, key, false, budget);
+				if (product < 0) {
+					return false;
+				}
+				count -= removed;
+				added += product;
+			}
+			budget.poll.run();
+			if (added <= Long.MAX_VALUE - count) {
+				overlaps[2 * slots] = pair(a, b);
+				overlaps[2 * slots + 1] = count + added;
+				slots++;
+			}
+			return true;
 		}
 	}
 
