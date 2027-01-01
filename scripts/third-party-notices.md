@@ -199,8 +199,8 @@ Graphviz's broader attribution and embedded rbtree material are also retained.
 LWJGL's native dependency notices are retained from its exact release, without
 claiming every native classifier's dependency coverage has been reviewed.
 
-Additional native evidence pins Brotli4j 1.23.0 to its release source commit,
-including Brotli 1.2.0's MIT text, the version header, CMake source list and all
+Additional native evidence pins Brotli4j 1.24.0 to its release source commit,
+including Brotli 1.2.1's MIT text, the version header, CMake source list and all
 ten classifier build scripts. LWJGL 3.4.2 native headers identify LMDB 0.9.35,
 libffi 3.7.0, and the bundled liburing API version.
 
