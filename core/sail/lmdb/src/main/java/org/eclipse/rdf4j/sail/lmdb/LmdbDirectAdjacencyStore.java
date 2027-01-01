@@ -1669,7 +1669,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				}
 				// The outer build classifies replay failures after checkpoint cleanup. Recording
 				// a private cancellation as a serving fold failure would poison strict commits.
-				return foldBase(saved, overlay, 1).base();
+				return foldBase(saved, overlay, 1, true).base();
 			} finally {
 				overlay.release();
 			}
@@ -1959,7 +1959,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		public Fold<LmdbInMemoryAdjacencyIndex> fold(LmdbInMemoryAdjacencyIndex base,
 				LmdbAdjacencyOverlaySet overlays, int prefixCount) {
 			try {
-				return foldBase(base, overlays, prefixCount);
+				return foldBase(base, overlays, prefixCount, false);
 			} catch (RuntimeException | Error failure) {
 				// Shutdown interrupts active workers after the applier has published CLOSED. Propagate the
 				// cancelled outcome for normal retirement without recording it as a strict maintenance fault.
@@ -1973,7 +1973,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		}
 
 		private Fold<LmdbInMemoryAdjacencyIndex> foldBase(LmdbInMemoryAdjacencyIndex base,
-				LmdbAdjacencyOverlaySet overlays, int prefixCount) {
+				LmdbAdjacencyOverlaySet overlays, int prefixCount, boolean replay) {
 			long started = System.nanoTime();
 			LmdbAdjacencyOverlaySet prefix = overlays;
 			boolean ownsPrefix = false;
@@ -1989,7 +1989,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				LmdbPagedCsfConsolidator.Result result = LmdbPagedCsfConsolidator.consolidate(projection, account,
 						workspaceRegionBytes, capture);
 				try {
-					rebuildSummaries(base, result.base(), prefix, overlays);
+					rebuildSummaries(base, result.base(), prefix, overlays, replay);
 					capture.install(result.base());
 					metrics.recordBaseFold(prefix.retainedBytes(), result);
 					lastFoldNanos = System.nanoTime() - started;
@@ -2015,7 +2015,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		}
 
 		private void rebuildSummaries(LmdbInMemoryAdjacencyIndex previous, LmdbInMemoryAdjacencyIndex updated,
-				LmdbAdjacencyOverlaySet prefix, LmdbAdjacencyOverlaySet overlays) {
+				LmdbAdjacencyOverlaySet prefix, LmdbAdjacencyOverlaySet overlays, boolean replay) {
 			// Without a table there is nothing to extend, unless this is the first data in an empty store.
 			if (previous.summaries() == null && (previous.incidenceCount() > 0 || !supportsLexicalJobs())) {
 				return;
@@ -2057,7 +2057,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				summaries.fold(updated, previous, previous.summaries(), prefix, admitted, suffix,
 						laggingIndex ? overlays : null, prefix == overlays && admitted != null
 								&& log.headRevision() == cut
-								&& valueStore.allowsAdjacencyCheckpoint() && snapshot.availableWorkers() > 0);
+								&& valueStore.allowsAdjacencyCheckpoint() && snapshot.availableWorkers() > 0,
+						replay);
 			} catch (IOException failure) {
 				throw new UncheckedIOException(failure);
 			}

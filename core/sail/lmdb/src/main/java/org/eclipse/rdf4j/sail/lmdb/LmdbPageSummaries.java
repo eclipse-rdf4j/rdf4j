@@ -3520,12 +3520,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	void fold(LmdbInMemoryAdjacencyIndex next, LmdbInMemoryAdjacencyIndex previous, LmdbPageSummaries old,
 			LmdbAdjacencyOverlaySet prefix, LmdbLexicalAccumulator worker) {
-		fold(next, previous, old, prefix, worker, null, null, false);
+		fold(next, previous, old, prefix, worker, null, null, false, false);
 	}
 
 	void fold(LmdbInMemoryAdjacencyIndex next, LmdbInMemoryAdjacencyIndex previous, LmdbPageSummaries old,
 			LmdbAdjacencyOverlaySet prefix, LmdbLexicalAccumulator dictionary, LmdbAdjacencyDeltaGeneration suffix,
-			LmdbAdjacencyOverlaySet lagging, boolean allowPair) {
+			LmdbAdjacencyOverlaySet lagging, boolean allowPair, boolean replay) {
 		long[] scratch = new long[IRI_WORDS];
 		long[] endpoints = dictionary == null ? null : new long[GROUP];
 		var changes = changedPages(next, prefix);
@@ -3839,10 +3839,17 @@ final class LmdbPageSummaries implements AutoCloseable {
 				if (allowPair && prefix.generationCount() == 1
 						&& prefix.generation(0).firstRevision() == prefix.generation(0).revision()
 						&& source != null
-						&& source.pairedCorrections != null && target.changes != null
+						&& target.changes != null
 						&& target.correctionIndex == null && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
 						&& !worker.unavailable() && !worker.stopped()) {
-					retainPartialPair(source.pairedCorrections, target, predicate, prefix.generation(0));
+					if (source.pairedCorrections != null) {
+						retainPartialPair(source.pairedCorrections, target, predicate, prefix.generation(0));
+					} else if ((replay || prefix.generation(0).revision() == next.baseRevision()
+							&& next.baseRevision() == previous.baseRevision() + 1)
+							&& source.partialPair != null && source.changes != null
+							&& LmdbLexicalChanges.postings(source) == LmdbLexicalChanges.postings(target)) {
+						retainExtendedPair(source.partialPair, target, predicate, prefix.generation(0), replay);
+					}
 				}
 				if (allowPair && prefix.generationCount() > 1 && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
 						&& source != null && source.changes != null && source.correctionIndex != null
@@ -3878,6 +3885,68 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 			bytes -= sharedMaskBytes(slot, target);
 			missingPages += pages - target.known;
+		}
+	}
+
+	// An authenticated replay or one adjacent head edit can extend the proof. Keep the
+	// original two indexes with one flat set of uncertainties, never a chain of parents.
+	private void retainExtendedPair(PartialPair saved, Plane target, long predicate,
+			LmdbAdjacencyDeltaGeneration edit, boolean replay) {
+		if (target.changes.derived() || target.changes.exceptionCount() <= LmdbLexicalChanges.BATCH_SIZE
+				|| target.partialPair != null || target.pairedCorrections != null) {
+			return;
+		}
+		var range = edit.rowCount() > Long.SIZE ? edit.previewIncomingRows(predicate) : null;
+		int visits = range == null ? (int) edit.rowCount() : range.visits();
+		if (visits <= 0 || visits > Long.SIZE || saved.count() > LmdbLexicalChanges.BATCH_SIZE - visits) {
+			return;
+		}
+		int capacity = saved.count() + visits;
+		var charge = account.tryChargeSearch(PartialPair.reservationBytes(capacity));
+		if (charge == null) {
+			return;
+		}
+		try {
+			long[] touched = new long[capacity];
+			int count = 0;
+			int previous = 0;
+			for (int i = 0; i < visits; i++) {
+				int row = range == null ? i : range.rowAt(i);
+				if (edit.rowPlaneAt(row) != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+						|| edit.rowPredicateAt(row) != predicate) {
+					continue;
+				}
+				long key = edit.rowKeyAt(row);
+				if (key <= 0 || count > 0 && touched[count - 1] >= key) {
+					return;
+				}
+				while (previous < saved.count() && saved.touched()[previous] < key) {
+					if ((previous & 255) == 0 && Thread.currentThread().isInterrupted()) {
+						return;
+					}
+					touched[count++] = saved.touched()[previous++];
+				}
+				if (previous < saved.count() && saved.touched()[previous] == key) {
+					// Reintroducing an indexed ID after a tombstone can revive a stale hit.
+					// Outside authenticated replay, only coalesce repeats absent from both runs.
+					if (!replay && (saved.indexes().first().rootRank(key) >= 0
+							|| saved.indexes().second().rootRank(key) >= 0)) {
+						return;
+					}
+					previous++;
+				}
+				touched[count++] = key;
+			}
+			if (count == 0 || Thread.currentThread().isInterrupted()) {
+				return;
+			}
+			System.arraycopy(saved.touched(), previous, touched, count, saved.count() - previous);
+			count += saved.count() - previous;
+			installPartialPair(target, saved.indexes(), touched, count, charge);
+		} finally {
+			if (target.partialPair == null) {
+				charge.close();
+			}
 		}
 	}
 
@@ -3928,17 +3997,22 @@ final class LmdbPageSummaries implements AutoCloseable {
 			if (Thread.currentThread().isInterrupted()) {
 				return;
 			}
-			var partial = new PartialPair(pair, touched, count, new LmdbAdjacencySharedCharge(charge));
-			partial.indexes().retain();
-			target.partialPair = partial;
-			long retained = partial.bytes();
-			target.bytes += retained;
-			bytes += retained;
+			installPartialPair(target, pair, touched, count, charge);
 		} finally {
 			if (target.partialPair == null) {
 				charge.close();
 			}
 		}
+	}
+
+	private void installPartialPair(Plane target, LmdbLexicalChanges.CorrectionPair indexes, long[] touched,
+			int count, LmdbAdjacencyMemoryAccount.Charge charge) {
+		var partial = new PartialPair(indexes, touched, count, new LmdbAdjacencySharedCharge(charge));
+		indexes.retain();
+		target.partialPair = partial;
+		long retained = partial.bytes();
+		target.bytes += retained;
+		bytes += retained;
 	}
 
 	// A lagging prefix has no pinned head dictionary. Its correction directory
