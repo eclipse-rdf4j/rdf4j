@@ -243,6 +243,12 @@ class LmdbDualPostingOverlayTest {
 								assertThat(first.test(positive)).isFalse();
 								assertThat(first.test(negative)).isTrue();
 								assertScalarOnly(first, negative, positive);
+								var refused = LmdbLiteralPostingLookup.joinedExclusions(view, "helmet", true,
+										bytes -> false);
+								assertThat(refused).isNotNull();
+								assertScalarOnly(refused, negative, positive);
+								assertThat(refused.test(negative)).isTrue();
+								assertThat(refused.test(positive)).isFalse();
 								view.rebind(comment, base.bindPredicate(comment));
 								assertThatIllegalStateException().isThrownBy(() -> first.test(negative));
 								view.rebind(label, base.bindPredicate(label));

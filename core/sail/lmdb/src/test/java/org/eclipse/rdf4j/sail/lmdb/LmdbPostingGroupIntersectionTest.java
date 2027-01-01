@@ -14,16 +14,24 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import java.util.BitSet;
 import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntPredicate;
+import java.util.function.LongPredicate;
 import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.sail.lmdb.csf.CsfFragmentTestSupport;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.Builder;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.junit.jupiter.api.Test;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
@@ -33,6 +41,80 @@ class LmdbPostingGroupIntersectionTest {
 	private static final int SIZE = 65_536;
 	private static final Runnable POLL = () -> {
 	};
+
+	@Test
+	void sparseDriverHonorsOnlyScopedOrderedFencesAndResetsAtEachClip() {
+		var page = mock(AdjacencyPageCursor.class);
+		long[] ids = LongStream.rangeClosed(1, 1024).toArray();
+		for (int i = 992; i < ids.length; i++) {
+			ids[i] = Long.MIN_VALUE + i - 991;
+		}
+		when(page.rowCount()).thenReturn(ids.length);
+		var rowReads = new AtomicInteger();
+		when(page.rowAt(anyInt())).thenAnswer(call -> {
+			rowReads.incrementAndGet();
+			return ids[call.getArgument(0, Integer.class)];
+		});
+		when(page.orderedRowIds()).thenReturn(true);
+		long[] touched = { 513 };
+		var probes = new AtomicInteger();
+		LongPredicate sparse = id -> (id & 31) != 1;
+		LmdbTrigramIndex.PhysicalScreen peer = (id, range) -> {
+			probes.incrementAndGet();
+			if (id == touched[0] || id == 929 || id == Long.MIN_VALUE + 1) {
+				return 0;
+			}
+			return range ? LmdbLiteralPostingLookup.clipGap(id, id < 929 ? 929 : Long.MAX_VALUE, touched, null) : -1;
+		};
+		long[] mask = new long[16];
+		var telemetry = new LmdbPostingTelemetry();
+		try (var scope = new LmdbRuntimeProperties(null, telemetry).activateSail()) {
+			var pair = LmdbPostingGroupIntersection.pages(sparse, peer, POLL);
+			assertThat(pair.select(page, 1024, mask)).isEqualTo(1021);
+			assertThat(BitSet.valueOf(mask).stream().toArray()).containsExactly(512, 928, 992);
+			assertThat(probes.getAndSet(0)).isEqualTo(6);
+			assertThat(rowReads.get()).isLessThan(1024 + 32);
+			assertThat(pair.select(page, 512, mask)).isEqualTo(512);
+			assertThat(BitSet.valueOf(mask).isEmpty()).isTrue();
+			assertThat(probes.getAndSet(0)).isOne();
+			// Without permission to carry a physical interval, check all 32 survivor IDs.
+			var point = LmdbPostingGroupIntersection.pages(sparse, peer::test, POLL);
+			assertThat(point.select(page, 1024, mask)).isEqualTo(1021);
+			assertThat(BitSet.valueOf(mask).stream().toArray()).containsExactly(512, 928, 992);
+			assertThat(probes.getAndSet(0)).isEqualTo(32);
+			when(page.orderedRowIds()).thenReturn(false);
+			ids[0] = 513;
+			ids[512] = 1;
+			assertThat(pair.select(page, 1024, mask)).isEqualTo(1021);
+			assertThat(BitSet.valueOf(mask).stream().toArray()).containsExactly(0, 928, 992);
+			assertThat(probes.get()).isEqualTo(32);
+		}
+		var report = new SingletonSet();
+		report.setRuntimeTelemetryEnabled(true);
+		telemetry.report(report);
+		assertThat(report.getLongMetricActual("lexicalIntersectionProbesActual"))
+				.isEqualTo(3L * 1024 + 512 + 6 + 1 + 32 + 32);
+	}
+
+	@Test
+	void skewedRankWindowsChangeSidesDuringSingleResultDrains() {
+		try (var base = CsfFragmentTestSupport.buildFragments(1, List.of(b -> rows(b, ORIGIN, ORIGIN + 8192)),
+				(nativeBytes, javaBytes) -> () -> {
+				})) {
+			var keys = base.keyDomain(0, PLANE_INCOMING_EXPLICIT);
+			IntPredicate common = rank -> rank % 32 == 31;
+			IntPredicate rare = rank -> rank % 4096 == 31 || rank % 4096 >= 4094;
+			var left = group(keys, 0, rank -> (rank < 4096 ? common : rare).test(rank));
+			var right = group(keys, 0, rank -> (rank < 4096 ? rare : common).test(rank));
+			var cursor = LmdbPostingGroupIntersection.open(left, right, bytes -> true, POLL);
+			int[] one = new int[1];
+			for (int expected : new int[] { 31, 4095, 4127, 8191 }) {
+				assertThat(cursor.nextRanks(one)).isOne();
+				assertThat(one[0]).isEqualTo(expected);
+			}
+			assertThat(cursor.nextRanks(one)).isZero();
+		}
+	}
 
 	@Test
 	void twoPinnedScreensIntersectRelativeRanksAcrossDensityChangesAndShortDrains() {

@@ -16,6 +16,7 @@ import static org.eclipse.rdf4j.sail.lmdb.MappedPostingFixture.work;
 
 import java.io.File;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -67,6 +68,10 @@ class LmdbRegionalAccessTest {
 				String query = "SELECT ?s ?o WHERE { " + pick + LABEL + FILTER;
 				int rows = panel.equals("mixed") ? 26 : 24;
 				compare(reader, reference, query, rows, panel, cuts);
+				// Half the twelve common hits pass LANG. The extra hit in the three-object
+				// group passes too. Both tag bindings must survive for every accepted hit.
+				String language = "SELECT ?s ?o WHERE { " + pick + LABEL + "FILTER(LANG(?o) = 'en') " + FILTER;
+				compare(reader, reference, language, panel.equals("mixed") ? 14 : 12, panel + "-lang", cuts);
 				// The same join written in the other order must still expand both tags.
 				compare(reader, reference, "SELECT ?s ?o WHERE { " + LABEL + pick + FILTER,
 						rows, panel + "-reverse", cuts);
@@ -78,6 +83,35 @@ class LmdbRegionalAccessTest {
 				String query = "SELECT ?position ?s ?o WHERE { VALUES (?s ?position) { " + requests + " } "
 						+ LABEL + FILTER + " ORDER BY ?position ?o";
 				compare(reader, reference, query, 26, "ordered", cuts);
+			}
+			String edited = "SELECT ?s ?o WHERE { ?s <urn:pick:mixed> ?tag . " + LABEL
+					+ "FILTER(LANG(?o) = 'en') " + FILTER + " ORDER BY ?s ?o";
+			direct.eagerFoldingForTest(false);
+			try (var fresh = repository.getConnection(); var changed = oracle.getConnection()) {
+				reference.begin(IsolationLevels.SNAPSHOT);
+				compare(reader, reference, edited, 14, "ordered", cuts);
+				for (var db : List.of(fresh, changed)) {
+					var vf = db.getValueFactory();
+					var subject = vf.createIRI("urn:b");
+					db.begin();
+					db.remove(subject, RDFS.LABEL, vf.createLiteral("QZX511", "en"));
+					// Existing object, new occurrence. The two new objects have the same lexical form.
+					db.add(subject, RDFS.LABEL, vf.createLiteral("QZX74000", "en"));
+					db.add(subject, RDFS.LABEL, vf.createLiteral("QZX-live", "en"));
+					db.add(subject, RDFS.LABEL, vf.createLiteral("QZX-live", "nb"));
+					db.commit();
+				}
+				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.publishedStateForTest().overlays().generationCount()).isOne();
+				compare(fresh, changed, edited, 16, "ordered", cuts);
+				compare(reader, reference, edited, 14, "ordered", cuts);
+				direct.consolidateNowForTest();
+				var folded = direct.publishedStateForTest();
+				assertThat(folded.baseRevision()).isEqualTo(folded.appliedRevision());
+				assertThat(folded.overlays()).isNull();
+				compare(fresh, changed, edited, 16, "ordered", cuts);
+				compare(reader, reference, edited, 14, "ordered", cuts);
+				reference.rollback();
 			}
 			reader.rollback();
 		} finally {
@@ -103,7 +137,8 @@ class LmdbRegionalAccessTest {
 				int local = large ? i - 84000 : i;
 				boolean hit = small ? i == 79001
 						: large || i < REQUESTS ? local < 12000 && local % 1000 == 511 : i >= 74000;
-				connection.add(subject, RDFS.LABEL, vf.createLiteral((hit ? "QZX" : "other") + i, "en"));
+				String language = small || local / 1000 % 2 == 0 ? "en" : "nb";
+				connection.add(subject, RDFS.LABEL, vf.createLiteral((hit ? "QZX" : "other") + i, language));
 			}
 			connection.commit();
 		}
@@ -218,6 +253,9 @@ class LmdbRegionalAccessTest {
 				long ranges = work(root, "lexicalDualRangeGroupsActual");
 				long reads = work(root, "lexicalDualBoundReadsActual");
 				long enumerated = work(root, "lexicalDualEnumeratedActual");
+				long fences = work(root, "lexicalDualFenceEntriesActual");
+				long entries = work(root, "lexicalDualListEntriesActual");
+				assertThat(fences + entries).isEqualTo(enumerated);
 				long skipped = work(root, "lexicalPostingBatchSkipsActual");
 				long candidates = work(root, "lexicalCandidateIdsActual");
 				long gapRows = work(root, "lexicalDualRangeRowsActual");
@@ -228,9 +266,9 @@ class LmdbRegionalAccessTest {
 						.findFirst()
 						.orElse("")
 						.strip();
-				System.out.printf("regional %s %s %s cuts=%s points=%x ranges=%x reads=%d enumerated=%d "
+				System.out.printf("regional %s %s %s cuts=%s points=%x ranges=%x reads=%d entries=%d fences=%d "
 						+ "skips=%d gapRows=%d ids=%d%n", panel, route, strategy, cuts, points, ranges, reads,
-						enumerated, skipped, gapRows, candidates);
+						entries, fences, skipped, gapRows, candidates);
 				if (route.equals("nestedLoop")) {
 					assertThat(report.toString()).contains("strategy: nestedLoop");
 				}
@@ -245,13 +283,13 @@ class LmdbRegionalAccessTest {
 						assertThat(work(root, "lexicalBufferedSurvivorsReusedActual")).isPositive();
 					}
 					assertThat(work(root, "lexicalDualAbsentGroupsActual")).isZero();
-					if (!panel.equals("dense")) {
+					if (!panel.startsWith("dense")) {
 						assertThat(ranges & cuts.sparse()).isNotZero();
 						assertThat(gapRows).isPositive();
 						assertThat(skipped).isGreaterThanOrEqualTo(gapRows);
 						assertThat(reads + enumerated).isBetween(1L, (long) cuts.denseEntries() - 1);
 					}
-					if (!panel.equals("sparse")) {
+					if (!panel.startsWith("sparse")) {
 						assertThat(points & cuts.dense()).isNotZero();
 					}
 				}

@@ -39,12 +39,46 @@ final class LmdbPostingTelemetry {
 	private long dualDirectRanks;
 	private long dualRankSeeks;
 	private long dualRankSteps;
+	private long dualRankWalkEntries;
 	private long foldedFenceMisses;
 	private long foldedBlockProbes;
 	private long foldedTailProbes;
 	private long foldedRangeRows;
 	private long foldedCarriedMisses;
 	private long dualCarriedMisses;
+	private long sparseDriverPages;
+	private long mixedDriverPages;
+	private long bitmapDriverPages;
+	private long regionalProbes;
+	private long driverChanges;
+	private long gallops;
+	private long gallopRankReads;
+	private long ranksBypassed;
+	private long localDriverProbes;
+
+	synchronized void gallop(int bypassed, int reads) {
+		gallops++;
+		gallopRankReads += reads;
+		ranksBypassed += bypassed;
+	}
+
+	synchronized void localDriver() {
+		localDriverProbes++;
+	}
+
+	synchronized void intersection(boolean sparseDriver, boolean sparsePeer, long probes, boolean change) {
+		if (sparseDriver) {
+			sparseDriverPages++;
+		} else if (sparsePeer) {
+			mixedDriverPages++;
+		} else {
+			bitmapDriverPages++;
+		}
+		regionalProbes += probes;
+		if (change) {
+			driverChanges++;
+		}
+	}
 
 	synchronized void dualCarriedMiss() {
 		dualCarriedMisses++;
@@ -111,7 +145,8 @@ final class LmdbPostingTelemetry {
 
 	// Driver positioning only. Count separate from rank translation, peer checks
 	// and logical slice visits. Empty groups do not position a driver.
-	synchronized void positionRank(boolean seek) {
+	synchronized void positionRank(boolean seek, int walked) {
+		dualRankWalkEntries += walked;
 		if (seek) {
 			dualRankSeeks++;
 		} else {
@@ -186,6 +221,19 @@ final class LmdbPostingTelemetry {
 	}
 
 	synchronized void report(TupleExpr target) {
+		if (gallops != 0 || localDriverProbes != 0) {
+			target.setLongMetricActual("lexicalDualGallopsActual", gallops);
+			target.setLongMetricActual("lexicalDualGallopRankReadsActual", gallopRankReads);
+			target.setLongMetricActual("lexicalDualRanksBypassedActual", ranksBypassed);
+			target.setLongMetricActual("lexicalDualLocalDriverActual", localDriverProbes);
+		}
+		if (regionalProbes > 0) {
+			target.setLongMetricActual("lexicalSparseProbePagesActual", sparseDriverPages);
+			target.setLongMetricActual("lexicalMixedIntersectionPagesActual", mixedDriverPages);
+			target.setLongMetricActual("lexicalBitmapIntersectionPagesActual", bitmapDriverPages);
+			target.setLongMetricActual("lexicalIntersectionProbesActual", regionalProbes);
+			target.setLongMetricActual("lexicalIntersectionDriverChangesActual", driverChanges);
+		}
 		if (foldedFenceMisses != 0 || foldedBlockProbes != 0 || foldedTailProbes != 0) {
 			target.setLongMetricActual("lexicalFoldedFenceMissesActual", foldedFenceMisses);
 			target.setLongMetricActual("lexicalFoldedBlockProbesActual", foldedBlockProbes);
@@ -209,12 +257,14 @@ final class LmdbPostingTelemetry {
 			target.setLongMetricActual("lexicalDualSizeActual", dualSize);
 			target.setLongMetricActual("lexicalDualEnumeratedActual", dualEnumerated);
 			target.setLongMetricActual("lexicalDualFenceEntriesActual", dualFenceEntries);
+			target.setLongMetricActual("lexicalDualListEntriesActual", dualEnumerated - dualFenceEntries);
 			target.setLongMetricActual("lexicalDualBoundReadsActual", dualBoundReads);
 			target.setLongMetricActual("lexicalDualEmptyGroupsActual", dualEmptyGroups);
 			target.setLongMetricActual("lexicalDualEmptyRangeRowsActual", dualEmptyRangeRows);
 			target.setLongMetricActual("lexicalDualDirectRanksActual", dualDirectRanks);
 			target.setLongMetricActual("lexicalDualRankSeeksActual", dualRankSeeks);
 			target.setLongMetricActual("lexicalDualRankStepsActual", dualRankSteps);
+			target.setLongMetricActual("lexicalDualRankWalkEntriesActual", dualRankWalkEntries);
 		}
 		if (carriedRanks > 0) {
 			target.setLongMetricActual("lexicalFoldedCarriedRanksActual", carriedRanks);

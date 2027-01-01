@@ -442,10 +442,12 @@ final class LmdbNativeLexicalCandidates {
 						if (exclusionsOnly && capacity == 0 && dualAccessEnabled() && !row.remainingDemand().bounded()
 								&& !row.hashedExpressionDomains && Start.reorderable(row)) {
 							var choices = anchors(filter, slot);
-							if (choices != null && choices.size == 1 && !Start.junction(filter, true)) {
+							// anchors only descends through mandatory conjuncts. A hit still
+							// needs the entire residual, including any language restriction.
+							if (choices != null && choices.size == 1) {
 								var recipe = choices.options[0];
 								if (recipe.kind() == Kind.CONTAINS && recipe.supportsDefaultLocale()) {
-									membership.exclusions = LmdbLiteralPostingLookup.exclusions(view,
+									membership.exclusions = LmdbLiteralPostingLookup.joinedExclusions(view,
 											recipe.needle(), recipe.mode() == CaseMode.LOWER,
 											memory::tryGrowIfAvailable);
 									if (membership.exclusions != null && !membership.postingAttempted) {
@@ -2058,8 +2060,12 @@ final class LmdbNativeLexicalCandidates {
 		private long rejected;
 
 		private PageCandidates() {
-			charge = BYTES;
-			ids = new long[CAPACITY];
+			this(CAPACITY, BYTES);
+		}
+
+		private PageCandidates(int capacity, long charge) {
+			this.charge = charge;
+			ids = new long[capacity];
 		}
 
 		// The union owns this array. Page fences use unsigned IDs, unlike the signed
@@ -2243,6 +2249,40 @@ final class LmdbNativeLexicalCandidates {
 			ids = null;
 		}
 
+		// The quote bounds the driver, not the number of IDs surviving all necessary
+		// windows. A regional point screen can use fewer windows than the stream.
+		// Try the full intersection only on a selective, unrestricted serial scan.
+		private static boolean tryIntersection(NativeAdjacency view, LexicalPostingProfile profile, RowState row) {
+			if (!Start.unrestricted(row) || view instanceof LmdbNativeKernelPartitions.PageWindowView
+					|| view instanceof LmdbNativeKernelPartitions.KeyWindowView
+					|| view instanceof LmdbNativeKernelPartitions.RunWindowView
+					|| view.hasDeferredCounts() || !profile.independentDriver() || profile.maximumIds() <= CAPACITY
+					|| profile.minimumReads() <= 0 || profile.searchSteps() <= profile.maximumIds()) {
+				return false;
+			}
+			long keys = view.keyCount();
+			return profile.maximumIds() <= keys / 4 && profile.minimumReads() <= keys;
+		}
+
+		private int seekHint;
+		private boolean intersection;
+
+		// No prefix is published. On overflow discard this attempt before consuming
+		// any scan rows. Do not reopen the stream or replace it with its first driver.
+		private boolean collectIntersection(NativeAdjacency view, long predicate, Recipe recipe, RowState row) {
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIrIntersectionAttemptsActual", 1);
+			if (!read(view, predicate, recipe, row, true)) {
+				return false;
+			}
+			Arrays.sort(ids, 0, size);
+			row.cursorCancellation().checkpointNow();
+			intersection = true;
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalIrIntersectionListsActual", 1);
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateScansActual", 1);
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalCandidateIdsActual", size);
+			return true;
+		}
+
 		// Only scans of this very predicate may use its local gaps. Sibling, reverse
 		// and root-window consumers still require the complete ordered candidate set.
 		static PageCandidates openPages(NativeAdjacency view, long predicate, Recipe recipe, RowState row,
@@ -2257,6 +2297,30 @@ final class LmdbNativeLexicalCandidates {
 				// opportunity for unbounded reductions when the list fits in that workspace.
 				if (profile != null && (profile.maximumIds() > CAPACITY || profile.minimumReads() > CAPACITY
 						|| row.remainingDemand().bounded() && profile.minimumReads() > LIMIT)) {
+					boolean attempted = false;
+					if (recipe.needle().length() > 3 && tryIntersection(view, profile, row)) {
+						// Bound the retained list by the scan geometry and 1 MiB. Also fund
+						// the input batch and a temporary array for the primitive sort.
+						int capacity = view.pageCount() >= 4L * CAPACITY ? 8 * CAPACITY : CAPACITY;
+						long retained = WINDOW_BYTES + 16L + (long) capacity * Long.BYTES;
+						long peak = retained + WORKSPACE_BYTES + (long) capacity * Long.BYTES;
+						if (memory.tryReserve(peak)) {
+							attempted = true;
+							boolean complete = false;
+							try {
+								var list = new PageCandidates(capacity, retained);
+								complete = list.collectIntersection(view, predicate, recipe, row);
+								if (complete) {
+									return list;
+								}
+							} finally {
+								memory.release(complete ? peak - retained : peak);
+							}
+						} else {
+							LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
+									"lexicalIrIntersectionRefusalsActual", 1);
+						}
+					}
 					var source = view instanceof LmdbNativeKernelPartitions.PageWindowView window
 							? window.postingSource()
 							: view;
@@ -2279,6 +2343,9 @@ final class LmdbNativeLexicalCandidates {
 						if (result == null && held[0] != 0) {
 							memory.release(held[0]);
 						}
+					}
+					if (attempted) {
+						return null;
 					}
 				}
 			}
@@ -2303,7 +2370,7 @@ final class LmdbNativeLexicalCandidates {
 
 		private static PageCandidates load(NativeAdjacency view, long predicate, Recipe recipe, RowState row) {
 			var result = new PageCandidates();
-			if (!result.read(view, predicate, recipe, row)) {
+			if (!result.read(view, predicate, recipe, row, false)) {
 				return null;
 			}
 			if (!result.rejectionOnly) {
@@ -2343,10 +2410,10 @@ final class LmdbNativeLexicalCandidates {
 			return ids;
 		}
 
-		private boolean read(NativeAdjacency view, long predicate, Recipe recipe, RowState row) {
+		private boolean read(NativeAdjacency view, long predicate, Recipe recipe, RowState row, boolean streamOnly) {
 			row.cursorCancellation().checkpointNow();
 			boolean lower = recipe.mode() == CaseMode.LOWER;
-			long[] small = view.lexicalCandidates(recipe.needle(), lower);
+			long[] small = streamOnly ? null : view.lexicalCandidates(recipe.needle(), lower);
 			if (small != null) {
 				return append(small, small.length);
 			}
@@ -2359,6 +2426,13 @@ final class LmdbNativeLexicalCandidates {
 			while ((count = stream.applyAsInt(batch)) != 0) {
 				row.cursorCancellation().checkpointNow();
 				if (!append(batch, count)) {
+					if (streamOnly) {
+						if (count > 0 && count <= batch.length) {
+							LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
+									"lexicalIrIntersectionOverflowsActual", 1);
+						}
+						return false;
+					}
 					// Never filter using a partial intersection. Reuse its storage for a complete
 					// necessary posting only when the additional traversal is bounded.
 					if (count <= 0 || count > batch.length
@@ -2380,7 +2454,7 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		private boolean append(long[] batch, int count) {
-			if (count < 0 || count > batch.length || count > CAPACITY - size) {
+			if (count < 0 || count > batch.length || count > ids.length - size) {
 				return false;
 			}
 			for (int i = 0; i < count; i++) {
@@ -2394,10 +2468,20 @@ final class LmdbNativeLexicalCandidates {
 		}
 
 		LongUnaryOperator sparseSeek(long pages) {
+			// The intersection's ordered hint follows the page cursor. Price a
+			// short forward walk instead of a full list search on every page.
+			if (intersection && (size + 1L) * 4 < pages) {
+				return this::nextIntersectionRoot;
+			}
 			// Budget a directory search per candidate plus one for the tail. A rejection-only
 			// bitmap is not an ordered list and can never justify a missing interval.
 			int probes = 2 + Long.SIZE - Long.numberOfLeadingZeros(pages);
 			return !rejectionOnly && (size + 1L) * probes < pages ? this::nextRoot : null;
+		}
+
+		private long nextIntersectionRoot(long first) {
+			seekHint = postingPosition(ids, size, seekHint, first ^ Long.MIN_VALUE);
+			return seekHint == size ? -1L : ids[seekHint] ^ Long.MIN_VALUE;
 		}
 
 		private long nextRoot(long first) {
@@ -2440,8 +2524,13 @@ final class LmdbNativeLexicalCandidates {
 				if (ids[size - 1] < first || ids[0] > last) {
 					return mask;
 				}
-				int found = Arrays.binarySearch(ids, 0, size, first);
-				at = found < 0 ? ~found : found;
+				if (intersection) {
+					seekHint = postingPosition(ids, size, seekHint, first);
+					at = seekHint;
+				} else {
+					int found = Arrays.binarySearch(ids, 0, size, first);
+					at = found < 0 ? ~found : found;
+				}
 				if (ids[at] > last) {
 					return mask;
 				}

@@ -240,12 +240,36 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			private int previousRank;
 			private int position;
 			private int successor;
+			private int previousGroup = -1;
+			private int localFeature;
+
+			// Presence was intersected over every mandatory gram. Compare resident
+			// slice lengths once per group run, without reading either list to price it.
+			private int feature(int group, long bit) {
+				if (driver.peerFeature < 0 || soleRank >= 0) {
+					return driver.feature;
+				}
+				if (group != previousGroup) {
+					int other = driver.peerFeature;
+					int alternate = driver.alternateFeature;
+					if (alternate >= 0 && alternate != other
+							&& directory.sliceSize(alternate, bit) < directory.sliceSize(other, bit)) {
+						other = alternate;
+					}
+					localFeature = 8L * directory.sliceSize(other, bit) < directory.sliceSize(driver.feature, bit)
+							? other
+							: driver.feature;
+					previousGroup = group;
+				}
+				return localFeature;
+			}
 
 			// Each nonempty slice of this driver has a unique exclusive end.
 			// Retain its exact lower bound, including the virtual end sentinel.
 			// Only consult it after ID, correction and group checks.
 			private int locate(int start, int end, int rank, int fence) {
 				boolean seek = true;
+				int walked = 0;
 				if (previousEnd == end) {
 					if (rank == previousRank - 1) {
 						// Sealing removes duplicate ranks. Only the immediate
@@ -257,10 +281,21 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 						seek = false;
 					} else if (rank >= previousRank) {
 						if (successor < rank) {
+							int previousPosition = position;
 							position++;
 							successor = position == end ? fence : rankAt(position);
+							// Distinct increasing ranks bound the remaining walk even on a dense
+							// list. Walk only when this costs no more than a fresh lower bound.
+							if (successor < rank && rank - successor <= Integer.SIZE
+									- Integer.numberOfLeadingZeros(end - position)) {
+								do {
+									position++;
+									successor = position == end ? fence : rankAt(position);
+								} while (successor < rank);
+							}
+							walked = Math.min(position, end - 1) - previousPosition;
 						}
-						// A jump beyond the next entry needs a new lower bound.
+						// Reprice a distant jump over the unvisited suffix only.
 						seek = successor < rank;
 						if (seek) {
 							start = position + 1;
@@ -274,7 +309,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				previousEnd = end;
 				previousRank = rank;
 				if (telemetry != null) {
-					telemetry.positionRank(seek);
+					telemetry.positionRank(seek, walked);
 				}
 				return successor;
 			}
@@ -296,13 +331,17 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 					}
 					return interval(rank, fence) | Long.MIN_VALUE;
 				}
-				int start = directory == null ? driver.start : directory.firstOffset(driver.feature, bit);
-				int end = directory == null ? start + driver.size : directory.endOffset(driver.feature, bit);
+				int feature = directory == null ? driver.feature : feature(group, bit);
+				int start = directory == null ? driver.start : directory.firstOffset(feature, bit);
+				int end = directory == null ? start + driver.size : directory.endOffset(feature, bit);
 				int next = soleRank;
 				if (soleRank < 0) {
 					if (telemetry != null) {
 						telemetry.slice(payload(), start, end, 0);
 						telemetry.region(payload(), bit, false, 0);
+						if (feature != driver.feature) {
+							telemetry.localDriver();
+						}
 					}
 					next = locate(start, end, rank, fence);
 					if (range && telemetry != null && position < end && next != rank) {
@@ -312,7 +351,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				if (next != rank) {
 					return interval(rank, next < rank ? fence : next);
 				}
-				int peer = driver.peerFeature;
+				int peer = feature == driver.feature ? driver.peerFeature : driver.feature;
 				if (peer < 0 && driver.peerSize == 0) {
 					return 0;
 				}
@@ -1871,7 +1910,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	// Physical offsets include interior gaps. Only the common groups contribute to the price
 	// and output bound when both features are traversed through the directory.
 	private record Probe(int start, int size, int peer, int peerSize, long searches, int feature,
-			int peerFeature, long groups, int candidates, long entries) {
+			int peerFeature, int alternateFeature, long groups, int candidates, long entries) {
 		private boolean streaming() {
 			return candidates > LmdbLexicalChanges.BATCH_SIZE;
 		}
@@ -1950,7 +1989,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		// Keep the original driver coordinates for bound probes, including all preceding slices.
 		if (!single && groups == 0) {
 			return new Probe(0, 0, 0, 0, (long) probes * (Integer.SIZE - Integer.numberOfLeadingZeros(features)), -1,
-					-1, 0, 0, 0);
+					-1, -1, 0, 0, 0);
 		}
 		// Clipping can make a previously balanced intersection look skewed. In that case
 		// retain the reciprocal fence check even for a driver shortened to one batch.
@@ -1986,7 +2025,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			if (packed == null) {
 				// Raw features have no directory index. Reuse the two already bounded
 				// entry intervals rather than searching the feature keys per request.
-				return new Probe(start, size, peer, peerSize == roots ? 0 : peerSize, searches, -1, -1,
+				return new Probe(start, size, peer, peerSize == roots ? 0 : peerSize, searches, -1, -1, -1,
 						groups, size, size);
 			}
 			// Preserve the complete driver. Prefer a mandatory window at the opposite
@@ -1996,7 +2035,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				other = peerFeature;
 			}
 			int complement = other == driverFeature || size == 0 || groups == 0 ? -1 : other;
-			return new Probe(start, size, 0, 0, searches, driverFeature, complement, groups, size, size);
+			return new Probe(start, size, 0, 0, searches, driverFeature, complement, peerFeature, groups, size, size);
 		}
 		if (peerSize == roots) {
 			peerSize = 0;
@@ -2072,18 +2111,43 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		if (broad && (candidates > LmdbLexicalChanges.BATCH_SIZE || entries > roots / 2)) {
 			return null;
 		}
-		return new Probe(start, size, peer, peerSize, searches, driverFeature, peerFeature, groups, candidates,
+		return new Probe(start, size, peer, peerSize, searches, driverFeature, peerFeature, -1, groups, candidates,
 				entries);
 	}
 
+	// The caller has consumed a smaller rank. Keep every lookahead within this
+	// feature's slice, including when the next group begins with an exact hit.
+	private int gallop(int from, int to, int rank, LmdbPostingTelemetry telemetry) {
+		int low = from;
+		int reads = 0;
+		for (long step = 1; step <= to - from; step <<= 1) {
+			int at = from + (int) step - 1;
+			reads++;
+			if (rankAt(at) >= rank) {
+				to = at;
+				break;
+			}
+			low = at + 1;
+		}
+		return rankLowerBound(low, to, rank, telemetry, from, reads);
+	}
+
 	private int rankLowerBound(int from, int to, int rank) {
+		return rankLowerBound(from, to, rank, null, 0, 0);
+	}
+
+	private int rankLowerBound(int from, int to, int rank, LmdbPostingTelemetry telemetry, int origin, int reads) {
 		while (from < to) {
 			int mid = (from + to) >>> 1;
+			reads++;
 			if (rankAt(mid) < rank) {
 				from = mid + 1;
 			} else {
 				to = mid;
 			}
+		}
+		if (telemetry != null) {
+			telemetry.gallop(from - origin, reads);
 		}
 		return from;
 	}
@@ -2238,12 +2302,29 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 					rightEnd = slices.endOffset(probe.peerFeature, bit) - probe.peer;
 				}
 				int begin = left;
+				int bypassed = 0;
+				// Global list sizes can be balanced even when individual slices
+				// have opposite skews. Reprice the remaining suffix after a short pull.
+				boolean seekLeft = leftEnd - left > 8L * (rightEnd - right);
+				boolean seekRight = rightEnd - right > 8L * (leftEnd - left);
 				while (left < leftEnd && right < rightEnd && count < limit) {
 					if ((work++ & 255) == 0) {
 						poll();
 					}
 					int a = rankAt(probe.start + left);
 					int b = rankAt(probe.peer + right);
+					if (seekLeft && a < b) {
+						int next = gallop(probe.start + left + 1, probe.start + leftEnd, b, telemetry) - probe.start;
+						if (telemetry != null) {
+							bypassed += next - left - 1;
+						}
+						left = next;
+						continue;
+					}
+					if (seekRight && b < a) {
+						right = gallop(probe.peer + right + 1, probe.peer + rightEnd, a, telemetry) - probe.peer;
+						continue;
+					}
 					if (a <= b) {
 						left++;
 					}
@@ -2258,7 +2339,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 					}
 				}
 				if (telemetry != null && left > begin) {
-					telemetry.slice(payload(), offset, leftEnd + probe.start, left - begin);
+					telemetry.slice(payload(), offset, leftEnd + probe.start, left - begin - bypassed);
 				}
 				if (left == leftEnd || right == rightEnd) {
 					left = leftEnd;

@@ -163,8 +163,8 @@ final class LmdbPostingGroup {
 		return keys == null ? page.rowAt((int) at) : keys.keyAt(at);
 	}
 
-	boolean excludes(long id) {
-		return LmdbLiteralPostingLookup.regionalStop(screen, id) != 0;
+	long regionalStop(long id) {
+		return LmdbLiteralPostingLookup.regionalStop(screen, id);
 	}
 
 	int select(long[] mask) {

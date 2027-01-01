@@ -415,6 +415,14 @@ final class LmdbNativeLexicalPageBounds {
 	// A prefix or suffix is also a substring. Both count paths recheck the original filter
 	// before subtracting any candidate weight, including hits in the middle of a term.
 	static LmdbNativeStringMatcher.Recipe negativeNeedle(NativeBooleanFilter source, int slot) {
+		var proof = negativeProof(source, slot);
+		return proof == null ? null : proof.recipe();
+	}
+
+	private record NegativeProof(LmdbNativeStringMatcher.Recipe recipe, long exactKey) {
+	}
+
+	private static NegativeProof negativeProof(NativeBooleanFilter source, int slot) {
 		var filter = LmdbNativeStructuralPlan.inspect(source);
 		if (filter instanceof FragmentTruthFilter fragment) {
 			filter = fragment.exactFilter();
@@ -432,10 +440,8 @@ final class LmdbNativeLexicalPageBounds {
 			return null;
 		}
 		String needle = LmdbNativeScalarExpressionCompiler.simpleStringConstant(call.getArgs().get(1));
-		// A single trigram also supplies a necessary condition. The positive
-		// count-key shortcut cannot replace residual verification under NOT.
-		if (needle == null || needle.codePointCount(0, needle.length()) < 3
-				|| NativeLexicalOps.contains(needle) == null) {
+		var operation = needle == null ? null : NativeLexicalOps.contains(needle);
+		if (operation == null || operation.width() < 3) {
 			return null;
 		}
 		// Only STR gives a defined simple string on every literal, including
@@ -446,23 +452,33 @@ final class LmdbNativeLexicalPageBounds {
 			return null;
 		}
 		var recipe = input.recipe();
-		return recipe == null || recipe.mode() == LmdbNativeStringMatcher.CaseMode.UPPER
-				|| !recipe.supportsDefaultLocale() ? null : recipe;
+		if (recipe == null || recipe.mode() == LmdbNativeStringMatcher.CaseMode.UPPER
+				|| !recipe.supportsDefaultLocale()) {
+			return null;
+		}
+		// The posting recipe uses containment even for an endpoint. Its frequency cannot
+		// certify an endpoint or a transformed operand. Only the original raw triple can.
+		long key = operation.width() == 3 && FN.CONTAINS.stringValue().equals(call.getURI())
+				&& recipe.mode() == LmdbNativeStringMatcher.CaseMode.NONE ? operation.countKey(true) : 0;
+		return new NegativeProof(recipe, key);
 	}
 
 	private static BigInteger negativeCount(FilterPlan input, int slot, PatternPlan pattern, RowState row)
 			throws IOException {
-		var recipe = negativeNeedle(input.filter, slot);
-		if (recipe == null) {
+		var proof = negativeProof(input.filter, slot);
+		if (proof == null) {
 			return null;
 		}
+		var recipe = proof.recipe();
 		String needle = recipe.needle();
 		boolean lower = recipe.mode() == LmdbNativeStringMatcher.CaseMode.LOWER;
-		long bytes = 65536L + 4096L + LmdbNativeLexicalCandidates.WORKSPACE_BYTES;
+		// Fund the probe as for extensionTotal. An exact total needs no posting buffers.
+		long bytes = 65536L + 4096L + (proof.exactKey() == 0 ? LmdbNativeLexicalCandidates.WORKSPACE_BYTES : 0L);
 		try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes)) {
 			if (memory == null) {
 				return null;
 			}
+			row.cancellation.check();
 			try (var probe = row.source.newProbe(row.cursorCancellation());
 					var view = probe.adjacency(pattern.p.constant, false)) {
 				if (view == null) {
@@ -471,6 +487,18 @@ final class LmdbNativeLexicalPageBounds {
 				long weight = view.quadCount();
 				if (weight <= 0 || view.objectKindCount(1 << ValueIds.TERM_KIND_LITERAL, false) != weight) {
 					return null;
+				}
+				if (proof.exactKey() != 0) {
+					long hits = view.trigramCount(proof.exactKey());
+					if (hits >= 0 && hits <= weight) {
+						row.cancellation.check();
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "negativeExactTrigramCountsActual", 1);
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "negativeLiteralWeightActual", weight);
+						return BigInteger.valueOf(weight - hits);
+					}
+					if (!memory.tryGrowIfAvailable(LmdbNativeLexicalCandidates.WORKSPACE_BYTES)) {
+						return null;
+					}
 				}
 				var total = new NegativeTotal(weight);
 				long[] candidates = view.lexicalCandidates(needle, lower);

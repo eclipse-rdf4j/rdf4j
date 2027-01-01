@@ -15,6 +15,7 @@ import static org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPlane.PLANE_INCOMING_EXPL
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -37,6 +38,7 @@ import org.eclipse.rdf4j.sail.lmdb.csf.CsfFragmentTestSupport;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.Builder;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.RowCursor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LexicalPostingBatches;
 import org.junit.jupiter.api.Test;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
@@ -898,6 +900,120 @@ class LmdbHybridDualSliceTest {
 				assertEquals(id, one[0]);
 			}
 			assertEquals(0, batches.applyAsInt(one));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void clusteredProbesWalkOnlyTheShortRemainingPrefix() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var base = CsfFragmentTestSupport.buildFragments(1,
+				List.of(b -> compactRows(b, 0, 4096), b -> compactRows(b, 4096, 8192)),
+				(nativeBytes, javaBytes) -> () -> {
+				}); var owner = LmdbCompactLiteralPostings.create(account, 8192)) {
+			for (int i = 0; i < 8192; i++) {
+				assertTrue(owner.add(compactId(i), (i % 4 == 0 ? "abc" : "def").toCharArray(), 3));
+			}
+			assertTrue(owner.seal());
+			owner.indexGroups(base.keyDomain(0, PLANE_INCOMING_EXPLICIT));
+			var telemetry = new LmdbPostingTelemetry();
+			try (var scope = new LmdbRuntimeProperties(null, telemetry).activate()) {
+				var screen = owner.exclusions("abc", true);
+				for (int start : new int[] { 0, 4096, 0 }) {
+					for (int i = start; i < start + 768; i += 12) {
+						assertFalse(screen.test(compactId(i)));
+						assertTrue(screen.test(compactId(i + 1)));
+						assertFalse(screen.test(compactId(i + 1) + 2));
+					}
+				}
+				var node = new SingletonSet();
+				node.setRuntimeTelemetryEnabled(true);
+				telemetry.report(node);
+				assertEquals(3L, node.getLongMetricActual("lexicalDualRankSeeksActual"));
+				assertEquals(3L * 190, node.getLongMetricActual("lexicalDualRankWalkEntriesActual"));
+				assertFalse(screen.test(compactId(4000)));
+				assertFalse(screen.test(compactId(16)));
+				assertTrue(screen.test(compactId(4095)));
+				telemetry.report(node);
+				assertEquals(6L, node.getLongMetricActual("lexicalDualRankSeeksActual"));
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
+	void skewChangesSidesAcrossSlicesAndReturnsToMerge() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var base = CsfFragmentTestSupport.buildFragments(1,
+				List.of(b -> compactRows(b, 0, 512), b -> compactRows(b, 512, 1024),
+						b -> compactRows(b, 1024, 1536), b -> compactRows(b, 1536, 2048)),
+				(nativeBytes, javaBytes) -> () -> {
+				}); var owner = LmdbCompactLiteralPostings.create(account, 2048)) {
+			for (int rank = 0; rank < 2048; rank++) {
+				String text;
+				if (rank >= 1536) {
+					text = "zzz";
+				} else if (rank % 512 == 511) {
+					text = "barns";
+				} else {
+					// The endpoint rns is common everywhere. Only the interior arn is rare in group zero.
+					text = rank < 512 || rank >= 1024 && rank % 2 != 0 ? "bar rns" : "arn rns";
+				}
+				assertTrue(owner.add(compactId(rank), text.toCharArray(), text.length()));
+			}
+			assertTrue(owner.seal());
+			var keys = base.keyDomain(0, PLANE_INCOMING_EXPLICIT);
+			assertEquals(4, LmdbLexicalShardGroups.groupCount(keys));
+			owner.indexGroups(keys);
+			var telemetry = new LmdbPostingTelemetry();
+			try (var scope = new LmdbRuntimeProperties(null, telemetry).activate()) {
+				var stream = assertInstanceOf(LexicalPostingBatches.class,
+						owner.candidateBatches("barns", true, null, true));
+				var ranks = LmdbPostingTelemetry.ranks(stream);
+				assertNotNull(ranks);
+				long[] one = new long[1];
+				for (int rank : new int[] { 511, 1023, 1535 }) {
+					assertEquals(1, stream.applyAsInt(one));
+					assertEquals(compactId(rank), one[0]);
+					assertEquals(rank, ranks.rank(0));
+				}
+				assertEquals(0, stream.applyAsInt(one));
+				var screen = owner.buffered(owner.exclusions("barns", true), bytes -> true, null);
+				for (int first : new int[] { 0, 512, 0 }) {
+					assertTrue(screen.test(compactId(first)));
+					assertFalse(screen.test(compactId(first + 511)));
+				}
+				var node = new SingletonSet();
+				node.setRuntimeTelemetryEnabled(true);
+				telemetry.report(node);
+				assertEquals(2L, node.getLongMetricActual("lexicalDualGallopsActual"));
+				assertEquals(1020L, node.getLongMetricActual("lexicalDualRanksBypassedActual"));
+				long reads = node.getLongMetricActual("lexicalDualGallopRankReadsActual");
+				assertTrue(reads > 0 && reads <= 36);
+				assertTrue(node.getLongMetricActual("lexicalDualLocalDriverActual") > 0);
+			}
+			// A new positive must interrupt a locally chosen interior feature's negative interval.
+			var checked = owner.exclusions("barns", true);
+			long edit = compactId(128);
+			var live = owner.buffered((id, range) -> id == edit ? 0 : checked.gap(id, range),
+					bytes -> true, null, new long[] { edit });
+			assertEquals(128, LmdbLiteralPostingLookup.skipSelected(live, LmdbHybridDualSliceTest::compactId,
+					0, 512, () -> {
+					}));
+			assertFalse(live.test(edit));
+			// Interrupt after both skewed slices, inside the balanced merge. Retry the entire unreturned prefix.
+			int[] polls = { 0 };
+			var retry = owner.candidateBatches("barns", true, () -> {
+				if (++polls[0] == 2) {
+					throw new CancellationException();
+				}
+			}, true);
+			long[] output = new long[4];
+			assertThrows(CancellationException.class, () -> retry.applyAsInt(output));
+			assertEquals(3, retry.applyAsInt(output));
+			assertArrayEquals(new long[] { compactId(511), compactId(1023), compactId(1535) },
+					Arrays.copyOf(output, 3));
+			assertEquals(0, retry.applyAsInt(output));
 		}
 		assertEquals(0, account.totalChargedBytes());
 	}

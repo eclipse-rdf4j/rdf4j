@@ -203,7 +203,9 @@ class LmdbAdaptiveBufferedPostingTest {
 		assertThat(report.toString()).contains("strategy: nestedLoop");
 		long reads = work(root, "lexicalDualBoundReadsActual");
 		long visits = work(root, "lexicalDualEnumeratedActual");
-		System.out.println("bound=" + reads + " sequential=" + visits);
+		long fences = work(root, "lexicalDualFenceEntriesActual");
+		System.out.println("bound=" + reads + " fences=" + fences + " sequential=" + (visits - fences));
+		assertThat(fences).isPositive().isEqualTo(visits);
 		assertThat(visits).isPositive();
 		assertThat(work(root, "lexicalCandidateIdsActual")).isZero();
 		assertThat(work(root, "lexicalPostingBatchSkipsActual")).isPositive();

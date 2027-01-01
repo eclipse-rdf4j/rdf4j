@@ -142,6 +142,7 @@ class LmdbLargeBoundProbeTest {
 				long[] global = globalCandidates(before);
 				checkRegional(before, global);
 				checkRegionalPairs(before);
+				checkRegionalDriverChanges(before);
 				old.begin(IsolationLevels.SNAPSHOT);
 				assertSuffix(old, Suffix.BASE, last);
 				writer.add(subject, label, added);
@@ -285,6 +286,56 @@ class LmdbLargeBoundProbeTest {
 				var view = direct.adjacency(pin, predicate, false, true)) {
 			checkRegional(view, global, visibleEdits);
 		}
+	}
+
+	private static void checkRegionalDriverChanges(NativeAdjacency view) throws Exception {
+		// Four consecutive windows of one immutable predicate. The rare feature changes sides halfway through.
+		long[] heads = new long[4];
+		try (var cuts = view.openPageCursor()) {
+			for (int i = 0; i < heads.length; i++) {
+				assertThat(cuts.advance()).isTrue();
+				heads[i] = cuts.rowAt(0);
+			}
+		}
+		assertThat(heads).isSorted();
+		var telemetry = new LmdbPostingTelemetry();
+		long probes = 0;
+		try (var page = view.openPageCursor();
+				var scope = new LmdbRuntimeProperties(null, telemetry).activateSail()) {
+			int[] reads = new int[2];
+			var pair = LmdbPostingGroupIntersection.pages(id -> {
+				reads[0]++;
+				return id > heads[2] && id != heads[3];
+			}, id -> {
+				reads[1]++;
+				return id < heads[2] && id != heads[0] && id != heads[1];
+			}, LmdbLexicalIdSort::checkpoint);
+			long[] mask = new long[16];
+			for (int window = 0; window < 4; window++) {
+				assertThat(page.advance()).isTrue();
+				assertThat(page.orderedRowIds()).isTrue();
+				Arrays.fill(reads, 0);
+				int count = page.rowCount();
+				assertThat(count).isGreaterThan(32);
+				assertThat(pair.select(page, count, mask)).isEqualTo(count - 1);
+				long[] expected = new long[16];
+				expected[0] = 1;
+				assertArrayEquals(expected, mask);
+				probes += reads[0] + reads[1];
+				if (window == 1) {
+					assertThat(reads).containsExactly(1, count);
+				} else if (window == 3) {
+					assertThat(reads).containsExactly(count, 1);
+				}
+			}
+		}
+		var report = new SingletonSet();
+		report.setRuntimeTelemetryEnabled(true);
+		telemetry.report(report);
+		assertThat(report.getLongMetricActual("lexicalIntersectionProbesActual")).isEqualTo(probes);
+		assertThat(report.getLongMetricActual("lexicalIntersectionDriverChangesActual")).isEqualTo(2L);
+		assertThat(report.getLongMetricActual("lexicalMixedIntersectionPagesActual")).isEqualTo(2L);
+		assertThat(report.getLongMetricActual("lexicalSparseProbePagesActual")).isEqualTo(2L);
 	}
 
 	private static void checkRegionalPairs(NativeAdjacency view) throws Exception {

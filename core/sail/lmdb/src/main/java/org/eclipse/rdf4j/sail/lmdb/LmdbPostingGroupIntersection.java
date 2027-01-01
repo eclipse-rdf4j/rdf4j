@@ -28,10 +28,13 @@ final class LmdbPostingGroupIntersection {
 	private final Side left;
 	private final Side right;
 	private final Runnable checkpoint;
+	private final LmdbPostingTelemetry telemetry;
 	private int length;
 	private int end;
 	private Side result;
 	private int position;
+	private boolean rightFirst;
+	private boolean lastRightFirst;
 
 	/** The caller owns the reservation through the last read. A decline leaves both inputs untouched. */
 	static LmdbPostingGroupIntersection open(LmdbPostingGroup left, LmdbPostingGroup right, LongPredicate reserve,
@@ -52,6 +55,7 @@ final class LmdbPostingGroupIntersection {
 		this.left = new Side(left);
 		this.right = new Side(right);
 		this.checkpoint = checkpoint;
+		this.telemetry = LmdbRuntimeProperties.active().postingTelemetry;
 		this.length = length;
 	}
 
@@ -76,21 +80,46 @@ final class LmdbPostingGroupIntersection {
 		if (count == 0) {
 			return 0;
 		}
-		left.collect(0, count, checkpoint);
+		// Learn only the order of work. Both screens were repositioned above, so no
+		// membership decisions survive a page boundary, overlay change or rebind.
+		Side driver = rightFirst ? right : left;
+		Side peer = rightFirst ? left : right;
+		boolean changed = rightFirst != lastRightFirst;
+		lastRightFirst = rightFirst;
+		driver.collect(0, count, checkpoint);
 		// Probe just the surviving occurrences when the driver is sparse.
-		if (!left.dense) {
+		if (!driver.dense) {
 			int kept = 0;
-			for (int i = 0; i < left.size; i++) {
-				int rank = left.ranks[i];
-				if (!right.source.excludes(page.rowAt(rank))) {
+			int checks = 0;
+			boolean ordered = page.orderedRowIds();
+			for (int i = 0; i < driver.size;) {
+				int rank = driver.ranks[i++];
+				long id = page.rowAt(rank);
+				long stop = peer.source.regionalStop(id);
+				checks++;
+				if (stop == 0) {
 					mask[rank >>> 6] |= 1L << rank;
 					kept++;
+				} else if (ordered && id > 0 && stop > id) {
+					// The peer clipped its exclusive fence at the first uncertain key.
+					i = driver.advance(i, stop, page);
 				}
+			}
+			if (telemetry != null) {
+				telemetry.intersection(true, false, driver.source.probes() + checks, changed);
 			}
 			return count - kept;
 		}
-		right.collect(0, count, checkpoint);
-		Side matches = intersect(left, right);
+		peer.collect(0, count, checkpoint);
+		// Both costs are now observable without sampling. A sparse peer would
+		// have needed at most one point check per survivor on the current driver.
+		if (!peer.dense && peer.size < driver.source.probes()) {
+			rightFirst = !rightFirst;
+		}
+		if (telemetry != null) {
+			telemetry.intersection(false, !peer.dense, driver.source.probes() + peer.source.probes(), changed);
+		}
+		Side matches = intersect(driver, peer);
 		if (!matches.dense) {
 			for (int i = 0; i < matches.size; i++) {
 				int rank = matches.ranks[i];
@@ -164,8 +193,9 @@ final class LmdbPostingGroupIntersection {
 			}
 			return a;
 		}
-		Side sparse = a.dense ? b : a;
-		Side peer = a.dense ? a : b;
+		boolean reverse = a.dense || (!b.dense && b.size < a.size);
+		Side sparse = reverse ? b : a;
+		Side peer = reverse ? a : b;
 		int kept = 0;
 		if (peer.dense) {
 			for (int i = 0; i < sparse.size; i++) {
@@ -175,14 +205,20 @@ final class LmdbPostingGroupIntersection {
 				}
 			}
 		} else {
+			boolean skewed = peer.size > 8 * sparse.size;
 			int j = 0;
 			for (int i = 0; i < sparse.size && j < peer.size; i++) {
 				int rank = sparse.ranks[i];
-				while (j < peer.size && peer.ranks[j] < rank) {
-					j++;
+				if (skewed && peer.ranks[j] < rank) {
+					j = peer.advance(j + 1, rank, null);
+				} else {
+					while (j < peer.size && peer.ranks[j] < rank) {
+						j++;
+					}
 				}
 				if (j < peer.size && peer.ranks[j] == rank) {
 					sparse.ranks[kept++] = rank;
+					j++;
 				}
 			}
 		}
@@ -247,6 +283,40 @@ final class LmdbPostingGroupIntersection {
 				}
 				size++;
 			}
+		}
+
+		// Gallop only within the sparse buffer. Page screens use unsigned physical IDs,
+		// while two materialized rank lists already share a coordinate system.
+		int advance(int from, long target, AdjacencyPageCursor page) {
+			int low = from;
+			int high = size;
+			if (size - from < 8) {
+				while (low < size && Long.compareUnsigned(key(low, page), target) < 0) {
+					low++;
+				}
+				return low;
+			}
+			for (int step = 1; step <= size - from; step <<= 1) {
+				int index = from + step - 1;
+				if (Long.compareUnsigned(key(index, page), target) >= 0) {
+					high = index;
+					break;
+				}
+				low = index + 1;
+			}
+			while (low < high) {
+				int mid = (low + high) >>> 1;
+				if (Long.compareUnsigned(key(mid, page), target) < 0) {
+					low = mid + 1;
+				} else {
+					high = mid;
+				}
+			}
+			return low;
+		}
+
+		private long key(int index, AdjacencyPageCursor page) {
+			return page == null ? ranks[index] : page.rowAt(ranks[index]);
 		}
 
 		private void mark(int rank) {

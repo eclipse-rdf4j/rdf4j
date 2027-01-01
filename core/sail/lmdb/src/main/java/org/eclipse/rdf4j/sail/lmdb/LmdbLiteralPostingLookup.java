@@ -39,6 +39,17 @@ public final class LmdbLiteralPostingLookup {
 
 	/** The pinned query owns any accepted directory growth until its membership screen closes. */
 	public static LongPredicate exclusions(NativeAdjacency view, String needle, boolean lower, LongPredicate reserve) {
+		return exclusions(view, needle, lower, reserve, false);
+	}
+
+	/** The join can fund a rank window over preserved keys even when visible weights have changed. */
+	public static LongPredicate joinedExclusions(NativeAdjacency view, String needle, boolean lower,
+			LongPredicate reserve) {
+		return exclusions(view, needle, lower, reserve, true);
+	}
+
+	private static LongPredicate exclusions(NativeAdjacency view, String needle, boolean lower,
+			LongPredicate reserve, boolean joined) {
 		if (!(view instanceof LmdbObjectSummaryAdjacency local)
 				|| local.plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
 			return null;
@@ -140,10 +151,13 @@ public final class LmdbLiteralPostingLookup {
 				return !touches.test(id) && checked.test(id);
 			};
 		}
+		// Buffered checks original IDs and clips every gap at folded and live edits.
+		// A weight-only tail hides lexical row handles but preserves those IDs.
 		if (screen instanceof LmdbCompactLiteralPostings.GapScreen
-				&& owner.hasCompactPostings() && dualAccessEnabled() && (touched != null || local.lexicalKeys() == keys)
+				&& owner.hasCompactPostings() && dualAccessEnabled()
 				&& facts.pages == keys.pageCount()
-				&& (changes != null || facts.known == facts.pages && facts.literals == facts.pages)) {
+				&& (changes != null || facts.known == facts.pages && facts.literals == facts.pages)
+				&& (touched != null || local.lexicalKeys() == keys || joined && physicalKeys && reserve.test(128L))) {
 			return owner.compactPostings().buffered(new LmdbCompactLiteralPostings.GapScreen() {
 				@Override
 				public long gap(long id, boolean range) {
