@@ -51,6 +51,57 @@ class LmdbPostingRefreshLifecycleTest {
 	}
 
 	@Test
+	void strictRestoreReplaysVerifiedCompanionTwice() throws Exception {
+		System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, "false");
+		prepare();
+		verifyRegularReplay(true, true);
+		System.setProperty(LmdbAdjacencyCheckpoint.REQUIRE_EXISTING_POSTINGS, "true");
+		var root = directory.toPath();
+		var primary = Pair.read(root, "adjacency.snapshot");
+		var companion = Pair.read(root, POSTINGS);
+		var redo = root.resolve("adjacency.snapshot.redo");
+		var events = Files.readAllBytes(redo);
+		assertThat(events).hasSize(48 + 2 * LmdbSnapshotJournal.EVENT);
+		for (int pass = 0; pass < 2; pass++) {
+			verifyRegularReplay(false, true);
+			assertThat(Pair.read(root, "adjacency.snapshot")).isEqualTo(primary);
+			assertThat(Pair.read(root, POSTINGS)).isEqualTo(companion);
+			assertThat(Files.readAllBytes(redo)).isEqualTo(events);
+			assertReleased(root);
+		}
+	}
+
+	@Test
+	void strictReplayRejectsMissingCompanionWithoutLosingEdits() throws Exception {
+		System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, "false");
+		prepare();
+		verifyRegularReplay(true, true);
+		var root = directory.toPath();
+		var companion = root.resolve(POSTINGS);
+		var held = root.resolve("held");
+		var redo = root.resolve("adjacency.snapshot.redo");
+		byte[] original = Files.readAllBytes(redo);
+		System.setProperty(LmdbAdjacencyCheckpoint.REQUIRE_EXISTING_POSTINGS, "true");
+		Files.move(companion, held);
+		var store = new LmdbStore(directory, config(true).setDirectAdjacencyBuildOnStart(false));
+		var repo = new SailRepository(store);
+		LmdbDirectAdjacencyStore direct;
+		try (var c = repo.getConnection()) {
+			direct = store.getBackingStore().directAdjacencyStore();
+			assertThat(direct.buildNowForTest()).isFalse();
+			assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			assertThat(c.size()).isEqualTo(KEYS + 3);
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(direct.memoryAccount().totalChargedBytes()).isZero();
+		assertThat(Files.readAllBytes(redo)).isEqualTo(original);
+		Files.move(held, companion);
+		verifyRegularReplay(false, true);
+		assertReleased(root);
+	}
+
+	@Test
 	void replayKeepsVerifiedRegularCompanion() throws Exception {
 		System.setProperty(LmdbTrigramIndex.UNICODE_POSTINGS, "false");
 		prepare();

@@ -201,8 +201,9 @@ final class LmdbAdjacencyCheckpoint {
 			work.allowPostingRefusal = !requireExistingPostings;
 			work.requireExistingPostings = requireExistingPostings;
 			if (requireExistingPostings) {
-				LmdbSnapshotCodec.check(restoreOnly && reference != null && !work.hasReplay
-						&& files.routing == null && preferred == null);
+				// A joint journal authenticates both the original posting companion and the edits.
+				// Verify the companion against the parent geometry before applying the suffix.
+				LmdbSnapshotCodec.check(restoreOnly && reference != null && files.routing == null && preferred == null);
 			}
 			if (files.routing != null && replayBytes != 0) {
 				throw new LmdbRoutingResidency.Refused("Clean routing image required");
@@ -269,6 +270,7 @@ final class LmdbAdjacencyCheckpoint {
 			// Decide on the authenticated parent geometry, before replay can change its positions.
 			if (work.stalePostings && work.hasReplay && index.summaries() != null
 					&& (!verifiedRepair || index.summaries().needsPostings())) {
+				LmdbSnapshotCodec.check(!requireExistingPostings);
 				var obsolete = index.summaries();
 				index.attachSummaries(null);
 				obsolete.close();
