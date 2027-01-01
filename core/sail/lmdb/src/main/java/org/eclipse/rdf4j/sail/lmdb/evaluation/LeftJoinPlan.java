@@ -511,7 +511,7 @@ final class LexicalLeftJoinCursor implements RowCursor {
 		try {
 			this.left = leftPlan.open(row);
 		} catch (IOException | RuntimeException | Error failure) {
-			closeSuppressing(rightRows, failure);
+			closeRetainingFailure(rightRows, failure);
 			throw failure;
 		}
 	}
@@ -532,7 +532,9 @@ final class LexicalLeftJoinCursor implements RowCursor {
 						.resolvingStoreTermsWith(row.source);
 		int entryMark = row.mark();
 		try {
-			try (RowCursor cursor = rightPlan.open(row)) {
+			RowCursor cursor = rightPlan.open(row);
+			Throwable primary = null;
+			try {
 				while (true) {
 					check();
 					boolean next = cursor.next();
@@ -551,12 +553,17 @@ final class LexicalLeftJoinCursor implements RowCursor {
 					}
 					materialized.append(new NativeResultRow(schema, cells));
 				}
+			} catch (IOException | RuntimeException | Error failure) {
+				primary = failure;
+				throw failure;
+			} finally {
+				closeRetainingFailure(cursor, primary);
 			}
 			check();
 			materialized.finish();
 			return materialized;
 		} catch (IOException | RuntimeException | Error failure) {
-			closeSuppressing(materialized, failure);
+			closeRetainingFailure(materialized, failure);
 			throw failure;
 		} finally {
 			row.rollback(entryMark);
@@ -604,7 +611,10 @@ final class LexicalLeftJoinCursor implements RowCursor {
 			}
 		} catch (IOException | RuntimeException | Error failure) {
 			terminalFailure = failure;
-			closeSuppressing(this, failure);
+			terminalFailure = KernelRuntime.closeResource(this, failure);
+			if (terminalFailure != failure) {
+				NativeContextClosingIteration.throwFailure(terminalFailure);
+			}
 			throw failure;
 		}
 	}
@@ -707,8 +717,12 @@ final class LexicalLeftJoinCursor implements RowCursor {
 		}
 	}
 
-	private static void closeSuppressing(AutoCloseable resource, Throwable failure) {
-		KernelRuntime.closeResource(resource, failure);
+	private static void closeRetainingFailure(AutoCloseable resource, Throwable primary) {
+		// A shared deadline cannot retain suppressed exceptions. An owned cancellation can and stays primary.
+		Throwable outcome = KernelRuntime.closeResource(resource, primary);
+		if (outcome != primary) {
+			NativeContextClosingIteration.throwFailure(outcome);
+		}
 	}
 }
 

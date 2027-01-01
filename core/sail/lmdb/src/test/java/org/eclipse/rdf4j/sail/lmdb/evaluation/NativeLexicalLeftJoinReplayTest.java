@@ -42,6 +42,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import jdk.jfr.Recording;
@@ -160,6 +161,82 @@ class NativeLexicalLeftJoinReplayTest {
 		} finally {
 			LmdbNativeHashJoin.queryMemoryOverride = previousManager;
 			restoreProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, previousBudget);
+		}
+		assertThat(manager.usedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "true, true", "false, true", "true, false", "false, false" })
+	void lexicalReplayRetainsCleanupWhenRightMaterializationOrLeftIterationExpires(boolean rightFails,
+			boolean timeout) throws IOException {
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		var manager = LmdbQueryMemoryManager.createForTesting(4L << 20, 4L << 20);
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		try (Fixture fixture = new Fixture("key", "right", "left")) {
+			long key = fixture.term(SimpleValueFactory.getInstance().createIRI("urn:lexical-left:deadline"));
+			var values = new ValuesRow(new int[] { KEY }, new long[] { key });
+			var input = new ValuesPlan(new ValuesRow[] { values, values });
+			long baseline = manager.usedBytes();
+			var evaluation = new IllegalArgumentException("ordinary lexical failure");
+			var cleanup = new IllegalStateException("lexical replay cleanup");
+			var deadline = LmdbNativeProbeDeadline.trippableOnly();
+			var closes = new AtomicInteger();
+			NativeBooleanFilter filter = new NativeBooleanFilter() {
+				private int calls;
+
+				@Override
+				public boolean accept(RowState row) {
+					if (++calls == 1) {
+						return true;
+					}
+					assertThat(manager.usedBytes()).isGreaterThan(baseline);
+					if (!timeout) {
+						throw evaluation;
+					}
+					deadline.trip();
+					LmdbNativeProbeDeadline.poll(0);
+					throw new AssertionError("deadline did not fire");
+				}
+
+				@Override
+				public void close() {
+					closes.incrementAndGet();
+					throw cleanup;
+				}
+			};
+			var failing = new FilterPlan(input, filter, 1L << KEY);
+			var leftCounts = new Counts();
+			var rightCounts = new Counts();
+			var left = track(rightFails ? input : failing, leftCounts, null);
+			var right = track(rightFails ? failing : input, rightCounts, null);
+			try (var scope = LmdbNativeProbeDeadline.enter(deadline)) {
+				Throwable failure;
+				if (rightFails) {
+					failure = catchThrowable(() -> {
+						try (var cursor = new LexicalLeftJoinCursor(left, right, new int[] { KEY }, fixture.row)) {
+							throw new AssertionError("incomplete right relation opened the left");
+						}
+					});
+					assertThat(leftCounts.opens).hasValue(0);
+				} else {
+					try (var cursor = new LexicalLeftJoinCursor(left, right, new int[] { KEY }, fixture.row)) {
+						assertThat(cursor.next()).isTrue();
+						assertThat(cursor.next()).isTrue();
+						failure = catchThrowable(cursor::next);
+						assertThat(catchThrowable(cursor::next)).isSameAs(failure);
+					}
+					assertThat(leftCounts.closes).hasValue(1);
+				}
+				assertThat(rightCounts.closes).hasValue(1);
+				assertThat(closes).hasValue(1);
+				assertThat(fixture.row.boundMask()).isZero();
+				assertThat(manager.usedBytes()).isEqualTo(baseline);
+				assertThat(failure).isSameAs(timeout ? cleanup : evaluation);
+				assertThat(failure.getSuppressed())
+						.containsExactly(timeout ? LmdbNativeProbeDeadlineExceeded.INSTANCE : cleanup);
+			}
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
 		}
 		assertThat(manager.usedBytes()).isZero();
 	}
