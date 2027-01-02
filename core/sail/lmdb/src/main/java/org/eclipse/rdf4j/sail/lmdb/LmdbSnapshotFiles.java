@@ -180,10 +180,17 @@ final class LmdbSnapshotFiles {
 	}
 
 	Configuration bindFiles(Configuration configuration) throws IOException {
+		return bindFiles(configuration, sessionBinding());
+	}
+
+	LmdbSnapshotClone.Pair sessionBinding() throws IOException {
+		return LmdbSnapshotClone.binding(payload.getParent());
+	}
+
+	Configuration bindFiles(Configuration configuration, LmdbSnapshotClone.Pair pair) {
 		long heap = Runtime.getRuntime().maxMemory();
 		long reserve = LmdbAdjacencyMemoryAccount.lexicalHeapReserve(heap,
 				System.getProperty("rdf4j.query.breaker.warn.free.mb"));
-		var pair = LmdbSnapshotClone.binding(payload.getParent());
 		String[] inputs = { Long.toString(account.maxBytes()), Long.toString(heap), Long.toString(reserve),
 				pair.triples(), pair.values() };
 		return bind(configuration, inputs);

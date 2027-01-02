@@ -159,7 +159,8 @@ class LmdbSnapshotCloneTest {
 		assertThatIOException().isThrownBy(() -> LmdbSnapshotClone.binding(target));
 		Files.delete(receipt);
 		assertThat(LmdbSnapshotClone.binding(target)).isNotEqualTo(LmdbSnapshotClone.binding(source));
-		reject(target);
+		// With no receipt the independently paired native CLEAN record authorizes the ordinary copy.
+		open(target, true);
 	}
 
 	@Test

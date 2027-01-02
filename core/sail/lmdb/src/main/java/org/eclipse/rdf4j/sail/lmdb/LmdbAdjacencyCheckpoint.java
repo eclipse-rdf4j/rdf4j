@@ -46,6 +46,8 @@ final class LmdbAdjacencyCheckpoint {
 	private final LmdbAdjacencyMemoryAccount account;
 	private final LmdbNodePredicateOptions projection;
 	private final LmdbSnapshotFiles.Configuration configuration;
+	private final LmdbSnapshotClone.Pair sessionBinding;
+	private final LmdbSnapshotClone.Pair writerBinding;
 
 	// A concurrent discard or commit must win over a late allocation refusal from the restore worker.
 	private enum StartupSeal {
@@ -129,8 +131,13 @@ final class LmdbAdjacencyCheckpoint {
 		this.values = values;
 		this.account = account;
 		this.projection = projection;
-		this.configuration = files
-				.bindFiles(LmdbSnapshotFiles.configuration(values.cleanupStoreIdentity(), projection));
+		// Validate any special-copy receipt even when the native pair already proves portability.
+		// The writer binding decodes the sealed descriptor. It cannot identify an open file.
+		this.sessionBinding = files.sessionBinding();
+		var verified = values.verifiedAdjacencyBinding();
+		this.writerBinding = verified == null ? sessionBinding : verified;
+		this.configuration = files.bindFiles(LmdbSnapshotFiles.configuration(values.cleanupStoreIdentity(), projection),
+				writerBinding);
 	}
 
 	@FunctionalInterface
@@ -885,7 +892,11 @@ final class LmdbAdjacencyCheckpoint {
 			if (descriptorDigest == null || !journal.current(finalRevision) || !values.allowsAdjacencyCheckpoint()) {
 				return null;
 			}
-			var current = files.bindFiles(LmdbSnapshotFiles.configuration(values.cleanupStoreIdentity(), projection));
+			if (!sessionBinding.equals(files.sessionBinding())) {
+				return null;
+			}
+			var current = files.bindFiles(LmdbSnapshotFiles.configuration(values.cleanupStoreIdentity(), projection),
+					writerBinding);
 			if (!Arrays.equals(configuration.sessionSettings(), current.sessionSettings())
 					|| !Arrays.equals(configuration.structural(), current.structural())) {
 				return null;
@@ -899,7 +910,9 @@ final class LmdbAdjacencyCheckpoint {
 			var suffixDigest = clean ? files.finishReference(descriptorDigest, recovered.digest)
 					: files.saveJournal(journal.contents(),
 							sameParent && recovered.replayable && journal.size() > 0 ? recovered.digest : null);
-			return ByteBuffer.allocate(64).put(descriptorDigest).put(suffixDigest).array();
+			byte[] seal = ByteBuffer.allocate(64).put(descriptorDigest).put(suffixDigest).array();
+			values.prepareAdjacencyBinding(writerBinding);
+			return seal;
 		} catch (IOException | UnsupportedOperationException failure) {
 			logger.warn("Cannot seal optional LMDB adjacency checkpoint for {}", account.repositoryId(), failure);
 			return null;

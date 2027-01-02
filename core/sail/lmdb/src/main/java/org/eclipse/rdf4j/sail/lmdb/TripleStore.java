@@ -1399,6 +1399,31 @@ class TripleStore implements Closeable {
 		return expectedNativeTransactionId >= 0L;
 	}
 
+	/** A metadata-only fence after the writers drain. It never adds a statement revision or journal entry. */
+	byte[] checkpointState() throws IOException {
+		trustedTransactionId();
+		if (writeTxn != 0) {
+			throw new IOException("Cannot seal a checkpoint during a native transaction");
+		}
+		startTransaction();
+		try (MemoryStack stack = stackPush()) {
+			UUID identity = UUID.randomUUID();
+			byte[] state = ByteBuffer.allocate(PreparedBulkStore.TRIPLE_PROOF_BYTES)
+					.putLong(mdb_txn_id(writeTxn))
+					.putLong(identity.getMostSignificantBits())
+					.putLong(identity.getLeastSignificantBits())
+					.array();
+			writeNamespaceDatabaseValue(stack, writeTxn, PreparedBulkStore.CHECKPOINT_PAIR_KEY, state);
+			nativeMutation = true;
+			unjournaledMutation = true;
+			commit(false);
+			return state;
+		} catch (IOException | RuntimeException | Error failure) {
+			endTransaction(false);
+			throw failure;
+		}
+	}
+
 	void completeValidatedBulkGeneration(byte[] generation, long expectedStatements) throws IOException {
 		if (expectedNativeTransactionId < 0L || lastTransactionId() != expectedNativeTransactionId) {
 			throw new IOException("Bulk triple generation has an unrecognized native writer");

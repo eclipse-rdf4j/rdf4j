@@ -1276,13 +1276,16 @@ class LmdbAdjacencySnapshotTest {
 	}
 
 	@Test
-	void replacementTripleFileWithMatchingTxnCounterRequiresFreshProof(@TempDir File directory) throws Exception {
+	void byteIdenticalTripleCopyRetainsItsNativeCheckpointProof(@TempDir File directory) throws Exception {
 		create(directory);
 		Path triples = directory.toPath().resolve("triples/data.mdb");
 		Path copy = triples.resolveSibling("copy");
+		var original = fileIdentity(triples);
 		Files.copy(triples, copy);
+		assertThat(Files.mismatch(triples, copy)).isEqualTo(-1L);
 		Files.move(copy, triples, StandardCopyOption.REPLACE_EXISTING);
-		verifyOpen(directory, config(true), false, 12291, 8390656);
+		assertThat(fileIdentity(triples)).isNotEqualTo(original);
+		verifyOpen(directory, config(true), true, 12291, 8390656);
 	}
 
 	@Test

@@ -9800,19 +9800,20 @@ class LmdbSailStore implements SailStore {
 				try {
 					boolean durableSpool = asyncValueCleanupCoordinator != null
 							&& asyncValueCleanupCoordinator.hasPreparedSpool();
+					// Only an unused checkpoint or an explicitly deferred restore may carry forward the
+					// authenticated startup seal. Check its native head before writing any metadata fence.
+					long triples = tripleStore.trustedTransactionId();
+					valueStore
+							.prepareAdjacencyCheckpoint(directAdjacency != null && directAdjacency.ownsCheckpointSeal()
+									? directAdjacency.closedCheckpoint()
+									: valueStore.verifiedAdjacencyDigest(triples));
+					valueStore.prepareCheckpointPair(tripleStore);
 					if (durableSpool) {
 						// The value close marker certifies this paired triple state. Force it first even in NOSYNC
 						// mode.
 						tripleStore.syncEnvironment();
 					}
-					long triples = tripleStore.trustedTransactionId();
-					valueStore.prepareCleanClose(triples);
-					// Only an unused checkpoint or an explicitly deferred restore may carry forward the
-					// authenticated startup seal. The native triple commit must still be unchanged.
-					valueStore
-							.prepareAdjacencyCheckpoint(directAdjacency != null && directAdjacency.ownsCheckpointSeal()
-									? directAdjacency.closedCheckpoint()
-									: valueStore.verifiedAdjacencyDigest(triples));
+					valueStore.prepareCleanClose(tripleStore.trustedTransactionId());
 					if (durableSpool) {
 						valueStore.requestDurableCleanupClose();
 					}

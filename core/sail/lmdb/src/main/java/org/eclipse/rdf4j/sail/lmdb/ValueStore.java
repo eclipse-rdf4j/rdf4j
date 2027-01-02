@@ -62,6 +62,10 @@ import static org.lwjgl.util.lmdb.LMDB.mdb_txn_begin;
 import static org.lwjgl.util.lmdb.LMDB.mdb_txn_commit;
 import static org.lwjgl.util.lmdb.LMDB.mdb_txn_id;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -503,6 +507,16 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					if (E(mdb_get(txn, metadataHandle.get(0), metadataKey, metadataValue)) == MDB_SUCCESS
 							&& metadataValue.mv_size() == ADJACENCY_SEAL_BYTES) {
 						startupAdjacencySeal = copyValue(metadataValue);
+					}
+					metadataKey.mv_data(stack.bytes(PreparedBulkStore.CHECKPOINT_PAIR_KEY));
+					if (E(mdb_get(txn, metadataHandle.get(0), metadataKey, metadataValue)) == MDB_SUCCESS
+							&& metadataValue.mv_size() == PreparedBulkStore.VALUE_PROOF_BYTES) {
+						startupCheckpointPair = copyValue(metadataValue);
+					}
+					metadataKey.mv_data(stack.bytes(ADJACENCY_BINDING_KEY));
+					if (E(mdb_get(txn, metadataHandle.get(0), metadataKey, metadataValue)) == MDB_SUCCESS
+							&& metadataValue.mv_size() <= MAX_BINDING_BYTES) {
+						startupBinding = copyValue(metadataValue);
 					}
 				}
 				metadataKey.mv_data(stack.bytes(ReferenceCountProof.KEY));
@@ -1111,6 +1125,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	// A derived image is eligible only when its digest was committed in this exact CLEAN transaction.
 	private static final byte[] ADJACENCY_KEY = "adjacency-checkpoint-v1".getBytes(StandardCharsets.US_ASCII);
 	private static final int ADJACENCY_SEAL_BYTES = Long.BYTES * 2 + 64;
+	private static final byte[] ADJACENCY_BINDING_KEY = "adjacency-binding-v1".getBytes(StandardCharsets.US_ASCII);
+	private static final int MAX_BINDING_BYTES = 2048;
+	private byte[] startupCheckpointPair;
+	private byte[] startupBinding;
+	private byte[] closingTripleState;
+	private LmdbSnapshotClone.Pair closingBinding;
 	private byte[] startupAdjacencySeal;
 	private byte[] closingAdjacencyDigest;
 	private volatile boolean recycledSinceOpen;
@@ -3222,6 +3242,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		startupMarkerStatus = null;
 		startupAdjacencySeal = null;
 		closingAdjacencyDigest = null;
+		startupCheckpointPair = null;
+		startupBinding = null;
+		closingTripleState = null;
+		closingBinding = null;
 		cleanupStartupTransactionId = -1L;
 		termIndexManifestInitialized = false;
 		termIndexBuild = null;
@@ -18900,6 +18924,51 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 	}
 
+	private boolean matchesStartupPair(long triples) {
+		if (startupCheckpointPair == null || cleanupStartupTransactionId != properties.verifiedValueTransactionId
+				|| triples != properties.verifiedTripleTransactionId) {
+			return false;
+		}
+		ByteBuffer pair = ByteBuffer.wrap(startupCheckpointPair);
+		return pair.getLong() == cleanupStartupTransactionId && pair.getLong() == triples;
+	}
+
+	/** Original descriptor inputs, only after native pair discovery and an exact CLEAN seal. */
+	LmdbSnapshotClone.Pair verifiedAdjacencyBinding() {
+		long triples = properties.verifiedTripleTransactionId;
+		if (startupBinding == null || !matchesStartupPair(triples) || verifiedAdjacencyDigest(triples) == null) {
+			return null;
+		}
+		try (var input = new DataInputStream(new ByteArrayInputStream(startupBinding))) {
+			if (input.readLong() != cleanupStartupTransactionId) {
+				return null;
+			}
+			var binding = new LmdbSnapshotClone.Pair(input.readUTF(), input.readUTF());
+			return input.read() == -1 && !binding.triples().equals(binding.values()) ? binding : null;
+		} catch (IOException invalid) {
+			return null;
+		}
+	}
+
+	void prepareAdjacencyBinding(LmdbSnapshotClone.Pair binding) {
+		closingBinding = binding;
+	}
+
+	/** The final owned metadata transaction precedes CLEAN. An unsealed triple head cannot authorize a copy. */
+	void prepareCheckpointPair(TripleStore triples) throws IOException {
+		if (format.isLegacy() || startupCheckpointPair == null && closingBinding == null) {
+			return;
+		}
+		if (matchesStartupPair(triples.trustedTransactionId())) {
+			closingTripleState = Arrays.copyOfRange(startupCheckpointPair, Long.BYTES, startupCheckpointPair.length);
+			if (closingBinding == null && closingAdjacencyDigest != null) {
+				closingBinding = verifiedAdjacencyBinding();
+			}
+		} else {
+			closingTripleState = triples.checkpointState();
+		}
+	}
+
 	/** The paired store supplies only its last owned native triple commit, after its writers have drained. */
 	void prepareCleanClose(long tripleTransactionId) {
 		closingTripleTransactionId = tripleTransactionId;
@@ -18975,7 +19044,31 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				key.mv_data(stack.bytes(PreparedBulkStore.CLEAN_PROPERTIES_FINGERPRINT_KEY));
 				value.mv_data(stack.bytes(PreparedBulkStore.cleanPropertiesFingerprint(properties)));
 				E(mdb_put(txn, metadata, key, value, 0));
+				if (closingTripleState != null) {
+					if (ByteBuffer.wrap(closingTripleState).getLong() != closingTripleTransactionId) {
+						throw new IOException("Changed triple head before checkpoint publication");
+					}
+					key.mv_data(stack.bytes(PreparedBulkStore.CHECKPOINT_PAIR_KEY));
+					value.mv_data(stack.bytes(ByteBuffer.allocate(PreparedBulkStore.VALUE_PROOF_BYTES)
+							.putLong(mdb_txn_id(txn))
+							.put(closingTripleState)
+							.array()));
+					E(mdb_put(txn, metadata, key, value, 0));
+				}
 				if (digest != null && allowsAdjacencyCheckpoint()) {
+					if (closingTripleState != null && closingBinding != null) {
+						var bytes = new ByteArrayOutputStream();
+						try (var output = new DataOutputStream(bytes)) {
+							output.writeLong(mdb_txn_id(txn));
+							output.writeUTF(closingBinding.triples());
+							output.writeUTF(closingBinding.values());
+						}
+						if (bytes.size() <= MAX_BINDING_BYTES) {
+							key.mv_data(stack.bytes(ADJACENCY_BINDING_KEY));
+							value.mv_data(stack.bytes(bytes.toByteArray()));
+							E(mdb_put(txn, metadata, key, value, 0));
+						}
+					}
 					key.mv_data(stack.bytes(ADJACENCY_KEY));
 					value.mv_data(stack.bytes(ByteBuffer.allocate(ADJACENCY_SEAL_BYTES)
 							.putLong(mdb_txn_id(txn))

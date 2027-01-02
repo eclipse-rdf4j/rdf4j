@@ -68,6 +68,9 @@ final class PreparedBulkStore {
 	static final String FILE_NAME = ".lmdb-bulk-prepared";
 	static final byte[] GENERATION_KEY = "bulk-generation".getBytes(StandardCharsets.US_ASCII);
 	static final byte[] CLEAN_TRIPLE_TRANSACTION_KEY = "clean-triple-txn".getBytes(StandardCharsets.US_ASCII);
+	static final byte[] CHECKPOINT_PAIR_KEY = "checkpoint-pair-v1".getBytes(StandardCharsets.US_ASCII);
+	static final int TRIPLE_PROOF_BYTES = 3 * Long.BYTES;
+	static final int VALUE_PROOF_BYTES = Long.BYTES + TRIPLE_PROOF_BYTES;
 	static final byte[] CLEAN_PROPERTIES_FINGERPRINT_KEY = "clean-properties-sha256"
 			.getBytes(StandardCharsets.US_ASCII);
 	private static final int PROPERTIES_FINGERPRINT_BYTES = 32;
@@ -95,6 +98,38 @@ final class PreparedBulkStore {
 		byte[] triples = readGeneration(stack, triplesTransaction, TripleStore.NAMESPACE_DATABASE_NAME);
 		if (!Arrays.equals(values, triples)) {
 			throw new IOException("LMDB environments belong to different bulk generations");
+		}
+		// Check both directions before either environment can be modified. Different heads do not make a
+		// mismatched pair safe to scan. Startup commits DIRTY before any owned triple write, so a split close
+		// can still enter the existing dirty recovery path without authorizing its old adjacency seal.
+		IntBuffer handle = stack.mallocInt(1);
+		int result = mdb_dbi_open(valuesTransaction, "gc_meta", 0, handle);
+		byte[] proof = null;
+		if (result != MDB_NOTFOUND) {
+			E(result);
+			proof = getOptional(stack, valuesTransaction, handle.get(0), CHECKPOINT_PAIR_KEY, VALUE_PROOF_BYTES);
+		}
+		result = mdb_dbi_open(triplesTransaction, TripleStore.NAMESPACE_DATABASE_NAME, 0, handle);
+		byte[] state = null;
+		if (result != MDB_NOTFOUND) {
+			E(result);
+			state = getOptional(stack, triplesTransaction, handle.get(0), CHECKPOINT_PAIR_KEY, TRIPLE_PROOF_BYTES);
+		}
+		if (proof == null && state == null) {
+			return;
+		}
+		if (proof != null && state != null && ByteBuffer.wrap(proof).getLong() == mdb_txn_id(valuesTransaction)
+				&& Arrays.equals(proof, Long.BYTES, proof.length, state, 0, state.length)) {
+			// A later external triple transaction retains the old state, but cannot satisfy the exact head
+			// checks for CLEAN or portable checkpoint admission.
+			return;
+		}
+		int counts = open(stack, valuesTransaction, "ref_counts");
+		byte[] marker = getOptional(stack, valuesTransaction, counts, new byte[] { 0 },
+				ValueStore.REFCOUNT_MARKER_BYTES);
+		if (marker != null
+				&& ValueStore.isValidRefCountMarker(ByteBuffer.wrap(marker), mdb_txn_id(valuesTransaction))) {
+			throw new IOException("LMDB environments belong to different checkpoint generations");
 		}
 	}
 

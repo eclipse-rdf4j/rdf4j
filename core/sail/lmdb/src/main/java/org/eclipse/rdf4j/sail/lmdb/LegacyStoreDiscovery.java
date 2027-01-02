@@ -164,7 +164,7 @@ final class LegacyStoreDiscovery {
 				Set<String> physicalStatementIndexes = classifyStatementIndexes(triplesDatabases);
 				Set<String> physicalTermIndexes = classifyTermIndexes(valuesDatabases, properties, legacy);
 				Set<String> activeStatementIndexes = validateNamespaceMetadata(stack, triplesTxn, triplesDatabases,
-						physicalStatementIndexes, exhaustive);
+						physicalStatementIndexes, exhaustive, legacy);
 				boolean statementManifest = activeStatementIndexes != null;
 				// RDF4J 6.1 has no manifest. It saves the default list when it creates a store with it, but does not
 				// update it when other indexes are configured later. So the saved list does not show what is current.
@@ -309,6 +309,10 @@ final class LegacyStoreDiscovery {
 			throw new IOException("Native triple index metadata disagrees with named index databases");
 		}
 		long namespaceEntries = 4L;
+		if (getOptionalBoundedValue(triplesTxn, namespaces, PreparedBulkStore.CHECKPOINT_PAIR_KEY,
+				PreparedBulkStore.TRIPLE_PROOF_BYTES) != null) {
+			namespaceEntries++;
+		}
 		try (MemoryStack lookup = MemoryStack.stackPush()) {
 			MDBVal key = MDBVal.calloc(lookup).mv_data(lookup.bytes(TripleStore.BACKUP_BOUNDARY_KEY));
 			MDBVal value = MDBVal.calloc(lookup);
@@ -797,7 +801,8 @@ final class LegacyStoreDiscovery {
 
 	/** Validates the optional incoming namespace/index manifest without importing or rewriting legacy state. */
 	private static Set<String> validateNamespaceMetadata(MemoryStack stack, long transaction,
-			Map<String, Integer> databases, Set<String> statementIndexes, boolean exhaustive) throws IOException {
+			Map<String, Integer> databases, Set<String> statementIndexes, boolean exhaustive, boolean legacy)
+			throws IOException {
 		Integer database = databases.get(TripleStore.NAMESPACE_DATABASE_NAME);
 		if (database == null) {
 			return null;
@@ -846,7 +851,7 @@ final class LegacyStoreDiscovery {
 			int result = mdb_cursor_get(cursor, key, value, MDB_FIRST);
 			int entries = 0;
 			while (result == MDB_SUCCESS) {
-				if (++entries > 8) {
+				if (++entries > 9) {
 					throw new IOException("Namespace database exceeds its supported metadata schema");
 				}
 				byte[] bytes = copy(key.mv_data());
@@ -855,6 +860,7 @@ final class LegacyStoreDiscovery {
 						&& !Arrays.equals(bytes, TripleStore.INDEX_FORMAT_KEY)
 						&& !Arrays.equals(bytes, TripleStore.INDEX_SPECS_KEY)
 						&& !Arrays.equals(bytes, PreparedBulkStore.GENERATION_KEY)
+						&& (legacy || !Arrays.equals(bytes, PreparedBulkStore.CHECKPOINT_PAIR_KEY))
 						&& !Arrays.equals(bytes, STATEMENT_BUILD_KEY)
 						&& !Arrays.equals(bytes, TripleStore.BACKUP_BOUNDARY_KEY)
 						&& !Arrays.equals(bytes, TripleStore.BACKUP_OUTBOX_HEAD_KEY)) {
