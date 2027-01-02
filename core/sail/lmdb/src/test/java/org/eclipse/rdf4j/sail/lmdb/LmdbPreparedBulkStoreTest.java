@@ -130,10 +130,21 @@ class LmdbPreparedBulkStoreTest {
 			assertFalse(report.contains("private-"));
 			for (String phase : List.of("directoryLock", "readSealed", "captureValuesOpen", "captureTriplesOpen",
 					"captureClose", "valuesOpen", "valuesClean", "allocatorProof", "allocator", "termIndexes",
+					"valuesCommit", "valuesProof", "valuesPrepare", "valuesNativeCommit", "valuesPublish",
 					"triplesOpen", "tripleHandles", "namespaces", "statistics", "total")) {
 				assertTrue(report.matches(".* " + phase + "Nanos=[0-9]+( .*|$)"), report);
 			}
+			long parts = 0;
+			for (var phase : List.of("valuesProof", "valuesPrepare", "valuesNativeCommit", "valuesPublish")) {
+				parts += duration(report, phase);
+			}
+			assertTrue(parts <= duration(report, "valuesCommit"), report);
 		}
+	}
+
+	private static long duration(String report, String phase) {
+		String suffix = report.split(" " + phase + "Nanos=", 2)[1];
+		return Long.parseLong(suffix.split(" ", 2)[0]);
 	}
 
 	@ParameterizedTest

@@ -17968,9 +17968,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			}
 			if (commit) {
 				// Checkpoints publish dictionary mappings too: their component counts must be in the same commit.
+				long proofStart = startupInitializationInProgress ? LmdbStartupDiagnostics.start() : 0;
 				try (MemoryStack stack = stackPush()) {
 					updateRefCounts(stack, writeTxn);
 					writeReferenceCountProof(stack, writeTxn);
+				}
+				if (proofStart != 0) {
+					LmdbStartupDiagnostics.record("valuesProof", proofStart);
 				}
 				refCountsTxCache.clear();
 				if (invalidateRevisionOnCommit) {
@@ -18151,6 +18155,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	private int commitAndReleaseWriteTransaction(WriterPublication publication) throws IOException {
+		long prepare = startupInitializationInProgress ? LmdbStartupDiagnostics.start() : 0;
+		long start = 0;
+		long end = 0;
 		ValueOverlayRegistry.Prepared overlay = prepareCompressedValueMutation(writeTxn);
 		boolean mutated = nativeMutation;
 		long nativeId = mdb_txn_id(writeTxn);
@@ -18162,7 +18169,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				long transaction = nativeWriteTransaction(publication);
 				try {
 					try {
+						if (prepare != 0) {
+							start = System.nanoTime();
+						}
 						result = commitWriteTransaction(transaction);
+						if (prepare != 0) {
+							end = System.nanoTime();
+						}
 					} catch (RuntimeException | Error failure) {
 						rollbackAllocation();
 						settleValueAssociation(false);
@@ -18195,6 +18208,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					mutationGeneration++;
 				}
 				refreshCommittedHighWater();
+				// Record only after releasing the consumed pointer and publishing the native transaction ID.
+				if (prepare != 0) {
+					long published = System.nanoTime();
+					LmdbStartupDiagnostics.record("valuesPrepare", prepare, start);
+					LmdbStartupDiagnostics.record("valuesNativeCommit", start, end);
+					LmdbStartupDiagnostics.record("valuesPublish", end, published);
+				}
 			}
 			return result;
 		} finally {

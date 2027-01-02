@@ -54,12 +54,16 @@ final class LmdbStartupDiagnostics {
 			return 0;
 		}
 		long now = System.nanoTime();
+		record(phase, start, now);
+		return now;
+	}
+
+	static void record(String phase, long start, long now) {
 		var timings = TIMINGS.get();
 		timings.elapsed.merge(phase, now - start, Long::sum);
 		if ("capture".equals(phase)) {
 			timings.captures++;
 		}
-		return now;
 	}
 
 	static final class Timings implements AutoCloseable {
