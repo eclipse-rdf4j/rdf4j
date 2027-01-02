@@ -166,7 +166,7 @@ final class LmdbAdjacencyReadView implements AutoCloseable {
 		for (int i = 0; i < pendingWindow.tables; i++) {
 			var table = state.pending()[i];
 			if ((table.predicateMask() & mask) != 0) {
-				rows += (int) table.rowCount();
+				rows += table.correctionRows(first, second);
 			}
 		}
 		return rows;
@@ -206,10 +206,10 @@ final class LmdbAdjacencyReadView implements AutoCloseable {
 				if ((table.predicateMask() & mask) == 0) {
 					continue;
 				}
-				if (table.rowCount() > remaining || table.touchesPredicate(predicate)) {
+				if (table.predicateScanRows() > remaining || table.touchesPredicate(predicate)) {
 					return false;
 				}
-				remaining -= (int) table.rowCount();
+				remaining -= table.predicateScanRows();
 			}
 		}
 		return true;

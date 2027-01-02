@@ -46,6 +46,58 @@ class LmdbOverlayPricingScopeTest {
 	private static final String FILTER = " FILTER(CONTAINS(STR(?o), '" + NEEDLE + "')) }";
 
 	@Test
+	void mixedPendingMaskCollisionKeepsMappedEnumeration(@TempDir File directory) throws Exception {
+		seed(directory);
+		var store = new LmdbStore(directory, MappedPostingFixture.config(true)
+				.setInlineLiterals(false)
+				.setValueOverlayEnabled(false));
+		var repository = new SailRepository(store);
+		try (var writer = repository.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			assertThat(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+			long predicate = backing.valueStore().getId(LABEL);
+			long bit = LmdbDirectAdjacencyCommitDelta.PendingTable.predicateBit(predicate);
+			IRI collision = null;
+			for (int i = 0; i < 8192; i++) {
+				var candidate = VF.createIRI("urn:s:" + i);
+				long id = backing.valueStore().getId(candidate);
+				if (LmdbDirectAdjacencyCommitDelta.PendingTable.predicateBit(id) == bit) {
+					collision = candidate;
+					break;
+				}
+			}
+			assertThat(collision).isNotNull();
+			long revision = direct.publishedStateForTest().appliedRevision();
+			direct.pauseApplierForTest(true);
+			try (var old = direct.acquire(revision)) {
+				var before = direct.lexicalPostings(old, predicate, true, NEEDLE, false, true);
+				assertThat(before.maximumIds()).isEqualTo(3);
+				writer.begin();
+				for (int i = 0; i < 1024; i++) {
+					writer.add(VF.createIRI("urn:s:" + i), collision, LABEL);
+				}
+				writer.add(LABEL, VF.createIRI("urn:unrelated"), collision);
+				writer.commit();
+				assertThat(direct.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
+				try (var pin = direct.acquire(revision + 1)) {
+					assertThat(pin.pendingRows()).isGreaterThan(512);
+					assertThat(direct.lexicalPostings(pin, predicate, true, NEEDLE, false, false)).isNull();
+					assertThat(direct.lexicalPostings(pin, predicate, true, NEEDLE, false, true)).isEqualTo(before);
+					check(writer, "urn:s:0", "urn:s:8191");
+				}
+			} finally {
+				direct.pauseApplierForTest(false);
+			}
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			check(writer, "urn:s:0", "urn:s:8191");
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
 	void unrelatedCommitKeepsLabelOffer(@TempDir File directory) throws Exception {
 		var first = seed(directory);
 		var store = new LmdbStore(directory, MappedPostingFixture.config(true)

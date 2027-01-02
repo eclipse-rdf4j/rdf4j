@@ -90,6 +90,9 @@ class LmdbPendingPairBoundTest {
 					writer.add(subject, RDFS.LABEL, object, graph);
 					writer.commit();
 					assertThat(direct.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
+					// The one touched object shares its pending transaction with 3,000 unrelated pairs.
+					check(writer, DEGREE + 1, 1);
+					check(old, DEGREE, 0);
 					try (var current = source.dataset(IsolationLevels.SNAPSHOT)) {
 						var changed = (NativeLmdbQuerySource) current;
 						for (boolean direction : new boolean[] { true, false }) {
@@ -224,6 +227,11 @@ class LmdbPendingPairBoundTest {
 			var source = (NativeLmdbQuerySource) ds;
 			long first = source.idOf(SKOS.PREF_LABEL);
 			long second = source.idOf(RDFS.LABEL);
+			// The independent snapshot writer also reserves BUILD_COUNTERS. Its release must
+			// precede the baseline or it obscures both leaks and over-refunds during the correction.
+			assertThat(ApplierStepping.awaitCondition(() -> account.chargedBytes(MemoryKind.BUILD_COUNTERS) == 0,
+					30, TimeUnit.SECONDS)).isTrue();
+			String charges = account.memoryUsageSummary();
 			long baseline = account.totalChargedBytes();
 			var result = source.correctedPairCount(first, second, () -> {
 			});
@@ -234,7 +242,8 @@ class LmdbPendingPairBoundTest {
 				assertThat(result.roots()).isEqualTo(roots);
 				assertThat(result.count()).isEqualTo(expected);
 			}
-			assertThat(account.totalChargedBytes()).isEqualTo(baseline);
+			assertThat(account.totalChargedBytes()).as("%s -> %s", charges, account.memoryUsageSummary())
+					.isEqualTo(baseline);
 		}
 	}
 

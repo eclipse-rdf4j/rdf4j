@@ -278,6 +278,69 @@ class LmdbDirectAdjacencyRowResolutionTest {
 		}
 	}
 
+	@Test
+	void saturatedPendingDirectoryFallsBackToCompleteRows() {
+		long[] keys = new long[1024];
+		long[] predicates = new long[keys.length];
+		byte[] planes = new byte[keys.length];
+		Arrays.setAll(keys, i -> i + 1);
+		Arrays.setAll(predicates, i -> i + 2000);
+		Arrays.fill(planes, (byte) LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+		var table = new PendingTable(keys, predicates, planes);
+		assertThat(table.predicateScanRows()).isEqualTo(keys.length);
+		assertThat(table.correctionRows(3023, 2000)).isEqualTo(keys.length);
+		long[] result = new long[2];
+		assertThat(table.collectIncomingKeys(3023, 2000, result, 0)).isEqualTo(2);
+		assertThat(result).containsExactly(1, 1024);
+	}
+
+	@Test
+	void mixedCommitScopesRowsWithoutLosingCollisionsOrLaterPins() {
+		long other = PREDICATE + 1;
+		while (PendingTable.predicateBit(other) != PendingTable.predicateBit(PREDICATE)) {
+			other++;
+		}
+		long absent = other + 1;
+		while (PendingTable.predicateBit(absent) != PendingTable.predicateBit(PREDICATE)) {
+			absent++;
+		}
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var delta = new LmdbDirectAdjacencyCommitDelta(account, account.maxBytes());
+		delta.begin(0);
+		for (int i = 0; i < 2048; i++) {
+			delta.recordAdd(10000 + i, PREDICATE, 20000 + i, 0, true);
+		}
+		delta.recordAdd(111, other, 90, 0, true);
+		delta.recordAdd(112, other, 90, 1, true);
+		delta.recordAdd(113, other, 91, 0, false);
+		delta.recordAdd(114, other, 92, 0, true);
+		delta.recordAdd(115, other + 1, 89, 0, true);
+		try (var sealed = delta.seal(1)) {
+			var table = sealed.pendingTable();
+			assertThat(table.tryRetain()).isTrue();
+			sealed.close();
+			assertThat(account.totalChargedBytes()).isPositive();
+			var later = pendingIncoming(2, absent, 3);
+			try (var early = pendingView(1, table, later); var fresh = pendingView(2, table, later)) {
+				assertThat(fresh.pendingRows(absent, absent)).isEqualTo(3);
+				assertThat(fresh.completeForPredicate(absent, true)).isFalse();
+				assertThat(early.pendingRows()).isGreaterThan(4096);
+				assertThat(early.pendingRows(other, other)).isEqualTo(2);
+				assertThat(early.pendingRows(other, other + 1)).isEqualTo(3);
+				assertThat(early.pendingRows(absent, absent)).isZero();
+				assertThat(early.completeForPredicate(absent, true)).isTrue();
+				assertThat(early.completeForPredicate(absent, false)).isFalse();
+				assertThat(early.completeForPredicate(other, true)).isFalse();
+				long[] ids = { -1, -1, -1, -1 };
+				assertThat(early.collectPendingIncomingKeys(other + 1, other, ids, 1)).isEqualTo(4);
+				assertThat(ids).containsExactly(-1, 89, 90, 92);
+			} finally {
+				table.release();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	private static LmdbAdjacencyReadView pendingView(long snapshot, PendingTable... tables) {
 		var state = new LmdbAdjacencyPublishedState(1, mock(LmdbInMemoryAdjacencyIndex.class), null, tables, 0,
 				Long.MAX_VALUE, LmdbAdjacencyPublishedState.AdjacencyServingState.ROW_EXACT, 0,

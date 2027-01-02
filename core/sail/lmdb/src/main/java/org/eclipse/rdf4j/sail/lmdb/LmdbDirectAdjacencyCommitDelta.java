@@ -1289,6 +1289,11 @@ final class LmdbDirectAdjacencyCommitDelta {
 	 */
 	static final class PendingTable implements AdjacencyPending {
 		static final int MAX_PREDICATE_ROWS = 64;
+		private static final int SLOTS = 128;
+		private static final int HEAD = SLOTS;
+		private static final int COUNT = 2 * SLOTS;
+		private static final int NEXT = 3 * SLOTS;
+		private final int[] incoming;
 		private final long predicateMask;
 		private final long[] rawKeys;
 		private final long[] rawPredicates;
@@ -1318,7 +1323,9 @@ final class LmdbDirectAdjacencyCommitDelta {
 			this.size = size;
 			int mask = 0;
 			long predicates = 0;
+			boolean mixed = false;
 			for (int i = 0; i < size; i++) {
+				mixed |= rawPredicates[i] != rawPredicates[0];
 				mask |= 1 << planes[i];
 				predicates |= predicateBit(rawPredicates[i]);
 			}
@@ -1328,6 +1335,11 @@ final class LmdbDirectAdjacencyCommitDelta {
 			this.minRawKey = size == 0 ? 0 : rawKeys[0];
 			this.maxRawKey = size == 0 ? 0 : rawKeys[size - 1];
 			long columnBytes = ((long) rawKeys.length + rawPredicates.length) * Long.BYTES + planes.length;
+			// Keep the optional directory within the seal workspace and bound retained cost per commit.
+			incoming = mixed && size > 512 && size <= 65536 ? indexIncoming() : null;
+			if (incoming != null) {
+				columnBytes += 16L + Integer.BYTES * incoming.length;
+			}
 			this.sharedCharge = sealWorkspace == null ? null
 					: new LmdbAdjacencySharedCharge(sealWorkspace, columnBytes);
 		}
@@ -1368,7 +1380,55 @@ final class LmdbDirectAdjacencyCommitDelta {
 			return predicateMask;
 		}
 
+		// One-based row references. Representatives cover every plane, chains only explicit incoming rows.
+		// Reverse construction preserves the original unsigned row order without a second sort.
+		private int[] indexIncoming() {
+			int[] index = new int[NEXT + size];
+			for (int i = size - 1; i >= 0; i--) {
+				int slot = slot(index, rawPredicates[i]);
+				if (slot < 0) {
+					return null;
+				}
+				index[slot] = i + 1;
+				if (planes[i] == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+					index[NEXT + i] = index[HEAD + slot];
+					index[HEAD + slot] = i + 1;
+					index[COUNT + slot]++;
+				}
+			}
+			return index;
+		}
+
+		private int slot(int[] index, long predicate) {
+			int slot = (int) ((predicate * 0x9E3779B97F4A7C15L) >>> 57);
+			for (int i = 0; i < 8; i++) {
+				int row = index[slot];
+				if (row == 0 || rawPredicates[row - 1] == predicate) {
+					return slot;
+				}
+				slot = (slot + 1) & (SLOTS - 1);
+			}
+			return -1;
+		}
+
+		private int lookup(int column, long predicate) {
+			int slot = slot(incoming, predicate);
+			// A failed insertion would have discarded the entire directory.
+			return slot < 0 ? 0 : incoming[column + slot];
+		}
+
+		int predicateScanRows() {
+			return incoming == null ? size : 0;
+		}
+
+		int correctionRows(long first, long second) {
+			return incoming == null ? size : lookup(COUNT, first) + (first == second ? 0 : lookup(COUNT, second));
+		}
+
 		boolean touchesPredicate(long predicate) {
+			if (incoming != null) {
+				return lookup(0, predicate) != 0;
+			}
 			if ((predicateMask & predicateBit(predicate)) == 0) {
 				return false;
 			}
@@ -1381,6 +1441,20 @@ final class LmdbDirectAdjacencyCommitDelta {
 		}
 
 		int collectIncomingKeys(long first, long second, long[] keys, int count) {
+			if (incoming != null) {
+				int a = lookup(HEAD, first);
+				int b = first == second ? 0 : lookup(HEAD, second);
+				while (a != 0 || b != 0) {
+					if (b == 0 || (a != 0 && a < b)) {
+						keys[count++] = rawKeys[a - 1];
+						a = incoming[NEXT + a - 1];
+					} else {
+						keys[count++] = rawKeys[b - 1];
+						b = incoming[NEXT + b - 1];
+					}
+				}
+				return count;
+			}
 			for (int i = 0; i < size; i++) {
 				if (planes[i] == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
 						&& (rawPredicates[i] == first || rawPredicates[i] == second)) {
