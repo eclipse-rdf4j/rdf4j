@@ -384,6 +384,17 @@ class LmdbAdjacencySnapshotTest {
 		}
 	}
 
+	@Test
+	@RestoreSystemProperties
+	void eagerReaderRejectsDamagedFinalPayloadBeforePublication(@TempDir File directory) throws Exception {
+		create(directory);
+		Path data = image(directory);
+		flip(data, Files.size(data) - 1);
+		// A lazy reader can leave the final body untouched. An eager reader must verify it on open.
+		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", "false");
+		verifyOpen(directory, config(true), false, 12291, 8390656);
+	}
+
 	@ParameterizedTest
 	@ValueSource(strings = { "payload", "padding", "descriptor", "trailer", "truncated", "absent", "appended" })
 	void damagedCheckpointFallsBackBeforePublication(String mode, @TempDir File directory) throws Exception {
@@ -391,7 +402,7 @@ class LmdbAdjacencySnapshotTest {
 		Path data = image(directory);
 		Path meta = directory.toPath().resolve("adjacency.snapshot.meta");
 		switch (mode) {
-		case "payload" -> flip(data, Files.size(data) - 1);
+		case "payload" -> flip(data, LmdbSnapshotFiles.HEADER); // First shard directory is always verified.
 		case "descriptor" -> flip(meta, 48);
 		case "padding" -> flip(data, 13);
 		case "trailer" -> flip(meta, Files.size(meta) - 1);

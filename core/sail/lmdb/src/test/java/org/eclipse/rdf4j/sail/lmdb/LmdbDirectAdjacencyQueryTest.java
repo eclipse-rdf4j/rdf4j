@@ -3686,8 +3686,19 @@ class LmdbDirectAdjacencyQueryTest {
 				var metadata = dataset.source.accessMetadata();
 				var capabilities = metadata.capabilities(request);
 				assertThat(capabilities.knownKey()).isTrue();
-				assertThat(capabilities.allKeys()).isFalse();
-				assertThat(capabilities.enumerateKeys()).isFalse();
+				// The pinned pending window proves P1 unchanged. Only P2 has an unmerged key.
+				assertThat(capabilities.allKeys()).isTrue();
+				assertThat(capabilities.enumerateKeys()).isTrue();
+				var touched = new StorageRequest(s1, p2, -1, -1, true, GraphScope.QUADS, null, null);
+				var partial = metadata.capabilities(touched);
+				assertThat(partial.knownKey()).isTrue();
+				assertThat(partial.allKeys()).isFalse();
+				assertThat(partial.enumerateKeys()).isFalse();
+				assertThat(dataset.rows(-1, p1, -1, -1)).hasSize(3);
+				long added = dataset.idOf(F.createIRI("http://example.org/unrelated"));
+				assertSameRows(dataset.rows(-1, p2, -1, -1), List.of(
+						new long[] { s1, p2, o1, 0 },
+						new long[] { added, p2, o2, 0 }));
 				assertThat(metadata.degree(request, s1).exact()).hasValue(2L);
 				long hitsBefore = direct.snapshotMetrics().lookupHits;
 				assertThat(CloseableDataset.collect(dataset.source.statements(s1, p1, -1, -1))).hasSize(2);
