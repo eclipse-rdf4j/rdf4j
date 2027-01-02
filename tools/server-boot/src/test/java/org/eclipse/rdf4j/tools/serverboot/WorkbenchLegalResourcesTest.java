@@ -13,8 +13,16 @@ package org.eclipse.rdf4j.tools.serverboot;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.jar.JarEntry;
+import java.util.jar.JarOutputStream;
+
 import org.apache.catalina.core.StandardContext;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class WorkbenchLegalResourcesTest {
 
@@ -37,5 +45,37 @@ class WorkbenchLegalResourcesTest {
 			assertThat(extractor.getServerDocBase().resolve("rdf4j-workbench/legal/third-party-notices.html"))
 					.isRegularFile();
 		}
+	}
+
+	@Test
+	void sharedArchivePreservesExplodedOverridesAndBothResourceTrees(@TempDir Path root) throws Exception {
+		Path classes = root.resolve("classes");
+		Path scripts = Files.createDirectories(classes.resolve("rdf4j/workbench-webapp/scripts"));
+		Files.writeString(scripts.resolve("first.js"), "override");
+		Path archive = root.resolve("resources.jar");
+		try (var jar = new JarOutputStream(Files.newOutputStream(archive))) {
+			for (String entry : new String[] { "rdf4j/server-webapp/", "rdf4j/server-webapp/home.jsp",
+					"rdf4j/workbench-webapp/", "rdf4j/workbench-webapp/scripts/first.js",
+					"rdf4j/workbench-webapp/scripts/second.js", "rdf4j/workbench-webapp/scripts/third.js" }) {
+				jar.putNextEntry(new JarEntry(entry));
+				if (!entry.endsWith("/")) {
+					jar.write(42);
+				}
+				jar.closeEntry();
+			}
+		}
+
+		Path extracted;
+		URL[] roots = { classes.toUri().toURL(), archive.toUri().toURL() };
+		try (var loader = new URLClassLoader(roots, null);
+				var extractor = new WebappResourceExtractor(loader)) {
+			extracted = extractor.getServerDocBase();
+			assertThat(Files.readString(extracted.resolve("home.jsp"))).isEqualTo("*");
+			Path target = extracted.resolve("rdf4j-workbench/scripts");
+			assertThat(Files.readString(target.resolve("first.js"))).isEqualTo("override");
+			assertThat(Files.readString(target.resolve("second.js"))).isEqualTo("*");
+			assertThat(Files.readString(target.resolve("third.js"))).isEqualTo("*");
+		}
+		assertThat(extracted).doesNotExist();
 	}
 }

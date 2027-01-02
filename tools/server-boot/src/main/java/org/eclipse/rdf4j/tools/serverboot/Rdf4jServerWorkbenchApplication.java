@@ -24,6 +24,10 @@ import java.util.List;
 import java.util.Map;
 
 import org.apache.catalina.Context;
+import org.apache.tomcat.JarScanFilter;
+import org.apache.tomcat.JarScanType;
+import org.apache.tomcat.JarScanner;
+import org.apache.tomcat.JarScannerCallback;
 import org.eclipse.rdf4j.common.platform.Platform;
 import org.eclipse.rdf4j.common.platform.PlatformFactory;
 import org.eclipse.rdf4j.common.webapp.system.logging.LoggingAccessFilter;
@@ -66,6 +70,7 @@ import ch.qos.logback.classic.encoder.PatternLayoutEncoder;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.ConsoleAppender;
 import jakarta.servlet.MultipartConfigElement;
+import jakarta.servlet.ServletContext;
 
 @SpringBootApplication
 public class Rdf4jServerWorkbenchApplication {
@@ -76,11 +81,22 @@ public class Rdf4jServerWorkbenchApplication {
 	private static final int REQUEST_INTEGRITY_FILTER_ORDER = -20;
 
 	public static void main(String[] args) {
+		boolean timings = startupTimings();
+		long start = timings ? System.nanoTime() : 0;
 		ensureAppDataDirAccessible();
 		SpringApplication application = new SpringApplication(Rdf4jServerWorkbenchApplication.class);
 		SignalShutdownHandler signalShutdownHandler = SignalShutdownHandler.register("INT", "TERM");
+		long prepared = timings ? System.nanoTime() : 0;
 		ConfigurableApplicationContext context = application.run(args);
 		signalShutdownHandler.attachContext(context);
+		if (timings) {
+			logger.info("Server startup phase=attached prepareNs={} runAndAttachNs={}", prepared - start,
+					System.nanoTime() - prepared);
+		}
+	}
+
+	static boolean startupTimings() {
+		return Boolean.getBoolean("rdf4j.server.startupTimings");
 	}
 
 	static void ensureAppDataDirAccessible() {
@@ -147,7 +163,33 @@ public class Rdf4jServerWorkbenchApplication {
 			context.setDocBase(extractor.getServerDocBase().toFile().getAbsolutePath());
 			// The embedded server does not apply Workbench's web.xml MIME mappings.
 			context.addMimeMapping("md", "text/plain");
+			if (startupTimings()) {
+				context.setJarScanner(new TimedJarScanner(context.getJarScanner()));
+			}
 		};
+	}
+
+	// Measure the configured scanner including its callbacks. This is only the JAR portion of TLD discovery.
+	private record TimedJarScanner(JarScanner delegate) implements JarScanner {
+		@Override
+		public void scan(JarScanType type, ServletContext context, JarScannerCallback callback) {
+			long start = System.nanoTime();
+			try {
+				delegate.scan(type, context, callback);
+			} finally {
+				logger.info("Server startup phase=jarScan type={} elapsedNs={}", type, System.nanoTime() - start);
+			}
+		}
+
+		@Override
+		public JarScanFilter getJarScanFilter() {
+			return delegate.getJarScanFilter();
+		}
+
+		@Override
+		public void setJarScanFilter(JarScanFilter filter) {
+			delegate.setJarScanFilter(filter);
+		}
 	}
 
 	@Bean

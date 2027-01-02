@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.tools.serverboot;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -20,6 +21,7 @@ import java.util.HashSet;
 import java.util.Set;
 import java.util.stream.Stream;
 
+import org.slf4j.LoggerFactory;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
 
@@ -31,14 +33,26 @@ class WebappResourceExtractor implements AutoCloseable {
 	private final Path serverDocBase;
 
 	WebappResourceExtractor() {
+		this(Rdf4jServerWorkbenchApplication.class.getClassLoader());
+	}
+
+	WebappResourceExtractor(ClassLoader loader) {
+		// Share Spring's JAR entry cache for this extraction only. Keep the two classpath roots and
+		// their precedence independent so an exploded override need not supply both trees.
+		var resolver = new PathMatchingResourcePatternResolver(loader);
 		try {
 			this.serverDocBase = Files.createTempDirectory("rdf4j-server-webapp");
 			this.serverDocBase.toFile().deleteOnExit();
-			copyTree(SERVER_WEBAPP_BASE, serverDocBase);
+			copyTree(resolver, SERVER_WEBAPP_BASE, serverDocBase);
 
 			Path workbenchTarget = serverDocBase.resolve("rdf4j-workbench");
 			Files.createDirectories(workbenchTarget);
-			copyTree(WORKBENCH_WEBAPP_BASE, workbenchTarget);
+			// Spring can coalesce sibling roots when the resolver is reused. With mixed
+			// sources that drops resources whose archive omits the common parent entry.
+			if (!sameArchive(loader)) {
+				resolver = new PathMatchingResourcePatternResolver(loader);
+			}
+			copyTree(resolver, WORKBENCH_WEBAPP_BASE, workbenchTarget);
 		} catch (IOException e) {
 			throw new IllegalStateException("Failed to prepare web application resources", e);
 		}
@@ -64,11 +78,34 @@ class WebappResourceExtractor implements AutoCloseable {
 		}
 	}
 
-	private static void copyTree(String resourceBase, Path destinationRoot) throws IOException {
-		PathMatchingResourcePatternResolver resolver = new PathMatchingResourcePatternResolver(
-				Rdf4jServerWorkbenchApplication.class.getClassLoader());
+	private static boolean sameArchive(ClassLoader loader) throws IOException {
+		String server = soleArchive(loader, SERVER_WEBAPP_BASE);
+		return server != null && server.equals(soleArchive(loader, WORKBENCH_WEBAPP_BASE));
+	}
+
+	private static String soleArchive(ClassLoader loader, String base) throws IOException {
+		var resources = loader.getResources(base + "/");
+		if (!resources.hasMoreElements()) {
+			return null;
+		}
+		URL root = resources.nextElement();
+		String path = root.toExternalForm();
+		if (resources.hasMoreElements() || !"jar".equals(root.getProtocol()) || !path.endsWith(base + "/")) {
+			return null;
+		}
+		return path.substring(0, path.length() - base.length() - 1);
+	}
+
+	private static void copyTree(PathMatchingResourcePatternResolver resolver, String resourceBase,
+			Path destinationRoot) throws IOException {
+		boolean timings = Rdf4jServerWorkbenchApplication.startupTimings();
+		long start = timings ? System.nanoTime() : 0;
 		Resource[] resources = resolver.getResources("classpath*:" + resourceBase + "/**");
+		long resolved = timings ? System.nanoTime() : 0;
+		long bytes = 0;
 		Set<String> copied = new HashSet<>();
+		Set<Path> directories = new HashSet<>();
+		directories.add(destinationRoot);
 		for (Resource resource : resources) {
 			if (!resource.exists() || !resource.isReadable()) {
 				continue;
@@ -92,10 +129,20 @@ class WebappResourceExtractor implements AutoCloseable {
 				continue;
 			}
 			Path target = destinationRoot.resolve(relative);
-			Files.createDirectories(target.getParent());
-			try (InputStream inputStream = resource.getInputStream()) {
-				Files.copy(inputStream, target, StandardCopyOption.REPLACE_EXISTING);
+			if (directories.add(target.getParent())) {
+				Files.createDirectories(target.getParent());
 			}
+			try (InputStream inputStream = resource.getInputStream()) {
+				bytes += Files.copy(inputStream, target, StandardCopyOption.REPLACE_EXISTING);
+			}
+		}
+		if (timings) {
+			long finished = System.nanoTime();
+			LoggerFactory.getLogger(WebappResourceExtractor.class)
+					.info(
+							"Server startup phase=extract tree={} resolveNs={} materializeNs={} resources={} files={} bytes={}",
+							resourceBase, resolved - start, finished - resolved, resources.length, copied.size(),
+							bytes);
 		}
 	}
 }
