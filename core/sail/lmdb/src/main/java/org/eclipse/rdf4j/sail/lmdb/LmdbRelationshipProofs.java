@@ -21,6 +21,7 @@ import java.io.UncheckedIOException;
 import java.util.Arrays;
 import java.util.concurrent.CancellationException;
 import java.util.function.LongUnaryOperator;
+import java.util.function.ToLongBiFunction;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
@@ -28,6 +29,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.RowUpdateSource;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.PairCorrection;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -212,6 +214,95 @@ final class LmdbRelationshipProofs {
 		}
 		return unchanged < 0 || added > Long.MAX_VALUE - unchanged ? null
 				: new PairCorrection(unchanged + added, roots);
+	}
+
+	// Independent objects form a product of outgoing degrees, including context multiplicity.
+	// The borrowed planes include the applied overlay prefix but never the pending tables.
+	static PairCorrection pendingStar(LmdbAdjacencyReadView view, long first, long second, TripleStore store,
+			Txn txn, LmdbDirectAdjacencyStore direct, Runnable poll,
+			ToLongBiFunction<NativeAdjacency, NativeAdjacency> reduce) {
+		int pending = view.pendingRows();
+		var overlays = view.state().overlays();
+		if (pending <= 0 || pending > MAX_CORRECTION_ROWS || first <= 0 || second <= 0 || first == second
+				|| overlays != null && overlays.generationCount() > MAX_CORRECTION_ROWS
+				|| view.snapshotRevision() != txn.snapshotRevision() || view.base().csfBase() == null
+				|| store.statementAccessResiduals(txn, null, 1, first, -1, -1) != 0) {
+			return null;
+		}
+		// Reserve both cursor batches and the bounded list before opening either plane.
+		long bytes = 4096L + (4L * 1024 + pending) * Long.BYTES;
+		try (var charge = direct.memoryAccount().tryCharge(MemoryKind.BUILD_COUNTERS, bytes)) {
+			if (charge == null) {
+				return null;
+			}
+			long[] keys = new long[pending];
+			int size = view.collectPendingSubjects(first, second, keys);
+			if (size <= 0) {
+				return null;
+			}
+			Arrays.sort(keys, 0, size);
+			try (var left = direct.bindRetainedAdjacency(view, first, true, true);
+					var right = direct.bindRetainedAdjacency(view, second, true, true)) {
+				if (left == null || right == null) {
+					return null;
+				}
+				long removed = 0, added = 0;
+				int roots = 0;
+				int remaining = 4096;
+				for (int i = 0; i < size; i++) {
+					long key = keys[i];
+					if (i > 0 && key == keys[i - 1]) {
+						continue;
+					}
+					poll.run();
+					if (key <= 0) {
+						return null;
+					}
+					long a = left.find(key);
+					long b = right.find(key);
+					if (a == NativeAdjacency.NOT_COVERED || b == NativeAdjacency.NOT_COVERED) {
+						return null;
+					}
+					long n = a == NativeAdjacency.NOT_FOUND ? 0 : left.size(a);
+					long m = b == NativeAdjacency.NOT_FOUND ? 0 : right.size(b);
+					if (n < 0 || m < 0 || n > MAX_SEEK_DEGREE || m > MAX_SEEK_DEGREE) {
+						return null;
+					}
+					removed += n * m;
+					int x = visibleDegree(store, txn, key, first, remaining, poll);
+					int y = x <= 0 ? 0 : visibleDegree(store, txn, key, second, remaining - x, poll);
+					if (x < 0 || y < 0) {
+						return null;
+					}
+					remaining -= x + y;
+					added += (long) x * y;
+					roots++;
+				}
+				long total = reduce.applyAsLong(left, right);
+				if (total < removed || total - removed > Long.MAX_VALUE - added) {
+					return null;
+				}
+				return new PairCorrection(total - removed + added, roots);
+			}
+		}
+	}
+
+	private static int visibleDegree(TripleStore store, Txn txn, long subject, long predicate, int remaining,
+			Runnable poll) {
+		try (var cursor = store.getTriples(txn, subject, predicate, -1, -1, true)) {
+			int count = 0;
+			while (cursor.next() != null) {
+				if ((count & 63) == 0) {
+					poll.run();
+				}
+				if (++count > MAX_SEEK_DEGREE || count > remaining) {
+					return -1;
+				}
+			}
+			return count;
+		} catch (IOException error) {
+			throw new UncheckedIOException(error);
+		}
 	}
 
 	// A sealed pending table identifies touched rows, not their contents. Replace each affected

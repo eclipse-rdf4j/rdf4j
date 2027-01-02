@@ -32,6 +32,7 @@ import java.util.function.ObjLongConsumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.ToIntFunction;
+import java.util.function.ToLongBiFunction;
 import java.util.function.ToLongFunction;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -3811,6 +3812,13 @@ public interface NativeLmdbQuerySource {
 	/** Decline before output if the snapshot does not support bounded correction. */
 	@InternalUseOnly
 	default PairCorrection correctedPairCount(long first, long second, Runnable poll) {
+		return null;
+	}
+
+	/** Borrow the applied outgoing planes only for the supplied independent-object degree reduction. */
+	@InternalUseOnly
+	default PairCorrection pendingStarCount(long first, long second, Runnable poll,
+			ToLongBiFunction<NativeAdjacency, NativeAdjacency> reduce) {
 		return null;
 	}
 

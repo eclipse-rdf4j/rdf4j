@@ -21,6 +21,7 @@ import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
+import java.util.function.ToLongBiFunction;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -1046,6 +1047,12 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	@Override
 	public TrigramWork estimatedTrigramWork(long predicate, long key) {
 		return synthetic(predicate) ? TrigramWork.UNKNOWN : delegate.estimatedTrigramWork(predicate, key);
+	}
+
+	@Override
+	public PairCorrection pendingStarCount(long first, long second, Runnable poll,
+			ToLongBiFunction<NativeAdjacency, NativeAdjacency> reduce) {
+		return synthetic(first) || synthetic(second) ? null : delegate.pendingStarCount(first, second, poll, reduce);
 	}
 
 	@Override

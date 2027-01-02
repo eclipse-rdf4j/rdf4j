@@ -36,6 +36,110 @@ class LmdbPendingAggregateProofTest {
 	private static final int SIZE = 262144;
 
 	@Test
+	void correctsPendingStarDegreesAcrossBothPredicates(@TempDir File directory) throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var seed = new SailRepository(new LmdbStore(directory, LmdbPostingSectionTest.config(false)));
+		var left = SKOS.PREF_LABEL;
+		var right = RDFS.LABEL;
+		var shared = vf.createIRI("urn:s:0");
+		var added = vf.createIRI("urn:new");
+		var value = vf.createLiteral("original");
+		int size = 8192;
+		try (var c = seed.getConnection()) {
+			c.begin();
+			for (int i = 0; i < size; i++) {
+				var s = vf.createIRI("urn:s:" + i);
+				c.add(s, left, value);
+				c.add(s, right, value);
+			}
+			c.commit();
+		} finally {
+			seed.shutDown();
+		}
+		var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true));
+		var repo = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account;
+		try (var writer = repo.getConnection(); var old = repo.getConnection(); var pin = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			var direct = store.getBackingStore().directAdjacencyStore();
+			account = direct.memoryAccount();
+			direct.eagerFoldingForTest(false);
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			writer.add(shared, right, vf.createLiteral("applied"));
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			old.begin(IsolationLevels.SNAPSHOT);
+			star(old, size + 1, 0);
+			direct.pauseApplierForTest(true);
+			try {
+				writer.begin();
+				writer.add(shared, left, vf.createLiteral("second"));
+				writer.add(shared, right, value, vf.createIRI("urn:g"));
+				writer.remove(vf.createIRI("urn:s:1"), right, value);
+				writer.add(added, left, value);
+				writer.add(added, right, value);
+				writer.commit();
+				assertThat(direct.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
+				pin.begin(IsolationLevels.SNAPSHOT);
+				assertThat(pin.hasStatement(added, left, value, false)).isTrue();
+				// Shared subject contributes 2 × 3, one old product disappears and one is new.
+				star(pin, size + 5, 3);
+				try (var dataset = store.getBackingStore().getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
+					var source = (NativeLmdbQuerySource) dataset;
+					long a = source.idOf(left);
+					long b = source.idOf(right);
+					long before = account.totalChargedBytes();
+					assertThatThrownBy(() -> source.pendingStarCount(b, a, () -> {
+					}, (x, y) -> {
+						throw new CancellationException();
+					})).isInstanceOf(CancellationException.class);
+					assertThat(source.pendingStarCount(a, b, () -> {
+					}, (x, y) -> Long.MAX_VALUE)).isNull();
+					assertThat(account.totalChargedBytes()).isEqualTo(before);
+					account.refuseKindForTest(MemoryKind.BUILD_COUNTERS);
+					try {
+						assertThat(source.pendingStarCount(a, b, () -> {
+						}, (x, y) -> {
+							throw new AssertionError("refused reduction opened its inputs");
+						})).isNull();
+					} finally {
+						account.clearRefusalForTest();
+					}
+					assertThat(account.totalChargedBytes()).isEqualTo(before);
+				}
+				writer.begin();
+				writer.remove(shared, right, value, vf.createIRI("urn:g"));
+				writer.add(added, left, vf.createLiteral("another"));
+				writer.commit();
+				assertThat(direct.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
+				star(writer, size + 4, 3);
+				star(pin, size + 5, 3);
+				star(old, size + 1, 0);
+			} finally {
+				direct.pauseApplierForTest(false);
+			}
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			star(writer, size + 4, 0);
+			pin.rollback();
+			old.rollback();
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void star(RepositoryConnection c, int expected, int roots) {
+		var query = (SailTupleQuery) c.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { ?s <"
+				+ SKOS.PREF_LABEL + "> ?a . ?s <" + RDFS.LABEL + "> ?b }");
+		query.setLmdbResultCacheRequested(false);
+		try (var rows = query.evaluate()) {
+			assertThat(rows.next().getValue("n").stringValue()).isEqualTo(Integer.toString(expected));
+			assertThat(rows.hasNext()).isFalse();
+		}
+		assertThat(work(query.explain(Explanation.Level.Telemetry).toGenericPlanNode(),
+				"structuralCountPendingStarRootsActual")).isEqualTo(roots);
+	}
+
+	@Test
 	void preservesAppliedAndOvertakenProofs(@TempDir File directory) throws Exception {
 		var vf = SimpleValueFactory.getInstance();
 		var seed = new SailRepository(new LmdbStore(directory, LmdbPostingSectionTest.config(false)

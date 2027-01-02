@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.function.Predicate;
+import java.util.function.ToLongBiFunction;
 import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -786,6 +787,13 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	public TrigramWork estimatedTrigramWork(long predicate, long key) {
 		var active = onlyActiveSource();
 		return active == null ? TrigramWork.UNKNOWN : active.estimatedTrigramWork(predicate, key);
+	}
+
+	@Override
+	public PairCorrection pendingStarCount(long first, long second, Runnable poll,
+			ToLongBiFunction<NativeAdjacency, NativeAdjacency> reduce) {
+		var active = onlyActiveSource();
+		return active == null ? null : active.pendingStarCount(first, second, poll, reduce);
 	}
 
 	@Override

@@ -77,6 +77,7 @@ import java.util.function.IntConsumer;
 import java.util.function.IntSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.function.ToLongBiFunction;
 import java.util.stream.IntStream;
 
 import org.eclipse.collections.impl.map.mutable.primitive.LongObjectHashMap;
@@ -18851,6 +18852,21 @@ class LmdbSailStore implements SailStore {
 			return withNativeSourceRead(() -> explicit && hasStatementsInSource() && directEligible()
 					? directAdjacency.estimatedTrigramWork(adjacencyView, predicate, key, pinnedReadOnlySnapshot())
 					: TrigramWork.UNKNOWN);
+		}
+
+		@Override
+		public PairCorrection pendingStarCount(long first, long second, Runnable poll,
+				ToLongBiFunction<NativeAdjacency, NativeAdjacency> reduce) {
+			return withNativeSourceRead(() -> {
+				if (!explicit || !hasStatementsInSource() || !directEligible() || adjacencyView.fullyApplied()
+						|| !pinnedReadOnlySnapshot()
+						|| directAdjacency.options().mode() != DirectAdjacencyMode.PREFER) {
+					return null;
+				}
+				var result = LmdbRelationshipProofs.pendingStar(adjacencyView, first, second, tripleStore, txn,
+						directAdjacency, poll, reduce);
+				return txn.version() == pinnedTxnVersion ? result : null;
+			});
 		}
 
 		@Override

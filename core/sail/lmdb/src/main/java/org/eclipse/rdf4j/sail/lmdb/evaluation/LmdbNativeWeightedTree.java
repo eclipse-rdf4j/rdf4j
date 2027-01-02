@@ -19,10 +19,15 @@ import java.util.ArrayList;
 import java.util.List;
 
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedFtree.NodePlan;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Binary;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Input;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Leaf;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Op;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.GraphScope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountKernel.GroupConsumer;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.WeightedTreeKernel;
@@ -151,13 +156,42 @@ record LmdbNativeWeightedTree(List<Factor> factors, int ordered, boolean distinc
 		if (!(left instanceof PatternPlan a) || !(right instanceof PatternPlan b)
 				|| !Builder.unrestricted(a) || !Builder.unrestricted(b)
 				|| !a.s.hasSlot() || !a.o.hasSlot() || !b.s.hasSlot() || !b.o.hasSlot() || a.s.slot == a.o.slot
-				|| a.s.slot != b.s.slot || a.o.slot != b.o.slot || a.p.constant == b.p.constant
-				|| !LmdbNativeStructuralPlan.cleanInput(row)
-				|| row.source.adjacencyKeyDomainCardinality(a.p.constant, false).isPresent()
-						&& row.source.adjacencyKeyDomainCardinality(b.p.constant, false).isPresent()) {
+				|| a.s.slot != b.s.slot || b.s.slot == b.o.slot || a.p.constant == b.p.constant
+				|| !LmdbNativeStructuralPlan.cleanInput(row)) {
+			return null;
+		}
+		if (a.o.slot != b.o.slot) {
+			var corrected = row.source.pendingStarCount(a.p.constant, b.p.constant, row.cancellation::check,
+					(x, y) -> appliedStar(row, x, y));
+			if (corrected != null) {
+				LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "structuralCountPendingStarRootsActual",
+						corrected.roots());
+			}
+			return corrected;
+		}
+		if (row.source.adjacencyKeyDomainCardinality(a.p.constant, false).isPresent()
+				&& row.source.adjacencyKeyDomainCardinality(b.p.constant, false).isPresent()) {
 			return null;
 		}
 		return row.source.correctedPairCount(a.p.constant, b.p.constant, row.cancellation::check);
+	}
+
+	private static long appliedStar(RowState row, NativeAdjacency left, NativeAdjacency right) {
+		if (!LmdbNativeDistinctRootCount.eligible(left) || !LmdbNativeDistinctRootCount.eligible(right)) {
+			return -1;
+		}
+		var signal = LmdbNativeProbeDeadline.currentKernelCancellation(row.cancellation);
+		try (var a = StructuralCountCursor.open(left, 0, -1, false, signal);
+				var b = StructuralCountCursor.open(right, 0, -1, false, signal)) {
+			if (a == null || b == null) {
+				return -1;
+			}
+			var program = new LmdbNativeStructuralKernel(new Binary(Op.JOIN, new Input(0), new Input(1)),
+					2, left.keyCount() <= right.keyCount() ? 0 : 1, false);
+			var kernel = program.select(Math.min(left.keyCount(), right.keyCount()), LmdbNativeStructuralCount.SERIAL);
+			var total = kernel.count(new StructuralCountCursor[] { a, b }, program::wide);
+			return total == null || total.bitLength() > 63 ? -1 : total.longValue();
+		}
 	}
 
 	static LmdbNativeStructuralCount tryCreate(SlotPlan input, int[] groups, AggregateSpec[] aggregates, RowState row) {

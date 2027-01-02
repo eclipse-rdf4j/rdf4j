@@ -172,6 +172,18 @@ final class LmdbAdjacencyReadView implements AutoCloseable {
 		return rows;
 	}
 
+	// The optional predicate directory indexes incoming rows only. Bound the entire window here.
+	int collectPendingSubjects(long first, long second, long[] keys) {
+		if (pendingRows() < 0 || pendingRows() > keys.length) {
+			return -1;
+		}
+		int count = 0;
+		for (int i = 0; i < pendingWindow.tables; i++) {
+			count = state.pending()[i].collectOutgoingKeys(first, second, keys, count);
+		}
+		return count;
+	}
+
 	int collectPendingIncomingKeys(long first, long second, long[] keys, int offset) {
 		int rows = pendingRows(first, second);
 		if (rows < 0 || offset < 0 || rows > keys.length - offset) {
