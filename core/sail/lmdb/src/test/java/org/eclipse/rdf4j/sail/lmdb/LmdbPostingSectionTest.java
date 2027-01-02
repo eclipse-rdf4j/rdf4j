@@ -2599,6 +2599,7 @@ class LmdbPostingSectionTest {
 				assertTrue(files.loadRecovered(parent, companion, restored, work, account));
 				assertEquals(0, work.restore.companionRegularDecodeNanos);
 				assertTrue(work.restore.companionCompactDecodeNanos > 0);
+				assertTrue(work.restore.compactSealedKeys > 0);
 				assertTrue(work.restore.companionRankDecodeNanos > 0);
 				var status = LmdbPostingRepair.rebuild(restored, dictionary, account, () -> true);
 				assertTrue(status.startsWith("ready, postingRepairKeys=" + (2 * (N + 1)) + ","), status);

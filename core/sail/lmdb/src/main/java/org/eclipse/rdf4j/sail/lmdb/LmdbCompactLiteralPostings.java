@@ -16,7 +16,9 @@ import java.io.InterruptedIOException;
 import java.io.UncheckedIOException;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.concurrent.CancellationException;
@@ -842,6 +844,12 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 
 	int rootCount() {
 		return roots;
+	}
+
+	void restoreLiteralRange(LmdbCharacterSummary owner, int tag) {
+		if (roots > 1) {
+			owner.restoreLiteralRange(ids[0], ids[roots - 1], roots, tag);
+		}
 	}
 
 	private boolean grow() {
@@ -1821,6 +1829,38 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		return matchesDomain(domain, changes, null);
 	}
 
+	// Only the primary writer may certify an ordered domain. A replacement companion cannot
+	// supply its own proof. Recheck the association at every seal, including after a fold.
+	byte[] sealDomain(KeyDomain domain, int slot, DomainDigests digests) throws IOException {
+		LmdbSnapshotCodec.check(matchesDomain(domain, null));
+		return digests.compute(slot, ids, roots);
+	}
+
+	// Confined to one sequential checkpoint pass. Nothing in the published index retains this scratch.
+	static final class DomainDigests {
+		private final MessageDigest digest = LmdbSnapshotCodec.sha256();
+		private final ByteBuffer buffer = ByteBuffer.allocate(4096);
+
+		private byte[] compute(int slot, long[] ids, int roots) throws IOException {
+			LmdbSnapshotCodec.check(slot >= 0);
+			digest.reset();
+			buffer.clear().putInt(slot).putInt(roots);
+			for (int i = 0; i < roots; i++) {
+				if (!buffer.hasRemaining()) {
+					LmdbSnapshotCodec.checkCancelled();
+					digest.update(buffer.array());
+					buffer.clear();
+				}
+				buffer.putLong(ids[i]);
+			}
+			digest.update(buffer.array(), 0, buffer.position());
+			return digest.digest();
+		}
+	}
+
+	private record DomainProof(byte[] expected, DomainDigests digests) {
+	}
+
 	boolean matchesDomain(KeyDomain domain, LmdbLexicalChanges changes, LmdbFoldedPostingRanks ranks)
 			throws IOException {
 		long keys = domain.keyCount();
@@ -1870,7 +1910,14 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	static LmdbCompactLiteralPostings readSnapshot(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account,
 			KeyDomain domain, LmdbLexicalChanges changes, LmdbFoldedPostingRanks.Capture capture, int slot)
 			throws IOException {
-		return readSnapshot(in, account, domain, changes, CorrectionMode.NONE, capture, slot, 0);
+		return readSnapshot(in, account, domain, changes, CorrectionMode.NONE, capture, slot, 0, null);
+	}
+
+	static LmdbCompactLiteralPostings readSealed(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account,
+			KeyDomain domain, int slot, byte[] primarySeal, DomainDigests digests) throws IOException {
+		LmdbSnapshotCodec.check(primarySeal != null && primarySeal.length == 32);
+		return readSnapshot(in, account, domain, null, CorrectionMode.NONE, null, slot, 0,
+				new DomainProof(primarySeal, digests));
 	}
 
 	// Exactly 2^18 ranks still fit in 18 bits, but the legacy reader requires
@@ -1886,7 +1933,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	static LmdbCompactLiteralPostings readCorrectionSnapshot(LmdbSnapshotInput in,
 			LmdbAdjacencyMemoryAccount account, LmdbLexicalChanges changes, boolean wide) throws IOException {
 		return readSnapshot(in, account, null, changes, wide ? CorrectionMode.WIDE : CorrectionMode.PREFIX, null,
-				-1, 0);
+				-1, 0, null);
 	}
 
 	private enum CorrectionMode {
@@ -1927,8 +1974,9 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			int count = changes.exceptionCount();
 			int witnesses = touched == null ? 0 : touched.length;
 			long maximum = (long) count + witnesses;
-			first = readSnapshot(in, account, null, changes, CorrectionMode.PAIRED, null, -1, maximum);
-			second = readSnapshot(in, account, null, changes, CorrectionMode.PAIRED, null, -1, maximum - first.roots);
+			first = readSnapshot(in, account, null, changes, CorrectionMode.PAIRED, null, -1, maximum, null);
+			second = readSnapshot(in, account, null, changes, CorrectionMode.PAIRED, null, -1, maximum - first.roots,
+					null);
 			LmdbSnapshotCodec.check(first.roots + second.roots >= count - witnesses);
 			// Merge both old runs against the live directory. A touched key may occur on just
 			// one side of that comparison, but never in both old runs.
@@ -1985,7 +2033,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	private static LmdbCompactLiteralPostings readSnapshot(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account,
 			KeyDomain domain, LmdbLexicalChanges changes, CorrectionMode mode,
 			LmdbFoldedPostingRanks.Capture capture,
-			int slot, long maximumPairRoots) throws IOException {
+			int slot, long maximumPairRoots, DomainProof primarySeal) throws IOException {
 		int ordinalMask = in.readInt();
 		int roots = in.readInt();
 		int events = in.readInt();
@@ -2039,8 +2087,15 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			restored.roots = roots;
 			var ranks = capture == null || changes == null ? null
 					: capture.restore(slot, restored, domain.keyCount(), changes);
-			LmdbSnapshotCodec
-					.check(restored.dictionaryBacked && (correction || restored.matchesDomain(domain, changes, ranks)));
+			LmdbSnapshotCodec.check(restored.dictionaryBacked);
+			if (primarySeal != null) {
+				LmdbSnapshotCodec.check(MessageDigest.isEqual(primarySeal.expected,
+						primarySeal.digests.compute(slot, restored.ids, roots)));
+				in.restore.compactSealedKeys += roots;
+			} else if (!correction) {
+				LmdbSnapshotCodec.check(restored.matchesDomain(domain, changes, ranks));
+				in.restore.compactComparedKeys += domain.keyCount();
+			}
 			if (mapped) {
 				restored.rankBits = width;
 				restored.used = events;

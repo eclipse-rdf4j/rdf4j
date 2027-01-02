@@ -132,6 +132,8 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		long companionDecodeNanos;
 		long companionRegularDecodeNanos;
 		long companionCompactDecodeNanos;
+		long compactSealedKeys;
+		long compactComparedKeys;
 		long companionRankDecodeNanos;
 
 		void verifiedFrame(boolean companion, int bytes, long start) {
@@ -189,6 +191,8 @@ public final class LmdbSnapshotInput extends DataInputStream {
 					+ ", companionDecodeNanos=" + companionDecodeNanos
 					+ ", companionRegularDecodeNanos=" + companionRegularDecodeNanos
 					+ ", companionCompactDecodeNanos=" + companionCompactDecodeNanos
+					+ ", compactSealedKeys=" + compactSealedKeys
+					+ ", compactComparedKeys=" + compactComparedKeys
 					+ ", companionRankDecodeNanos=" + companionRankDecodeNanos
 					+ ", companionOtherDecodeNanos=" + companionOtherDecodeNanos
 					+ ", deferredCsfRoutingBytes=" + deferredCsfRoutingBytes;

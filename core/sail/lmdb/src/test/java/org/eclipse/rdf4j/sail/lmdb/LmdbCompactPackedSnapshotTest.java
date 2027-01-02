@@ -46,6 +46,47 @@ class LmdbCompactPackedSnapshotTest {
 	private static final long FLAT = 256L + ROOTS * (Long.BYTES + Integer.BYTES);
 
 	@Test
+	void primaryDomainSealChecksEveryIdWithoutReopeningCsfRoots() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		byte[] canonical = canonicalBytes();
+		var digests = new LmdbCompactLiteralPostings.DomainDigests();
+		try (var index = indexFixture()) {
+			var domain = index.keyDomain(0, 1);
+			byte[] seal;
+			try (var owner = restore(domain, canonical, account)) {
+				try (var different = indexFixture(true)) {
+					assertThatThrownBy(() -> owner.sealDomain(different.keyDomain(0, 1), 1, digests))
+							.isInstanceOf(IOException.class);
+				}
+				seal = owner.sealDomain(domain, 1, digests);
+			}
+			var input = new LmdbSnapshotInput(new ByteArrayInputStream(canonical), null);
+			try (var restored = LmdbCompactLiteralPostings.readSealed(input, account, domain, 1, seal, digests)) {
+				assertThat(restored.rootRank(id(FIRST))).isEqualTo(FIRST);
+				assertThat(restored.rootRank(id(ROOTS))).isNegative();
+				assertThat(input.restore.compactSealedKeys).isEqualTo(ROOTS);
+				assertThat(input.restore.compactComparedKeys).isZero();
+			}
+			// Still sorted, same number of supported literal IDs, different final key.
+			var swapped = canonical.clone();
+			ByteBuffer.wrap(swapped).putLong(3 * Integer.BYTES + (ROOTS - 1) * Long.BYTES, id(ROOTS));
+			assertThatThrownBy(() -> LmdbCompactLiteralPostings.readSealed(
+					new LmdbSnapshotInput(new ByteArrayInputStream(swapped), null), account, domain, 1, seal, digests))
+							.isInstanceOf(IOException.class);
+			assertThatThrownBy(() -> LmdbCompactLiteralPostings.readSealed(
+					new LmdbSnapshotInput(new ByteArrayInputStream(canonical), null), account, domain, 5, seal,
+					digests))
+							.isInstanceOf(IOException.class);
+			var ordinary = new LmdbSnapshotInput(new ByteArrayInputStream(canonical), null);
+			try (var restored = LmdbCompactLiteralPostings.readSnapshot(ordinary, account, domain, null)) {
+				assertThat(ordinary.restore.compactComparedKeys).isEqualTo(ROOTS);
+				assertThat(restored.rootCount()).isEqualTo(ROOTS);
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.unicodePostings", value = "true")
 	void wideCorrectionsRetainCandidatesAcrossPacking() throws IOException {
 		assertThat(LmdbCompactLiteralPostings.supportsCorrections(1 << 20)).isTrue();
@@ -583,9 +624,13 @@ class LmdbCompactPackedSnapshotTest {
 	}
 
 	private static ImmutablePagedQuadCsfIndex indexFixture() {
+		return indexFixture(false);
+	}
+
+	private static ImmutablePagedQuadCsfIndex indexFixture(boolean changedTail) {
 		return CsfFragmentTestSupport.buildFragments(1, List.of(builder -> {
 			for (int rank = 0; rank < ROOTS; rank++) {
-				builder.beginRow(0, 1, id(rank));
+				builder.beginRow(0, 1, id(changedTail && rank == ROOTS - 1 ? ROOTS : rank));
 				builder.pair(ValueIds.createId(ValueIds.T_URI, 1), 0);
 				builder.endRow();
 			}

@@ -134,6 +134,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 	}
 
 	void writeSnapshot(LmdbSnapshotOutput out, LmdbInMemoryAdjacencyIndex base) throws IOException {
+		LmdbCompactLiteralPostings.DomainDigests digests = null;
 		out.writeLong(missingPages);
 		int first = nextReduction(0, base);
 		if (first >= 0) {
@@ -154,6 +155,19 @@ final class LmdbPageSummaries implements AutoCloseable {
 				continue;
 			}
 			out.writeInt(slot);
+			// A negative page count cannot be interpreted by readers without this proof.
+			// Keep mixed, corrected and borrowed owners on the full domain comparison.
+			var owner = plane.characters;
+			if (base != null && slot % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+					&& plane.changes == null && plane.literals == plane.pages && plane.known == plane.pages
+					&& owner != null && owner.hasCompactPostings()
+					&& snapshotPostingOrigin(slot, owner, base) == slot) {
+				out.writeInt(SEALED_COMPACT_DOMAIN);
+				if (digests == null) {
+					digests = new LmdbCompactLiteralPostings.DomainDigests();
+				}
+				out.write(owner.compactPostings().sealDomain(base.keyDomain(slot / 4, slot % 4), slot, digests));
+			}
 			out.writeInt(plane.pages);
 			out.writeLong(plane.min);
 			out.writeLong(plane.max);
@@ -248,6 +262,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 	// These facts belong to the primary, never to an independently refreshed posting companion.
 	private static final int REDUCTIONS = -2;
 	private static final int REDUCTION_VERSION = 1;
+	private static final int SEALED_COMPACT_DOMAIN = -1;
+	private static final int DOMAIN_BYTES = 32;
 
 	private int nextReduction(int first, LmdbInMemoryAdjacencyIndex base) {
 		for (int slot = first; slot < planes.length; slot++) {
@@ -1146,12 +1162,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 		long compactNanos = 0;
 		long rankNanos = 0;
 		boolean typed = compactStamp != null;
-		long staging = typed ? 160L + 19L * planes.length : 32L + 8L * planes.length;
+		long staging = typed ? 160L + 19L * planes.length + 5120L : 32L + 8L * planes.length;
 		try (var charge = LmdbSnapshotCodec.restoreCharge(account, MemoryKind.BUILD_COUNTERS, staging);
 				var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, staging);
 				var capture = new LmdbFoldedPostingRanks.Capture(base, account)) {
 			var pending = new LmdbTrigramIndex[planes.length];
 			var compact = typed ? new LmdbCompactLiteralPostings[planes.length] : null;
+			var digests = typed ? new LmdbCompactLiteralPostings.DomainDigests() : null;
 			var corrections = typed ? new LmdbCompactLiteralPostings[planes.length / 4] : null;
 			CorrectionRuns[] pairs = null;
 			Charge pairDirectory = null;
@@ -1197,8 +1214,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 						}
 						long started = in.restore.decodeClock();
 						in.postings.readOptional(section -> {
-							compact[at] = LmdbCompactLiteralPostings.readSnapshot(section, account, domain,
-									plane.changes, capture, at);
+							compact[at] = plane.domainSeal == null || plane.changes != null
+									? LmdbCompactLiteralPostings.readSnapshot(section, account, domain,
+											plane.changes, capture, at)
+									: LmdbCompactLiteralPostings.readSealed(section, account, domain, at,
+											plane.domainSeal, digests);
 							return true;
 						});
 						compactNanos += in.restore.decodeClock() - started;
@@ -1391,7 +1411,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 						plane.bytes += compact[i].bytes();
 						var owner = LmdbLexicalChanges.postings(plane);
 						owner.adoptCompact(compact[i]);
-						restoreLiteralRange(base, i, plane, owner);
+						// Both the primary seal and the ordinary comparison establish exact ordered IDs.
+						// A corrected stream can include historical IDs, so it cannot supply live fences.
+						if (plane.changes == null && i % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+								&& owner.literalRanks() == null && base.planeStatistics() != null) {
+							compact[i].restoreLiteralRange(owner, base.planeStatistics().restoredLiteralTag(i / 4));
+						}
 						compact[i] = null;
 					} else if (typed && sectionState[i] == staleRegular && !work.refusedCompact) {
 						LmdbLexicalChanges.postings(plane).requestRegularRepair();
@@ -1486,8 +1511,16 @@ final class LmdbPageSummaries implements AutoCloseable {
 									base.keyDomain(slot / 4, slot % 4)));
 					result.shareEquivalent(slot, origin);
 				} else {
-					LmdbSnapshotCodec.check(in.readInt() == pages);
-					result.readPlane(in, slot, pages, base);
+					int savedPages = in.readInt();
+					boolean sealed = savedPages == SEALED_COMPACT_DOMAIN;
+					LmdbSnapshotCodec.check(sealed ? slot % 4 == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+							: savedPages == pages);
+					result.readPlane(in, slot, pages, base, sealed);
+					if (sealed) {
+						var plane = result.planes[slot];
+						LmdbSnapshotCodec.check(plane.changes == null && plane.characters != null
+								&& !plane.sharesCharacters() && plane.known == pages && plane.literals == pages);
+					}
 				}
 			}
 			if (reductions) {
@@ -1576,17 +1609,23 @@ final class LmdbPageSummaries implements AutoCloseable {
 		}
 	}
 
-	private void readPlane(LmdbSnapshotInput in, int slot, long pages, LmdbInMemoryAdjacencyIndex base)
+	private void readPlane(LmdbSnapshotInput in, int slot, long pages, LmdbInMemoryAdjacencyIndex base, boolean sealed)
 			throws IOException {
 		long quads = base.csfBase().quadCount(slot / 4, slot % 4);
 		LmdbSnapshotCodec.check(pages > 0 && pages <= Integer.MAX_VALUE - GROUP);
 		Plane p;
 		var domain = base.keyDomain(slot / 4, slot % 4);
 		int groupsCount = LmdbLexicalShardGroups.aligned(domain) ? 0 : LmdbLexicalShardGroups.groupCount(domain);
-		try (var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, planeBytes(pages, groupsCount))) {
-			p = allocate(slot, domain);
+		long extra = sealed ? 16L + DOMAIN_BYTES : 0;
+		try (var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, planeBytes(pages, groupsCount) + extra)) {
+			p = allocate(slot, pages, domain, false, extra);
+			LmdbSnapshotCodec.admit(p != null);
+			if (sealed) {
+				p.domainSeal = new byte[DOMAIN_BYTES];
+				in.readFully(p.domainSeal);
+				LmdbSnapshotCodec.check(in.readInt() == pages);
+			}
 		}
-		LmdbSnapshotCodec.admit(p != null);
 		p.min = in.readLong();
 		p.max = in.readLong();
 		if (in.readBoolean()) {
@@ -2923,6 +2962,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 	static final class Plane {
 		private int firstSlot = -1;
 		private int characterSource = -1;
+		private byte[] domainSeal;
 
 		void retainCharacters(Plane source, int slot) {
 			borrowFreshCharacters(source, slot);
@@ -3741,7 +3781,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	private static long planeBytes(long count, int groups) {
 		// No auxiliary directory on globally aligned planes.
-		return 208L + (groups == 0 ? 8 * Math.ceilDiv(count, GROUP) : 8L * groups + 24 + 4L * (groups + 1));
+		return 216L + (groups == 0 ? 8 * Math.ceilDiv(count, GROUP) : 8L * groups + 24 + 4L * (groups + 1));
 	}
 
 	private Plane allocate(int slot, KeyDomain domain) {
@@ -3749,13 +3789,17 @@ final class LmdbPageSummaries implements AutoCloseable {
 	}
 
 	private Plane allocate(int slot, long count, KeyDomain domain, boolean optional) {
+		return allocate(slot, count, domain, optional, 0);
+	}
+
+	private Plane allocate(int slot, long count, KeyDomain domain, boolean optional, long extra) {
 		if (count <= 0 || count > Integer.MAX_VALUE - GROUP) {
 			return null;
 		}
 		int groups = domain == null || LmdbLexicalShardGroups.aligned(domain)
 				? 0
 				: LmdbLexicalShardGroups.groupCount(domain);
-		var charge = reserve(planeBytes(count, groups), optional);
+		var charge = reserve(planeBytes(count, groups) + extra, optional);
 		if (charge == null) {
 			return null;
 		}

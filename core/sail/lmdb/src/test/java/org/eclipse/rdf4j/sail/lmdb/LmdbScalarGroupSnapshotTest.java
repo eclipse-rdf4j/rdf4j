@@ -110,6 +110,38 @@ class LmdbScalarGroupSnapshotTest {
 	}
 
 	@Test
+	void incompletePlaneCannotClaimACompactDomain() throws IOException {
+		var base = base();
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var bytes = new ByteArrayOutputStream();
+		try (var table = LmdbPageSummaries.createForBuild(1, account);
+				var out = new LmdbSnapshotOutput(bytes, OutputStream.nullOutputStream())) {
+			long[] words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			words[5] = -1;
+			assertThat(table.install(1, 128, 0, words, 0, base.keyDomain(0, 1))).isTrue();
+			table.writeSnapshot(out);
+		}
+		// Insert an otherwise well-framed proof before the first non-empty plane's page count.
+		var forged = new ByteArrayOutputStream();
+		try (var out = new DataOutputStream(forged)) {
+			var original = bytes.toByteArray();
+			int prefix = Long.BYTES + 2 * Integer.BYTES;
+			out.write(original, 0, prefix);
+			out.writeInt(-1);
+			out.write(new byte[32]);
+			out.write(original, prefix, original.length - prefix);
+		}
+		try (var input = new LmdbSnapshotInput(new ByteArrayInputStream(forged.toByteArray()), null)) {
+			assertThatThrownBy(() -> {
+				try (var ignored = LmdbPageSummaries.readSnapshot(input, base, account)) {
+					// No character owner exists for this plane.
+				}
+			}).isExactlyInstanceOf(IOException.class);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void chargesLiveTailReferenceOnAllocationAndRestore() throws IOException {
 		for (boolean split : new boolean[] { false, true }) {
 			var base = base();
@@ -118,8 +150,8 @@ class LmdbScalarGroupSnapshotTest {
 				when(domain.shardStartPage(127L)).thenReturn(63L);
 			}
 			// 128 pages in two aligned groups or three groups with an explicit offset directory.
-			// Include the signed length total and the optional shard directory reference.
-			long plane = 208L + (split ? 3 * 8 + 24 + 4 * 4 : 2 * 8);
+			// Include the signed length total, shard directory and optional compact domain proof reference.
+			long plane = 216L + (split ? 3 * 8 + 24 + 4 * 4 : 2 * 8);
 			long directory = LmdbPageSummaries.directoryBytes(1);
 			long limit = directory + plane + 224; // one width-zero block
 			long[] words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];

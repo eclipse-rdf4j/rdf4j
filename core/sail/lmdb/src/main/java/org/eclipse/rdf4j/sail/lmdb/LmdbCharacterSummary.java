@@ -75,14 +75,17 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 				|| keys.keyCount() < LmdbLexicalBuildCoordinator.MIN_POSTING_KEYS && !hasCompactPostings()) {
 			return;
 		}
-		long first = keys.keyAt(0);
-		if (first <= 0 || !ValueIds.isLiteralReference(first) || ValueIds.encodedCoreDatatypeTag(first) != tag) {
+		restoreLiteralRange(keys.keyAt(0), keys.keyAt(keys.keyCount() - 1), keys.keyCount(), tag);
+	}
+
+	void restoreLiteralRange(long first, long last, long count, int tag) {
+		if (tag < 0 || mixedRoots != 0 || first <= 0 || !ValueIds.isLiteralReference(first)
+				|| ValueIds.encodedCoreDatatypeTag(first) != tag) {
 			return;
 		}
-		long last = keys.keyAt(keys.keyCount() - 1);
 		int shift = LmdbLexicalPostingBlock.ordinalShift(first);
 		if (last > first && ((first ^ last) & ((1L << shift) - 1)) == 0
-				&& ((last - first) >>> shift) + 1 == keys.keyCount()) {
+				&& ((last - first) >>> shift) + 1 == count) {
 			firstLiteral = first;
 			lastLiteral = last;
 		}
