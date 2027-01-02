@@ -3796,11 +3796,15 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			return charge.nativeBytes();
 		}
 
-		private MemorySegment verifiedData() {
+		MemorySegment verifiedData() {
 			if (verification != null) {
 				verification.requireVerified();
 			}
 			return data;
+		}
+
+		boolean deferredVerification() {
+			return verification != null;
 		}
 
 		boolean full() {

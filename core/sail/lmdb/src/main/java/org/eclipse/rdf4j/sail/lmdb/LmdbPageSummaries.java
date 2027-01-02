@@ -478,7 +478,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				out.writeInt(slot);
 				out.writeByte(1);
 				out.write(compactStamp);
-				out.postings.write(owner.compactPostings()::writeSnapshot);
+				out.postings.writePostings(owner.compactPostings()::writeSnapshot);
 				any = true;
 				continue;
 			}

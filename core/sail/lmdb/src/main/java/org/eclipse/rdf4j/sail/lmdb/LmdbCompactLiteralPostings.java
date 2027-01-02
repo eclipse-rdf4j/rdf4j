@@ -12,8 +12,11 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.io.UncheckedIOException;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.concurrent.CancellationException;
@@ -53,7 +56,12 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	private long[] packed;
 	private int features;
 	private int rankBits;
-	// Only private, growing fragments can spill. Published arrays remain sorted and heap-backed.
+	// A sealed mapped owner retains only the feature directory in packed. Its slab owns
+	// the rank words instead of a mutable construction buffer.
+	private static final ValueLayout.OfLong RANK_WORD = ValueLayout.JAVA_LONG.withOrder(ByteOrder.LITTLE_ENDIAN);
+	private static final int MIN_MAPPED_BYTES = 16384;
+	private volatile MemorySegment verifiedRanks;
+	private LmdbSnapshotInput.Integrity rankIntegrity;
 	private LmdbAdjacencyMemoryAccount buildAccount;
 	private Slab slab;
 	private MemorySegment nativeEntries;
@@ -72,6 +80,8 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	private boolean sealed;
 	private boolean singleGroup;
 	private Slices slices;
+	// Installed privately before publication. A null transition publishes complete slices to all readers.
+	private volatile Slices pendingSlices;
 
 	// The offsets point into the existing feature-major packed ranks. Bound probes use
 	// the owner's rank space even when another plane shares its IDs with different page cuts.
@@ -107,7 +117,8 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	}
 
 	void indexGroups(KeyDomain keys) {
-		if (!sealed || packed == null || slices != null || singleGroup || keys.keyCount() != roots) {
+		if (!sealed || packed == null || slices != null || pendingSlices != null || singleGroup
+				|| keys.keyCount() != roots) {
 			return;
 		}
 		int groups = LmdbLexicalShardGroups.groupCount(keys);
@@ -139,50 +150,91 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			}
 			long[] presence = new long[features];
 			int[] first = new int[features + 1];
-			// Seek to the next group's first head instead of decoding all intervening ranks.
-			for (int f = 0; f < features; f++) {
-				if ((f & 255) == 0 && Thread.currentThread().isInterrupted()) {
+			if (slab != null && verifiedRanks == null) {
+				// One offset per nonempty feature/group pair, bounded by the feature length.
+				// Reserve and allocate before publication, with no query-time growth or domain pin.
+				int bound = 0;
+				for (int f = 0; f < features; f++) {
+					int end = f + 1 == features ? used : (int) packed[f + 1];
+					bound += Math.min(groups, end - (int) packed[f]);
+				}
+				if (charge.tryGrowSearchHeap(4L * (bound + 1L))) {
+					pendingSlices = new Slices(ranks, presence, first, new int[bound + 1]);
 					return;
 				}
-				int end = f + 1 == features ? used : (int) packed[f + 1];
-				int group = 0;
-				int at = (int) packed[f];
-				while (at < end) {
-					int rank = rankAt(at);
-					while (rank >= ranks[group + 1]) {
-						group++;
-					}
-					presence[f] |= 1L << group;
-					at = group + 1 == groups ? end : rankLowerBound(at + 1, end, ranks[group + 1]);
-				}
-				first[f + 1] = first[f] + Long.bitCount(presence[f]);
+				// Tight budget. Try the exact count while the owner is private.
 			}
-			int count = first[features];
-			if (!charge.tryGrowSearchHeap(4L * (count + 1L))) {
-				return;
-			}
-			int[] offsets = new int[count + 1];
-			for (int f = 0; f < features; f++) {
-				if ((f & 255) == 0 && Thread.currentThread().isInterrupted()) {
-					return;
-				}
-				int end = f + 1 == features ? used : (int) packed[f + 1];
-				int slice = first[f];
-				int at = (int) packed[f];
-				offsets[slice++] = at;
-				long bits = presence[f];
-				while ((bits &= bits - 1) != 0) {
-					at = rankLowerBound(at + 1, end, ranks[Long.numberOfTrailingZeros(bits)]);
-					offsets[slice++] = at;
-				}
-			}
-			offsets[count] = used;
-			slices = new Slices(ranks, presence, first, offsets);
+			fillSlices(ranks, presence, first, null);
 		} finally {
-			if (slices == null) {
+			if (slices == null && pendingSlices == null) {
 				charge.adjustTo(before);
 			}
 		}
+	}
+
+	private void requireSlices() {
+		if (pendingSlices != null) {
+			finishSlices();
+		}
+	}
+
+	private synchronized void finishSlices() {
+		var pending = pendingSlices;
+		if (pending != null) {
+			mappedRanks();
+			// Retry after cancellation is idempotent. Presence bits only accumulate verified hits.
+			fillSlices(pending.ranks, pending.presence, pending.first, pending.offsets);
+			if (slices == null) {
+				throw new CancellationException("Interrupted while indexing compact postings");
+			}
+			pendingSlices = null;
+		}
+	}
+
+	private void fillSlices(int[] ranks, long[] presence, int[] first, int[] offsets) {
+		int groups = ranks.length - 1;
+		// Seek to the next group's first head instead of decoding all intervening ranks.
+		for (int f = 0; f < features; f++) {
+			if ((f & 255) == 0 && Thread.currentThread().isInterrupted()) {
+				return;
+			}
+			int end = f + 1 == features ? used : (int) packed[f + 1];
+			int group = 0;
+			int at = (int) packed[f];
+			while (at < end) {
+				int rank = rankAt(at);
+				while (rank >= ranks[group + 1]) {
+					group++;
+				}
+				presence[f] |= 1L << group;
+				at = group + 1 == groups ? end : rankLowerBound(at + 1, end, ranks[group + 1]);
+			}
+			first[f + 1] = first[f] + Long.bitCount(presence[f]);
+		}
+		int count = first[features];
+		if (offsets == null) {
+			if (!charge.tryGrowSearchHeap(4L * (count + 1L))) {
+				return;
+			}
+			offsets = new int[count + 1];
+		}
+		for (int f = 0; f < features; f++) {
+			if ((f & 255) == 0 && Thread.currentThread().isInterrupted()) {
+				return;
+			}
+			int end = f + 1 == features ? used : (int) packed[f + 1];
+			int slice = first[f];
+			int at = (int) packed[f];
+			offsets[slice++] = at;
+			long bits = presence[f];
+			while ((bits &= bits - 1) != 0) {
+				at = rankLowerBound(at + 1, end, ranks[Long.numberOfTrailingZeros(bits)]);
+				offsets[slice++] = at;
+			}
+		}
+		// Binary search covers the entire allocated vector. Unused slots must sort last.
+		Arrays.fill(offsets, count, offsets.length, used);
+		slices = new Slices(ranks, presence, first, offsets);
 	}
 
 	// Zero retains a possible match. Minus one rejects just this ID. Otherwise the low
@@ -212,10 +264,15 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	// A clean directory uses its exact slice, including for a singleton. Without
 	// cuts, fall back to the owner's ordered feature only on an enabled query.
 	GapScreen boundExclusions(String needle, boolean lower, boolean dual) {
-		return dual ? exclusions(needle, lower, slices == null && !singleGroup) : null;
+		if (!dual) {
+			return null;
+		}
+		requireSlices();
+		return exclusions(needle, lower, slices == null && !singleGroup);
 	}
 
 	GapScreen exclusions(String needle, boolean lower, boolean allowWholeFeature) {
+		requireSlices();
 		var directory = slices;
 		// A wider, refused, or restored directory need not have reusable cuts.
 		// Only the original owner's ranks may fence a walk. The caller clips edits.
@@ -693,16 +750,31 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 
 	private static LmdbCompactLiteralPostings allocate(LmdbAdjacencyMemoryAccount account, int domainKeys, int keys,
 			int events, int ordinalMask) {
-		var reservation = account.tryChargeSearch(allocationBytes(keys, events));
+		return allocate(account, domainKeys, keys, events, ordinalMask, 0);
+	}
+
+	private static LmdbCompactLiteralPostings allocate(LmdbAdjacencyMemoryAccount account, int domainKeys, int keys,
+			int events, int ordinalMask, int directory) {
+		var reservation = account.tryChargeSearch(restoreBytes(keys, events, directory));
 		if (reservation == null) {
 			return null;
 		}
 		try {
-			return new LmdbCompactLiteralPostings(reservation, domainKeys, keys, events, ordinalMask);
+			var result = new LmdbCompactLiteralPostings(reservation, domainKeys, keys, events, ordinalMask);
+			if (directory != 0) {
+				result.packed = new long[directory];
+				result.features = directory;
+				result.entries = null;
+			}
+			return result;
 		} catch (RuntimeException | Error failure) {
 			reservation.close();
 			throw failure;
 		}
+	}
+
+	private static long restoreBytes(int keys, int events, int directory) {
+		return allocationBytes(keys, events) + (directory == 0 ? 0 : 32L + (long) directory * Long.BYTES);
 	}
 
 	private LmdbCompactLiteralPostings(Charge charge, int domainKeys, int keys, int events, int ordinalMask) {
@@ -1506,6 +1578,9 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	}
 
 	private int rankAt(int index) {
+		if (slab != null && sealed) {
+			return mappedRank(mappedRanks(), index);
+		}
 		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.beginScalar(0) : 0;
 		if (packed == null) {
 			int rank = entries[index] & ordinalMask;
@@ -1521,6 +1596,65 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		}
 		LmdbIoTrace.end("compactRanksHeap", start, shift + rankBits > Long.SIZE ? 2 * Long.BYTES : Long.BYTES);
 		return (int) rank & ((1 << rankBits) - 1);
+	}
+
+	private int mappedRank(MemorySegment data, int index) {
+		long bit = (long) index * rankBits;
+		long word = bit >>> 6;
+		int shift = (int) bit & 63;
+		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.beginScalar(data.address() + word * Long.BYTES) : 0;
+		long rank = data.getAtIndex(RANK_WORD, word) >>> shift;
+		boolean crosses = shift + rankBits > Long.SIZE;
+		if (crosses) {
+			rank |= data.getAtIndex(RANK_WORD, word + 1) << (Long.SIZE - shift);
+		}
+		if (start != 0) {
+			LmdbIoTrace.mapped("postingPayload", start, data.address() + word * Long.BYTES,
+					crosses ? 2 * Long.BYTES : Long.BYTES);
+		}
+		return (int) rank & ((1 << rankBits) - 1);
+	}
+
+	private MemorySegment mappedRanks() {
+		var data = verifiedRanks;
+		if (data != null) {
+			return data;
+		}
+		try {
+			return verifyRanks();
+		} catch (IOException e) {
+			throw new UncheckedIOException(e);
+		}
+	}
+
+	// Validate the immutable rank order once, before any rank can serve as an ID subscript,
+	// a lower-bound fence or input to a later fold. Cancellation leaves the check retryable.
+	private synchronized MemorySegment verifyRanks() throws IOException {
+		if (verifiedRanks == null) {
+			var data = slab.verifiedData();
+			try {
+				int at = 0;
+				for (int feature = 0; feature < features; feature++) {
+					int end = feature + 1 == features ? used : (int) packed[feature + 1];
+					int previous = -1;
+					while (at < end) {
+						if ((at & 4095) == 0) {
+							LmdbSnapshotCodec.checkCancelled();
+						}
+						int rank = mappedRank(data, at++);
+						LmdbSnapshotCodec.check(rank > previous && rank < roots);
+						previous = rank;
+					}
+				}
+			} catch (InterruptedIOException cancelled) {
+				throw cancelled;
+			} catch (IOException invalid) {
+				rankIntegrity.run();
+				throw invalid;
+			}
+			verifiedRanks = data;
+		}
+		return verifiedRanks;
 	}
 
 	private void copyIds(Probe probe, int start, long[] target, int out, int count) {
@@ -1555,6 +1689,13 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 
 	private void copyRange(int start, long[] target, int out, int count) {
 		int end = out + count;
+		if (slab != null && count > 0) {
+			var data = mappedRanks();
+			while (out < end) {
+				target[out++] = ids[mappedRank(data, start++)];
+			}
+			return;
+		}
 		if (packed == null) {
 			long copy = count == 0 ? 0 : LmdbIoTrace.begin();
 			while (out < end) {
@@ -1609,14 +1750,33 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 
 	void writeSnapshot(LmdbSnapshotOutput out) throws IOException {
 		LmdbSnapshotCodec.check(sealed && dictionaryBacked);
+		long bytes = (((long) used * rankBits + 63) >>> 6) * Long.BYTES;
+		boolean mapped = out.indexedPostings && packed != null && bytes >= MIN_MAPPED_BYTES
+				&& bytes <= Integer.MAX_VALUE - 16383 && ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
 		out.writeInt(ordinalMask);
 		out.writeInt(roots);
-		out.writeInt(used);
+		// A negative event count is invalid in the inline codec.
+		out.writeInt(mapped ? -used : used);
+		if (mapped) {
+			out.writeInt(features);
+		}
 		for (int i = 0; i < roots; i++) {
 			if ((i & 4095) == 0) {
 				LmdbSnapshotCodec.checkCancelled();
 			}
 			out.writeLong(ids[i]);
+		}
+		if (mapped) {
+			for (int i = 0; i < features; i++) {
+				if ((i & 4095) == 0) {
+					LmdbSnapshotCodec.checkCancelled();
+				}
+				out.writeLong(packed[i]);
+			}
+			out.append(slab == null ? MemorySegment.ofArray(packed).asSlice((long) features * Long.BYTES, bytes)
+					: mappedRanks());
+			out.finishExtent();
+			return;
 		}
 		int group = 0;
 		for (int i = 0; i < used; i++) {
@@ -1829,6 +1989,11 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		int ordinalMask = in.readInt();
 		int roots = in.readInt();
 		int events = in.readInt();
+		boolean mapped = events < 0;
+		if (mapped) {
+			LmdbSnapshotCodec.check(in.indexedPostings && mode == CorrectionMode.NONE && in.payload() != null);
+			events = -events;
+		}
 		// A repair uses today's domain width. A retained owner can predate folded
 		// additions, which are outside its rank space. In either case
 		// the ordered IDs below must cover every uncorrected live key.
@@ -1843,10 +2008,19 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 				: plausible(roots, ordinalMask, domain.keyCount(), changes);
 		LmdbSnapshotCodec.check(valid && events > 0 && events <= Integer.MAX_VALUE - 8L
 				&& events <= (long) roots * ((1L << 31) / (ordinalMask + 1)));
-		long size = allocationBytes(roots, events);
+		int features = mapped ? in.readInt() : 0;
+		int width = Integer.SIZE - Integer.numberOfLeadingZeros(roots - 1);
+		long rankBytes = (((long) events * width + 63) >>> 6) * Long.BYTES;
+		if (mapped) {
+			LmdbSnapshotCodec.check(features > 0 && features <= events && features <= (1L << 31) / (ordinalMask + 1)
+					&& rankBytes >= MIN_MAPPED_BYTES && rankBytes <= Integer.MAX_VALUE - 16383
+					&& rankBytes + (long) features * Long.BYTES + 32 < (long) events * Integer.BYTES);
+		}
+		int capacity = mapped ? 0 : events;
+		long size = restoreBytes(roots, capacity, features);
 		LmdbCompactLiteralPostings restored;
 		try (var heap = LmdbSnapshotCodec.reserveLexicalHeap(account, size)) {
-			restored = allocate(account, roots, events, ordinalMask);
+			restored = allocate(account, roots, roots, capacity, ordinalMask, features);
 		}
 		LmdbSnapshotCodec.admit(restored != null);
 		try {
@@ -1867,6 +2041,35 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 					: capture.restore(slot, restored, domain.keyCount(), changes);
 			LmdbSnapshotCodec
 					.check(restored.dictionaryBacked && (correction || restored.matchesDomain(domain, changes, ranks)));
+			if (mapped) {
+				restored.rankBits = width;
+				restored.used = events;
+				in.readWords(restored.packed);
+				long prior = -1;
+				int start = -1;
+				for (int i = 0; i < features; i++) {
+					if ((i & 4095) == 0) {
+						LmdbSnapshotCodec.checkCancelled();
+					}
+					long header = restored.packed[i];
+					long key = header >>> 32;
+					int offset = (int) header;
+					LmdbSnapshotCodec.check(key > prior && key <= Integer.MAX_VALUE && (key & ordinalMask) == 0
+							&& (start < 0 ? offset == 0 : offset > start && offset - start <= roots)
+							&& offset < events);
+					start = offset;
+					prior = key;
+				}
+				LmdbSnapshotCodec.check(events - start <= roots);
+				restored.rankIntegrity = in.restore.integrity;
+				restored.slab = LmdbLexicalAnchors.readSlab(in, account, (int) rankBytes, null);
+				if (!restored.slab.deferredVerification()) {
+					restored.verifyRanks();
+				}
+				LmdbSnapshotCodec.checkCancelled();
+				restored.sealed = true;
+				return restored;
+			}
 			in.readInts(restored.entries);
 			int previous = -1;
 			int groups = 0;
@@ -1931,6 +2134,13 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	}
 
 	private Probe probe(String needle, boolean lower) {
+		if (pendingSlices != null) {
+			var resident = probe(needle, lower, true);
+			if (resident != null && resident.size == 0) {
+				return resident;
+			}
+		}
+		requireSlices();
 		return probe(needle, lower, false);
 	}
 
@@ -1941,6 +2151,8 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		}) {
 			return null;
 		}
+		// Pricing a single resident list must not force cold ranks or see a half-filled index.
+		var slices = pendingSlices == null ? this.slices : null;
 		var cursor = new LmdbUnicodeWindows();
 		int start = 0;
 		int size = roots;
@@ -2180,7 +2392,11 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	}
 
 	LexicalPostingProfile profile(String needle, boolean lower, int available) {
-		var probe = probe(needle, lower);
+		// A lone trigram has no complementary list to clip. Its resident directory entry
+		// gives the exact same cardinality and work before the group cuts are installed.
+		var probe = pendingSlices != null && needle.codePointCount(0, needle.length()) == 3
+				? probe(needle, lower, true)
+				: probe(needle, lower);
 		if (probe == null) {
 			return null;
 		}

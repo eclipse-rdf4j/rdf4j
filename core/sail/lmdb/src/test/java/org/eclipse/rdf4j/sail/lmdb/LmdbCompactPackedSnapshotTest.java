@@ -21,7 +21,13 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.io.UncheckedIOException;
+import java.lang.foreign.MemorySegment;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.List;
@@ -30,6 +36,7 @@ import org.eclipse.rdf4j.sail.lmdb.csf.CsfFragmentTestSupport;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbCompactPackedSnapshotTest {
@@ -255,6 +262,301 @@ class LmdbCompactPackedSnapshotTest {
 			assertEquals(-1, in.read());
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", value = "true")
+	void mappedRanksSurviveReaderCloseAndVerifyBeforeFirstUse(@TempDir Path root) throws IOException {
+		byte[] canonical = canonicalBytes();
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var index = indexFixture()) {
+			var domain = index.keyDomain(0, 1);
+			var file = root.resolve("ranks");
+			byte[] descriptor = writePacked(domain, canonical, account, file);
+			if (checkInlineFallback(domain, descriptor, account, file)) {
+				return;
+			}
+			for (boolean damaged : new boolean[] { false, true }) {
+				if (damaged) {
+					damageFirstRank(file);
+				}
+				var work = new LmdbSnapshotInput.RestoreWork();
+				LmdbCompactLiteralPostings retained;
+				try (var owner = readPacked(domain, descriptor, account, file, work)) {
+					assertThat(work.deferredLexicalBytes).isPositive();
+					assertThat(work.integrity.intact()).isTrue();
+					retained = owner.retain();
+				}
+				try (retained) {
+					assertThat(account.totalChargedBytes()).isPositive();
+					long[] ids = new long[17];
+					if (damaged) {
+						assertThat(LmdbLexicalShardGroups.groupCount(domain)).isGreaterThan(1);
+						retained.indexGroups(domain);
+						assertThat(retained.residentSmallPosting("o11", false)).isNotNull();
+						assertThat(retained.profile("o11", false).maximumIds()).isEqualTo(ROOTS - FIRST);
+						assertThat(retained.profile("o11x", false).maximumIds()).isZero();
+						assertThat(retained.candidates("o11x", false)).isEmpty();
+						assertThatThrownBy(() -> retained.candidateBatches("o11", false, null).applyAsInt(ids))
+								.isInstanceOf(UncheckedIOException.class);
+						assertThat(work.integrity.intact()).isFalse();
+						assertThatThrownBy(() -> snapshot(retained)).isInstanceOf(UncheckedIOException.class);
+					} else {
+						// Interrupt at the batch poll so it is the deferred verifier that sees cancellation.
+						var polls = new int[1];
+						var batches = retained.candidateBatches("o11", false, () -> {
+							if (polls[0]++ == 0) {
+								Thread.currentThread().interrupt();
+							}
+						});
+						try {
+							assertThatThrownBy(() -> batches.applyAsInt(ids)).isInstanceOf(UncheckedIOException.class)
+									.hasCauseInstanceOf(InterruptedIOException.class);
+							assertThat(Thread.currentThread().isInterrupted()).isTrue();
+						} finally {
+							Thread.interrupted();
+						}
+						assertThat(work.integrity.intact()).isTrue();
+						assertEquals(ids.length, batches.applyAsInt(ids));
+						for (int rank = 0; rank < ids.length; rank++) {
+							assertEquals(id(FIRST + rank), ids[rank]);
+						}
+						assertThat(snapshot(retained)).isEqualTo(canonical);
+					}
+				}
+				assertThat(work.integrity.slabsReleased()).isTrue();
+				assertThat(account.totalChargedBytes()).isZero();
+			}
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", value = "true")
+	void mappedGroupCutsSurviveCancelledFirstProbe(@TempDir Path root) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var index = indexFixture()) {
+			var domain = index.keyDomain(0, 1);
+			var file = root.resolve("ranks");
+			byte[] descriptor = writePacked(domain, canonicalBytes(), account, file);
+			if (checkInlineFallback(domain, descriptor, account, file)) {
+				return;
+			}
+			var work = new LmdbSnapshotInput.RestoreWork();
+			try (var owner = readPacked(domain, descriptor, account, file, work)) {
+				owner.indexGroups(domain);
+				long before = account.totalChargedBytes();
+				assertThat(owner.residentSmallPosting("o11", false)).isNotNull();
+				try {
+					Thread.currentThread().interrupt();
+					assertThatThrownBy(() -> owner.boundExclusions("o11", false, true))
+							.isInstanceOf(UncheckedIOException.class)
+							.hasCauseInstanceOf(InterruptedIOException.class);
+				} finally {
+					Thread.interrupted();
+				}
+				var screen = owner.exclusions("o11", false);
+				assertThat(screen).isNotNull();
+				assertThat(screen.test(id(FIRST - 1))).isTrue();
+				assertThat(screen.test(id(FIRST))).isFalse();
+				assertThat(screen.test(id(ROOTS - 1))).isFalse();
+				assertThat(account.totalChargedBytes()).isEqualTo(before);
+				assertThat(work.integrity.intact()).isTrue();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", value = "true")
+	void eagerMappedRanksRejectDamageDuringRestore(@TempDir Path root) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var index = indexFixture()) {
+			var domain = index.keyDomain(0, 1);
+			var file = root.resolve("ranks");
+			byte[] descriptor = writePacked(domain, canonicalBytes(), account, file);
+			if (checkInlineFallback(domain, descriptor, account, file)) {
+				return;
+			}
+			damageFirstRank(file);
+			System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", "false");
+			var work = new LmdbSnapshotInput.RestoreWork();
+			assertThatThrownBy(() -> {
+				try (var ignored = readPacked(domain, descriptor, account, file, work)) {
+					// A damaged rank must fail before the owner escapes.
+				}
+			}).isInstanceOf(IOException.class);
+			assertThat(work.deferredLexicalBytes).isZero();
+			assertThat(work.integrity.slabsReleased()).isTrue();
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", value = "true")
+	void authenticatedMappedRanksRejectInvalidStructure(@TempDir Path root) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var index = indexFixture()) {
+			var domain = index.keyDomain(0, 1);
+			var file = root.resolve("ranks");
+			var canonical = canonicalBytes();
+			// Recompute both checksums for every fixture. The last valid rank, a duplicate and an
+			// out-of-domain rank all fit the 17-bit field and have identical feature boundaries.
+			for (int last : new int[] { ROOTS - 1, ROOTS - 2, ROOTS }) {
+				byte[] descriptor = authenticatedRanks(canonical, FIRST, last, account, file);
+				var work = new LmdbSnapshotInput.RestoreWork();
+				try (var owner = readPacked(domain, descriptor, account, file, work)) {
+					assertThat(work.deferredLexicalBytes).isPositive();
+					assertThat(work.integrity.intact()).isTrue();
+					if (last == ROOTS - 1) {
+						assertThat(snapshot(owner)).isEqualTo(canonical);
+					} else {
+						assertThatThrownBy(() -> owner.candidateBatches("o11", false, null).applyAsInt(new long[1]))
+								.isInstanceOf(UncheckedIOException.class);
+						assertThat(work.integrity.intact()).isFalse();
+					}
+				}
+				assertThat(work.integrity.slabsReleased()).isTrue();
+				assertThat(account.totalChargedBytes()).isZero();
+			}
+			// A repeated start makes the directory invalid before the first deferred rank read.
+			byte[] invalid = authenticatedRanks(canonical, 0, ROOTS - 1, account, file);
+			var work = new LmdbSnapshotInput.RestoreWork();
+			assertThatThrownBy(() -> {
+				try (var ignored = readPacked(domain, invalid, account, file, work)) {
+					// Close any unexpectedly published owner.
+				}
+			}).isInstanceOf(IOException.class);
+			assertThat(work.deferredLexicalBytes).isZero();
+			assertThat(work.integrity.slabsReleased()).isTrue();
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	private static byte[] authenticatedRanks(byte[] canonical, int boundary, int last,
+			LmdbAdjacencyMemoryAccount account, Path file) throws IOException {
+		var descriptor = new ByteArrayOutputStream();
+		try (var payload = Files.newOutputStream(file);
+				var out = new LmdbSnapshotOutput(descriptor, payload);
+				var writer = new LmdbSnapshotSection.Writer(out, account, 7)) {
+			writer.writePostings(section -> {
+				var source = ByteBuffer.wrap(canonical);
+				section.writeInt(source.getInt());
+				section.writeInt(source.getInt());
+				section.writeInt(-source.getInt());
+				section.writeInt(2);
+				for (int i = 0; i < ROOTS; i++) {
+					section.writeLong(source.getLong());
+				}
+				section.writeLong((long) feature("hmr") << 32);
+				section.writeLong(((long) feature("o11") << 32) | boundary);
+				// Construct the little-endian bit stream independently of the production word packer.
+				byte[] ranks = new byte[Math.ceilDiv(ROOTS * 17, Long.SIZE) * Long.BYTES];
+				for (int i = 0; i < ROOTS; i++) {
+					int rank = source.getInt() & MASK;
+					if (i == ROOTS - 1) {
+						rank = last;
+					}
+					for (int bit = 0; bit < 17; bit++) {
+						int position = i * 17 + bit;
+						ranks[position >>> 3] |= (byte) (((rank >>> bit) & 1) << (position & 7));
+					}
+				}
+				section.append(MemorySegment.ofArray(ranks));
+				section.finishExtent();
+			});
+		}
+		return descriptor.toByteArray();
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", value = "true")
+	void resavedMappedRanksReopenIndependently(@TempDir Path root) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var index = indexFixture()) {
+			var domain = index.keyDomain(0, 1);
+			var original = root.resolve("original");
+			var replacement = root.resolve("replacement");
+			var canonical = canonicalBytes();
+			byte[] descriptor = writePacked(domain, canonical, account, original);
+			if (checkInlineFallback(domain, descriptor, account, original)) {
+				return;
+			}
+			var before = new LmdbSnapshotInput.RestoreWork();
+			var next = new ByteArrayOutputStream();
+			try (var owner = readPacked(domain, descriptor, account, original, before);
+					var payload = Files.newOutputStream(replacement);
+					var out = new LmdbSnapshotOutput(next, payload);
+					var writer = new LmdbSnapshotSection.Writer(out, account, 7)) {
+				assertThat(before.deferredLexicalBytes).isPositive();
+				writer.writePostings(owner::writeSnapshot);
+			}
+			assertThat(before.integrity.slabsReleased()).isTrue();
+			assertThat(account.totalChargedBytes()).isZero();
+			assertThat(Files.mismatch(original, replacement)).isEqualTo(-1);
+			damageFirstRank(original);
+			var after = new LmdbSnapshotInput.RestoreWork();
+			try (var owner = readPacked(domain, next.toByteArray(), account, replacement, after)) {
+				assertThat(after.deferredLexicalBytes).isEqualTo(before.deferredLexicalBytes);
+				assertThat(snapshot(owner)).isEqualTo(canonical);
+				assertThat(after.integrity.intact()).isTrue();
+			}
+			assertThat(after.integrity.slabsReleased()).isTrue();
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
+
+	private static boolean checkInlineFallback(KeyDomain domain, byte[] descriptor,
+			LmdbAdjacencyMemoryAccount account, Path file) throws IOException {
+		if (ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN) {
+			return false;
+		}
+		assertThat(Files.size(file)).isZero();
+		var work = new LmdbSnapshotInput.RestoreWork();
+		try (var owner = readPacked(domain, descriptor, account, file, work)) {
+			assertThat(work.deferredLexicalBytes).isZero();
+			assertThat(snapshot(owner)).isEqualTo(canonicalBytes());
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		return true;
+	}
+
+	private static void damageFirstRank(Path file) throws IOException {
+		byte[] bytes = Files.readAllBytes(file);
+		assertThat(bytes.length).isGreaterThanOrEqualTo(16384);
+		bytes[0] ^= 1;
+		Files.write(file, bytes);
+	}
+
+	private static byte[] writePacked(KeyDomain domain, byte[] canonical, LmdbAdjacencyMemoryAccount account, Path file)
+			throws IOException {
+		var descriptor = new ByteArrayOutputStream();
+		try (var owner = restore(domain, canonical, account);
+				var payload = Files.newOutputStream(file);
+				var out = new LmdbSnapshotOutput(descriptor, payload);
+				var writer = new LmdbSnapshotSection.Writer(out, account, 7)) {
+			assertThat(owner.bytes()).isLessThan(FLAT);
+			writer.writePostings(owner::writeSnapshot);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		return descriptor.toByteArray();
+	}
+
+	private static LmdbCompactLiteralPostings readPacked(KeyDomain domain, byte[] descriptor,
+			LmdbAdjacencyMemoryAccount account, Path file, LmdbSnapshotInput.RestoreWork work) throws IOException {
+		var result = new LmdbCompactLiteralPostings[1];
+		try (var payload = FileChannel.open(file);
+				var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor), payload, null, work);
+				var reader = new LmdbSnapshotSection.Reader(in, account, 7)) {
+			reader.read(section -> result[0] = LmdbCompactLiteralPostings.readSnapshot(section, account, domain, null));
+			assertEquals(-1, in.read());
+			assertEquals(payload.size(), payload.position());
+			return result[0];
+		} catch (IOException | RuntimeException | Error failure) {
+			if (result[0] != null) {
+				result[0].close();
+			}
+			throw failure;
+		}
 	}
 
 	@Test
