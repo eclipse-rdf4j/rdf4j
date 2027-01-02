@@ -19,9 +19,13 @@ import java.io.InterruptedIOException;
 import java.io.UncheckedIOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
+import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.ProtectedReservation;
@@ -33,6 +37,10 @@ import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.ProtectedReser
 @InternalUseOnly
 public final class LmdbSnapshotInput extends DataInputStream {
 	LmdbSnapshotSection.Reader postings;
+	boolean indexedProjection;
+	boolean indexedPostings;
+	Path priceSource;
+	boolean strictPrices;
 	boolean allowPostingRefusal;
 	boolean requireExistingPostings;
 	LmdbLexicalAnchors.Slab.RestoreGroup postingGroup;
@@ -45,6 +53,21 @@ public final class LmdbSnapshotInput extends DataInputStream {
 	// retain the restore stream, file channels or its scratch through the failure callback.
 	static final class Integrity implements Runnable {
 		private volatile boolean corrupt;
+		private volatile boolean damagedPrices;
+		private final AtomicInteger deferredSlabs = new AtomicInteger();
+
+		void retainSlab() {
+			deferredSlabs.incrementAndGet();
+		}
+
+		void releaseSlab() {
+			int remaining = deferredSlabs.decrementAndGet();
+			assert remaining >= 0;
+		}
+
+		boolean slabsReleased() {
+			return deferredSlabs.get() == 0;
+		}
 
 		@Override
 		public void run() {
@@ -54,6 +77,14 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		boolean intact() {
 			return !corrupt;
 		}
+
+		void rejectPrices() {
+			damagedPrices = true;
+		}
+
+		boolean pricesIntact() {
+			return !damagedPrices;
+		}
 	}
 
 	// One restore thread per image. Nested sections and companion reads share the same counters.
@@ -61,11 +92,22 @@ public final class LmdbSnapshotInput extends DataInputStream {
 	static final class RestoreWork {
 		Integrity integrity = new Integrity();
 		long deferredCsfBytes;
+		long deferredProjectionBytes;
 		long deferredLexicalBytes;
 		long csfMappedBytes;
 		long lexicalMappedBytes;
 		long postingArenas;
 		long postingSlabs;
+		long postingWindows;
+		long postingLeaves;
+		long mappedPostingBatches;
+		long inlinePostingBatches;
+		long postingTailIds;
+		long postingOrdinalIds;
+		long deferredPriceBytes;
+		long bulkDescriptorWords;
+		long bulkDescriptorInts;
+		long mappedAnchorTailBytes;
 		long csfVerifyNanos;
 		long lexicalVerifyNanos;
 		long primaryDescriptorVerifiedBytes;
@@ -106,7 +148,16 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		public String toString() {
 			return "csfMappedBytes=" + csfMappedBytes + ", lexicalMappedBytes=" + lexicalMappedBytes
 					+ ", deferredCsfBytes=" + deferredCsfBytes + ", deferredLexicalBytes=" + deferredLexicalBytes
+					+ ", deferredProjectionBytes=" + deferredProjectionBytes
 					+ ", postingArenas=" + postingArenas + ", postingSlabs=" + postingSlabs
+					+ ", postingWindows=" + postingWindows + ", postingLeaves=" + postingLeaves
+					+ ", mappedPostingBatches=" + mappedPostingBatches + ", inlinePostingBatches="
+					+ inlinePostingBatches
+					+ ", postingTailIds=" + postingTailIds + ", postingOrdinalIds=" + postingOrdinalIds
+					+ ", deferredPriceBytes=" + deferredPriceBytes
+					+ ", bulkDescriptorWords=" + bulkDescriptorWords
+					+ ", bulkDescriptorInts=" + bulkDescriptorInts
+					+ ", mappedAnchorTailBytes=" + mappedAnchorTailBytes
 					+ ", mappedVerifyNanos=" + (csfVerifyNanos + lexicalVerifyNanos)
 					+ ", csfVerifyNanos=" + csfVerifyNanos + ", lexicalVerifyNanos=" + lexicalVerifyNanos
 					+ ", primaryDescriptorVerifiedBytes=" + primaryDescriptorVerifiedBytes
@@ -135,10 +186,107 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		return in instanceof LmdbSnapshotFiles.FrameReader frames ? frames.position() : 0L;
 	}
 
+	// Both streams enforce their own integrity boundary before returning a span. Only consume
+	// whole elements here. DataInputStream assembles the one value that may straddle a boundary.
+	abstract static class BufferedDescriptor extends InputStream {
+		private static final ValueLayout.OfLong WORD = ValueLayout.JAVA_LONG_UNALIGNED.withOrder(ByteOrder.BIG_ENDIAN);
+		private static final ValueLayout.OfInt INT = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.BIG_ENDIAN);
+		final byte[] buffer;
+		private final MemorySegment data;
+		int offset;
+		int end;
+
+		BufferedDescriptor(int size) {
+			buffer = new byte[size];
+			data = MemorySegment.ofArray(buffer);
+		}
+
+		abstract boolean ensureAvailable() throws IOException;
+
+		final int copyWords(long[] target, int at) throws IOException {
+			int count = ensureAvailable() ? Math.min(target.length - at, (end - offset) / Long.BYTES) : 0;
+			if (count > 0) {
+				MemorySegment.copy(data, WORD, offset, target, at, count);
+				offset += count * Long.BYTES;
+			}
+			return count;
+		}
+
+		final int copyInts(int[] target, int at) throws IOException {
+			int count = ensureAvailable() ? Math.min(target.length - at, (end - offset) / Integer.BYTES) : 0;
+			if (count > 0) {
+				MemorySegment.copy(data, INT, offset, target, at, count);
+				offset += count * Integer.BYTES;
+			}
+			return count;
+		}
+	}
+
+	void readInts(int[] target) throws IOException {
+		for (int at = 0; at < target.length;) {
+			if (in instanceof BufferedDescriptor source) {
+				LmdbSnapshotCodec.checkCancelled();
+				int count = source.copyInts(target, at);
+				if (count != 0) {
+					restore.bulkDescriptorInts += count;
+					at += count;
+					continue;
+				}
+			}
+			target[at++] = readInt();
+		}
+	}
+
+	/** Read a complete descriptor column, including CSF membership and page-start bitmaps. */
+	@InternalUseOnly
+	public void readWords(long[] target) throws IOException {
+		int at = 0;
+		if (in instanceof BufferedDescriptor frames) {
+			while (at < target.length) {
+				LmdbSnapshotCodec.checkCancelled();
+				int count = frames.copyWords(target, at);
+				if (count == 0) {
+					target[at++] = readLong();
+				} else {
+					restore.bulkDescriptorWords += count;
+					at += count;
+				}
+			}
+		} else {
+			while (at < target.length) {
+				if ((at & 16383) == 0) {
+					LmdbSnapshotCodec.checkCancelled();
+				}
+				target[at++] = readLong();
+			}
+		}
+	}
+
 	LmdbDescriptorWords deferWords(int rows, int width, LmdbAdjacencyMemoryAccount account) throws IOException {
 		if (lazy && sectionDigest == null && lexical == null && !declinePostings()
 				&& in instanceof LmdbSnapshotFiles.FrameReader frames) {
 			return frames.defer(rows, width, account);
+		}
+		return null;
+	}
+
+	/** Owned CSF membership column. No caller receives an unverified slice or address. */
+	@InternalUseOnly
+	public interface RootWords extends AutoCloseable {
+		void copy(int first, long[] target);
+
+		void invalidate();
+
+		@Override
+		void close();
+	}
+
+	/** Only the primary authenticated frame stream can transfer a mapping to a CSF domain. */
+	@InternalUseOnly
+	public RootWords deferRootWords(int words) throws IOException {
+		if (lazy && sectionDigest == null && lexical == null && words > 0
+				&& in instanceof LmdbSnapshotFiles.FrameReader frames) {
+			return frames.deferRootWords(words);
 		}
 		return null;
 	}
@@ -149,16 +297,17 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		return Boolean.parseBoolean(System.getProperty(LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", "true"));
 	}
 
-	/** Internal CSF codec bridge. Nested sections also require their whole-payload digest. */
+	/** Only the primary and independently authenticated projection can carry split CSF checksums. */
 	@InternalUseOnly
 	public static boolean splitCsfDigest(DataOutput descriptor) {
-		return descriptor instanceof LmdbSnapshotOutput out && out.sectionDigest == null && lazyVerification();
+		return descriptor instanceof LmdbSnapshotOutput out && (out.indexedProjection
+				|| out.sectionDigest == null && lazyVerification());
 	}
 
-	/** A projection section or protected mapping must be checked before publication. */
+	/** A legacy projection or protected mapping must be checked before publication. */
 	@InternalUseOnly
 	public boolean deferCsfBodies() {
-		return lazy && sectionDigest == null && lexical == null;
+		return lazy && (sectionDigest == null || indexedProjection) && lexical == null;
 	}
 
 	/** Record deferred bytes and return the invalidation callback for a failed integrity check. */
@@ -322,6 +471,25 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		return mapping(arena, size, protection, false, false).data();
 	}
 
+	// Fixed-width prices are optional. Retain only a locator until the private admission pass
+	// after mandatory owners. Neither the stream nor a mapped payload is pinned by the locator.
+	LmdbSnapshotFiles.PriceLocation priceLocation(int bytes) throws IOException {
+		LmdbSnapshotCodec.check(indexedPostings && bytes > 0 && bytes % 16384 == 0);
+		if (!lazy || lexical != null || priceSource == null) {
+			try (var arena = Arena.ofConfined()) {
+				map(arena, bytes, null);
+			}
+			return null;
+		}
+		long start = payload.position();
+		LmdbSnapshotCodec.check(readInt() == bytes && start % 16384 == 0 && bytes <= payload.size() - start);
+		byte[] expected = new byte[32];
+		readFully(expected);
+		payload.position(start + bytes);
+		restore.deferredPriceBytes += bytes;
+		return new LmdbSnapshotFiles.PriceLocation(priceSource, start, expected, restore.integrity, strictPrices);
+	}
+
 	Mapping mapPosting(Arena arena, int size, ProtectedReservation protection) throws IOException {
 		return mapping(arena, size, protection, lazy && protection == null, false);
 	}
@@ -329,6 +497,46 @@ public final class LmdbSnapshotInput extends DataInputStream {
 	// Only the slab owner can retire a mapping after the last reader and any sibling verifier.
 	Mapping mapSlab(Arena arena, int size, ProtectedReservation protection) throws IOException {
 		return mapping(arena, size, protection, lazy && protection == null, true);
+	}
+
+	// One physical mapping, independent padded checksums. The owning slab pins every leaf.
+	// Only the authenticated block directory can address a leaf, never padding or another window.
+	Mapping mapWindow(Arena arena, int bytes, ProtectedReservation protection, Mapping[] leaves) throws IOException {
+		LmdbSnapshotCodec.checkCancelled();
+		long start = payload.position();
+		LmdbSnapshotCodec.check(indexedPostings && start % 16384 == 0 && bytes > 0 && bytes % 16384 == 0
+				&& bytes <= payload.size() - start);
+		var window = payload.map(FileChannel.MapMode.READ_ONLY, start, bytes, arena);
+		LmdbIoTrace.register("postingPayload", window.address(), bytes, start);
+		boolean complete = false;
+		try {
+			int offset = 0;
+			for (int i = 0; i < leaves.length; i++) {
+				int size = readInt();
+				LmdbSnapshotCodec.check(size > 0 && size <= 1 << 20);
+				int length = LmdbSnapshotCodec.aligned(size);
+				LmdbSnapshotCodec.check(length <= bytes - offset);
+				byte[] expected = new byte[32];
+				readFully(expected);
+				leaves[i] = finishMapping(window.asSlice(offset, length), expected, size, null,
+						lazy && protection == null, System.nanoTime());
+				offset += length;
+			}
+			LmdbSnapshotCodec.check(offset == bytes);
+			if (protection != null) {
+				protection.protect(window);
+			}
+			payload.position(start + bytes);
+			restore.postingWindows++;
+			restore.postingLeaves += leaves.length;
+			var result = new Mapping(window, null);
+			complete = true;
+			return result;
+		} finally {
+			if (!complete) {
+				LmdbIoTrace.unregister(window.address());
+			}
+		}
 	}
 
 	private Mapping mapping(Arena arena, int size, ProtectedReservation protection, boolean defer, boolean owned)
@@ -362,7 +570,7 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		Verification gate = null;
 		if (defer) {
 			gate = pending == null ? new Verification(restore.integrity) : pending;
-			if (sectionDigest != null) {
+			if (sectionDigest != null && !indexedPostings) {
 				gate.awaitingTrailer = true;
 				pending = gate;
 			}

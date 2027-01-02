@@ -18,6 +18,7 @@ import static org.mockito.Mockito.mockStatic;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.FileSystemException;
 import java.nio.file.Files;
@@ -177,6 +178,73 @@ class LmdbSnapshotPublicationCancellationTest {
 				assertThat(current.csfBase().findLocalReference(0, 0, first)).isZero();
 				assertThat(pinned.csfBase().findLocalReference(0, 0, first)).isNotZero();
 				assertThat(pinned.csfBase().findLocalReference(0, 0, next)).isZero();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private enum Retry {
+		SUCCESS,
+		REINTERRUPT,
+		IO_FAILURE
+	}
+
+	@ParameterizedTest
+	@EnumSource(Retry.class)
+	void interruptedDirectoryForceAfterBothMovesRetriesOnce(Retry retry, @TempDir Path root) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		var files = new LmdbSnapshotFiles(root, account);
+		var config = new byte[32];
+		var triples = root.resolve("triples");
+		var attempts = new AtomicInteger();
+		var staged = new AtomicInteger();
+		byte[] digest = null;
+		try (var base = build(root, account, 1); var sync = mockStatic(StoreProperties.class)) {
+			sync.when(() -> StoreProperties.forceParentDirectory(root)).thenAnswer(call -> {
+				assertThat(root.resolve("adjacency.snapshot.meta")).isRegularFile();
+				assertThat(root.resolve("adjacency.snapshot")).isRegularFile();
+				assertThat(Thread.currentThread().isInterrupted()).isFalse();
+				int attempt = attempts.incrementAndGet();
+				assertThat(attempt).isLessThanOrEqualTo(2);
+				if (attempt == 1 || retry == Retry.REINTERRUPT) {
+					Thread.currentThread().interrupt();
+					throw new ClosedByInterruptException();
+				}
+				if (retry == Retry.IO_FAILURE) {
+					throw new IOException("directory force retry failed");
+				}
+				return null;
+			});
+			sync.when(() -> StoreProperties.forceParentDirectory(triples)).thenAnswer(call -> {
+				assertThat(Thread.currentThread().isInterrupted()).isFalse();
+				staged.incrementAndGet();
+				return null;
+			});
+			boolean interrupted;
+			try {
+				if (retry == Retry.SUCCESS) {
+					digest = files.save(base, config);
+				} else {
+					var failure = assertThatIOException().isThrownBy(() -> files.save(base, config));
+					if (retry == Retry.IO_FAILURE) {
+						failure.withMessage("directory force retry failed");
+					} else {
+						failure.isInstanceOf(ClosedByInterruptException.class);
+					}
+				}
+			} finally {
+				interrupted = Thread.interrupted();
+			}
+			assertThat(attempts.get()).isEqualTo(2);
+			assertThat(staged.get()).isEqualTo(retry == Retry.SUCCESS ? 1 : 0);
+			assertThat(interrupted).isTrue();
+			assertThat(files.canSeal()).isEqualTo(retry == Retry.SUCCESS);
+		}
+		if (retry == Retry.SUCCESS) {
+			try (var reopened = files.load(digest, config, 0, LmdbAdjacencyCoverage.full(), 1L << 20,
+					LmdbNodePredicateOptions.DISABLED)) {
+				long subject = ValueIds.createId(ValueIds.T_URI, 1);
+				assertThat(reopened.csfBase().findLocalReference(0, 0, subject)).isNotZero();
 			}
 		}
 		assertThat(account.totalChargedBytes()).isZero();

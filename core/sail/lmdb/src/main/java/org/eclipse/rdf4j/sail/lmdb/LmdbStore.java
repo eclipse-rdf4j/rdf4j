@@ -934,23 +934,43 @@ public class LmdbStore extends AbstractNotifyingSail
 	// win that race. Serialize scheduling only, never wait for the applier under the lifecycle lock.
 	private static final class RequiredStartup {
 		private final LmdbSailStore owner;
+		private final ReentrantLock scheduling = new ReentrantLock();
 		private volatile boolean admitted;
 
 		RequiredStartup(LmdbSailStore owner) {
 			this.owner = owner;
 		}
 
-		synchronized void start() {
-			owner.startBackgroundMaintenanceAfterInitialization();
+		void start() {
+			scheduling.lock();
+			try {
+				owner.startBackgroundMaintenanceAfterInitialization();
+			} finally {
+				scheduling.unlock();
+			}
+		}
+
+		boolean awaitReady(long budget) throws InterruptedException {
+			// An observer can be first too. Do not mistake the interval before startupScheduling
+			// is installed for an idle applier with no restore scheduled.
+			long started = System.nanoTime();
+			if (!scheduling.tryLock(budget, TimeUnit.NANOSECONDS)) {
+				return false;
+			}
+			try {
+				owner.startBackgroundMaintenanceAfterInitialization();
+			} finally {
+				scheduling.unlock();
+			}
+			long remaining = Math.max(0L, budget - (System.nanoTime() - started));
+			return owner.directAdjacencyStore().awaitCurrentRevisionReady(remaining, TimeUnit.NANOSECONDS);
 		}
 
 		void await() {
-			start();
-			var adjacency = owner.directAdjacencyStore();
 			try {
-				if (!adjacency.awaitCurrentRevisionReady(Long.MAX_VALUE, TimeUnit.NANOSECONDS)) {
+				if (!awaitReady(Long.MAX_VALUE)) {
 					throw new SailException("Required adjacency checkpoint unavailable: "
-							+ adjacency.lastBuildFailureDescription());
+							+ owner.directAdjacencyStore().lastBuildFailureDescription());
 				}
 				admitted = true;
 			} catch (InterruptedException interrupted) {
@@ -1254,6 +1274,12 @@ public class LmdbStore extends AbstractNotifyingSail
 		Objects.requireNonNull(unit, "unit");
 		if (timeout < 0L) {
 			throw new IllegalArgumentException("timeout must be non-negative");
+		}
+		if (isInitialized()) {
+			RequiredStartup required = requiredStartup;
+			if (required != null && !required.admitted && required.owner == backingStore) {
+				return required.awaitReady(unit.toNanos(timeout));
+			}
 		}
 		LmdbSailStore current = backingStore;
 		if (current == null) {

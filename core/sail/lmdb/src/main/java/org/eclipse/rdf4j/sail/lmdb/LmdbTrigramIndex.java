@@ -22,7 +22,9 @@ import java.util.function.LongPredicate;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbLexicalAnchors.VisibleRange;
+import org.eclipse.rdf4j.sail.lmdb.LmdbLexicalPostingBlock.ShiftedWriter;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingTrial;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalSegmentEstimate;
@@ -3069,27 +3071,31 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		return blocks[b];
 	}
 
-	long priceRestoredRegions() {
+	long priceRestoredRegions() throws IOException {
 		long before = anchorBytes();
 		if (mixedRegions != null) {
+			mixedRegions.restorePrices();
 			mixedRegions.priceRestoredRegions();
 		}
-		pricePhrases();
+		if (canPricePhrases()) {
+			anchors.restorePrices();
+			anchors.priceWithFallback();
+		}
 		return anchorBytes() - before;
 	}
 
-	private void pricePhrases() {
+	private boolean canPricePhrases() {
 		if (!compatible || !hasText() || !anchors.needsPhraseBounds()) {
-			return;
+			return false;
 		}
 		// Only a pair of bounded folded lists can displace the segmented phrase route.
 		int bounded = 0;
 		for (int i = foldedBase; i < wildcardBase; i++) {
 			if (foldedState(i) == STREAM && ++bounded == 2) {
-				anchors.priceWithFallback();
-				return;
+				return true;
 			}
 		}
+		return false;
 	}
 
 	void finishPublication() {
@@ -3100,7 +3106,9 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (compatible && digits != null) {
 			digits = digits.finishPublication(POSTING_LIMIT);
 		}
-		pricePhrases();
+		if (canPricePhrases()) {
+			anchors.priceWithFallback();
+		}
 	}
 
 	// A peer may have crossed the merged limit since our last credit. Drop only our own lists,
@@ -3444,12 +3452,22 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				}
 				LmdbSnapshotCodec.check(posting.size > 0);
 				if (posting.older != null) {
-					posting.writeSpliced(out);
+					posting.writeSpliced(out, account);
 					continue;
 				}
-				out.writeInt(posting.size);
-				for (int i = 0; i < posting.size; i++) {
-					out.writeLong(posting.id(i));
+				// The first full ID binds both the type and the high ordinal bits. Preserve
+				// the builder's exact 32-bit suffixes for the remaining IDs of a compact tail.
+				if (out.indexedPostings && posting.ordinals != null && posting.size > 1) {
+					out.writeInt(-posting.size);
+					out.writeLong(posting.id(0));
+					for (int i = 1; i < posting.size; i++) {
+						out.writeInt(posting.ordinals[i]);
+					}
+				} else {
+					out.writeInt(posting.size);
+					for (int i = 0; i < posting.size; i++) {
+						out.writeLong(posting.id(i));
+					}
 				}
 				out.writeInt(posting.sealed == null ? 0 : posting.sealed.count);
 				if (posting.sealed != null) {
@@ -3568,12 +3586,23 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				if (size == 0) {
 					continue;
 				}
+				boolean ordinalTail = size < 0;
+				if (ordinalTail) {
+					LmdbSnapshotCodec.check(in.indexedPostings && size >= -POSTING_LIMIT && size < -1);
+					size = -size;
+				}
 				LmdbSnapshotCodec.check(size > 0 && size <= POSTING_LIMIT && block.sizes[i] == LIMIT);
 				int index = (b << SHIFT) + i;
 				boolean compact = index >= foldedBase && index < wildcardBase
 						&& batchLimit == MAX_BATCHES && largeTextOwner();
 				long first = in.readLong();
-				long common = compact ? Posting.prefix(first) : 0;
+				long prefix = compact || ordinalTail ? Posting.prefix(first) : 0;
+				LmdbSnapshotCodec.check(!ordinalTail || prefix != 0);
+				long common = compact ? prefix : 0;
+				in.restore.postingTailIds += size;
+				if (ordinalTail) {
+					in.restore.postingOrdinalIds += size - 1;
+				}
 				var charge = reserve(account, Posting.bytes(size, common));
 				LmdbSnapshotCodec.admit(charge != null);
 				try {
@@ -3586,7 +3615,7 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				block.postingBytes += posting.bytes();
 				posting.append(first);
 				for (int j = 1; j < size; j++) {
-					long next = in.readLong();
+					long next = ordinalTail ? LmdbLexicalPostingBlock.fromOrdinal(prefix, in.readInt()) : in.readLong();
 					if (posting.mustWiden(next)) {
 						// Decode the existing full-ID stream directly. Charge both arrays while
 						// promoting a mismatched prefix, without an additional decode buffer.
@@ -3799,42 +3828,119 @@ final class LmdbTrigramIndex implements AutoCloseable {
 			return previous != null ? previous.id(POSTING_LIMIT + index) : older.relative(null, older.size + index);
 		}
 
-		private void writeSpliced(LmdbSnapshotOutput out) throws IOException {
+		private void writeSpliced(LmdbSnapshotOutput out, LmdbAdjacencyMemoryAccount account) throws IOException {
 			long length = entries();
 			int tail = tailSize();
 			out.writeInt(tail);
 			for (int i = size - tail; i < size; i++) {
 				out.writeLong(relative(null, i));
 			}
-			out.writeInt(Math.toIntExact((length - tail) / POSTING_LIMIT));
-			writeFrames(out, true);
+			int frames = Math.toIntExact((length - tail) / POSTING_LIMIT);
+			out.writeInt(frames);
+			boolean ordered = out.indexedPostings && orderedSplice();
+			boolean reframe = ordered && frames >= LmdbLexicalPostingBlock.SLAB_BATCHES && shifted()
+					&& LmdbLexicalAnchors.nativePostingsEnabled();
+			try (var heap = reframe ? account.tryReserveLexicalScratch(ShiftedWriter.SCRATCH) : null;
+					var charge = heap == null ? null
+							: account.tryCharge(MemoryKind.BUILD_COUNTERS, ShiftedWriter.SCRATCH)) {
+				var writer = charge == null ? null : new ShiftedWriter(out);
+				LmdbSnapshotCodec.check(writeFrames(out, true, ordered, writer) == tail);
+				if (writer != null) {
+					writer.flush();
+				}
+			}
 		}
 
-		private int writeFrames(LmdbSnapshotOutput out, boolean last) throws IOException {
-			int carry = older == null ? 0 : older.writeFrames(out, false);
-			if (sealed != null) {
+		private boolean shifted() {
+			for (var part = older; part != null; part = part.older) {
+				if (part.size != POSTING_LIMIT) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		// The reader joins mapped blocks onto a single strictly ordered chain. A worker's
+		// local order alone cannot prove that its first ID follows the previous tail.
+		private boolean orderedSplice() throws IOException {
+			for (var part = this; part != null; part = part.older) {
+				LmdbSnapshotCodec.checkCancelled();
+				if (!part.ordered()) {
+					return false;
+				}
+				if (part.older != null) {
+					long first = part.sealed == null ? part.id(0) : part.sealed.oldest().base;
+					long previous = part.older.id(part.older.size - 1);
+					if (Long.compareUnsigned(previous, first) >= 0) {
+						return false;
+					}
+				}
+			}
+			return true;
+		}
+
+		private int writeFrames(LmdbSnapshotOutput out, boolean last, boolean ordered, ShiftedWriter writer)
+				throws IOException {
+			int carry = older == null ? 0 : older.writeFrames(out, false, ordered, writer);
+			if (sealed != null && carry == 0 && ordered) {
+				// Finish the previous leaf before borrowing whole native frames again.
+				if (writer != null) {
+					writer.flush();
+				}
+				sealed.writeSnapshot(out);
+			} else if (sealed != null) {
 				sealed.oldestFirst(sealed.count, page -> {
-					writeFrame(out, page, -carry);
+					writeFrame(out, page, -carry, writer);
 					return true;
 				});
 			}
 			int total = carry + size;
 			if (total > POSTING_LIMIT || total == POSTING_LIMIT && !last) {
-				writeFrame(out, null, -carry);
+				writeFrame(out, null, -carry, writer);
 				total -= POSTING_LIMIT;
 			}
 			return total;
 		}
 
-		private void writeFrame(LmdbSnapshotOutput out, LmdbLexicalPostingBlock page, int first) throws IOException {
+		private void writeFrame(LmdbSnapshotOutput out, LmdbLexicalPostingBlock page, int first, ShiftedWriter writer)
+				throws IOException {
 			LmdbSnapshotCodec.checkCancelled();
+			if (writer != null) {
+				int carry = -first;
+				var previous = page == null ? sealed : page.previous;
+				if (previous != null) {
+					writer.copy(previous, POSTING_LIMIT - carry, 0, carry);
+				} else {
+					// May span multiple short donors before this worker's first sealed block.
+					for (int i = 0; i < carry; i++) {
+						writer.ids[i] = relative(page, first + i);
+					}
+				}
+				if (page != null) {
+					writer.copy(page, 0, carry, POSTING_LIMIT - carry);
+				} else {
+					for (int i = carry; i < POSTING_LIMIT; i++) {
+						writer.ids[i] = id(i - carry);
+					}
+				}
+				writer.append();
+				return;
+			}
 			long base = relative(page, first);
+			long maximum = base;
 			long varying = 0;
 			for (int i = first + 1; i < first + POSTING_LIMIT; i++) {
-				varying |= base ^ relative(page, i);
+				long id = relative(page, i);
+				varying |= base ^ id;
+				if (Long.compareUnsigned(id, base) < 0) {
+					base = id;
+				}
+				if (Long.compareUnsigned(id, maximum) > 0) {
+					maximum = id;
+				}
 			}
-			int shift = Long.numberOfTrailingZeros(varying);
-			long span = (relative(page, first + POSTING_LIMIT - 1) - base) >>> shift;
+			int shift = varying == 0 ? 0 : Long.numberOfTrailingZeros(varying);
+			long span = (maximum - base) >>> shift;
 			int width = Long.compareUnsigned(span, 65535L) <= 0 ? 2
 					: Long.compareUnsigned(span, 0xffff_ffffL) <= 0 ? 4 : 8;
 			out.writeLong(base);

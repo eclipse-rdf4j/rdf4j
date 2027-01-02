@@ -149,6 +149,36 @@ final class CsfRadixDirectory {
 		}
 	}
 
+	// A mapped radix supplies native array indices. Check its exact partition of the
+	// ordered fences before any bound can enter floorNativeCandidates.
+	static boolean matchesNativeBounds(long entries, int count, int entryBytes, int firstRowAt, long boundsAddress,
+			long descriptor) {
+		if (count < 2) {
+			return true;
+		}
+		long first = nativeFence(entries, 0, entryBytes, firstRowAt);
+		long previous = first;
+		int index = 0;
+		if (UnsafeAccess.getUnsignedShortLE(boundsAddress) != 0) {
+			return false;
+		}
+		int buckets = bucketCount(count);
+		for (int b = 0; b < buckets; b++) {
+			int end = UnsafeAccess.getUnsignedShortLE(boundsAddress + (long) (b + 1) * Short.BYTES);
+			if (end < index || end > count) {
+				return false;
+			}
+			while (index < end) {
+				long fence = nativeFence(entries, index++, entryBytes, firstRowAt);
+				if (Long.compareUnsigned(fence, previous) < 0 || bucket(fence, first, descriptor) != b) {
+					return false;
+				}
+				previous = fence;
+			}
+		}
+		return index == count;
+	}
+
 	static int floor(long[] fences, int from, int count, long row, int[] bounds, long descriptor) {
 		if (count == 0) {
 			return -1;

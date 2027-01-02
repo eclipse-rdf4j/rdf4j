@@ -330,7 +330,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 	// Only on a private, fully restored base. Each physical directory is charged once,
 	// while distinct borrower planes include its size in their local footprint.
-	void priceRestoredRegions() {
+	void priceRestoredRegions() throws IOException {
 		try (var scratch = account.tryChargeSearch(32L + Long.BYTES * (long) planes.length)) {
 			if (scratch == null) {
 				return;

@@ -15,9 +15,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
+import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.io.RandomAccessFile;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -28,6 +31,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.csf.CsfIndexedBitmapFixture;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -57,6 +61,97 @@ class LmdbSnapshotPhaseTest {
 
 	@TempDir
 	File directory;
+
+	@ParameterizedTest
+	@ValueSource(ints = { 0, 1, 2 })
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", value = "true")
+	void verifyIndexedRootBlocksOnDemand(int mode) throws IOException {
+		byte[] raw = CsfIndexedBitmapFixture.image();
+		int frame = 1 << 20;
+		var image = ByteBuffer.allocate(raw.length + 96).put(raw);
+		var digest = LmdbSnapshotCodec.sha256();
+		for (int i = 0; i < raw.length; i += frame) {
+			digest.update(raw, i, Math.min(frame, raw.length - i));
+			image.put(digest.digest());
+		}
+		digest.update(image.array(), raw.length, 96);
+		byte[] root = digest.digest();
+		boolean damaged = mode == 1;
+		boolean constrained = mode == 2;
+		if (damaged) {
+			image.array()[frame + 1234] ^= 1;
+		}
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var files = new LmdbSnapshotFiles(directory.toPath(), account);
+		var budget = constrained ? account.mappingBudget(account.maxBytes()) : account;
+		var path = Files.write(directory.toPath().resolve("roots"), image.array());
+		var work = new LmdbSnapshotInput.RestoreWork();
+		CsfIndexedBitmapFixture fixture;
+		try (var data = FileChannel.open(path);
+				var in = new LmdbSnapshotInput(files.new FrameReader(data, root, work, false, budget), null, null,
+						work)) {
+			fixture = new CsfIndexedBitmapFixture(in);
+		}
+		try (fixture) {
+			assertThat(work.deferredDescriptorBytes).isEqualTo(constrained ? 0 : frame);
+			assertThat(fixture.select(0)).isEqualTo(2);
+			int rank = 180224 * 32;
+			long key = 2 + (180224L * 64 << 7);
+			if (damaged) {
+				assertThatThrownBy(() -> fixture.select(rank)).isInstanceOf(UncheckedIOException.class);
+				assertThat(files.descriptorIntact()).isFalse();
+			} else {
+				assertThat(fixture.select(rank)).isEqualTo(key);
+				assertThat(fixture.rank(key)).isEqualTo(rank);
+			}
+		}
+		assertThat(files.canSeal()).isEqualTo(!damaged);
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 0, 1, 2, 3, 4, 5, 6, 7 })
+	void verifyFramesBeforeBulkCopyEvenAcrossSplitWords(int split) throws IOException {
+		int frame = 1 << 20;
+		int start = frame - Long.BYTES - split;
+		long[] expected = { Long.MIN_VALUE, 0x0102030405060708L, -17L };
+		int length = start + expected.length * Long.BYTES;
+		var image = ByteBuffer.allocate(length + 64);
+		image.position(start).asLongBuffer().put(expected);
+		var digest = LmdbSnapshotCodec.sha256();
+		image.position(length);
+		for (int offset : new int[] { 0, frame }) {
+			digest.update(image.array(), offset, Math.min(length - offset, frame));
+			image.put(digest.digest());
+		}
+		digest.update(image.array(), length, 64);
+		byte[] root = digest.digest();
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var files = new LmdbSnapshotFiles(directory.toPath(), account);
+		for (boolean damaged : new boolean[] { false, true }) {
+			if (damaged) {
+				image.array()[length - 1] ^= 1;
+			}
+			var path = Files.write(directory.toPath().resolve("frames"), image.array());
+			var work = new LmdbSnapshotInput.RestoreWork();
+			try (var data = FileChannel.open(path);
+					var in = new LmdbSnapshotInput(files.new FrameReader(data, root, work, false, account), null,
+							null, work)) {
+				in.skipNBytes(start);
+				long[] actual = new long[expected.length];
+				if (damaged) {
+					assertThatThrownBy(() -> in.readWords(actual)).isInstanceOf(IOException.class);
+					assertThat(actual).containsExactly(expected[0], 0, 0);
+					assertThatThrownBy(in::readLong).isInstanceOf(IOException.class);
+				} else {
+					in.readWords(actual);
+					assertThat(actual).containsExactly(expected);
+					assertThat(work.bulkDescriptorWords).isEqualTo(split == 0 ? 3 : 2);
+					assertThat(in.read()).isEqualTo(-1);
+				}
+			}
+		}
+	}
 
 	@BeforeEach
 	void capture() {
@@ -122,10 +217,31 @@ class LmdbSnapshotPhaseTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "1")
-	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", value = "true")
-	@SetSystemProperty(key = PROJECTION, value = "false")
 	void skipUntouchedShardMasksOnRestore(boolean corrupt) throws Exception {
+		// Scope the one-page geometry to this invocation, including the damaged-frame exit.
+		String pages = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages";
+		String lazy = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification";
+		String previousPages = System.setProperty(pages, "1");
+		String previousLazy = System.setProperty(lazy, "true");
+		String previousProjection = System.setProperty(PROJECTION, "false");
+		try {
+			checkShardMasks(corrupt);
+		} finally {
+			restoreProperty(PROJECTION, previousProjection);
+			restoreProperty(lazy, previousLazy);
+			restoreProperty(pages, previousPages);
+		}
+	}
+
+	private static void restoreProperty(String key, String previous) {
+		if (previous == null) {
+			System.clearProperty(key);
+		} else {
+			System.setProperty(key, previous);
+		}
+	}
+
+	private void checkShardMasks(boolean corrupt) throws Exception {
 		var seed = new SailRepository(new LmdbStore(directory, config(false)));
 		try (var db = seed.getConnection()) {
 			db.begin();
@@ -197,6 +313,7 @@ class LmdbSnapshotPhaseTest {
 			assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
 		}
 		String line = messages("Restored LMDB adjacency checkpoint").get(0);
+		assertThat(counter(line, "bulkDescriptorWords")).as("verified summary words read in bulk").isPositive();
 		long descriptor = Files.size(directory.toPath().resolve("adjacency.snapshot.meta"));
 		assertThat(descriptor - counter(line, "primaryDescriptorVerifiedBytes"))
 				.as("complete descriptor frames left for first demand")
@@ -250,7 +367,32 @@ class LmdbSnapshotPhaseTest {
 		}
 	}
 
+	@Test
+	@RestoreSystemProperties
+	@SetSystemProperty(key = PROJECTION, value = "true")
+	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "splitRouting")
+	void rewriteRestoredImageWithoutPrimaryScan() throws Exception {
+		seed();
+		open(6, true, true);
+		var descriptor = directory.toPath().resolve("adjacency.snapshot.meta");
+		var original = LmdbSnapshotFileKey.read(descriptor);
+		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore", "true");
+		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "splitRouting", "true");
+		open(0, true, false, true);
+		var rewritten = LmdbSnapshotFileKey.read(descriptor);
+		assertThat(rewritten).isNotEqualTo(original);
+		System.clearProperty(LmdbAdjacencyCheckpoint.PREFIX + "splitRouting");
+		open(0, true, false);
+		assertThat(LmdbSnapshotFileKey.read(descriptor)).isEqualTo(rewritten);
+		assertThat(messages("Restored LMDB adjacency checkpoint")).hasSize(2)
+				.allSatisfy(line -> assertThat(line).contains("with 0 replay bytes", "lexicalPages=2/2,"));
+	}
+
 	private void open(long visits, boolean projection, boolean awaitSave) throws Exception {
+		open(visits, projection, awaitSave, false);
+	}
+
+	private void open(long visits, boolean projection, boolean awaitSave, boolean rewrite) throws Exception {
 		var store = new LmdbStore(directory, config(true));
 		var repository = new SailRepository(store);
 		LmdbDirectAdjacencyStore direct;
@@ -264,6 +406,14 @@ class LmdbSnapshotPhaseTest {
 			assertThat(ApplierStepping.awaitCondition(() -> !base.lexicalActiveForTest(), 30, TimeUnit.SECONDS))
 					.isTrue();
 			assertThat(connection.size(RDF.ALT)).isEqualTo(2);
+			if (rewrite) {
+				direct.rewriteCheckpointForTest();
+				assertThat(ApplierStepping.awaitCondition(direct::checkpointIdleForTest, 30, TimeUnit.SECONDS))
+						.isTrue();
+				assertThatThrownBy(direct::rewriteCheckpointForTest).isInstanceOf(IllegalStateException.class);
+				assertThat(connection.size(RDF.ALT)).isEqualTo(2);
+				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
+			}
 			if (awaitSave) {
 				var payload = directory.toPath().resolve("adjacency.snapshot");
 				assertThat(ApplierStepping.awaitCondition(() -> Files.isRegularFile(payload)

@@ -15,6 +15,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.lang.foreign.MemorySegment;
+import java.nio.ByteBuffer;
 import java.security.MessageDigest;
 import java.util.Arrays;
 
@@ -22,6 +23,8 @@ import java.util.Arrays;
 final class LmdbSnapshotOutput extends DataOutputStream {
 	LmdbSnapshotSection.Writer postings;
 	MessageDigest sectionDigest;
+	boolean indexedProjection;
+	boolean indexedPostings;
 	private long sectionBytes;
 	private final OutputStream payload;
 	private final MessageDigest digest = LmdbSnapshotCodec.sha256();
@@ -71,14 +74,24 @@ final class LmdbSnapshotOutput extends DataOutputStream {
 		}
 	}
 
-	void finishSection(LmdbSnapshotOutput target) throws IOException {
+	void finishSection(LmdbSnapshotOutput target, MessageDigest descriptor) throws IOException {
 		LmdbSnapshotCodec.check(bytes == 0);
+		byte[] payloadHash = sectionDigest.digest();
+		if (indexedProjection || indexedPostings) {
+			LmdbSnapshotSection.bindPayload(descriptor, sectionBytes, payloadHash);
+		}
+		target.write(descriptor.digest());
 		target.writeLong(sectionBytes);
-		target.write(sectionDigest.digest());
+		target.write(payloadHash);
 		sectionBytes = 0;
 	}
 
 	void finishExtent() throws IOException {
+		finishExtent(null);
+	}
+
+	// A streamed window learns its aligned size only after sealing the final leaf.
+	int finishExtent(ByteBuffer directory) throws IOException {
 		int pad = LmdbSnapshotCodec.aligned(bytes) - bytes;
 		Arrays.fill(scratch, 0, pad, (byte) 0);
 		payload.write(scratch, 0, pad);
@@ -87,8 +100,14 @@ final class LmdbSnapshotOutput extends DataOutputStream {
 			sectionDigest.update(scratch, 0, pad);
 			sectionBytes = Math.addExact(sectionBytes, (long) bytes + pad);
 		}
-		writeInt(bytes);
-		write(digest.digest());
+		int length = bytes + pad;
+		if (directory == null) {
+			writeInt(bytes);
+			write(digest.digest());
+		} else {
+			directory.putInt(bytes).put(digest.digest());
+		}
 		bytes = 0;
+		return length;
 	}
 }

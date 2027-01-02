@@ -26,6 +26,8 @@ import java.util.concurrent.TimeUnit;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.CsfPageTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.Handover;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.LookupCursor;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.RowCursor;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -162,6 +164,63 @@ class LmdbSnapshotExtentTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	private void readProjection(LmdbNodePredicateIndex projection, int plane, int row) {
+		long reference = projection.findLocalReference(plane, id(row), new LookupCursor());
+		assertThat(reference).isPositive();
+		var cursor = new RowCursor();
+		projection.resolve(reference, cursor);
+		assertThat(cursor.edgeCount()).isEqualTo(predicates);
+		long[] values = new long[predicates];
+		assertThat(cursor.copy(0, predicates, values, 0, null, 0)).isEqualTo(predicates);
+		for (int p = 0; p < predicates; p++) {
+			assertThat(values[p]).isEqualTo(predicate(p));
+		}
+	}
+
+	@Test
+	@RestoreSystemProperties
+	void damagedProjectionCannotEscapeThroughRetainedReader(@TempDir Path root) throws Exception {
+		rows = 16384;
+		predicates = 4;
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		var files = new LmdbSnapshotFiles(root, account);
+		byte[] key = new byte[32];
+		byte[] seal;
+		String property = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification";
+		System.setProperty(property, "true");
+		try (var source = LmdbPagedCsfBaseBuilder.build(new Source(), LmdbAdjacencyCoverage.full(), account,
+				1L << 20, 65536)) {
+			seal = files.save(source, key);
+		}
+		// The projection is the final payload in this image. Its checksum includes alignment padding.
+		var payload = root.resolve("adjacency.snapshot");
+		byte[] bytes = Files.readAllBytes(payload);
+		bytes[bytes.length - 1] ^= 1;
+		Files.write(payload, bytes);
+		var work = new LmdbSnapshotFiles.Work();
+		LmdbNodePredicateIndex pinned;
+		try (var restored = files.load(seal, key, 7, LmdbAdjacencyCoverage.full(), 1L << 20,
+				LmdbNodePredicateOptions.OUTGOING, work)) {
+			assertThat(work.restore.deferredProjectionBytes).isPositive();
+			checkRows(restored);
+			assertThat(files.descriptorIntact()).isTrue();
+			pinned = restored.nodePredicateIndexOrNull().retainedCopy();
+		}
+		try (pinned) {
+			assertThatThrownBy(() -> {
+				readProjection(pinned, 0, rows - 1);
+				readProjection(pinned, 2, 2 * rows - 1);
+			}).isInstanceOf(UncheckedIOException.class);
+			assertThat(files.descriptorIntact()).isFalse();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		System.setProperty(property, "false");
+		assertThatThrownBy(() -> new LmdbSnapshotFiles(root, account).load(seal, key, 7,
+				LmdbAdjacencyCoverage.full(), 1L << 20, LmdbNodePredicateOptions.OUTGOING,
+				new LmdbSnapshotFiles.Work()).close()).isInstanceOf(IOException.class);
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	@Test
 	@RestoreSystemProperties
 	void primarySplitDigestAccountsForExactlyOnePayloadAcrossModes(@TempDir Path root) throws Exception {
@@ -187,6 +246,7 @@ class LmdbSnapshotExtentTest {
 			total = Files.size(root.resolve("adjacency.snapshot")) - LmdbSnapshotFiles.HEADER;
 			assertThat(work.restore.csfMappedBytes).isEqualTo(total);
 			assertThat(work.restore.deferredCsfBytes).isBetween(1L, total - 1);
+			assertThat(work.restore.deferredProjectionBytes).isBetween(1L, work.restore.deferredCsfBytes - 1);
 			long traced;
 			try (var trace = LmdbIoTrace.open()) {
 				checkRows(restored);
@@ -207,7 +267,16 @@ class LmdbSnapshotExtentTest {
 				assertThat(trace.metrics().get("ioCsfDirectoryMappedActual")).isPositive();
 			}
 			assertThat(CsfPageTestAccess.verifiedOnDemandBytes()).isEqualTo(verified);
-			before = verified;
+			var projection = restored.nodePredicateIndexOrNull();
+			assertThat(projection).isNotNull();
+			try (var pinned = projection.retainedCopy()) {
+				readProjection(pinned, 0, 0);
+				long afterProjection = CsfPageTestAccess.verifiedOnDemandBytes();
+				assertThat(afterProjection - verified).isBetween(1L, work.restore.deferredProjectionBytes);
+				readProjection(projection, 0, 0);
+				assertThat(CsfPageTestAccess.verifiedOnDemandBytes()).isEqualTo(afterProjection);
+				before = afterProjection;
+			}
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 		System.setProperty(property, "false");
@@ -215,6 +284,7 @@ class LmdbSnapshotExtentTest {
 		try (var restored = files.load(seal, key, 7, LmdbAdjacencyCoverage.full(), 1L << 20,
 				LmdbNodePredicateOptions.OUTGOING, eager)) {
 			assertThat(eager.restore.deferredCsfBytes).isZero();
+			assertThat(eager.restore.deferredProjectionBytes).isZero();
 			assertThat(eager.restore.csfMappedBytes).isEqualTo(total);
 			checkRows(restored);
 			assertThat(CsfPageTestAccess.verifiedOnDemandBytes()).isEqualTo(before);

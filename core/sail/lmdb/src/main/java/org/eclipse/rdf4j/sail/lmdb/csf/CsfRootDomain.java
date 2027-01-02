@@ -14,9 +14,13 @@ package org.eclipse.rdf4j.sail.lmdb.csf;
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.atomic.LongAdder;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbSnapshotInput;
 import org.eclipse.rdf4j.sail.lmdb.LmdbVectorSupport;
 
 /** Immutable membership shared across partitions and retained snapshots. A rank has meaning only in this domain. */
@@ -24,6 +28,9 @@ final class CsfRootDomain {
 	// A block starts at an absolute resource coordinate. An insertion changes the prefix at later
 	// blocks, but never their local ranks. Keep small domains flat to avoid another indirection.
 	private static final int BLOCK_WORDS = 64;
+	private static final int INDEXED_BITMAP = Integer.MIN_VALUE;
+	private static final int INDEXED_WORDS = 1 << 17;
+	private static final VarHandle BLOCK = MethodHandles.arrayElementVarHandle(Block[].class);
 	private final long base;
 	private final int wordCount;
 	private final double wordsPerRow;
@@ -38,6 +45,7 @@ final class CsfRootDomain {
 	private static final int[] CONTIGUOUS = new int[0];
 	private final long[] words;
 	private final Block[] blocks;
+	private final LmdbSnapshotInput.RootWords mapped;
 	private final int[] ranks;
 	private final int hash;
 	private int owners;
@@ -49,6 +57,7 @@ final class CsfRootDomain {
 	private final Change changes;
 
 	private CsfRootDomain(CsfRootDomain original, Change changes) {
+		mapped = null;
 		this.original = original;
 		this.changes = changes;
 		base = original.base;
@@ -156,14 +165,14 @@ final class CsfRootDomain {
 			return original.atAddress(address);
 		}
 		long index = (address - (base & ~127L)) >>> blockShift();
-		return index < blocks.length ? blocks[(int) index] : null;
+		return blocks != null && index < blocks.length ? blockAt((int) index) : null;
 	}
 
 	private static final long EDIT_BYTES = 96L;
 
 	Route edit(ImmutablePagedQuadCsfIndex.RowUpdateSource updates, int from, int to, int priorRows, int rows) {
 		var source = original == null ? this : original;
-		if (source.blocks == null) {
+		if (source.blocks == null && source.selectRanges != CONTIGUOUS) {
 			return null;
 		}
 		// At most 45 address bits distinguish blocks. Reserve a replacement and a full
@@ -211,11 +220,16 @@ final class CsfRootDomain {
 			int from, int to, int sourceRows, long mask) {
 		var root = changes;
 		long[] bits = new long[BLOCK_WORDS];
+		boolean interval = source.blocks == null;
 		while (from < to) {
 			long address = updates.rowAt(from) & ~mask;
 			var current = atAddress(address);
+			// A restored interval has no physical blocks. Derive only this address's
+			// words, including leading padding and the clipped last word.
+			long start = ((address - (base & ~127L)) >> blockShift()) * BLOCK_WORDS;
 			for (int i = 0; i < BLOCK_WORDS; i++) {
-				bits[i] = current != null && i < current.prefix.length ? current.word(i) : 0;
+				bits[i] = interval && current == null ? source.spanWord(start + i)
+						: current != null && i < current.prefix.length ? current.word(i) : 0;
 			}
 			long first = address | (base & 127);
 			do {
@@ -233,11 +247,16 @@ final class CsfRootDomain {
 			var initial = source.atAddress(address);
 			Change replacement = null;
 			for (int i = 0; i < BLOCK_WORDS; i++) {
-				if (bits[i] != (initial != null && i < initial.prefix.length ? initial.word(i) : 0)) {
+				long originalWord = interval ? source.spanWord(start + i)
+						: initial != null && i < initial.prefix.length ? initial.word(i) : 0;
+				if (bits[i] != originalWord) {
 					var block = Block.uniform(bits, 0, BLOCK_WORDS, -1L) ? new Block(first)
 							: new Block(first, bits, 0, BLOCK_WORDS);
-					replacement = new Change(address, (int) source.lowerBound(address, sourceRows),
-							block.count - (initial == null ? 0 : initial.count), block);
+					int before = (int) source.lowerBound(address, sourceRows);
+					int prior = interval
+							? Math.clamp((start + BLOCK_WORDS) * Long.SIZE - source.ranks[0], 0, sourceRows) - before
+							: initial == null ? 0 : initial.count;
+					replacement = new Change(address, before, block.count - prior, block);
 					break;
 				}
 			}
@@ -330,20 +349,26 @@ final class CsfRootDomain {
 	}
 
 	// Construction reserves the unshared cost. Return duplicate charges at the level that shares them.
-	private synchronized void acquire() {
+	private void acquire() {
+		acquire(membershipBytes(wordCount));
+	}
+
+	private synchronized void acquire(long reserved) {
 		if (changes != null) {
 			owners++;
 			original.retain();
 			changes.retain();
 		} else if (owners++ != 0) {
-			CsfAdaptiveMemory.releaseClaim(membershipBytes(wordCount));
+			CsfAdaptiveMemory.releaseClaim(reserved);
 		} else if (blocks != null) {
 			long retained = retainedDirectoryBytes();
 			for (var block : blocks) {
 				retained += block.retainedBytes();
 				block.acquire();
 			}
-			CsfAdaptiveMemory.releaseClaim(membershipBytes(wordCount) - retained);
+			CsfAdaptiveMemory.releaseClaim(reserved - retained);
+		} else if (selectRanges == CONTIGUOUS) {
+			CsfAdaptiveMemory.releaseClaim(reserved - retainedDirectoryBytes());
 		}
 	}
 
@@ -363,6 +388,19 @@ final class CsfRootDomain {
 				changes.release();
 				original.release();
 				CsfAdaptiveMemory.releaseClaim(EDIT_BYTES);
+				return;
+			}
+			if (mapped != null) {
+				long refund = directoryBytes(blocks.length);
+				for (int i = 0; i < blocks.length; i++) {
+					if (blocks[i] == null) {
+						refund += Block.bytes(Math.min(BLOCK_WORDS, wordCount - i * BLOCK_WORDS));
+					} else {
+						blocks[i].release();
+					}
+				}
+				CsfAdaptiveMemory.releaseClaim(refund);
+				mapped.close();
 				return;
 			}
 			CsfAdaptiveMemory.releaseClaim(retainedDirectoryBytes());
@@ -385,12 +423,30 @@ final class CsfRootDomain {
 		this(base, words, null, null);
 	}
 
+	private CsfRootDomain(long base, int wordCount, int first, int count) {
+		mapped = null;
+		this.base = base;
+		this.wordCount = wordCount;
+		original = null;
+		changes = null;
+		words = null;
+		blocks = null;
+		ranks = new int[] { first, count };
+		wordsPerRow = 0;
+		selectRanges = CONTIGUOUS;
+		hash = intervalHash(base, wordCount, first, count);
+	}
+
+	private static int intervalHash(long base, int words, int first, int count) {
+		return 31 * (31 * (31 * Long.hashCode(base) + words) + first) + count;
+	}
+
 	CsfRootDomain(long base, long[] bits, CsfDomainInterner interner, CsfRootDomain previous) {
+		mapped = null;
 		this.base = base;
 		original = null;
 		changes = null;
 		wordCount = bits.length;
-		hash = 31 * Long.hashCode(base) + Arrays.hashCode(bits);
 		int rank = 0;
 		long spare = 0;
 		if (wordCount < BLOCK_WORDS || wordCount == BLOCK_WORDS && !Block.uniform(bits, 0, wordCount, -1L)) {
@@ -438,6 +494,7 @@ final class CsfRootDomain {
 				ranks[1] = rank;
 				wordsPerRow = 0;
 				selectRanges = CONTIGUOUS;
+				hash = intervalHash(base, wordCount, ranks[0], rank);
 				return;
 			}
 			// Materialize a direct per-word rank only when compression pays for the directory.
@@ -450,6 +507,7 @@ final class CsfRootDomain {
 			spare = membershipBytes(wordCount) - retained
 					- (dictionary == null ? directoryBytes(starts.length) : packedBytes(wordCount, blocks.length));
 		}
+		hash = 31 * Long.hashCode(base) + Arrays.hashCode(bits);
 		// Exclude the final word's padding from the estimate. Only exact prefixes decide membership.
 		wordsPerRow = rank == 0 ? 0 : (wordCount - Long.numberOfLeadingZeros(bits[wordCount - 1]) / 64.0) / rank;
 		// Spend only savings from compression. A pair of slot bounds covers 1024 consecutive rows.
@@ -525,7 +583,7 @@ final class CsfRootDomain {
 		if (index >= blocks.length) {
 			return null;
 		}
-		Block prior = blocks[(int) index];
+		Block prior = blockAt((int) index);
 		if (prior.first != first || prior.prefix.length != end - from) {
 			return null;
 		}
@@ -538,7 +596,51 @@ final class CsfRootDomain {
 	}
 
 	Block blockAt(int index) {
-		return changes == null ? blocks[index] : atAddress((base & ~127L) + ((long) index << blockShift()));
+		if (blocks == null) {
+			return atAddress((base & ~127L) + ((long) index << blockShift()));
+		}
+		if (mapped == null) {
+			return blocks[index];
+		}
+		var ready = (Block) BLOCK.getAcquire(blocks, index);
+		return ready != null ? ready : bind(index);
+	}
+
+	private CsfRootDomain(long base, int wordCount, int hash, int[] prefixes, LmdbSnapshotInput.RootWords mapped) {
+		this.base = base;
+		this.wordCount = wordCount;
+		this.hash = hash;
+		this.mapped = mapped;
+		ranks = prefixes;
+		blocks = new Block[prefixes.length - 1];
+		wordsPerRow = 0;
+		words = null;
+		selectRanges = null;
+		changes = null;
+		original = null;
+		owners = 1;
+	}
+
+	// The full decoded capacity was reserved at open. A decoded block may subsequently
+	// outlive this mapping through an independent fold, exactly like a builder block.
+	private synchronized Block bind(int index) {
+		if (blocks[index] != null) {
+			return blocks[index];
+		}
+		int from = index * BLOCK_WORDS;
+		long[] bits = new long[Math.min(BLOCK_WORDS, wordCount - from)];
+		mapped.copy(from, bits);
+		long first = base + ((long) index << blockShift());
+		Block block = Block.uniform(bits, 0, bits.length, -1L) ? new Block(first)
+				: new Block(first, bits, 0, bits.length);
+		if (block.count != ranks[index + 1] - ranks[index]) {
+			mapped.invalidate();
+			throw new IllegalStateException("invalid CSF membership prefix");
+		}
+		block.acquire();
+		CsfAdaptiveMemory.releaseClaim(Block.bytes(bits.length) - block.retainedBytes());
+		BLOCK.setRelease(blocks, index, block);
+		return block;
 	}
 
 	static final class Block {
@@ -686,7 +788,7 @@ final class CsfRootDomain {
 			return (entry >>> 4) + Long.bitCount(words[entry & 15] & below);
 		}
 		int index = word / BLOCK_WORDS;
-		var block = blocks[index];
+		var block = blockAt(index);
 		int local = word % BLOCK_WORDS;
 		return ranks[index] + (block.prefix[local] & 4095) + Long.bitCount(block.word(local) & below);
 	}
@@ -710,7 +812,7 @@ final class CsfRootDomain {
 			return ranks[word] >>> 4;
 		}
 		int block = word / BLOCK_WORDS;
-		return ranks[block] + (blocks[block].prefix[word % BLOCK_WORDS] & 4095);
+		return ranks[block] + (blockAt(block).prefix[word % BLOCK_WORDS] & 4095);
 	}
 
 	/** Inverse of rank for an ordinal checked against this partition's row count by the caller. */
@@ -753,7 +855,10 @@ final class CsfRootDomain {
 			return false;
 		}
 		for (int i = (int) first; i <= last; i++) {
-			if (blocks[i] != reference.blocks[i]) {
+			// Never fault in two columns to decide whether a shortcut is possible.
+			var local = mapped == null ? blocks[i] : (Block) BLOCK.getAcquire(blocks, i);
+			var peer = reference.mapped == null ? reference.blocks[i] : (Block) BLOCK.getAcquire(reference.blocks, i);
+			if (local == null || local != peer) {
 				return false;
 			}
 		}
@@ -793,7 +898,7 @@ final class CsfRootDomain {
 
 	private Block completeBlock(long word) {
 		return word >= 0 && blocks != null && word + BLOCK_WORDS <= wordCount
-				? blocks[(int) (word / BLOCK_WORDS)]
+				? blockAt((int) (word / BLOCK_WORDS))
 				: null;
 	}
 
@@ -888,7 +993,7 @@ final class CsfRootDomain {
 		if (blocks == null) {
 			return words[word];
 		}
-		return words != null ? words[ranks[word] & 15] : blocks[word / BLOCK_WORDS].word(word % BLOCK_WORDS);
+		return words != null ? words[ranks[word] & 15] : blockAt(word / BLOCK_WORDS).word(word % BLOCK_WORDS);
 	}
 
 	/** Given consecutive ranks on one page, return the successor or zero to request an exact rank lookup. */
@@ -953,6 +1058,34 @@ final class CsfRootDomain {
 	}
 
 	private long selectFromBitmap(int rank) {
+		if (mapped != null) {
+			// The directory includes the terminal population. Skip repeated prefixes
+			// for empty blocks and bind only the block containing the requested rank.
+			int low = 0;
+			int high = blocks.length;
+			while (low + 1 < high) {
+				int mid = (low + high) >>> 1;
+				if (ranks[mid] <= rank) {
+					low = mid;
+				} else {
+					high = mid;
+				}
+			}
+			Block selected = blockAt(low);
+			int local = rank - ranks[low];
+			int from = 0;
+			int to = selected.prefix.length;
+			while (from + 1 < to) {
+				int mid = (from + to) >>> 1;
+				if ((selected.prefix[mid] & 4095) <= local) {
+					from = mid;
+				} else {
+					to = mid;
+				}
+			}
+			int bit = selectBit(selected.word(from), local - (selected.prefix[from] & 4095));
+			return keyAtSlot(((long) low * BLOCK_WORDS + from) * Long.SIZE + bit);
+		}
 		int group = (rank >>> RANGE_SHIFT) * 2;
 		int word;
 		if (selectRanges != null && group < selectRanges.length) {
@@ -1055,6 +1188,10 @@ final class CsfRootDomain {
 		if (offset < 0 || offset >= wordCount * 64L) {
 			return -1;
 		}
+		if (selectRanges == CONTIGUOUS) {
+			long rank = offset - ranks[0];
+			return rank < 0 || rank >= ranks[1] ? -1 : (int) rank;
+		}
 		int word = (int) (offset >>> 6);
 		long bit = 1L << (offset & 63);
 		if (blocks == null) {
@@ -1065,12 +1202,8 @@ final class CsfRootDomain {
 			long bits = words[entry & 15];
 			return (bits & bit) == 0 ? -1 : (entry >>> 4) + Long.bitCount(bits & (bit - 1));
 		}
-		if (selectRanges == CONTIGUOUS) {
-			long rank = offset - ranks[0];
-			return rank < 0 || rank >= ranks[1] ? -1 : (int) rank;
-		}
 		int index = word / BLOCK_WORDS;
-		var block = blocks[index];
+		var block = blockAt(index);
 		int local = word % BLOCK_WORDS;
 		long bits = block.word(local);
 		return (bits & bit) == 0 ? -1 : ranks[index] + (block.prefix[local] & 4095) + Long.bitCount(bits & (bit - 1));
@@ -1083,18 +1216,48 @@ final class CsfRootDomain {
 
 	@Override
 	public boolean equals(Object other) {
-		return this == other || changes == null && other instanceof CsfRootDomain domain && domain.changes == null
-				&& base == domain.base && Arrays.equals(words, domain.words)
-				&& Arrays.equals(blocks, domain.blocks);
+		if (this == other) {
+			return true;
+		}
+		if (!(other instanceof CsfRootDomain domain) || changes != null || domain.changes != null
+				|| base != domain.base || wordCount != domain.wordCount) {
+			return false;
+		}
+		if (selectRanges == CONTIGUOUS || domain.selectRanges == CONTIGUOUS) {
+			return selectRanges == domain.selectRanges && ranks[0] == domain.ranks[0] && ranks[1] == domain.ranks[1];
+		}
+		if (mapped != null || domain.mapped != null) {
+			if (hash != domain.hash) {
+				return false;
+			}
+			for (int i = 0; i < wordCount; i++) {
+				if (bitmapWord(i) != domain.bitmapWord(i)) {
+					return false;
+				}
+			}
+			return true;
+		}
+		return Arrays.equals(words, domain.words) && Arrays.equals(blocks, domain.blocks);
 	}
 
 	boolean canWriteSnapshot() {
 		return changes == null;
 	}
 
+	// A cursor can borrow the domain directly from a live fragment. Preserve the
+	// shard's pin on a mapped column, and never force a scan just to intern it.
+	boolean canShareWith(CsfRootDomain other) {
+		return this == other || mapped == null && other.mapped == null && equals(other);
+	}
+
 	// Both endpoints are known members of both domains. Aligned bitmaps of the same resource kind
 	// can compare 64 ordinals directly. Otherwise compare absolute IRI/blank-node pairs.
 	void checkSnapshotSlice(CsfRootDomain other, long first, long last) throws IOException {
+		// Both endpoints were checked in each domain. Two unbroken runs with the same
+		// resource discriminator must contain exactly the same keys between them.
+		if (selectRanges == CONTIGUOUS && other.selectRanges == CONTIGUOUS && ((base ^ other.base) & 127) == 0) {
+			return;
+		}
 		boolean direct = !mixedResources() && ((base ^ other.base) & 127) == 0
 				&& ((base | other.base) & (63L << 7)) == 0;
 		long from = direct ? first >>> 7 : (first >>> 7) * 2 + ((first >>> 2) & 1);
@@ -1118,10 +1281,60 @@ final class CsfRootDomain {
 		}
 	}
 
+	private static boolean validInterval(long base, int words, int first, int count) {
+		int tag = (int) base & 127;
+		long end = (long) first + count;
+		return base >= 0 && (tag == 0 || tag == 2 || tag == 6)
+				&& ((base & ~127L) & ((1L << (tag == 0 ? 18 : 19)) - 1)) == 0
+				&& first >= 0 && count > 0 && words >= BLOCK_WORDS
+				&& (words != BLOCK_WORDS || count == BLOCK_WORDS * Long.SIZE)
+				&& Math.ceilDiv(end, Long.SIZE) == words && keyAtSlot(base, end - 1) >= 0;
+	}
+
+	// Indexed domains can leave complete frames untouched. Keep compact dictionaries
+	// and irregular select accelerators on their established reconstruction path.
+	private boolean indexedBitmap() {
+		if (mapped != null) {
+			return true;
+		}
+		if (wordCount < INDEXED_WORDS || words != null || selectRanges != null || blocks == null) {
+			return false;
+		}
+		// Never replace a compressed domain with a reservation for a fully expanded one.
+		for (var block : blocks) {
+			if (block.retainedBytes() < Block.bytes(block.prefix.length)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private int endRank(int index) {
+		return index + 1 == blocks.length ? restoredRows() : ranks[index + 1];
+	}
+
 	void writeSnapshot(DataOutput out) throws IOException {
 		CsfCheckpoint.check(canWriteSnapshot());
 		out.writeLong(base);
-		out.writeInt(wordCount);
+		if (selectRanges == CONTIGUOUS && validInterval(base, wordCount, ranks[0], ranks[1])) {
+			out.writeInt(-wordCount);
+			out.writeInt(ranks[0]);
+			out.writeInt(ranks[1]);
+			return;
+		}
+		if (indexedBitmap()) {
+			out.writeInt(INDEXED_BITMAP);
+			out.writeInt(wordCount);
+			out.writeInt(hash);
+			for (int i = 0; i < blocks.length; i++) {
+				if ((i & 4095) == 0) {
+					CsfCheckpoint.checkCancelled();
+				}
+				out.writeInt(endRank(i));
+			}
+		} else {
+			out.writeInt(wordCount);
+		}
 		for (int i = 0; i < wordCount; i++) {
 			if ((i & 16383) == 0) {
 				CsfCheckpoint.checkCancelled();
@@ -1132,7 +1345,24 @@ final class CsfRootDomain {
 
 	// A private readback can keep the already funded representation, including shared compressed blocks.
 	void verifySnapshot(DataInput in) throws IOException {
-		CsfCheckpoint.check(in.readLong() == base && in.readInt() == wordCount);
+		CsfCheckpoint.check(in.readLong() == base);
+		int encoded = in.readInt();
+		if (encoded == INDEXED_BITMAP) {
+			CsfCheckpoint.check(indexedBitmap() && in.readInt() == wordCount && in.readInt() == hash);
+			for (int i = 0; i < blocks.length; i++) {
+				if ((i & 4095) == 0) {
+					CsfCheckpoint.checkCancelled();
+				}
+				CsfCheckpoint.check(in.readInt() == endRank(i));
+			}
+		} else if (encoded < 0) {
+			CsfCheckpoint.check(encoded == -wordCount && selectRanges == CONTIGUOUS
+					&& validInterval(base, wordCount, ranks[0], ranks[1])
+					&& in.readInt() == ranks[0] && in.readInt() == ranks[1]);
+			return;
+		} else {
+			CsfCheckpoint.check(encoded == wordCount);
+		}
 		for (int i = 0; i < wordCount; i++) {
 			if ((i & 16383) == 0) {
 				CsfCheckpoint.checkCancelled();
@@ -1141,15 +1371,53 @@ final class CsfRootDomain {
 		}
 	}
 
+	private static void readBitmap(DataInput in, long[] target) throws IOException {
+		if (in instanceof LmdbSnapshotInput snapshot) {
+			snapshot.readWords(target);
+			return;
+		}
+		for (int i = 0; i < target.length; i++) {
+			if ((i & 16383) == 0) {
+				CsfCheckpoint.checkCancelled();
+			}
+			target[i] = in.readLong();
+		}
+	}
+
 	static CsfRootDomain readSnapshot(DataInput in, CsfDomainInterner interner) throws IOException {
 		long base = in.readLong();
 		int words = in.readInt();
+		if (words == INDEXED_BITMAP) {
+			return readIndexed(in, interner, base);
+		}
+		if (words < 0) {
+			int first = in.readInt();
+			int count = in.readInt();
+			CsfCheckpoint.check(validInterval(base, -words, first, count));
+			long claim = CsfCheckpoint.claimAdaptive(directoryBytes(2));
+			try {
+				var domain = interner.intern(new CsfRootDomain(base, -words, first, count));
+				domain.acquire(claim);
+				claim = 0;
+				return domain;
+			} finally {
+				CsfAdaptiveMemory.releaseClaim(claim);
+			}
+		}
 		CsfCheckpoint.check(words > 0 && words <= Integer.MAX_VALUE - BLOCK_WORDS);
 		long claim = CsfCheckpoint.claimAdaptive(membershipBytes(words));
 		try {
 			long[] bits = new long[words];
-			for (int i = 0; i < words; i++) {
-				bits[i] = in.readLong();
+			readBitmap(in, bits);
+			if (words > Integer.MAX_VALUE / Long.SIZE) {
+				long population = 0;
+				for (int i = 0; i < words; i++) {
+					if ((i & 16383) == 0) {
+						CsfCheckpoint.checkCancelled();
+					}
+					population += Long.bitCount(bits[i]);
+					CsfCheckpoint.check(population <= Integer.MAX_VALUE);
+				}
 			}
 			var domain = interner.intern(new CsfRootDomain(base, bits, interner, null));
 			domain.acquire();
@@ -1160,12 +1428,81 @@ final class CsfRootDomain {
 		}
 	}
 
+	private static CsfRootDomain readIndexed(DataInput in, CsfDomainInterner interner, long base) throws IOException {
+		int words = in.readInt();
+		int hash = in.readInt();
+		CsfCheckpoint.check(words >= INDEXED_WORDS && words <= Integer.MAX_VALUE - BLOCK_WORDS);
+		int count = Math.ceilDiv(words, BLOCK_WORDS);
+		long claim = CsfCheckpoint.claimAdaptive(membershipBytes(words));
+		LmdbSnapshotInput.RootWords column = null;
+		try {
+			int[] prefixes = new int[count + 1];
+			for (int i = 0; i < count; i++) {
+				if ((i & 4095) == 0) {
+					CsfCheckpoint.checkCancelled();
+				}
+				int end = in.readInt();
+				int length = Math.min(BLOCK_WORDS, words - i * BLOCK_WORDS);
+				CsfCheckpoint.check(end >= prefixes[i] && end - prefixes[i] <= length * Long.SIZE);
+				prefixes[i + 1] = end;
+			}
+			CsfCheckpoint.check(prefixes[count] > 0);
+			if (in instanceof LmdbSnapshotInput snapshot) {
+				column = snapshot.deferRootWords(words);
+			}
+			if (column != null) {
+				// Sharing follows the sealed domain ID. Interning here would compare
+				// unbound membership words while opening unrelated partitions.
+				var domain = new CsfRootDomain(base, words, hash, prefixes, column);
+				column = null;
+				claim = 0;
+				return domain;
+			}
+			long[] bits = new long[words];
+			readBitmap(in, bits);
+			for (int i = 0; i < count; i++) {
+				if ((i & 255) == 0) {
+					CsfCheckpoint.checkCancelled();
+				}
+				int population = 0;
+				int end = Math.min(words, (i + 1) * BLOCK_WORDS);
+				for (int j = i * BLOCK_WORDS; j < end; j++) {
+					population += Long.bitCount(bits[j]);
+				}
+				CsfCheckpoint.check(population == prefixes[i + 1] - prefixes[i]);
+			}
+			var decoded = new CsfRootDomain(base, bits, interner, null);
+			CsfCheckpoint.check(decoded.hash == hash);
+			var domain = interner.intern(decoded);
+			domain.acquire();
+			claim = 0;
+			return domain;
+		} finally {
+			CsfAdaptiveMemory.releaseClaim(claim);
+			if (column != null) {
+				column.close();
+			}
+		}
+	}
+
+	// Only canonical restored domains have locators. Contiguous domains store their
+	// cardinality directly instead of retaining a per-block rank index.
+	private int restoredRows() {
+		if (mapped != null) {
+			return ranks[blocks.length];
+		}
+		int last = wordCount - 1;
+		return selectRanges == CONTIGUOUS ? ranks[1] : beforeWord(last) + Long.bitCount(bitmapWord(last));
+	}
+
 	/** Physical page heads can differ even for identical root sets. Rank the page starts within a 64-row group. */
 	static final class Route {
 		final CsfRootDomain domain;
 		private final int firstPage;
 		private final long[] starts;
-		private final int[] priorPages;
+		// One reference in the regular route budget. An int[] for fresh/small locators,
+		// or PrefixBlocks for large restored locators.
+		private final Object priorPages;
 		private final int[] pages;
 		private final int[] firstRanks;
 		private int owners = 1;
@@ -1176,14 +1513,81 @@ final class CsfRootDomain {
 			return 128L + 12L * groups + 4L * (groups & 1) + 8L * pages + 8L * (pages & 1);
 		}
 
+		// One block spans at most 16384 heads. The restored head ranks can regenerate
+		// its words on demand. Reserve for every word even when none has been touched.
+		private static final class PrefixBlocks {
+			private static final int SHIFT = 8;
+			private static final int SIZE = 1 << SHIFT;
+			private final int groups;
+			private final int span;
+			private final int[] bases;
+			private final AtomicReferenceArray<Block> blocks;
+
+			private record Block(char[] offsets, long[] words) {
+			}
+
+			PrefixBlocks(int groups, int span, int[] bases) {
+				this.groups = groups;
+				this.span = span;
+				this.bases = bases;
+				blocks = new AtomicReferenceArray<>(bases.length - 1);
+			}
+
+			int page(long[] starts, int[] ranks, int group, long through) {
+				int block = group >>> SHIFT;
+				var data = blocks.get(block);
+				if (data == null) {
+					data = bind(starts, ranks, block);
+				}
+				int local = group & (SIZE - 1);
+				long word = starts == null ? data.words[local] : starts[group];
+				return bases[block] + data.offsets[local] + Long.bitCount(word & through);
+			}
+
+			private synchronized Block bind(long[] starts, int[] ranks, int block) {
+				var data = blocks.get(block);
+				if (data == null) {
+					int first = block << SHIFT;
+					var offsets = new char[Math.min(SIZE, groups - first)];
+					long[] words = null;
+					if (starts == null) {
+						words = new long[offsets.length];
+						for (int i = bases[block] + 1; i <= bases[block + 1]; i++) {
+							int rank = ranks[i];
+							words[(rank >>> 6) - first] |= 1L << (rank & 63);
+						}
+					}
+					int count = 0;
+					for (int i = 0; i < offsets.length; i++) {
+						offsets[i] = (char) count;
+						count += Long.bitCount(starts == null ? words[i] : starts[first + i]);
+					}
+					data = new Block(offsets, words);
+					blocks.set(block, data);
+				}
+				return data;
+			}
+		}
+
+		int loadedPriorBlocks() {
+			int count = 0;
+			if (priorPages instanceof PrefixBlocks sparse) {
+				for (int i = 0; i < sparse.blocks.length(); i++) {
+					if (sparse.blocks.get(i) != null) {
+						count++;
+					}
+				}
+			}
+			return count;
+		}
+
 		synchronized void retain() {
 			owners++;
 		}
 
 		synchronized void release() {
 			if (--owners == 0) {
-				CsfAdaptiveMemory
-						.releaseClaim(starts == null ? REGULAR_BYTES : locatorBytes(starts.length, pages.length));
+				CsfAdaptiveMemory.releaseClaim(pages == null ? REGULAR_BYTES : locatorBytes(groups(), pages.length));
 				domain.release();
 			}
 		}
@@ -1222,12 +1626,28 @@ final class CsfRootDomain {
 			if (regular()) {
 				return true;
 			}
+			return heads() == span();
+		}
+
+		// Rank-only images keep no array slots for pages without a head.
+		private int span() {
+			return priorPages instanceof PrefixBlocks sparse ? sparse.span : pages.length;
+		}
+
+		private int groups() {
+			return starts == null ? ((PrefixBlocks) priorPages).groups : starts.length;
+		}
+
+		int heads() {
+			if (priorPages instanceof PrefixBlocks sparse) {
+				return sparse.bases[sparse.blocks.length()] + 1;
+			}
 			int last = starts.length - 1;
-			return priorPages[last] + Long.bitCount(starts[last]) + 1 == pages.length;
+			return ((int[]) priorPages)[last] + Long.bitCount(starts[last]) + 1;
 		}
 
 		boolean regular() {
-			return starts == null && !usesDirectory();
+			return pages == null && !usesDirectory();
 		}
 
 		boolean usesDirectory() {
@@ -1235,24 +1655,26 @@ final class CsfRootDomain {
 		}
 
 		Route(CsfRootDomain domain, long[] starts, int[] pages, int[] firstRanks) {
-			this(domain, starts, pages, firstRanks, false);
+			this(domain, starts, pages, firstRanks, null);
 		}
 
-		private Route(CsfRootDomain domain, long[] starts, int[] pages, int[] firstRanks, boolean reuse) {
+		private Route(CsfRootDomain domain, long[] starts, int[] pages, int[] firstRanks, Object restored) {
 			this.domain = domain;
 			firstPage = pages[0];
 			this.starts = starts;
 			this.pages = pages;
 			this.firstRanks = firstRanks;
-			priorPages = new int[starts.length];
-			int prior = -1;
-			for (int i = 0; i < starts.length; i++) {
-				priorPages[i] = prior;
-				prior += Long.bitCount(starts[i]);
-			}
-			if (reuse) {
+			if (restored != null) {
+				priorPages = restored;
 				domain.retain();
 			} else {
+				int[] dense = new int[starts.length];
+				int prior = -1;
+				for (int i = 0; i < starts.length; i++) {
+					dense[i] = prior;
+					prior += Long.bitCount(starts[i]);
+				}
+				priorPages = dense;
 				domain.acquire();
 			}
 		}
@@ -1264,17 +1686,30 @@ final class CsfRootDomain {
 			}
 			target.domain(route.domain);
 			var out = target.descriptor;
-			if (route.starts == null) {
+			if (route.pages == null) {
 				out.writeInt(0);
 				out.writeInt(route.firstPage + shift);
 				return;
 			}
-			out.writeInt(route.starts.length);
-			out.writeInt(route.pages.length);
-			for (long start : route.starts) {
-				out.writeLong(start);
+			// Negative group counts were invalid. The physical span includes continuations,
+			// but only actual heads contribute a page/rank pair or a bit in the locator.
+			int groups = route.groups();
+			boolean ranksOnly = groups >= PrefixBlocks.SIZE;
+			out.writeInt(ranksOnly ? -groups : groups);
+			out.writeInt(route.span());
+			int pairs = route.pages.length;
+			if (ranksOnly) {
+				pairs = route.heads();
+				out.writeInt(pairs);
+			} else {
+				for (long start : route.starts) {
+					out.writeLong(start);
+				}
 			}
-			for (int i = 0; i < route.pages.length; i++) {
+			for (int i = 0; i < pairs; i++) {
+				if ((i & 16383) == 0) {
+					CsfCheckpoint.checkCancelled();
+				}
 				out.writeInt(route.pages[i] + shift);
 				out.writeInt(route.firstRanks[i]);
 			}
@@ -1288,17 +1723,48 @@ final class CsfRootDomain {
 				return;
 			}
 			source.domain(route.domain);
-			if (route.starts == null) {
+			if (route.pages == null) {
 				CsfCheckpoint.check(in.readInt() == 0 && in.readInt() == route.firstPage);
 				return;
 			}
-			CsfCheckpoint.check(in.readInt() == route.starts.length && in.readInt() == route.pages.length);
-			for (long start : route.starts) {
-				CsfCheckpoint.check(in.readLong() == start);
+			int encoded = in.readInt();
+			int pairs = route.pages.length;
+			CsfCheckpoint.check(in.readInt() == route.span());
+			if (encoded < 0) {
+				CsfCheckpoint.check(encoded == -route.groups() && route.groups() >= PrefixBlocks.SIZE);
+				pairs = route.heads();
+				CsfCheckpoint.check(in.readInt() == pairs);
+			} else {
+				CsfCheckpoint.check(route.starts != null && encoded == route.starts.length);
+				for (long start : route.starts) {
+					CsfCheckpoint.check(in.readLong() == start);
+				}
 			}
-			for (int i = 0; i < route.pages.length; i++) {
+			for (int i = 0; i < pairs; i++) {
+				if ((i & 16383) == 0) {
+					CsfCheckpoint.checkCancelled();
+				}
 				CsfCheckpoint.check(in.readInt() == route.pages[i] && in.readInt() == route.firstRanks[i]);
 			}
+		}
+
+		private static void checkPage(long page) throws IOException {
+			try {
+				ImmutablePagedQuadCsfIndex.packLocalReference(Math.toIntExact(page), 0);
+			} catch (ArithmeticException | IllegalArgumentException invalid) {
+				throw new IOException("unencodable CSF locator page", invalid);
+			}
+		}
+
+		boolean writesHeadRanksOnly() {
+			return pages != null && groups() >= PrefixBlocks.SIZE && domain.canWriteSnapshot();
+		}
+
+		// This is a writer proof. After sealing, the authenticated descriptor binds the
+		// resulting pairs to the shard routing digest without a second page walk on open.
+		void checkHead(int head, int relativePage, long ordinal) throws IOException {
+			CsfCheckpoint.check(head < pages.length && pages[head] - firstPage == relativePage
+					&& firstRanks[head] == ordinal);
 		}
 
 		static Route readSnapshot(CsfCheckpoint.Reader source) throws IOException {
@@ -1307,26 +1773,87 @@ final class CsfRootDomain {
 				return null;
 			}
 			var in = source.descriptor;
-			int groups = in.readInt();
+			int encoded = in.readInt();
+			boolean ranksOnly = encoded < 0;
+			int groups = ranksOnly ? -encoded : encoded;
+			CsfCheckpoint.check(!ranksOnly || groups >= PrefixBlocks.SIZE);
 			int count = in.readInt();
-			CsfCheckpoint.check(groups >= 0 && (groups == 0 ? count >= -1 : count > 0));
-			long claim = CsfCheckpoint.claimAdaptive(groups == 0 ? REGULAR_BYTES : locatorBytes(groups, count));
+			int rows = domain.restoredRows();
+			CsfCheckpoint.check(rows > 0 && (groups == 0 ? count >= -1
+					: groups == Math.ceilDiv(rows, Long.SIZE) && count > 0));
+			if (groups != 0) {
+				checkPage(count - 1L);
+			} else if (count >= 0) {
+				checkPage((long) count + (rows - 1) / CompactCsfPageFormat.MAX_ROWS_PER_PAGE);
+			}
+			int pairs = ranksOnly ? in.readInt() : count;
+			if (ranksOnly) {
+				CsfCheckpoint.check(pairs >= Math.ceilDiv(rows, CompactCsfPageFormat.MAX_ROWS_PER_PAGE)
+						&& pairs <= count && pairs <= rows);
+			}
+			long claim = CsfCheckpoint.claimAdaptive(groups == 0 ? REGULAR_BYTES : locatorBytes(groups, pairs));
 			Route route = null;
 			try {
 				if (groups == 0) {
 					route = new Route(domain, count, true);
 				} else {
-					long[] starts = new long[groups];
-					int[] pages = new int[count];
-					int[] ranks = new int[count];
-					for (int i = 0; i < groups; i++) {
-						starts[i] = in.readLong();
+					long[] starts = ranksOnly ? null : new long[groups];
+					if (!ranksOnly) {
+						readBitmap(in, starts);
 					}
-					for (int i = 0; i < count; i++) {
+					int[] pages = new int[pairs];
+					int[] ranks = new int[pairs];
+					boolean sparse = groups >= PrefixBlocks.SIZE;
+					int[] prefixes = new int[sparse ? Math.ceilDiv(groups, PrefixBlocks.SIZE) + 1 : groups];
+					long heads = ranksOnly ? pairs : 0;
+					for (int i = 0; !ranksOnly && i < groups; i++) {
+						if ((i & 16383) == 0) {
+							CsfCheckpoint.checkCancelled();
+						}
+						if (!sparse || (i & (PrefixBlocks.SIZE - 1)) == 0) {
+							prefixes[sparse ? i >>> PrefixBlocks.SHIFT : i] = (int) (heads - 1);
+						}
+						heads += Long.bitCount(starts[i]);
+					}
+					CsfCheckpoint.check(ranksOnly || (starts[0] & 1L) != 0 && heads <= count);
+					if (sparse) {
+						prefixes[prefixes.length - 1] = (int) (heads - 1);
+					}
+					int nextBlock = 0;
+					for (int i = 0; i < pairs; i++) {
+						if ((i & 16383) == 0) {
+							CsfCheckpoint.checkCancelled();
+						}
 						pages[i] = in.readInt();
 						ranks[i] = in.readInt();
+						// Continuations have no head. Only the leading entries are rank-addressable.
+						if (i < heads) {
+							int rank = ranks[i];
+							CsfCheckpoint.check(rank >= 0 && rank < rows);
+							if (ranksOnly) {
+								int block = rank >>> (6 + PrefixBlocks.SHIFT);
+								while (nextBlock <= block) {
+									prefixes[nextBlock++] = i - 1;
+								}
+							} else {
+								CsfCheckpoint.check((starts[rank >>> 6] & (1L << (rank & 63))) != 0);
+							}
+							if (i == 0) {
+								CsfCheckpoint.check(rank == 0 && pages[i] >= 0);
+								checkPage((long) pages[i] + count - 1);
+							} else {
+								CsfCheckpoint.check(rank > ranks[i - 1]
+										&& rank - ranks[i - 1] <= CompactCsfPageFormat.MAX_ROWS_PER_PAGE
+										&& pages[i] > pages[i - 1] && pages[i] - pages[0] < count);
+							}
+						}
 					}
-					route = new Route(domain, starts, pages, ranks, true);
+					CsfCheckpoint.check(rows - ranks[(int) heads - 1] <= CompactCsfPageFormat.MAX_ROWS_PER_PAGE);
+					if (ranksOnly) {
+						Arrays.fill(prefixes, nextBlock, prefixes.length, pairs - 1);
+					}
+					route = new Route(domain, starts, pages, ranks,
+							sparse ? new PrefixBlocks(groups, count, prefixes) : prefixes);
 				}
 				return route;
 			} finally {
@@ -1340,6 +1867,16 @@ final class CsfRootDomain {
 			return firstPage;
 		}
 
+		// Bind absolute page IDs to this partition before any lookup can borrow the locator.
+		// A directory route borrows the current tree and has no absolute IDs of its own.
+		void checkPartition(long first, long count, long rows) throws IOException {
+			CsfCheckpoint.check(rows == domain.restoredRows() && count > 0);
+			if (!usesDirectory()) {
+				long expected = regular() ? Math.ceilDiv(rows, CompactCsfPageFormat.MAX_ROWS_PER_PAGE) : span();
+				CsfCheckpoint.check(first == firstPage && count == expected);
+			}
+		}
+
 		long reference(int rank) {
 			if (regular()) {
 				return ImmutablePagedQuadCsfIndex.packLocalReference(
@@ -1348,7 +1885,8 @@ final class CsfRootDomain {
 			}
 			int group = rank >>> 6;
 			long through = -1L >>> (63 - (rank & 63));
-			int page = priorPages[group] + Long.bitCount(starts[group] & through);
+			int page = priorPages instanceof int[] dense ? dense[group] + Long.bitCount(starts[group] & through)
+					: ((PrefixBlocks) priorPages).page(starts, firstRanks, group, through);
 			return ImmutablePagedQuadCsfIndex.packLocalReference(pages[page], rank - firstRanks[page]);
 		}
 	}

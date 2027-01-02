@@ -15,7 +15,6 @@ import static org.eclipse.rdf4j.sail.lmdb.LmdbSnapshotCodec.check;
 import static org.eclipse.rdf4j.sail.lmdb.LmdbSnapshotCodec.checkCancelled;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.security.MessageDigest;
@@ -26,8 +25,10 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 
 /**
  * One nonempty descriptor section inside the checkpoint's authenticated frames. Only the final chunk can be short. Zero
- * terminates the chunks, followed by a long byte count and SHA-256 of the unframed bytes. Native payload is
- * independent. A second count and digest bind the corresponding aligned native extents, including padding.
+ * terminates the chunks, followed by a long byte count and SHA-256 of the unframed bytes. A second count and digest
+ * bind the corresponding aligned native extents, including padding. Indexed sections also include the second count and
+ * digest in the first digest. A negative initial chunk length identifies indexed postings. The projection uses its own
+ * outer tag. Every deferred child digest is part of the authenticated descriptor.
  * <p>
  * Reuse each transfer serially. Callbacks borrow their streams until return and must finish any native extent. The
  * caller must retain ownership of decoded resources through footer validation and release them on failure.
@@ -37,6 +38,13 @@ final class LmdbSnapshotSection {
 	private static final int OVERHEAD = 4096;
 
 	private LmdbSnapshotSection() {
+	}
+
+	// The descriptor includes every child checksum in order. Bind the raw payload receipt
+	// used to drain a declined section, even when no child is demanded.
+	static void bindPayload(MessageDigest descriptor, long bytes, byte[] payloadHash) {
+		descriptor.update(ByteBuffer.allocate(Long.BYTES).putLong(bytes).array());
+		descriptor.update(payloadHash);
 	}
 
 	@FunctionalInterface
@@ -85,8 +93,8 @@ final class LmdbSnapshotSection {
 		private final Chunks chunks;
 
 		Writer(LmdbSnapshotOutput outer, LmdbAdjacencyMemoryAccount account, int version) throws IOException {
-			// One descriptor chunk and one LmdbSnapshotOutput native extent scratch buffer.
-			super(account, 2L * CHUNK, false);
+			// Descriptor chunk, native extent scratch and up to 1024 borrowed posting batch references.
+			super(account, 2L * CHUNK + 8192, false);
 			try {
 				this.outer = outer;
 				chunks = new Chunks();
@@ -97,6 +105,24 @@ final class LmdbSnapshotSection {
 			} catch (IOException | RuntimeException | Error failure) {
 				close();
 				throw failure;
+			}
+		}
+
+		void writeProjection(boolean indexed, Encoder encoder) throws IOException {
+			nested.indexedProjection = indexed;
+			try {
+				write(encoder);
+			} finally {
+				nested.indexedProjection = false;
+			}
+		}
+
+		void writePostings(Encoder encoder) throws IOException {
+			nested.indexedPostings = LmdbSnapshotInput.lazyVerification() && nested.payload() != null;
+			try {
+				write(encoder);
+			} finally {
+				nested.indexedPostings = false;
 			}
 		}
 
@@ -111,8 +137,7 @@ final class LmdbSnapshotSection {
 				check(active && chunks.count > 0);
 				outer.writeInt(0);
 				outer.writeLong(chunks.count);
-				outer.write(chunks.hash.digest());
-				nested.finishSection(outer);
+				nested.finishSection(outer, chunks.hash);
 				return complete(chunks.count);
 			} finally {
 				active = false;
@@ -155,7 +180,8 @@ final class LmdbSnapshotSection {
 				active = false;
 				checkCancelled();
 				check(count <= Long.MAX_VALUE - used);
-				outer.writeInt(used);
+				// Old readers reject a negative first chunk before interpreting any child offsets.
+				outer.writeInt(count == 0 && nested.indexedPostings ? -used : used);
 				outer.write(buffer, 0, used);
 				hash.update(buffer, 0, used);
 				count += used;
@@ -198,6 +224,8 @@ final class LmdbSnapshotSection {
 				check(stored > 0);
 				supported = compatibility.accepts(stored);
 				nested = new LmdbSnapshotInput(chunks, outer.payload(), outer.lexical, outer.restore);
+				nested.priceSource = outer.priceSource;
+				nested.strictPrices = outer.strictPrices;
 				nested.sectionDigest = LmdbSnapshotCodec.sha256();
 			} catch (IOException | RuntimeException | Error failure) {
 				close();
@@ -225,7 +253,16 @@ final class LmdbSnapshotSection {
 		// The projection's own tag selects its codec, independently of the posting ABI. A requested
 		// shape change or clean allocation refusal still requires a verified drain of both streams.
 		void readProjection(Attempt decoder) throws IOException {
-			readOptional(decoder);
+			readProjection(false, decoder);
+		}
+
+		void readProjection(boolean indexed, Attempt decoder) throws IOException {
+			nested.indexedProjection = indexed;
+			try {
+				readOptional(decoder);
+			} finally {
+				nested.indexedProjection = false;
+			}
 		}
 
 		void readOptional(Attempt decoder) throws IOException {
@@ -250,6 +287,12 @@ final class LmdbSnapshotSection {
 				chunks.offset = 0;
 				var file = outer.payload();
 				long position = file == null ? 0 : file.position();
+				long mappedBefore = outer.restore.csfMappedBytes;
+				long deferredBefore = outer.restore.deferredCsfBytes;
+				long lexicalBefore = outer.restore.lexicalMappedBytes;
+				long lexicalDeferredBefore = outer.restore.deferredLexicalBytes;
+				long pricesBefore = outer.restore.deferredPriceBytes;
+				check(chunks.availableChunk());
 				boolean skip = !attempt.decode(nested);
 				if (skip) {
 					while (chunks.availableChunk()) {
@@ -258,12 +301,25 @@ final class LmdbSnapshotSection {
 				}
 				check(!chunks.availableChunk() && chunks.count > 0);
 				check(outer.readLong() == chunks.count);
+				byte[] descriptorHash = new byte[32];
+				outer.readFully(descriptorHash);
+				long nativeBytes = outer.readLong();
 				byte[] expected = new byte[32];
 				outer.readFully(expected);
-				check(MessageDigest.isEqual(expected, chunks.hash.digest()));
-				long nativeBytes = outer.readLong();
-				outer.readFully(expected);
 				check(nativeBytes >= 0 && nativeBytes % 16384 == 0);
+				if (nested.indexedProjection || nested.indexedPostings) {
+					bindPayload(chunks.hash, nativeBytes, expected);
+				}
+				check(MessageDigest.isEqual(descriptorHash, chunks.hash.digest()));
+				long deferred = outer.restore.deferredCsfBytes - deferredBefore;
+				long prices = outer.restore.deferredPriceBytes - pricesBefore;
+				long independent = nested.indexedPostings
+						? outer.restore.deferredLexicalBytes - lexicalDeferredBefore + prices
+						: 0;
+				check(independent >= 0 && independent <= nativeBytes);
+				if (deferred != 0) {
+					check(nested.indexedProjection && deferred > 0 && deferred <= nativeBytes);
+				}
 				long skipped = 0;
 				long started = 0;
 				if (nativeBytes > 0) {
@@ -272,6 +328,12 @@ final class LmdbSnapshotSection {
 						ByteBuffer buffer = ByteBuffer.wrap(chunks.buffer);
 						// Only eagerly verified prefixes have contributed to the section hash.
 						long mapped = nested.discardDeferredSection() ? 0 : file.position() - position;
+						if (deferred != 0 || independent != 0) {
+							// Earlier children may have holes in the aggregate hash. Verify the entire
+							// declined payload, including any children already mapped and then released.
+							nested.sectionDigest.reset();
+							mapped = 0;
+						}
 						check(mapped >= 0 && mapped <= nativeBytes && mapped % 16384 == 0);
 						skipped = nativeBytes - mapped;
 						started = System.nanoTime();
@@ -286,7 +348,16 @@ final class LmdbSnapshotSection {
 					}
 				}
 				checkCancelled();
-				nested.finishSection(expected);
+				if (!skip && independent != 0) {
+					check(outer.restore.lexicalMappedBytes - lexicalBefore + prices == nativeBytes);
+					nested.sectionDigest.reset();
+				} else if (!skip && deferred != 0) {
+					check(outer.restore.csfMappedBytes - mappedBefore == nativeBytes);
+					nested.sectionDigest.reset();
+					outer.restore.deferredProjectionBytes += deferred;
+				} else {
+					nested.finishSection(expected);
+				}
 				if (skip && nativeBytes > 0) {
 					outer.restore.skippedPayloadVerifyNanos += System.nanoTime() - started;
 					outer.restore.skippedPayloadBytes += skipped;
@@ -295,17 +366,24 @@ final class LmdbSnapshotSection {
 				check((file == null ? 0 : file.position() - position) == nativeBytes);
 				return complete(chunks.count);
 			} finally {
+				nested.indexedPostings = false;
 				active = false;
 			}
 		}
 
-		private final class Chunks extends InputStream {
-			private final byte[] buffer = new byte[CHUNK];
+		private final class Chunks extends LmdbSnapshotInput.BufferedDescriptor {
 			private final MessageDigest hash = LmdbSnapshotCodec.sha256();
-			private int offset;
-			private int end;
 			private long count;
 			private boolean done;
+
+			Chunks() {
+				super(CHUNK);
+			}
+
+			@Override
+			boolean ensureAvailable() throws IOException {
+				return availableChunk();
+			}
 
 			private boolean availableChunk() throws IOException {
 				check(active);
@@ -318,6 +396,11 @@ final class LmdbSnapshotSection {
 				active = false;
 				checkCancelled();
 				int n = outer.readInt();
+				if (count == 0 && n < 0) {
+					check(!nested.indexedProjection && n >= -CHUNK);
+					nested.indexedPostings = true;
+					n = -n;
+				}
 				if (n == 0) {
 					done = true;
 				} else {

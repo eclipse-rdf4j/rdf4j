@@ -16,6 +16,7 @@ import java.io.DataOutput;
 import java.io.IOException;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Objects;
 
@@ -28,12 +29,15 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbLexicalAnchors.Slab;
  */
 final class LmdbLexicalPostingBlock {
 	private static final int HEAP_BATCHES = 16;
-	private static final int SLAB_BATCHES = 4;
+	static final int SLAB_BATCHES = 4;
 	private static final int HEADER_BYTES = 256;
 	private static final int BATCH_SIZE = 4096;
 	private static final int GROUPS = BATCH_SIZE / Long.SIZE;
 	private static final int BASE_BYTES = GROUPS * Long.BYTES;
 	private static final int DIRECTORY_BYTES = BASE_BYTES + GROUPS * Integer.BYTES;
+	private static final int MAPPED_SHIFT = 255;
+	private static final int MAPPED_BATCHES = 32;
+	private static final int WINDOW_BATCHES = 1024;
 
 	private final LmdbAdjacencySharedCharge charge;
 	final long base;
@@ -43,6 +47,7 @@ final class LmdbLexicalPostingBlock {
 	private final long[] full;
 	private final Slab slab;
 	private final MemorySegment offsets;
+	private final LmdbSnapshotInput.Verification verification;
 	private final int width;
 	private final boolean packed;
 	final LmdbLexicalPostingBlock previous;
@@ -198,6 +203,13 @@ final class LmdbLexicalPostingBlock {
 	private LmdbLexicalPostingBlock(Charge reservation, long[] ids, int[] ordinals, long common, long min, int shift,
 			int width,
 			LmdbLexicalPostingBlock previous, boolean ascending, Slab slab, MemorySegment offsets) {
+		this(reservation, ids, ordinals, common, min, shift, width, previous, ascending, slab, offsets, 0, null);
+	}
+
+	private LmdbLexicalPostingBlock(Charge reservation, long[] ids, int[] ordinals, long common, long min, int shift,
+			int width, LmdbLexicalPostingBlock previous, boolean ascending, Slab slab, MemorySegment offsets,
+			long mappedLast, LmdbSnapshotInput.Verification verification) {
+		this.verification = verification;
 		charge = new LmdbAdjacencySharedCharge(reservation);
 		this.previous = previous;
 		// Combine two adjacent equal spans with this link (1, 3, 7, ...).
@@ -211,8 +223,9 @@ final class LmdbLexicalPostingBlock {
 		bytes = reservation.bytes() + (previous == null ? 0 : previous.bytes) + (ownsSlab() ? slab.bytes() : 0);
 		count = 1 + (previous == null ? 0 : previous.count);
 		base = min;
-		int size = ids == null ? ordinals.length : ids.length;
-		last = value(ids, ordinals, common, size - 1);
+		boolean mapped = offsets != null && offsets.isReadOnly();
+		int size = mapped ? BATCH_SIZE : ids == null ? ordinals.length : ids.length;
+		last = mapped ? mappedLast : value(ids, ordinals, common, size - 1);
 		packed = offsets != null && offsets.byteSize() < (long) width * size;
 		ordered = ascending;
 		this.shift = shift;
@@ -220,9 +233,9 @@ final class LmdbLexicalPostingBlock {
 		wide = offsets == null && width == 4 ? new int[size] : null;
 		// An ordinal tail varies in at most 32 consecutive bits, so only full IDs can need width 8.
 		full = offsets == null && width == 8 ? ids.clone() : null;
-		if (packed) {
-			pack(ids, ordinals, common);
-		} else if (offsets != null) {
+		if (!mapped && packed) {
+			pack(offsets, ids, ordinals, common, shift);
+		} else if (!mapped && offsets != null) {
 			for (int i = 0; i < size; i++) {
 				if (width == 2) {
 					offsets.setAtIndex(ValueLayout.JAVA_CHAR, i,
@@ -264,7 +277,7 @@ final class LmdbLexicalPostingBlock {
 		return bytes;
 	}
 
-	private void pack(long[] ids, int[] ordinals, long common) {
+	private static void pack(MemorySegment offsets, long[] ids, int[] ordinals, long common, int shift) {
 		int word = DIRECTORY_BYTES / Long.BYTES;
 		for (int group = 0; group < GROUPS; group++) {
 			int start = group * Long.SIZE;
@@ -287,26 +300,48 @@ final class LmdbLexicalPostingBlock {
 		}
 	}
 
-	// Even on restore these offsets are reconstructed into anonymous native slabs.
+	private MemorySegment verifiedOffsets() {
+		if (verification != null) {
+			verification.requireVerified();
+		}
+		return offsets;
+	}
+
+	private void recordRead(long start, long offset, int bytes) {
+		if (start != 0) {
+			if (offsets.isMapped()) {
+				LmdbIoTrace.mapped("postingPayload", start, offsets.address() + offset, bytes);
+			} else {
+				LmdbIoTrace.end("postingPayloadNative", start, bytes);
+			}
+		}
+	}
+
 	// Count actual word refills, not decoded IDs or hits in the reader's cached word.
 	private long readLong(int index) {
-		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.beginScalar(0) : 0;
-		long value = offsets.getAtIndex(ValueLayout.JAVA_LONG, index);
-		LmdbIoTrace.end("postingPayloadNative", start, Long.BYTES);
+		var data = verifiedOffsets();
+		long offset = (long) index * Long.BYTES;
+		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.beginScalar(data.address() + offset) : 0;
+		long value = data.get(ValueLayout.JAVA_LONG, offset);
+		recordRead(start, offset, Long.BYTES);
 		return value;
 	}
 
 	private int readInt(int index) {
-		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.beginScalar(0) : 0;
-		int value = offsets.getAtIndex(ValueLayout.JAVA_INT, index);
-		LmdbIoTrace.end("postingPayloadNative", start, Integer.BYTES);
+		var data = verifiedOffsets();
+		long offset = (long) index * Integer.BYTES;
+		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.beginScalar(data.address() + offset) : 0;
+		int value = data.get(ValueLayout.JAVA_INT, offset);
+		recordRead(start, offset, Integer.BYTES);
 		return value;
 	}
 
 	private char readChar(int index) {
-		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.beginScalar(0) : 0;
-		char value = offsets.getAtIndex(ValueLayout.JAVA_CHAR, index);
-		LmdbIoTrace.end("postingPayloadNative", start, Character.BYTES);
+		var data = verifiedOffsets();
+		long offset = (long) index * Character.BYTES;
+		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.beginScalar(data.address() + offset) : 0;
+		char value = data.get(ValueLayout.JAVA_CHAR, offset);
+		recordRead(start, offset, Character.BYTES);
 		return value;
 	}
 
@@ -329,12 +364,14 @@ final class LmdbLexicalPostingBlock {
 				}
 				return;
 			}
+			var data = block.verifiedOffsets();
 			if (!block.packed) {
 				int width = block.width;
-				long copy = LmdbIoTrace.begin();
-				MemorySegment.copy(block.offsets, ValueLayout.JAVA_LONG_UNALIGNED, (long) start * width,
+				long offset = (long) start * width;
+				long copy = LmdbIoTrace.begin(data.address() + offset);
+				MemorySegment.copy(data, ValueLayout.JAVA_LONG_UNALIGNED, offset,
 						ids, 0, Long.SIZE * width / Long.BYTES);
-				LmdbIoTrace.end("postingPayloadNative", copy, Long.SIZE * width);
+				block.recordRead(copy, offset, Long.SIZE * width);
 				if (width != Long.BYTES) {
 					int bits = width * Byte.SIZE;
 					int lanes = Long.BYTES / width;
@@ -350,10 +387,10 @@ final class LmdbLexicalPostingBlock {
 			int descriptor = block.readInt(BASE_BYTES / Integer.BYTES + group);
 			long base = block.readLong(group);
 			int bits = descriptor & 127;
-			long copy = LmdbIoTrace.begin();
-			MemorySegment.copy(block.offsets, ValueLayout.JAVA_LONG, (long) (descriptor >>> 7) * Long.BYTES,
-					ids, 0, bits);
-			LmdbIoTrace.end("postingPayloadNative", copy, (long) bits * Long.BYTES);
+			long offset = (long) (descriptor >>> 7) * Long.BYTES;
+			long copy = LmdbIoTrace.begin(data.address() + offset);
+			MemorySegment.copy(data, ValueLayout.JAVA_LONG, offset, ids, 0, bits);
+			block.recordRead(copy, offset, bits * Long.BYTES);
 			long mask = -1L >>> (Long.SIZE - bits);
 			for (int i = Long.SIZE - 1; i >= 0; i--) {
 				int bit = i * bits;
@@ -416,10 +453,170 @@ final class LmdbLexicalPostingBlock {
 	}
 
 	void writeSnapshot(DataOutput out) throws IOException {
+		if (out instanceof LmdbSnapshotOutput snapshot && snapshot.indexedPostings && ordered && offsets != null
+				&& count >= SLAB_BATCHES) {
+			var writer = new SlabWriter(snapshot, count);
+			oldestFirst(count, writer);
+			writer.flush();
+			return;
+		}
 		oldestFirst(count, block -> {
 			block.writeBatch(out);
 			return true;
 		});
+	}
+
+	// An incomplete worker tail changes subsequent frame cuts. Encode those frames in canonical
+	// order without retaining the full chain. Payload and descriptor are separate streams, so
+	// only a single frame and the current window's directory need staging.
+	static final class ShiftedWriter {
+		private static final int FENCES = WINDOW_BATCHES * (2 * Long.BYTES + 2 + Integer.BYTES);
+		private static final int LEAVES = WINDOW_BATCHES / MAPPED_BATCHES * (Integer.BYTES + 32);
+		static final long SCRATCH = 2L * BATCH_SIZE * Long.BYTES + FENCES + LEAVES + 4096;
+		private final LmdbSnapshotOutput out;
+		final long[] ids = new long[BATCH_SIZE];
+		private final Reader reader = new Reader();
+		private final long[] group = new long[Long.SIZE];
+		private final MemorySegment encoded = MemorySegment.ofArray(new long[BATCH_SIZE]);
+		private final ByteBuffer fences = ByteBuffer.allocate(FENCES);
+		private final ByteBuffer leaves = ByteBuffer.allocate(LEAVES);
+		private int batches;
+		private int bytes;
+
+		ShiftedWriter(LmdbSnapshotOutput out) {
+			this.out = out;
+		}
+
+		// A donor cut can bisect a packed group. Decode each intersecting group once per frame.
+		void copy(LmdbLexicalPostingBlock block, int source, int target, int length) {
+			while (length > 0) {
+				int lane = source % Long.SIZE;
+				int count = Math.min(length, Long.SIZE - lane);
+				reader.readGroup(block, source / Long.SIZE, group);
+				System.arraycopy(group, lane, ids, target, count);
+				source += count;
+				target += count;
+				length -= count;
+			}
+		}
+
+		void append() throws IOException {
+			long base = ids[0];
+			long last = ids[BATCH_SIZE - 1];
+			long varying = 0;
+			for (int i = 1; i < BATCH_SIZE; i++) {
+				LmdbSnapshotCodec.check(Long.compareUnsigned(ids[i - 1], ids[i]) < 0);
+				varying |= base ^ ids[i];
+			}
+			int shift = Long.numberOfTrailingZeros(varying);
+			long span = (last - base) >>> shift;
+			int width = Long.compareUnsigned(span, 65535L) <= 0 ? 2
+					: Long.compareUnsigned(span, 0xffffffffL) <= 0 ? 4 : 8;
+			int length = Math.min(width * BATCH_SIZE, packedBytes(ids, null, 0, shift));
+			if (length < width * BATCH_SIZE) {
+				pack(encoded, ids, null, 0, shift);
+			} else if (width == Long.BYTES) {
+				MemorySegment.copy(ids, 0, encoded, ValueLayout.JAVA_LONG, 0, BATCH_SIZE);
+			} else {
+				for (int i = 0; i < BATCH_SIZE; i++) {
+					long delta = (ids[i] - base) >>> shift;
+					if (width == Character.BYTES) {
+						encoded.setAtIndex(ValueLayout.JAVA_CHAR, i, (char) delta);
+					} else {
+						encoded.setAtIndex(ValueLayout.JAVA_INT, i, (int) delta);
+					}
+				}
+			}
+			out.append(encoded.asSlice(0, length));
+			fences.putLong(base).putLong(last).put((byte) shift).put((byte) width).putInt(length);
+			if (++batches % MAPPED_BATCHES == 0) {
+				bytes += out.finishExtent(leaves);
+			}
+			if (batches == WINDOW_BATCHES) {
+				flush();
+			}
+		}
+
+		void flush() throws IOException {
+			if (batches == 0) {
+				return;
+			}
+			if (batches % MAPPED_BATCHES != 0) {
+				bytes += out.finishExtent(leaves);
+			}
+			out.writeLong(bytes);
+			out.writeByte(MAPPED_SHIFT);
+			out.writeByte(Math.ceilDiv(batches, MAPPED_BATCHES));
+			out.writeShort(batches);
+			out.write(leaves.array(), 0, leaves.position());
+			out.write(fences.array(), 0, fences.position());
+			leaves.clear();
+			fences.clear();
+			batches = 0;
+			bytes = 0;
+		}
+	}
+
+	// Preserve the exact native encoding. One extent contains at most 32 full 4096-ID batches
+	// (1 MiB at the widest encoding). Heap prefixes and unordered chains use the inline codec.
+	private static final class SlabWriter implements Visitor<IOException> {
+		private final LmdbSnapshotOutput out;
+		private final LmdbLexicalPostingBlock[] blocks;
+		private int used;
+		private int leafBytes;
+		private int padded;
+
+		SlabWriter(LmdbSnapshotOutput out, int count) {
+			this.out = out;
+			blocks = new LmdbLexicalPostingBlock[Math.min(count, WINDOW_BATCHES)];
+		}
+
+		@Override
+		public boolean visit(LmdbLexicalPostingBlock block) throws IOException {
+			if (block.offsets == null) {
+				flush();
+				block.writeBatch(out);
+			} else {
+				blocks[used++] = block;
+				leafBytes += Math.toIntExact(block.offsets.byteSize());
+				if (used % MAPPED_BATCHES == 0) {
+					padded += LmdbSnapshotCodec.aligned(leafBytes);
+					leafBytes = 0;
+				}
+				if (used == blocks.length) {
+					flush();
+				}
+			}
+			return true;
+		}
+
+		void flush() throws IOException {
+			if (used == 0) {
+				return;
+			}
+			out.writeLong(padded + LmdbSnapshotCodec.aligned(leafBytes));
+			out.writeByte(MAPPED_SHIFT);
+			out.writeByte(Math.ceilDiv(used, MAPPED_BATCHES));
+			out.writeShort(used);
+			for (int i = 0; i < used; i++) {
+				out.append(blocks[i].verifiedOffsets());
+				if ((i + 1) % MAPPED_BATCHES == 0 || i + 1 == used) {
+					out.finishExtent();
+				}
+			}
+			for (int i = 0; i < used; i++) {
+				var block = blocks[i];
+				out.writeLong(block.base);
+				out.writeLong(block.last);
+				out.writeByte(block.shift);
+				out.writeByte(block.width);
+				out.writeInt(Math.toIntExact(block.offsets.byteSize()));
+				blocks[i] = null;
+			}
+			used = 0;
+			leafBytes = 0;
+			padded = 0;
+		}
 	}
 
 	@FunctionalInterface
@@ -482,7 +679,24 @@ final class LmdbLexicalPostingBlock {
 				long base = in.readLong();
 				int shift = in.readUnsignedByte();
 				int width = in.readUnsignedByte();
+				if (shift == MAPPED_SHIFT && in instanceof LmdbSnapshotInput input && input.indexedPostings) {
+					int batches = input.readUnsignedShort();
+					LmdbSnapshotCodec.check(batches > 0 && batches <= WINDOW_BATCHES && batches <= count - i
+							&& width == Math.ceilDiv(batches, MAPPED_BATCHES)
+							&& base > 0 && base <= (long) batches * BATCH_SIZE * Long.BYTES);
+					var next = readMapped(input, account, current, batches, (int) base);
+					input.restore.mappedPostingBatches += batches;
+					if (current != null) {
+						current.release();
+					}
+					current = next;
+					i += batches - 1;
+					continue;
+				}
 				LmdbSnapshotCodec.check(shift < Long.SIZE && (width == 2 || width == 4 || width == 8));
+				if (in instanceof LmdbSnapshotInput input) {
+					input.restore.inlinePostingBatches++;
+				}
 				if (width == 8) {
 					LmdbSnapshotCodec.read(in, scratch);
 				} else {
@@ -505,6 +719,59 @@ final class LmdbLexicalPostingBlock {
 				current.release();
 			}
 			throw failure;
+		}
+	}
+
+	private static LmdbLexicalPostingBlock readMapped(LmdbSnapshotInput in, LmdbAdjacencyMemoryAccount account,
+			LmdbLexicalPostingBlock previous, int batches, int bytes) throws IOException {
+		var leaves = new LmdbSnapshotInput.Mapping[Math.ceilDiv(batches, MAPPED_BATCHES)];
+		var slab = LmdbLexicalAnchors.readSlab(in, account, bytes, leaves);
+		LmdbLexicalPostingBlock head = null;
+		boolean complete = false;
+		try {
+			int offset = 0;
+			for (int i = 0; i < batches; i++) {
+				var leaf = leaves[i / MAPPED_BATCHES];
+				long base = in.readLong();
+				long last = in.readLong();
+				int shift = in.readUnsignedByte();
+				int width = in.readUnsignedByte();
+				int length = in.readInt();
+				var prior = head == null ? previous : head;
+				LmdbSnapshotCodec.check(shift < Long.SIZE && (width == 2 || width == 4 || width == 8)
+						&& length >= DIRECTORY_BYTES + GROUPS * Long.BYTES && length <= width * BATCH_SIZE
+						&& length % Long.BYTES == 0 && length <= leaf.data().byteSize() - offset
+						&& Long.compareUnsigned(base, last) < 0
+						&& (prior == null || prior.ordered && Long.compareUnsigned(prior.last, base) < 0));
+				var slice = leaf.data().asSlice(offset, length);
+				var charge = LmdbTrigramIndex.reserve(account, HEADER_BYTES);
+				LmdbSnapshotCodec.admit(charge != null);
+				LmdbLexicalPostingBlock next;
+				try {
+					next = new LmdbLexicalPostingBlock(charge, null, null, 0, base, shift, width, prior,
+							true, slab, slice, last, leaf.verification());
+				} catch (RuntimeException | Error failure) {
+					charge.close();
+					throw failure;
+				}
+				if (head != null) {
+					head.release();
+				}
+				head = next;
+				offset += length;
+				if ((i + 1) % MAPPED_BATCHES == 0 || i + 1 == batches) {
+					LmdbSnapshotCodec.check(offset == leaf.data().byteSize());
+					offset = 0;
+				}
+			}
+			complete = true;
+			return head;
+		} finally {
+			if (head == null) {
+				slab.release();
+			} else if (!complete) {
+				head.release();
+			}
 		}
 	}
 

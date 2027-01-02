@@ -163,23 +163,21 @@ final class LmdbGroupMasks implements AutoCloseable {
 				// A lower budget can decline just this field. Consume and validate it either way.
 				long[] target = masks == null ? null : masks.fields[field];
 				int words = LmdbGroupFeatures.words(field);
-				int at = 0;
+				if (target != null) {
+					in.readWords(target);
+				}
 				for (int group = 0; group < groups; group++) {
 					if ((group & 1023) == 0) {
 						LmdbSnapshotCodec.checkCancelled();
 					}
-					for (int word = 0; word < words; word++) {
-						long value = in.readLong();
-						if (target != null) {
-							target[at++] = value;
+					if (target == null) {
+						for (int word = 0; word < words; word++) {
+							in.readLong();
 						}
 					}
-					long coverage = in.readLong();
+					long coverage = target == null ? in.readLong() : target[group * (words + 1) + words];
 					int size = groupSize(pages, starts, group);
 					LmdbSnapshotCodec.check((coverage & ~(-1L >>> (Long.SIZE - size))) == 0);
-					if (target != null) {
-						target[at++] = coverage;
-					}
 				}
 			}
 			LmdbSnapshotCodec.checkCancelled();

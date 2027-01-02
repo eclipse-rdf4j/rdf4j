@@ -104,12 +104,23 @@ class LmdbSnapshotProjectionRepairTest {
 	@ValueSource(strings = { "clean", "domain", "prefix", "suffix", "truncated", "descriptor", "failedRelease" })
 	void refusalAfterAnExtentAuthenticatesEveryByteExactlyOnce(String mode, @TempDir Path directory)
 			throws Exception {
+		refuseProjection(mode, directory, false);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "clean", "domain", "prefix", "suffix", "truncated", "descriptor", "receipt",
+			"failedRelease" })
+	void declinedIndexedProjectionIncludesDeferredPrefix(String mode, @TempDir Path directory) throws Exception {
+		refuseProjection(mode, directory, true);
+	}
+
+	private void refuseProjection(String mode, Path directory, boolean indexed) throws Exception {
 		var account = new LmdbAdjacencyMemoryAccount(1L << 20);
 		var descriptor = new ByteArrayOutputStream();
 		var payload = new ByteArrayOutputStream();
 		int page = 16384;
 		try (var writer = new LmdbSnapshotSection.Writer(new LmdbSnapshotOutput(descriptor, payload), account, 1)) {
-			writer.write(section -> {
+			writer.writeProjection(indexed, section -> {
 				section.writeInt(42);
 				section.write(new byte[70000]);
 				section.projectionPayload().write(new byte[3 * page]);
@@ -122,6 +133,7 @@ class LmdbSnapshotProjectionRepairTest {
 		case "suffix" -> data[data.length - 1]++;
 		case "truncated" -> data = new byte[2 * page];
 		case "descriptor" -> meta[66000]++;
+		case "receipt" -> meta[meta.length - 1]++;
 		}
 		Path file = Files.write(directory.resolve("projection.bin"), data);
 		try (var channel = FileChannel.open(file)) {
@@ -135,21 +147,27 @@ class LmdbSnapshotProjectionRepairTest {
 					while (first.hasRemaining()) {
 						assertThat(channel.read(first)).isPositive();
 					}
-					section.hashProjectionChunk(MemorySegment.ofBuffer(first.flip()));
+					if (indexed) {
+						section.deferredCsfExtent(page);
+					} else {
+						section.hashProjectionChunk(MemorySegment.ofBuffer(first.flip()));
+					}
 					if (mode.equals("domain")) {
 						LmdbSnapshotCodec.admit(false);
 					}
 					throw refusal;
 				};
 				if (mode.equals("clean") || mode.equals("domain")) {
-					reader.readProjection(partial);
+					reader.readProjection(indexed, partial);
+					assertThat(input.restore.skippedPayloadBytes).isEqualTo((indexed ? 3L : 2L) * page);
+					assertThat(input.restore.deferredProjectionBytes).isZero();
 					assertThat(input.read()).isEqualTo(-1);
 					assertThat(channel.position()).isEqualTo(channel.size());
 				} else if (mode.equals("failedRelease")) {
 					refusal.addSuppressed(new IOException("resource cleanup"));
-					assertThatThrownBy(() -> reader.readProjection(partial)).isSameAs(refusal);
+					assertThatThrownBy(() -> reader.readProjection(indexed, partial)).isSameAs(refusal);
 				} else {
-					assertThatIOException().isThrownBy(() -> reader.readProjection(partial));
+					assertThatIOException().isThrownBy(() -> reader.readProjection(indexed, partial));
 				}
 			}
 		}

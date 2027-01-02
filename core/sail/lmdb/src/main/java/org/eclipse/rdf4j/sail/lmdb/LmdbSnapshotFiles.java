@@ -16,12 +16,13 @@ import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.DataOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.lang.foreign.Arena;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.Channels;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
@@ -144,9 +145,16 @@ final class LmdbSnapshotFiles {
 	private final LmdbSnapshotInput.Integrity integrity = new LmdbSnapshotInput.Integrity();
 	private final Path changes;
 	private final LmdbAdjacencyMemoryAccount account;
+	private volatile boolean publicationUncertain;
 
 	boolean descriptorIntact() {
-		return integrity.intact();
+		return !publicationUncertain && integrity.intact();
+	}
+
+	boolean canSeal() {
+		// A posting batch may close its read view from a callback, then resume against pinned slabs.
+		// Observe the final release before checking the outcome of any last verification.
+		return integrity.slabsReleased() && descriptorIntact() && integrity.pricesIntact();
 	}
 
 	// Only the startup reader can authenticate a predecessor. The checkpoint writer owns the links until it
@@ -180,7 +188,7 @@ final class LmdbSnapshotFiles {
 
 	// Two separately modified copies may have the same generation, counts and transaction numbers. Even if
 	// someone exchanges only the triple file between them, the old value seal must not authorize a stale image.
-	// Unsupported filesystems and restored copies simply take the normal build path.
+	// A portable copy supplies its original binding only after independent native verification.
 	byte[] bindFiles(byte[] configuration) throws IOException {
 		return bindFiles(new Configuration(configuration, null, null)).structural();
 	}
@@ -197,17 +205,18 @@ final class LmdbSnapshotFiles {
 		long heap = Runtime.getRuntime().maxMemory();
 		long reserve = LmdbAdjacencyMemoryAccount.lexicalHeapReserve(heap,
 				System.getProperty("rdf4j.query.breaker.warn.free.mb"));
-		String[] inputs = { Long.toString(account.maxBytes()), Long.toString(heap), Long.toString(reserve),
-				pair.triples(), pair.values() };
-		return bind(configuration, inputs);
+		// A nonnumeric first field distinguishes this from the old decimal allowance. Resource limits
+		// still guard the active writer session and every allocation in the reader.
+		byte[] structural = bind(configuration.structural(), "portable-admission-v1", pair.triples(), pair.values());
+		byte[] session = configuration.sessionSettings();
+		if (session != null) {
+			session = bind(session, Long.toString(account.maxBytes()), Long.toString(heap), Long.toString(reserve));
+		}
+		return new Configuration(structural, session,
+				new WriterBinding(configuration.structural(), heap, reserve, pair));
 	}
 
-	private static Configuration bind(Configuration configuration, String[] inputs) {
-		return new Configuration(bind(configuration.structural(), inputs), configuration.sessionSettings(),
-				new WriterBinding(configuration, inputs));
-	}
-
-	private static byte[] bind(byte[] configuration, String[] inputs) {
+	private static byte[] bind(byte[] configuration, String... inputs) {
 		var digest = LmdbSnapshotCodec.sha256();
 		digest.update(configuration);
 		for (String input : inputs) {
@@ -259,21 +268,25 @@ final class LmdbSnapshotFiles {
 		}
 	}
 
-	private record WriterBinding(Configuration original, String[] inputs) {
+	private record WriterBinding(byte[] semantic, long heap, long reserve, LmdbSnapshotClone.Pair pair) {
+		byte[] legacy(long writerMaxBytes) {
+			return bind(semantic, Long.toString(writerMaxBytes), Long.toString(heap), Long.toString(reserve),
+					pair.triples(), pair.values());
+		}
 	}
 
 	// Only the structural digest goes on disk. Settings which may change between
 	// opens must remain stable during a single writer session.
 	record Configuration(byte[] structural, byte[] sessionSettings, WriterBinding writer) {
-		private Configuration atLimit(long writerMaxBytes, long liveMaxBytes) throws IOException {
-			if (writerMaxBytes == liveMaxBytes) {
-				return this;
+		boolean matches(byte[] stored, long writerMaxBytes, long liveMaxBytes) {
+			if (writer == null) {
+				// Opaque callers supply an exact key, with no independent semantic or identity proof.
+				return writerMaxBytes == liveMaxBytes && MessageDigest.isEqual(stored, structural);
 			}
-			// Authenticate the original limit in either direction. All allocations still need live admission.
-			LmdbSnapshotCodec.check(writer != null && writerMaxBytes > 0);
-			String[] original = writer.inputs().clone();
-			original[0] = Long.toString(writerMaxBytes);
-			return bind(writer.original(), original);
+			// The authenticated header recorded the writer's allowance, but old images did not store the
+			// heap or reserve separately. Only an exact reconstruction can accept their legacy digest.
+			return writerMaxBytes > 0 && (MessageDigest.isEqual(stored, structural)
+					|| MessageDigest.isEqual(stored, writer.legacy(writerMaxBytes)));
 		}
 	}
 
@@ -540,9 +553,11 @@ final class LmdbSnapshotFiles {
 					var meta = open(descriptor);
 					var data = open(payload)) {
 				work.phase = "descriptor";
-				var frames = new FrameReader(meta, expected, work.restore, false);
+				var frames = new FrameReader(meta, expected, work.restore, false, budget);
 				work.lexical = routing == null ? null : routing.lexical;
 				var input = new LmdbSnapshotInput(frames, data, work.lexical, work.restore);
+				input.priceSource = payload;
+				input.strictPrices = work.requireExistingPostings;
 				LmdbSnapshotCodec.check(input.readLong() == Role.DESCRIPTOR.marker);
 				LmdbSnapshotCodec.check(input.readInt() == FORMAT);
 				long writerMaxBytes = input.readLong();
@@ -551,8 +566,7 @@ final class LmdbSnapshotFiles {
 				LmdbSnapshotCodec.check(layout == 0 || layout == 1);
 				boolean split = layout == 1;
 				work.phase = "configuration";
-				var keys = configuration.atLimit(writerMaxBytes, account.maxBytes());
-				LmdbSnapshotCodec.check(MessageDigest.isEqual(stored, keys.structural()));
+				LmdbSnapshotCodec.check(configuration.matches(stored, writerMaxBytes, account.maxBytes()));
 				work.phase = "payload";
 				LmdbSnapshotCodec.check(Role.PAYLOAD.matches(data, false));
 				if (!split && routing != null && work.preferred != null) {
@@ -627,6 +641,7 @@ final class LmdbSnapshotFiles {
 				channel.force(true);
 			}
 			file.beginPublication();
+			forcePublication(file);
 		}
 		return hash.digest();
 	}
@@ -700,10 +715,57 @@ final class LmdbSnapshotFiles {
 		return true;
 	}
 
-	private static void publishPair(Staged meta, Staged body, Staged undo, Staged undoBody) throws IOException {
+	// File force precedes rename. Persist the new names and the removal of their staging names
+	// before a digest can participate in native CLEAN. Use the store's platform policy for directory force.
+	private void forcePublication(Staged file) throws IOException {
+		var directory = file.target.getParent();
+		var staging = file.temporary.getParent();
+		try {
+			forceAfterMove(directory);
+			if (!directory.equals(staging)) {
+				forceAfterMove(staging);
+			}
+		} catch (IOException | UnsupportedOperationException failure) {
+			// Even a successful reverse move cannot prove which generation will survive a failed barrier.
+			// Optional reference failures can otherwise return a zero stamp and still authorize the parent.
+			publicationUncertain = true;
+			throw failure;
+		}
+	}
+
+	// The last cancellation point precedes the first rename. A shutdown interrupt can
+	// still close a directory channel during force. Retry that barrier once with a
+	// fresh channel, never the rename, then return the interrupt to the caller.
+	private static void forceAfterMove(Path directory) throws IOException {
+		boolean interrupted = Thread.interrupted();
+		try {
+			try {
+				StoreProperties.forceParentDirectory(directory);
+			} catch (ClosedByInterruptException cancelled) {
+				interrupted = true;
+				Thread.interrupted();
+				try {
+					StoreProperties.forceParentDirectory(directory);
+				} catch (IOException | UnsupportedOperationException failure) {
+					if (failure != cancelled) {
+						failure.addSuppressed(cancelled);
+					}
+					throw failure;
+				}
+			}
+		} finally {
+			if (interrupted) {
+				Thread.currentThread().interrupt();
+			}
+		}
+	}
+
+	private void publishPair(Staged meta, Staged body, Staged undo, Staged undoBody) throws IOException {
+		LmdbSnapshotCodec.check(meta.temporary.getParent().equals(body.temporary.getParent()));
 		meta.beginPublication();
 		try {
 			body.publish();
+			forcePublication(meta);
 		} catch (IOException | UnsupportedOperationException failure) {
 			if (undo != null) {
 				// A shutdown interruption must not cancel the reverse move between the two publications.
@@ -714,14 +776,17 @@ final class LmdbSnapshotFiles {
 					Object current = body.existingKey(body.target, false);
 					if (current != null && current.equals(body.previous)) {
 						undo.publish();
+						forcePublication(undo);
 					} else if (undoBody != null) {
 						// Both original links are available for a verified posting replacement.
 						// Each reverse move must still find the exact successor at its target.
 						undo.checkOwnership();
 						undoBody.publish();
 						undo.publish();
+						forcePublication(undo);
 					}
 				} catch (IOException | UnsupportedOperationException rollback) {
+					publicationUncertain = true;
 					failure.addSuppressed(rollback);
 				} finally {
 					if (interrupted) {
@@ -786,6 +851,7 @@ final class LmdbSnapshotFiles {
 				// allowing that earlier digest to participate in the native clean-close transaction.
 				retained.meta.publish();
 				retained.body.publish();
+				forcePublication(retained.meta);
 			} else {
 				LmdbSnapshotCodec.check(postings == predecessor.postings);
 			}
@@ -828,8 +894,10 @@ final class LmdbSnapshotFiles {
 				MAX_HASH_BYTES + 2L * FRAME);
 				var meta = open(descriptor.resolveSibling(Role.POSTING_META.name));
 				var data = open(payload.resolveSibling(Role.POSTINGS.name))) {
-			var frames = new FrameReader(meta, reference, work.restore, true);
+			var frames = new FrameReader(meta, reference, work.restore, true, budget);
 			var input = new LmdbSnapshotInput(frames, data, work.lexical, work.restore);
+			input.priceSource = payload.resolveSibling(Role.POSTINGS.name);
+			input.strictPrices = work.requireExistingPostings;
 			// The sealed companion may have been built with a different allowance from either reader or parent.
 			LmdbSnapshotCodec.check(input.readLong() == Role.POSTING_META.marker && input.readInt() == FORMAT
 					&& input.readLong() > 0 && MessageDigest.isEqual(parent, input.readNBytes(HASH)));
@@ -924,6 +992,45 @@ final class LmdbSnapshotFiles {
 			}
 			hash.update(buffer.flip());
 			return hash.digest();
+		}
+	}
+
+	// The name is only a locator. Authenticate the exact bytes against the owner descriptor
+	// even if a replacement has taken the same path since the initial channel closed.
+	record PriceLocation(Path file, long offset, byte[] expected, LmdbSnapshotInput.Integrity integrity,
+			boolean strict) {
+		boolean load(char[] entries) throws IOException {
+			var hash = LmdbSnapshotCodec.sha256();
+			var buffer = ByteBuffer.allocate(8192).order(ByteOrder.nativeOrder());
+			try (var channel = open(file)) {
+				LmdbSnapshotCodec.check(offset <= channel.size() - (long) entries.length * Character.BYTES);
+				channel.position(offset);
+				for (int at = 0; at < entries.length;) {
+					int count = Math.min(entries.length - at, buffer.capacity() / Character.BYTES);
+					buffer.clear().limit(count * Character.BYTES);
+					read(channel, buffer);
+					buffer.flip();
+					buffer.asCharBuffer().get(entries, at, count);
+					hash.update(buffer);
+					at += count;
+				}
+			} catch (InterruptedIOException | ClosedByInterruptException cancelled) {
+				throw cancelled;
+			} catch (IOException failure) {
+				// A short or inaccessible backing file can affect the adjacent mapped slabs too.
+				integrity.run();
+				throw failure;
+			}
+			if (MessageDigest.isEqual(expected, hash.digest())) {
+				return true;
+			}
+			// This isolated extent is advisory. Never authorize a new clean seal over known damage.
+			integrity.rejectPrices();
+			if (strict) {
+				throw new IOException("Invalid LMDB posting price directory");
+			}
+			logger.warn("Discarding invalid LMDB posting prices at offset {} in {}", offset, file);
+			return false;
 		}
 	}
 
@@ -1161,21 +1268,23 @@ final class LmdbSnapshotFiles {
 		}
 	}
 
-	final class FrameReader extends InputStream {
-		private final byte[] frame = new byte[FRAME];
+	final class FrameReader extends LmdbSnapshotInput.BufferedDescriptor {
 		private final MessageDigest digest = LmdbSnapshotCodec.sha256();
 		private final FileChannel input;
 		private final ByteBuffer hashes;
 		private final long size;
 		private long remaining;
-		private int offset;
-		private int end;
 
 		private final LmdbSnapshotInput.RestoreWork restore;
 		private final boolean companion;
+		private final LmdbAdjacencyMemoryAccount restoreBudget;
 
-		private FrameReader(FileChannel input, byte[] expected, LmdbSnapshotInput.RestoreWork restore,
-				boolean companion) throws IOException {
+		private boolean failed;
+
+		FrameReader(FileChannel input, byte[] expected, LmdbSnapshotInput.RestoreWork restore,
+				boolean companion, LmdbAdjacencyMemoryAccount restoreBudget) throws IOException {
+			super(FRAME);
+			this.restoreBudget = restoreBudget;
 			this.restore = restore;
 			restore.integrity = integrity;
 			this.companion = companion;
@@ -1200,11 +1309,20 @@ final class LmdbSnapshotFiles {
 			return size - hashes.capacity() - remaining - (end - offset);
 		}
 
+		LmdbDescriptorWords deferRootWords(int words) throws IOException {
+			var column = defer(1, words, restoreBudget);
+			if (column != null) {
+				column.pin(integrity);
+			}
+			return column;
+		}
+
 		// Skip only complete frames inside one fixed-width column. Neighboring control
 		// data is still authenticated by the sequential reader in both boundary frames.
 		LmdbDescriptorWords defer(int rows, int width, LmdbAdjacencyMemoryAccount budget) throws IOException {
+			LmdbSnapshotCodec.check(!failed);
 			long start = position();
-			long length = Math.multiplyExact((long) rows, width * Long.BYTES);
+			long length = Math.multiplyExact((long) rows, (long) width * Long.BYTES);
 			long limit = size - hashes.capacity();
 			LmdbSnapshotCodec.check(length <= limit - start);
 			long next = start + length;
@@ -1249,28 +1367,37 @@ final class LmdbSnapshotFiles {
 			}
 		}
 
+		@Override
+		boolean ensureAvailable() throws IOException {
+			return availableFrame();
+		}
+
 		private boolean availableFrame() throws IOException {
+			LmdbSnapshotCodec.check(!failed);
 			if (offset == end) {
 				if (remaining == 0) {
 					return false;
 				}
 				long started = System.nanoTime();
+				// Never expose unverified bytes on a retry after a short read or hash mismatch.
+				failed = true;
 				end = (int) Math.min(FRAME, remaining);
-				LmdbSnapshotFiles.read(input, ByteBuffer.wrap(frame, 0, end));
-				digest.update(frame, 0, end);
+				LmdbSnapshotFiles.read(input, ByteBuffer.wrap(buffer, 0, end));
+				digest.update(buffer, 0, end);
 				byte[] expected = new byte[HASH];
 				hashes.get(expected);
 				LmdbSnapshotCodec.check(MessageDigest.isEqual(expected, digest.digest()));
 				offset = 0;
 				remaining -= end;
 				restore.verifiedFrame(companion, end, started);
+				failed = false;
 			}
 			return true;
 		}
 
 		@Override
 		public int read() throws IOException {
-			return availableFrame() ? Byte.toUnsignedInt(frame[offset++]) : -1;
+			return availableFrame() ? Byte.toUnsignedInt(buffer[offset++]) : -1;
 		}
 
 		@Override
@@ -1282,7 +1409,7 @@ final class LmdbSnapshotFiles {
 				return -1;
 			}
 			int n = Math.min(length, end - offset);
-			System.arraycopy(frame, offset, bytes, at, n);
+			System.arraycopy(buffer, offset, bytes, at, n);
 			offset += n;
 			return n;
 		}

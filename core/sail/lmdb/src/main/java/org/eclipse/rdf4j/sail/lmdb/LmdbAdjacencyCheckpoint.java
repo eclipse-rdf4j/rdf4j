@@ -58,6 +58,16 @@ final class LmdbAdjacencyCheckpoint {
 	}
 
 	private StartupSeal startupSeal = StartupSeal.UNUSED;
+	// An older view can outlive both a fold and the applier. Keep this fact across replacements.
+	private boolean exposedDeferred;
+
+	private synchronized void beforeExposure(LmdbSnapshotFiles.Work work) throws IOException {
+		LmdbSnapshotCodec.check(files.descriptorIntact());
+		var restore = work.restore;
+		exposedDeferred |= restore.deferredCsfBytes != 0 || restore.deferredLexicalBytes != 0
+				|| restore.deferredDescriptorBytes != 0 || restore.deferredProjectionBytes != 0;
+	}
+
 	// Protect only a clean restore. Never change the canonical writer, journal or live exchange policy.
 	private final LmdbSnapshotRouting preferred = Boolean.getBoolean(PREFIX + "protectRouting")
 			? new LmdbSnapshotRouting(LmdbSnapshotRouting.Mode.AUTOMATIC)
@@ -389,6 +399,7 @@ final class LmdbAdjacencyCheckpoint {
 				if (requireExistingPostings && startupSeal != StartupSeal.DEFERRED) {
 					return null;
 				}
+				beforeExposure(work);
 				if (requireExistingPostings) {
 					startupSeal = StartupSeal.ATTEMPTED;
 				}
@@ -498,7 +509,8 @@ final class LmdbAdjacencyCheckpoint {
 	 * builder visits dictionary values. A refresh only starts on an overlay-free immutable publication.
 	 */
 	synchronized Runnable published(LmdbInMemoryAdjacencyIndex base, long confirmed) {
-		if (stopping || writer != null || startupSeal == StartupSeal.DEFERRED && confirmed == 0
+		if (stopping || !files.descriptorIntact() || writer != null
+				|| startupSeal == StartupSeal.DEFERRED && confirmed == 0
 				|| !base.coverage().isFull() || base.incidenceCount() == 0 || confirmed != base.baseRevision()
 				|| !values.allowsAdjacencyCheckpoint()) {
 			return null;
@@ -520,7 +532,8 @@ final class LmdbAdjacencyCheckpoint {
 
 	// Revision zero is local to this open. The native pair may already contain earlier commits.
 	synchronized boolean needsPostings(LmdbInMemoryAdjacencyIndex base) {
-		return !stopping && writer == null && recoverable != null && recoverable.refersTo(base)
+		return !stopping && files.descriptorIntact() && writer == null
+				&& recoverable != null && recoverable.refersTo(base)
 				&& journal != null && journal.current(0) && journal.size() == 0 && base.baseRevision() == 0
 				&& base.summaries() != null && startupSeal == StartupSeal.ATTEMPTED
 				&& values.allowsAdjacencyCheckpoint();
@@ -534,8 +547,8 @@ final class LmdbAdjacencyCheckpoint {
 	}
 
 	private synchronized void schedule(LmdbInMemoryAdjacencyIndex base, LmdbSnapshotJournal pending, byte[] parent) {
-		if (stopping || pending != journal || writer != null || Thread.currentThread().isInterrupted()
-				|| !base.tryRetain()) {
+		if (stopping || !files.descriptorIntact() || pending != journal || writer != null
+				|| Thread.currentThread().isInterrupted() || !base.tryRetain()) {
 			return;
 		}
 		try {
@@ -572,7 +585,7 @@ final class LmdbAdjacencyCheckpoint {
 	}
 
 	private synchronized boolean current(LmdbSnapshotJournal pending, long cut) {
-		return !stopping && pending == journal && pending.current(cut);
+		return !stopping && files.descriptorIntact() && pending == journal && pending.current(cut);
 	}
 
 	private void offerMapping(LmdbInMemoryAdjacencyIndex base, LmdbSnapshotJournal pending, byte[] written,
@@ -615,6 +628,7 @@ final class LmdbAdjacencyCheckpoint {
 			LmdbSnapshotCodec.checkCancelled();
 			budget.finishMapping();
 			if (current(pending, cut)) {
+				beforeExposure(restored);
 				target.sink()
 						.offer(base, mapped,
 								() -> current(pending, cut) && account.availableBytes() >= target.headroom(), null);
@@ -776,7 +790,9 @@ final class LmdbAdjacencyCheckpoint {
 		} finally {
 			synchronized (this) {
 				if (pending == journal) {
-					if (parent != null) {
+					if (!files.descriptorIntact()) {
+						discard();
+					} else if (parent != null) {
 						if (written != null && parent == descriptorDigest) {
 							// A commit can retain the typed predecessor while its regular replacement
 							// is being written. Only the new files can be referenced after publication.
@@ -829,7 +845,7 @@ final class LmdbAdjacencyCheckpoint {
 	}
 
 	synchronized boolean keepStartupSeal() {
-		return startupSeal == StartupSeal.DEFERRED;
+		return startupSeal == StartupSeal.DEFERRED && files.descriptorIntact();
 	}
 
 	synchronized void discard() {
@@ -841,6 +857,27 @@ final class LmdbAdjacencyCheckpoint {
 			recovered = null;
 			recoverable = null;
 		}
+	}
+
+	// Convert a clean, strictly restored fixture using the normal publication path. Retain the
+	// empty journal so a concurrent confirmation is recorded against the writer's pinned cutoff.
+	synchronized void rewriteForTest(LmdbInMemoryAdjacencyIndex base) {
+		if (stopping || writer != null || !files.writesSplit() || !files.descriptorIntact()
+				|| startupSeal != StartupSeal.ATTEMPTED || descriptorDigest == null || recoverable != null
+				|| journal == null || !journal.current(0) || journal.size() != 0 || base.baseRevision() != 0
+				|| !base.coverage().isFull() || base.lexicalPending() || base.lacksSummaries()
+				|| base.summaries() == null || base.summaries().needsPostings()
+				|| recovered != null && recovered.refusedRanks || !values.allowsAdjacencyCheckpoint()) {
+			throw new IllegalStateException("Expected a complete restored checkpoint without pending changes");
+		}
+		schedule(base, journal, null);
+		if (writer == null) {
+			throw new IllegalStateException("Could not pin the restored checkpoint");
+		}
+		// The writer publishes under this same lock. Never bind the old companion to its new primary.
+		startupSeal = StartupSeal.SUPERSEDED;
+		descriptorDigest = null;
+		recovered = null;
 	}
 
 	synchronized boolean idleForTest() {
@@ -881,15 +918,23 @@ final class LmdbAdjacencyCheckpoint {
 	}
 
 	/** The existing clean marker will bind these two digests to the final native pair in the very same transaction. */
-	synchronized byte[] finish(long finalRevision) {
-		if (finalRevision == 0 && (startupSeal == StartupSeal.UNUSED || startupSeal == StartupSeal.DEFERRED)) {
+	byte[] finish(long finalRevision) {
+		return finish(finalRevision, false);
+	}
+
+	synchronized byte[] finish(long finalRevision, boolean retainedReaders) {
+		// A retained iterator can still discover damage after the native CLEAN transaction. Its lease
+		// belongs to the reader, so neither wait for it under shutdown locks nor certify unread bytes.
+		boolean canSeal = files.canSeal() && !(retainedReaders && exposedDeferred);
+		if (canSeal && finalRevision == 0
+				&& (startupSeal == StartupSeal.UNUSED || startupSeal == StartupSeal.DEFERRED)) {
 			// Until clean close an unused checkpoint still owns the right to try restoring the image.
 			// The paired store must verify the native commit before carrying forward the startup seal.
 			startupSeal = StartupSeal.DEFERRED;
 			return null;
 		}
 		try {
-			if (descriptorDigest == null || !files.descriptorIntact()
+			if (descriptorDigest == null || !canSeal
 					|| !journal.current(finalRevision) || !values.allowsAdjacencyCheckpoint()) {
 				return null;
 			}
@@ -912,6 +957,9 @@ final class LmdbAdjacencyCheckpoint {
 					: files.saveJournal(journal.contents(),
 							sameParent && recovered.replayable && journal.size() > 0 ? recovered.digest : null);
 			byte[] seal = ByteBuffer.allocate(64).put(descriptorDigest).put(suffixDigest).array();
+			if (!files.canSeal()) {
+				return null;
+			}
 			values.prepareAdjacencyBinding(writerBinding);
 			return seal;
 		} catch (IOException | UnsupportedOperationException failure) {

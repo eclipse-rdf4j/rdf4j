@@ -173,7 +173,10 @@ class LmdbSnapshotBudgetTest {
 							.isEqualTo(phase.equals("create") || phase.equals("recycled") ? 512L : 0L);
 				}
 			} finally {
-				System.clearProperty(WARN);
+				// Only undo this fixture's forced refusal. Other phases inherit the JVM's startup policy.
+				if (reserve) {
+					System.clearProperty(WARN);
+				}
 			}
 			try (var connection = repo.getConnection()) {
 				var vf = connection.getValueFactory();

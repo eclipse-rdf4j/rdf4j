@@ -669,6 +669,15 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	// maintenance requests
 	// ------------------------------------------------------------------
 
+	void rewriteCheckpointForTest() {
+		var state = applierState();
+		if (!requireRestore || checkpoint == null || state.status() != AdjacencyState.Status.SERVING
+				|| state.base() == null || state.overlays() != null || log.headRevision() != 0) {
+			throw new IllegalStateException("Expected a strictly restored base without overlays");
+		}
+		checkpoint.rewriteForTest(state.base());
+	}
+
 	boolean checkpointIdleForTest() {
 		return checkpoint.idleForTest();
 	}
@@ -2601,7 +2610,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				captureExecutor.shutdown();
 				accelerationExecutor.shutdownNow();
 				if (checkpoint != null) {
-					closedCheckpoint = checkpoint.finish(tripleStore.getDataRevision());
+					closedCheckpoint = checkpoint.finish(tripleStore.getDataRevision(), activeViews.get() != 0);
 				}
 				stopped = true;
 			}
@@ -2668,7 +2677,14 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		if (!acquisition.exact()) {
 			return fallback(snapshotRevision, acquisition.reason(), lifetimeId);
 		}
+		// Pair this registration with stopWorkers' volatile close and final view count. A reader arriving
+		// after the count may hold an acquisition, but must not see any mapped data through it.
+		activeViews.incrementAndGet();
+		boolean transferred = false;
 		try {
+			if (closed) {
+				return fallback(snapshotRevision, FallbackReason.DISABLED, lifetimeId);
+			}
 			PendingTable[] pending = new PendingTable[acquisition.pending().size()];
 			for (int i = 0; i < pending.length; i++) {
 				pending[i] = (PendingTable) acquisition.pending().get(i);
@@ -2680,11 +2696,16 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			}
 			LmdbAdjacencyReadView view = LmdbAdjacencyReadView.exact(snapshotRevision, acquisition, projection,
 					this::onViewClosed, lifetimeId);
-			activeViews.incrementAndGet();
+			transferred = true;
 			return view;
-		} catch (RuntimeException | Error failure) {
-			acquisition.close();
-			throw failure;
+		} finally {
+			if (!transferred) {
+				try {
+					acquisition.close();
+				} finally {
+					onViewClosed();
+				}
+			}
 		}
 	}
 

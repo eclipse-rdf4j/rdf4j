@@ -57,7 +57,7 @@ final class CsfDomainInterner {
 		}
 		remaining--;
 		if (node.route != null && node.route.domain.hashCode() == domain.hashCode()
-				&& node.route.domain.equals(domain)) {
+				&& node.route.domain.canShareWith(domain)) {
 			return node.route.domain;
 		}
 		// Favor neighboring predicates when many subtrees share the same hint. A miss only costs sharing.

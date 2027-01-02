@@ -14,14 +14,186 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.SplittableRandom;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
 class LmdbPostingBlockDecoderTest {
+	@ParameterizedTest
+	@CsvSource({ "3,33,false", "65537,33,false", "137438953473,33,false", "137438953473,33,true",
+			"3,1025,true", "3,1025,false" })
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", value = "true")
+	void shiftedFramesShareMappingButVerifyLeavesIndependently(long step, int batches, boolean corrupt,
+			@TempDir Path root) throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var descriptor = new ByteArrayOutputStream();
+		var payload = new ByteArrayOutputStream();
+		long first = Long.MIN_VALUE - (16L * 4096 + 1537) * step;
+		try (var writer = new LmdbSnapshotSection.Writer(new LmdbSnapshotOutput(descriptor, payload), account, 1)) {
+			writer.writePostings(section -> {
+				var frames = new LmdbLexicalPostingBlock.ShiftedWriter(section);
+				for (int b = 0; b < batches; b++) {
+					for (int i = 0; i < frames.ids.length; i++) {
+						frames.ids[i] = first + (b * 4096 + i) * step;
+					}
+					frames.append();
+				}
+				frames.flush();
+			});
+		}
+		var bytes = payload.toByteArray();
+		if (corrupt) {
+			bytes[bytes.length - 1] ^= 1;
+		}
+		var path = Files.write(root.resolve("shifted.bin"), bytes);
+		var loaded = new LmdbLexicalPostingBlock[1];
+		try {
+			LmdbSnapshotInput input;
+			try (var file = FileChannel.open(path)) {
+				input = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), file);
+				try (var reader = new LmdbSnapshotSection.Reader(input, account, 1)) {
+					reader.read(section -> loaded[0] = LmdbLexicalPostingBlock.readSnapshot(section,
+							account, batches, new long[4096], true));
+				}
+				assertThat(file.position()).isEqualTo(file.size());
+			}
+			assertThat(input.restore.postingWindows).isEqualTo(Math.ceilDiv(batches, 1024));
+			assertThat(input.restore.postingLeaves).isEqualTo(Math.ceilDiv(batches, 32));
+			assertThat(input.restore.mappedPostingBatches).isEqualTo(batches);
+			assertThat(input.restore.inlinePostingBatches).isZero();
+			var head = loaded[0];
+			assertThat(head.oldest().id(0)).isEqualTo(first);
+			assertThat(input.restore.integrity.intact()).isTrue();
+			if (corrupt) {
+				assertThatThrownBy(() -> head.id(0)).isInstanceOf(UncheckedIOException.class);
+				assertThat(input.restore.integrity.intact()).isFalse();
+			} else {
+				for (var block = head; block != null; block = block.previous) {
+					for (int i = 0; i < 4096; i++) {
+						assertThat(block.id(i)).isEqualTo(first + ((block.count - 1) * 4096 + i) * step);
+					}
+				}
+			}
+		} finally {
+			if (loaded[0] != null) {
+				loaded[0].release();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void rejectsDisorderedShiftedFrameBeforeWritingPayload() {
+		var payload = new ByteArrayOutputStream();
+		var frames = new LmdbLexicalPostingBlock.ShiftedWriter(
+				new LmdbSnapshotOutput(new ByteArrayOutputStream(), payload));
+		Arrays.setAll(frames.ids, i -> i);
+		frames.ids[4095] = 4094;
+		assertThatThrownBy(frames::append).isInstanceOf(IOException.class);
+		frames.ids[4095] = 1;
+		assertThatThrownBy(frames::append).isInstanceOf(IOException.class);
+		assertThat(payload.size()).isZero();
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "33,false", "33,true", "1025,true" })
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", value = "true")
+	void orderedChainAuthenticatesOnlyTheSelectedSlab(int batches, boolean corrupt, @TempDir Path root)
+			throws Exception {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var descriptor = new ByteArrayOutputStream();
+		var payload = new ByteArrayOutputStream();
+		long[] ids = new long[4096];
+		LmdbLexicalPostingBlock chain = null;
+		try (var writer = new LmdbSnapshotSection.Writer(new LmdbSnapshotOutput(descriptor, payload), account, 1)) {
+			for (int b = 0; b < batches; b++) {
+				for (int i = 0; i < ids.length; i++) {
+					ids[i] = 3L * (b * ids.length + i);
+				}
+				var next = LmdbLexicalPostingBlock.seal(account, ids, chain, true);
+				assertThat(next).isNotNull();
+				if (chain != null) {
+					chain.release();
+				}
+				chain = next;
+			}
+			writer.writePostings(chain::writeSnapshot);
+			writer.write(section -> section.writeLong(1234));
+		} finally {
+			if (chain != null) {
+				chain.release();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		byte[] bytes = payload.toByteArray();
+		assertThat(bytes.length).isGreaterThan(16384);
+		if (corrupt) {
+			bytes[0] ^= 1;
+		}
+		var path = Files.write(root.resolve("blocks.bin"), bytes);
+		var loaded = new LmdbLexicalPostingBlock[1];
+		try {
+			LmdbSnapshotInput input;
+			try (var file = FileChannel.open(path)) {
+				input = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), file);
+				try (var reader = new LmdbSnapshotSection.Reader(input, account, 1)) {
+					reader.read(section -> loaded[0] = LmdbLexicalPostingBlock.readSnapshot(section,
+							account, batches, new long[4096], true));
+					reader.read(section -> assertThat(section.readLong()).isEqualTo(1234));
+				}
+				assertThat(input.restore.deferredLexicalBytes).isEqualTo(bytes.length);
+				assertThat(input.restore.postingWindows).isEqualTo(Math.ceilDiv(batches, 1024));
+				assertThat(input.restore.postingLeaves).isEqualTo(Math.ceilDiv(batches, 32));
+				assertThat(input.restore.mappedPostingBatches).isEqualTo(batches);
+				assertThat(input.restore.inlinePostingBatches).isZero();
+				assertThat(file.position()).isEqualTo(file.size());
+			}
+			var head = loaded[0];
+			assertThat(head.count).isEqualTo(batches);
+			assertThat(head.id(0)).isEqualTo(ids[0]);
+			assertThat(input.restore.integrity.intact()).isTrue();
+			var reader = new LmdbLexicalPostingBlock.Reader();
+			var group = new long[64];
+			if (corrupt) {
+				var first = head.oldest();
+				assertThatThrownBy(() -> reader.readGroup(first, 0, group))
+						.isInstanceOf(UncheckedIOException.class);
+				assertThatThrownBy(() -> first.id(0)).isInstanceOf(UncheckedIOException.class);
+				assertThat(input.restore.integrity.intact()).isFalse();
+			} else {
+				for (var block = head; block != null; block = block.previous) {
+					for (int g = 0; g < 64; g++) {
+						reader.readGroup(block, g, group);
+						for (int i = 0; i < group.length; i++) {
+							int index = g * 64 + i;
+							long expected = 3L * ((block.count - 1) * 4096 + index);
+							assertThat(group[i]).isEqualTo(expected);
+							assertThat(block.id(index)).isEqualTo(expected);
+						}
+					}
+				}
+			}
+		} finally {
+			if (loaded[0] != null) {
+				loaded[0].release();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	@Test
 	void rejectsPrefixesOutsideTheSealedBlock() {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);

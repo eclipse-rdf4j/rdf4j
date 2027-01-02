@@ -23,6 +23,7 @@ import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -355,15 +356,214 @@ class ImmutablePagedQuadCsfIndexTest {
 		}
 	}
 
-	@Test
-	void firstPageVerifiesOnlyItsBodyInterval(@TempDir Path directory) throws Exception {
-		var budget = new TrackingBudget();
+	private static List<Row> rangedRows() {
+		return rangedRows(128);
+	}
+
+	private static List<Row> rangedRows(int count) {
 		var random = new Random(176);
 		List<Row> rows = new ArrayList<>();
-		for (int i = 0; i < 128; i++) {
+		for (int i = 0; i < count; i++) {
 			long[] values = random.longs(4096, 1, 1L << 55).sorted().map(value -> id(1, value)).toArray();
 			rows.add(new Row(id(1, 1 + i), values, new long[values.length]));
 		}
+		return rows;
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 64, 256, 1024, 4096 })
+	void checkpointIntervalTravelsWithTheImage(int kib, @TempDir Path directory) throws IOException {
+		int interval = kib << 10;
+		var budget = new TrackingBudget();
+		var path = directory.resolve("geometry");
+		var metadata = new ByteArrayOutputStream();
+		try (var index = build(1, 0, 0, rangedRows(256))) {
+			var receipt = new ImmutablePagedQuadCsfIndex.Handover(index, 0);
+			try (var output = Files.newOutputStream(path);
+					var writer = new CsfCheckpoint.Writer(new DataOutputStream(metadata), output, false, true,
+							interval)) {
+				writer.shards(index, receipt);
+			}
+			var descriptor = metadata.toByteArray();
+			var fields = ByteBuffer.wrap(descriptor);
+			assertThat(fields.getInt()).isZero();
+			if (kib != 1024) {
+				assertThat(fields.getInt()).isZero();
+				assertThat(fields.getInt()).isEqualTo(interval);
+				byte[] invalid = descriptor.clone();
+				ByteBuffer.wrap(invalid).putInt(8, 128 << 10);
+				try (var channel = FileChannel.open(path);
+						var reader = new CsfCheckpoint.Reader(new DataInputStream(new ByteArrayInputStream(invalid)),
+								channel, budget)) {
+					assertThatThrownBy(() -> reader.shards(index.shardCount(), false)).isInstanceOf(IOException.class);
+					assertThat(channel.position()).isZero();
+				}
+			}
+			assertThat(fields.getInt()).isEqualTo(index.shardCount());
+			byte[] bytes = Files.readAllBytes(path);
+			assertThat(fields.getInt()).isEqualTo(bytes.length);
+			int prefix = fields.getInt();
+			assertThat(bytes.length - prefix).isGreaterThan(interval);
+			try (var channel = FileChannel.open(path);
+					var input = new DataInputStream(new ByteArrayInputStream(descriptor));
+					var reader = new CsfCheckpoint.Reader(input, channel, budget)) {
+				reader.shards(index.shardCount(), false);
+				assertThat(input.read()).isEqualTo(-1);
+				long before = CsfPageTestAccess.verifiedOnDemandBytes();
+				var first = reader.shards[0];
+				assertThat(first.rowAt(0, 0)).isEqualTo(index.shardAt(0).rowAt(0, 0));
+				assertThat(CsfPageTestAccess.verifiedOnDemandBytes() - before).isEqualTo(interval);
+				for (var shard : reader.shards) {
+					shard.routeBytes();
+				}
+				assertThat(CsfPageTestAccess.verifiedOnDemandBytes() - before).isEqualTo(bytes.length - prefix);
+			}
+			assertThat(budget.liveBytes.get()).isZero();
+			bytes[bytes.length - 1] ^= 1;
+			Files.write(path, bytes);
+			try (var channel = FileChannel.open(path)) {
+				assertThatThrownBy(() -> receipt.advance(index, channel, budget)).isInstanceOf(IOException.class);
+				assertThat(receipt.hasNext()).isTrue();
+			}
+			assertThat(budget.liveBytes.get()).isZero();
+			bytes[bytes.length - 1] ^= 1;
+			Files.write(path, bytes);
+			try (var channel = FileChannel.open(path); var mapped = receipt.advance(index, channel, budget)) {
+				assertThat(mapped.pageCount()).isEqualTo(index.pageCount());
+				assertThat(receipt.hasNext()).isFalse();
+			}
+			assertThat(budget.liveBytes.get()).isZero();
+		}
+	}
+
+	@Test
+	void shortBodyKeepsOneLeafWithAnExplicitInterval(@TempDir Path directory) throws IOException {
+		var budget = new TrackingBudget();
+		var path = directory.resolve("single");
+		var metadata = new ByteArrayOutputStream();
+		try (var index = build(1, 0, 0, irregularRows(100))) {
+			var receipt = new ImmutablePagedQuadCsfIndex.Handover(index, 0);
+			try (var output = Files.newOutputStream(path);
+					var writer = new CsfCheckpoint.Writer(new DataOutputStream(metadata), output, false, true,
+							4 << 20)) {
+				writer.shards(index, receipt);
+			}
+			var descriptor = metadata.toByteArray();
+			int prefix = ByteBuffer.wrap(descriptor).getInt(20);
+			long body = Files.size(path) - prefix;
+			assertThat(body).isBetween(1L, (4L << 20) - 1);
+			for (boolean preload : new boolean[] { true, false }) {
+				try (var channel = FileChannel.open(path);
+						var input = new DataInputStream(new ByteArrayInputStream(descriptor));
+						var reader = new CsfCheckpoint.Reader(input, channel, budget, preload)) {
+					reader.shards(index.shardCount(), false);
+					assertThat(input.read()).isEqualTo(-1);
+					long before = CsfPageTestAccess.verifiedOnDemandBytes();
+					assertThat(reader.shards[0].validatedPageAddress(0)).isNotZero();
+					assertThat(CsfPageTestAccess.verifiedOnDemandBytes() - before).isEqualTo(body);
+				}
+				assertThat(budget.liveBytes.get()).isZero();
+			}
+			try (var channel = FileChannel.open(path); var mapped = receipt.advance(index, channel, budget)) {
+				assertThat(mapped.pageCount()).isEqualTo(index.pageCount());
+			}
+			assertThat(budget.liveBytes.get()).isZero();
+			var damaged = Files.readAllBytes(path);
+			damaged[prefix - 1] ^= 1;
+			Files.write(path, damaged);
+			try (var channel = FileChannel.open(path);
+					var input = new DataInputStream(new ByteArrayInputStream(descriptor));
+					var reader = new CsfCheckpoint.Reader(input, channel, budget, false)) {
+				assertThatThrownBy(() -> reader.shards(index.shardCount(), false)).isInstanceOf(IOException.class);
+			}
+			assertThat(budget.liveBytes.get()).isZero();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "offset", "radix", "size" })
+	@SetSystemProperty(key = SHARD_TARGET_PAGES_PROPERTY, value = "4")
+	void mappedShardChecksItsOffsetsOnlyBeforeExposingAnAddress(String damage, @TempDir Path directory)
+			throws IOException {
+		var budget = new TrackingBudget();
+		var path = directory.resolve("indexed-band");
+		var metadata = new ByteArrayOutputStream();
+		try (var index = build(1, 0, 0, rangedRows())) {
+			try (var output = Files.newOutputStream(path);
+					var writer = new CsfCheckpoint.Writer(new DataOutputStream(metadata), output, false, true)) {
+				writer.shards(index, null);
+			}
+			byte[] descriptor = metadata.toByteArray();
+			ByteBuffer fields = ByteBuffer.wrap(descriptor);
+			int shards = fields.getInt(4);
+			assertThat(shards).isEqualTo(index.shardCount()).isGreaterThan(1);
+			byte[] bytes = Files.readAllBytes(path);
+			int prefix = fields.getInt(12);
+			int digest = descriptor.length - (1 + Math.ceilDiv(bytes.length - prefix, 1 << 20)) * 32;
+			int table = digest - shards * 16;
+			byte[] truncated = descriptor.clone();
+			ByteBuffer.wrap(truncated).putInt(table, 8);
+			try (var channel = FileChannel.open(path, StandardOpenOption.READ);
+					var reader = new CsfCheckpoint.Reader(new DataInputStream(new ByteArrayInputStream(truncated)),
+							channel, budget)) {
+				assertThatThrownBy(() -> reader.shards(shards, false)).isInstanceOf(IOException.class);
+			}
+			assertThat(budget.liveBytes.get()).isZero();
+
+			// Recompute the digest so only structural checks can detect the corrupt directory.
+			int second = fields.getInt(table);
+			var route = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+			int pages = route.getInt(second + 8);
+			assertThat(pages).isGreaterThan(1);
+			int radix = second + 64 + pages * 32;
+			int summaries = Math.toIntExact((radix + CsfRadixDirectory.nativeShortBoundsBytes(pages) + 7) & ~7L);
+			switch (damage) {
+			case "offset" -> route.putLong(second + 64, Long.MAX_VALUE);
+			case "radix" -> route.putShort(radix, (short) -1);
+			case "size" -> route.putInt(summaries + 28 * pages, Integer.MAX_VALUE);
+			}
+			Files.write(path, bytes);
+			var hash = CsfCheckpoint.digest();
+			hash.update(bytes, 0, prefix);
+			System.arraycopy(hash.digest(), 0, descriptor, digest, 32);
+			try (var channel = FileChannel.open(path, StandardOpenOption.READ);
+					var reader = new CsfCheckpoint.Reader(new DataInputStream(new ByteArrayInputStream(descriptor)),
+							channel, budget)) {
+				reader.shards(shards, false);
+				var first = reader.shards[0];
+				var bad = reader.shards[1];
+				first.checkSnapshotRoots(null, 0);
+				bad.checkSnapshotRoots(null, first.rowCount());
+				assertThat(first.routingPending()).isTrue();
+				assertThat(bad.routingPending()).isTrue();
+				assertThat(first.pageFirstRow(0)).isEqualTo(index.shardAt(0).pageFirstRow(0));
+				assertThat(first.kindWeights(true, null)).isEqualTo(index.shardAt(0).kindWeights(true, null));
+				assertThat(first.routingPending()).isTrue();
+				long before = CsfPageTestAccess.verifiedOnDemandBytes();
+				assertThat(first.rowAt(0, 0)).isEqualTo(index.shardAt(0).rowAt(0, 0));
+				assertThat(first.routingPending()).isFalse();
+				// The first two four-page shards fit in the first leaf. Drain all other leaves
+				// before the bad offset is discovered. Quarantine must still cover the region.
+				for (int i = 2; i < shards; i++) {
+					reader.shards[i].routeBytes();
+				}
+				assertThat(CsfPageTestAccess.verifiedOnDemandBytes() - before).isEqualTo(bytes.length - prefix);
+				assertThat(bad.routingPending()).isTrue();
+				if (damage.equals("radix")) {
+					assertThatThrownBy(() -> bad.floorPage(bad.firstRow())).isInstanceOf(UncheckedIOException.class);
+				}
+				assertThatThrownBy(() -> bad.validatedPageAddress(0)).isInstanceOf(UncheckedIOException.class);
+				assertThatThrownBy(bad::routeBytes).isInstanceOf(UncheckedIOException.class);
+				assertThatThrownBy(() -> first.validatedPageAddress(0)).isInstanceOf(UncheckedIOException.class);
+			}
+			assertThat(budget.liveBytes.get()).isZero();
+		}
+	}
+
+	@Test
+	void firstPageVerifiesOnlyItsBodyInterval(@TempDir Path directory) throws Exception {
+		var budget = new TrackingBudget();
+		var rows = rangedRows();
 		var path = directory.resolve("band");
 		var metadata = new ByteArrayOutputStream();
 		try (var index = build(1, 0, 0, rows)) {
@@ -378,6 +578,7 @@ class ImmutablePagedQuadCsfIndexTest {
 							new DataInputStream(new ByteArrayInputStream(metadata.toByteArray())), channel, budget)) {
 				reader.shards(index.shardCount(), false);
 				var page = new CompactCsfPageReader();
+				assertThat(reader.shards[0].routingPending()).isTrue();
 				long before = CsfPageTestAccess.verifiedOnDemandBytes();
 				Thread.currentThread().interrupt();
 				try {
@@ -388,6 +589,7 @@ class ImmutablePagedQuadCsfIndexTest {
 					Thread.interrupted();
 				}
 				assertThat(CsfPageTestAccess.verifiedOnDemandBytes()).isEqualTo(before);
+				assertThat(reader.shards[0].routingPending()).isTrue();
 				try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
 					var requests = LongStream.range(0, 12)
 							.mapToObj(i -> workers.submit(() -> {
@@ -401,6 +603,7 @@ class ImmutablePagedQuadCsfIndexTest {
 					}
 				}
 				reader.shards[0].page(0, page);
+				assertThat(reader.shards[0].routingPending()).isFalse();
 				assertThat(page.firstNeighbor()).isEqualTo(rows.get(0).neighbours[0]);
 				assertThat(CsfPageTestAccess.verifiedOnDemandBytes() - before).isEqualTo(1L << 20);
 				reader.shards[0].page(0, page);
@@ -459,9 +662,24 @@ class ImmutablePagedQuadCsfIndexTest {
 			assertThat(mapped.pageCount()).isEqualTo(index.pageCount());
 			assertThat(handover.hasNext()).isFalse();
 		}
-		// Recreate the prior split encoding with one SHA-256 covering the entire body.
+		// Recreate the prior ranged encoding without shard bounds, then the original split
+		// encoding with one SHA-256 covering the entire body.
 		int hashes = Math.ceilDiv(body, 1 << 20);
-		byte[] legacy = Arrays.copyOf(metadata, metadata.length - 32 * (hashes - 1));
+		int tableBytes = 16 * index.shardCount();
+		int digestOffset = metadata.length - (hashes + 1) * 32;
+		byte[] ranged = Arrays.copyOf(metadata, metadata.length - tableBytes);
+		ByteBuffer.wrap(ranged).putInt(4, -index.shardCount());
+		System.arraycopy(metadata, digestOffset, ranged, digestOffset - tableBytes, (hashes + 1) * 32);
+		try (var channel = FileChannel.open(path, StandardOpenOption.READ);
+				var reader = new CsfCheckpoint.Reader(new DataInputStream(new ByteArrayInputStream(ranged)),
+						channel, budget)) {
+			reader.shards(index.shardCount(), false);
+			assertThat(reader.shards[0].routingPending()).isFalse();
+			long before = CsfPageTestAccess.verifiedOnDemandBytes();
+			assertThat(reader.shards[0].validatedPageAddress(0)).isNotZero();
+			assertThat(CsfPageTestAccess.verifiedOnDemandBytes() - before).isEqualTo(1L << 20);
+		}
+		byte[] legacy = Arrays.copyOf(ranged, ranged.length - 32 * (hashes - 1));
 		ByteBuffer.wrap(legacy).putInt(Integer.MIN_VALUE);
 		var digest = CsfCheckpoint.digest();
 		digest.update(bytes, prefix, body);
@@ -872,6 +1090,20 @@ class ImmutablePagedQuadCsfIndexTest {
 			assertThat(cursor.edgeCount()).isEqualTo(neighbors.length);
 			assertThat(cursor.distinctNeighborCount()).isEqualTo(trailingNeighbors + 1L);
 			assertThat(cursor.advance()).isFalse();
+		}
+	}
+
+	@Test
+	void singlePageLookupRejectsFenceMissBeforeBindingPayload() {
+		var rows = irregularRows(10);
+		try (var index = build(1, 0, 0, rows); var lookup = index.partitionLookup(0, 0)) {
+			assertThat(index.pageCount()).isOne();
+			assertThat(lookup.hasPackedCursor()).isFalse();
+			assertThat(lookup.find(rows.get(0).row - 1)).isZero();
+			assertThat(lookup.find(rows.get(9).row + 1)).isZero();
+			assertThat(lookup.hasPackedCursor()).isFalse();
+			assertThat(lookup.find(rows.get(3).row)).isPositive();
+			assertThat(lookup.hasPackedCursor()).isTrue();
 		}
 	}
 

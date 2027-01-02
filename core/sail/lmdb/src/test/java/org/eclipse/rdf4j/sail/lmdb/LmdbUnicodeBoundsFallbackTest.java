@@ -32,6 +32,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
@@ -47,6 +48,214 @@ class LmdbUnicodeBoundsFallbackTest {
 	private static final String ALIAS = ".+)";
 	private static final long SMALL = 256L + (1 << 14) * Character.BYTES;
 	private static final long FULL = 256L + (1 << 18) * Character.BYTES;
+
+	private enum PriceCase {
+		INTACT,
+		STRICT_DAMAGE,
+		OPTIONAL_DAMAGE,
+		TAIL_DAMAGE,
+		HEAP,
+		PRESSURE
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalSuccessorBits", value = "5")
+	void mappedAnchorTailsPreserveSuccessorPositions(@TempDir Path directory) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		Path file = directory.resolve("tagged");
+		var descriptor = new ByteArrayOutputStream();
+		var expected = new HashSet<Long>();
+		try (var owner = new LmdbLexicalAnchors(account);
+				var data = Files.newOutputStream(file);
+				var out = new LmdbSnapshotOutput(descriptor, data);
+				var writer = new LmdbSnapshotSection.Writer(out, account, 7)) {
+			// Promote before the first rollover. Both grams also occur in each decoy.
+			// Only the successor of "helme" separates it from a true match.
+			for (int group = 64; group < 4160; group++) {
+				add(owner, id(group, 0), "quiet");
+			}
+			for (int group = 0; group < 48; group++) {
+				for (int offset = 0; offset < 1900; offset++) {
+					boolean hit = offset == 1 || offset == 1899;
+					long key = id(group, offset);
+					add(owner, key, hit ? "helmea" : "helmeb!elmea");
+					if (hit) {
+						expected.add(key);
+					}
+				}
+			}
+			owner.sealWorker();
+			assertThat(drain(owner, "helmea")).isEqualTo(expected);
+			writer.writePostings(owner::writeSnapshot);
+		}
+		try (var copy = new LmdbLexicalAnchors(account);
+				var data = FileChannel.open(file);
+				var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), data);
+				var reader = new LmdbSnapshotSection.Reader(in, account, 7)) {
+			reader.read(copy::readSnapshot);
+			long sealedEntries = 4096L + 48L * (1900 * 3 - 2 - 4096);
+			assertThat(in.restore.mappedAnchorTailBytes).isEqualTo(sealedEntries * Integer.BYTES);
+			assertThat(drain(copy, "helmea")).isEqualTo(expected);
+			assertThat(drain(copy, "helme")).hasSize(48 * 1900);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@EnumSource(value = PriceCase.class, mode = EnumSource.Mode.EXCLUDE, names = "HEAP")
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	void indexedPricesAreVerifiedBeforeUseWithoutOpeningPostingSlabs(PriceCase scenario, @TempDir Path directory)
+			throws IOException {
+		checkPrices(scenario, directory);
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "false")
+	void heapOnlySegmentsDoNotPersistUnusedPrices(@TempDir Path directory) throws IOException {
+		checkPrices(PriceCase.HEAP, directory);
+	}
+
+	private static void checkPrices(PriceCase scenario, Path directory) throws IOException {
+		var descriptor = new ByteArrayOutputStream();
+		Path file = directory.resolve("indexed");
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		LexicalPostingProfile expected;
+		boolean mapped = scenario != PriceCase.HEAP;
+		try (var owner = LmdbLexicalAnchors.regions(account, true);
+				var data = Files.newOutputStream(file);
+				var out = new LmdbSnapshotOutput(descriptor, data);
+				var writer = new LmdbSnapshotSection.Writer(out, account, 7)) {
+			for (int i = 0; i < 512; i++) {
+				for (int j = 0; j < 600; j++) {
+					// Match once in the first packed segment and again after rollover.
+					add(owner, id(i, j), j == 599 ? ALIAS : text(j));
+				}
+			}
+			owner.sealWorker();
+			owner.finishPublication(true);
+			expected = owner.packedProfile(NEEDLE, null);
+			assertThat(expected).isNotNull();
+			writer.writePostings(owner::writeSnapshot);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		if (scenario == PriceCase.STRICT_DAMAGE || scenario == PriceCase.OPTIONAL_DAMAGE
+				|| scenario == PriceCase.TAIL_DAMAGE) {
+			var bytes = Files.readAllBytes(file);
+			int priceBytes = scenario == PriceCase.TAIL_DAMAGE ? Math.toIntExact(FULL - 256) : 0;
+			bytes[bytes.length - priceBytes - 1] ^= 1;
+			Files.write(file, bytes);
+		}
+		try (var owner = LmdbLexicalAnchors.regions(account, true)) {
+			LmdbSnapshotInput.RestoreWork work;
+			try (var data = FileChannel.open(file);
+					var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), data)) {
+				in.priceSource = file;
+				in.strictPrices = scenario == PriceCase.STRICT_DAMAGE;
+				try (var reader = new LmdbSnapshotSection.Reader(in, account, 7)) {
+					reader.read(owner::readNestedSnapshot);
+				}
+				work = in.restore;
+				assertThat(work.deferredPriceBytes).isEqualTo(mapped ? FULL - 256 : 0);
+				assertThat(work.deferredLexicalBytes > 0).isEqualTo(mapped);
+				if (mapped) {
+					assertThat(work.mappedAnchorTailBytes).isGreaterThan(1L << 20);
+				} else {
+					assertThat(work.mappedAnchorTailBytes).isZero();
+				}
+				assertThat(data.position()).isEqualTo(data.size());
+			}
+			long before = account.totalChargedBytes();
+			if (scenario == PriceCase.STRICT_DAMAGE) {
+				assertThatThrownBy(owner::restorePrices).isInstanceOf(IOException.class);
+				assertThat(work.integrity.pricesIntact()).isFalse();
+				assertThat(account.totalChargedBytes()).isEqualTo(before);
+			} else if (scenario == PriceCase.OPTIONAL_DAMAGE || !mapped) {
+				owner.restorePrices();
+				assertThat(work.integrity.intact()).isTrue();
+				assertThat(work.integrity.pricesIntact()).isEqualTo(!mapped);
+				assertThat(account.totalChargedBytes()).isEqualTo(before);
+				owner.priceRestoredRegions();
+				assertThat(owner.packedProfile(NEEDLE, null)).isEqualTo(expected);
+			} else if (scenario == PriceCase.PRESSURE) {
+				try (var pressure = account.tryChargeSearch(account.availableBytes() - SMALL)) {
+					assertThat(pressure).isNotNull();
+					owner.restorePrices();
+					owner.priceRestoredRegions();
+					assertThat(account.availableBytes()).isZero();
+				}
+				assertThat(drain(owner, ALIAS)).hasSize(1024).contains(id(511, 599));
+			} else {
+				try (var trace = LmdbIoTrace.open()) {
+					owner.restorePrices();
+					owner.priceRestoredRegions();
+					assertThat(account.totalChargedBytes() - before).isEqualTo(FULL);
+					assertThat(owner.packedProfile(NEEDLE, null)).isEqualTo(expected);
+					assertThat(owner.packedProfile("東1京", null).maximumIds()).isZero();
+					assertThat(trace.metrics()).doesNotContainKeys("ioPostingDirectoryCallsActual",
+							"ioPostingPayloadCallsActual", "ioPostingVerifyDeferredCallsActual");
+				}
+				if (scenario == PriceCase.TAIL_DAMAGE) {
+					// Unrelated pricing must not authenticate a tail on the reader's behalf.
+					assertThat(work.integrity.intact()).isTrue();
+					assertThatThrownBy(() -> drain(owner, ALIAS)).isInstanceOf(UncheckedIOException.class);
+					assertThat(work.integrity.intact()).isFalse();
+				} else {
+					assertThat(drain(owner, ALIAS)).hasSize(1024).contains(id(0, 599), id(511, 599));
+					checkRewrittenTails(owner, account, directory, work);
+				}
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void checkRewrittenTails(LmdbLexicalAnchors owner, LmdbAdjacencyMemoryAccount account,
+			Path directory, LmdbSnapshotInput.RestoreWork work) throws IOException {
+		try (var updated = LmdbLexicalAnchors.regions(account, true)) {
+			updated.merge(owner);
+			add(updated, id(511, 600), ALIAS);
+			add(updated, id(512, 0), ALIAS);
+			updated.sealWorker();
+			var ids = drain(updated, ALIAS);
+			assertThat(ids).hasSize(1026).contains(id(511, 600), id(512, 0));
+			assertThat(drain(owner, ALIAS)).hasSize(1024).doesNotContain(id(511, 600), id(512, 0));
+			Path next = directory.resolve("next");
+			var nextDescriptor = new ByteArrayOutputStream();
+			try (var data = Files.newOutputStream(next);
+					var out = new LmdbSnapshotOutput(nextDescriptor, data);
+					var writer = new LmdbSnapshotSection.Writer(out, account, 7)) {
+				writer.writePostings(updated::writeSnapshot);
+			}
+			try (var borrower = LmdbLexicalAnchors.regions(account, true)) {
+				try (var copy = LmdbLexicalAnchors.regions(account, true);
+						var data = FileChannel.open(next);
+						var in = new LmdbSnapshotInput(new ByteArrayInputStream(nextDescriptor.toByteArray()), data);
+						var reader = new LmdbSnapshotSection.Reader(in, account, 7)) {
+					reader.read(copy::readNestedSnapshot);
+					assertThat(in.restore.mappedAnchorTailBytes).isGreaterThan(work.mappedAnchorTailBytes);
+					borrower.merge(copy);
+				}
+				// No access through the original mapping before releasing its initial owner.
+				assertThat(drain(borrower, ALIAS)).isEqualTo(ids);
+				assertThat(drain(borrower, SUFFIX)).hasSize(1024);
+				Path inline = directory.resolve("inline");
+				var header = new ByteArrayOutputStream();
+				try (var data = Files.newOutputStream(inline); var out = new LmdbSnapshotOutput(header, data)) {
+					borrower.writeSnapshot(out);
+				}
+				try (var copy = LmdbLexicalAnchors.regions(account, true);
+						var data = FileChannel.open(inline);
+						var in = new LmdbSnapshotInput(new ByteArrayInputStream(header.toByteArray()), data)) {
+					copy.readNestedSnapshot(in);
+					assertThat(in.restore.mappedAnchorTailBytes).isZero();
+					assertThat(drain(copy, ALIAS)).isEqualTo(ids);
+				}
+			}
+		}
+	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")

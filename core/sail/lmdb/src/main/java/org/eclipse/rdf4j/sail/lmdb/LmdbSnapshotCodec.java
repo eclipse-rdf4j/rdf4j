@@ -59,6 +59,10 @@ final class LmdbSnapshotCodec {
 	}
 
 	static void read(DataInput in, long[] values) throws IOException {
+		if (in instanceof LmdbSnapshotInput snapshot) {
+			snapshot.readWords(values);
+			return;
+		}
 		for (int i = 0; i < values.length; i++) {
 			values[i] = in.readLong();
 		}
@@ -246,8 +250,10 @@ final class LmdbSnapshotCodec {
 		if (projection == null) {
 			out.writeByte(0);
 		} else {
-			out.writeByte(2);
-			out.postings.write(section -> projection.writeSnapshot(section, section.projectionPayload(), direct));
+			boolean indexed = !direct && LmdbSnapshotInput.lazyVerification();
+			out.writeByte(indexed ? 3 : 2);
+			out.postings.writeProjection(indexed,
+					section -> projection.writeSnapshot(section, section.projectionPayload(), direct));
 		}
 		base.relationships().write(out);
 		var summaries = base.summaries();
@@ -313,10 +319,10 @@ final class LmdbSnapshotCodec {
 					long projectionClock = in.restore.decodeClock();
 					in.restore.primarySectionBytes += projectionStart - primaryStart;
 					in.restore.primaryDecodeNanos += projectionClock - primaryClock;
-					if (tag == 2 && in.postings != null) {
+					if ((tag == 2 || tag == 3 && !direct) && in.postings != null) {
 						var decoded = new LmdbNodePredicateIndex[1];
 						try {
-							in.postings.readProjection(section -> {
+							in.postings.readProjection(tag == 3, section -> {
 								decoded[0] = LmdbNodePredicateIndex.readSnapshot(section, account, projection, routing,
 										direct);
 								return decoded[0] != null;

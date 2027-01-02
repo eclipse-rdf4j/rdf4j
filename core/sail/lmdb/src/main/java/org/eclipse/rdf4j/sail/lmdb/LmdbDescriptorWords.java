@@ -20,12 +20,13 @@ import java.lang.foreign.ValueLayout;
 import java.nio.ByteOrder;
 import java.security.MessageDigest;
 import java.util.Arrays;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 
 /** Pinned, immutable descriptor column. Its owner reserves the decoded capacity before publication. */
-final class LmdbDescriptorWords implements AutoCloseable {
+final class LmdbDescriptorWords implements LmdbSnapshotInput.RootWords {
 	private static final ValueLayout.OfLong LONG = ValueLayout.JAVA_LONG_UNALIGNED.withOrder(ByteOrder.BIG_ENDIAN);
 	private final Arena arena;
 	private final MemorySegment data;
@@ -38,6 +39,7 @@ final class LmdbDescriptorWords implements AutoCloseable {
 	private final AtomicReferenceArray<long[]> rows;
 	private final Runnable invalidate;
 	private volatile IOException corruption;
+	private LmdbSnapshotInput.Integrity owner;
 
 	LmdbDescriptorWords(Arena arena, MemorySegment data, Charge charge, byte[] hashes, int frame, int start,
 			int count, int width, Runnable invalidate) {
@@ -57,6 +59,11 @@ final class LmdbDescriptorWords implements AutoCloseable {
 		return charge.bytes();
 	}
 
+	void pin(LmdbSnapshotInput.Integrity owner) {
+		owner.retainSlab();
+		this.owner = owner;
+	}
+
 	long[] row(int index) {
 		if (corruption != null) {
 			throw new UncheckedIOException(corruption);
@@ -73,8 +80,33 @@ final class LmdbDescriptorWords implements AutoCloseable {
 		if (ready != null) {
 			return ready;
 		}
-		long bytes = (long) width * Long.BYTES;
-		long offset = start + index * bytes;
+		long offset = start + (long) index * width * Long.BYTES;
+		verify(offset, (long) width * Long.BYTES);
+		long[] values = new long[width];
+		MemorySegment.copy(data, LONG, offset, values, 0, width);
+		rows.set(index, values);
+		return values;
+	}
+
+	@Override
+	public synchronized void copy(int first, long[] target) {
+		if (corruption != null) {
+			throw new UncheckedIOException(corruption);
+		}
+		Objects.checkFromIndexSize(first, target.length, width);
+		long offset = start + (long) first * Long.BYTES;
+		verify(offset, (long) target.length * Long.BYTES);
+		MemorySegment.copy(data, LONG, offset, target, 0, target.length);
+	}
+
+	@Override
+	public synchronized void invalidate() {
+		corruption = new IOException("inconsistent CSF membership rank directory");
+		invalidate.run();
+		throw new UncheckedIOException(corruption);
+	}
+
+	private void verify(long offset, long bytes) {
 		try {
 			for (int i = (int) (offset / frame); i <= (offset + bytes - 1) / frame; i++) {
 				LmdbSnapshotCodec.checkCancelled();
@@ -87,10 +119,6 @@ final class LmdbDescriptorWords implements AutoCloseable {
 				}
 			}
 			LmdbSnapshotCodec.checkCancelled();
-			long[] values = new long[width];
-			MemorySegment.copy(data, LONG, offset, values, 0, width);
-			rows.set(index, values);
-			return values;
 		} catch (InterruptedIOException cancelled) {
 			throw new UncheckedIOException(cancelled);
 		} catch (IOException failure) {
@@ -106,6 +134,9 @@ final class LmdbDescriptorWords implements AutoCloseable {
 			arena.close();
 		} finally {
 			charge.close();
+			if (owner != null) {
+				owner.releaseSlab();
+			}
 		}
 	}
 }

@@ -39,6 +39,9 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.DefaultLocale;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
@@ -368,6 +371,234 @@ class LmdbRestoredPostingFrameTest {
 			checkEndpoints(restored);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void compactTailKeepsUnsignedOrdinalsAndWidensAtWindowEnd(boolean widen, @TempDir Path directory)
+			throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var descriptor = new ByteArrayOutputStream();
+		var payload = directory.resolve("tails");
+		long[] ids = new long[129];
+		var sampling = new LmdbTrigramIndex.Sampling(0, LmdbLexicalAnchors.ALL);
+		try (var index = LmdbTrigramIndex.create(account, sampling, 1L << 22, LmdbTrigramIndex.Alphabet.of(""),
+				false)) {
+			char[] text = "AbC".toCharArray();
+			long crossing = widen ? 1L << 32 : 1L << 31;
+			for (int i = 0; i < ids.length; i++) {
+				ids[i] = ValueIds.createId(ValueIds.T_LITERAL, crossing - 64 + i);
+				index.add(ids[i], text, text.length, 1);
+			}
+			index.sealWorker();
+			index.finishPublication();
+			try (var file = Files.newOutputStream(payload);
+					var writer = new LmdbSnapshotSection.Writer(new LmdbSnapshotOutput(descriptor, file), account, 1)) {
+				writer.writePostings(index::writeSnapshot);
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		try (var file = FileChannel.open(payload);
+				var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), file);
+				var reader = new LmdbSnapshotSection.Reader(in, account, 1)) {
+			var restored = new LmdbTrigramIndex[1];
+			try {
+				reader.read(section -> restored[0] = LmdbTrigramIndex.readSnapshot(section, account));
+				assertThat(in.restore.postingTailIds).isGreaterThanOrEqualTo(ids.length);
+				if (widen) {
+					assertThat(in.restore.postingOrdinalIds).isZero();
+				} else {
+					assertThat(in.restore.postingOrdinalIds).isGreaterThanOrEqualTo(ids.length - 1);
+				}
+				// A single tail uses the bounded array path. Only multi-batch lists open a cursor.
+				assertThat(restored[0].candidateBatches("abc", true, null)).isNull();
+				assertThat(restored[0].candidates("abc", true)).containsExactly(ids);
+			} finally {
+				if (restored[0] != null) {
+					restored[0].close();
+				}
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "0,false", "649,false", "-649,false", "1,false", "-1,false", "649,true", "-649,true" })
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void mapsDonatedFramesAcrossWorkerTails(int shift, boolean refuse, @TempDir Path directory) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var descriptor = new ByteArrayOutputStream();
+		Path payload = directory.resolve("spliced");
+		// Only the folded list can grow beyond a batch. Keep the first worker below the
+		// mapping threshold, so a mapped extent must come from the donated second run.
+		var sampling = new LmdbTrigramIndex.Sampling(0, LmdbLexicalAnchors.ALL);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		try (var left = LmdbTrigramIndex.create(account, sampling, 1L << 22, alphabet, false)) {
+			try (var right = LmdbTrigramIndex.create(account, sampling, 1L << 22, alphabet, false)) {
+				char[] text = "AbC".toCharArray();
+				for (int i = 0; i < FRAMES * WIDTH; i++) {
+					var worker = i < 3 * WIDTH + shift ? left : right;
+					worker.add(syntheticId(i), text, text.length, 1);
+				}
+				left.sealWorker();
+				right.sealWorker();
+				try (var hold = account.tryCharge(MemoryKind.PENDING, account.availableBytes())) {
+					assertThat(hold).isNotNull();
+					left.absorbWorker(right);
+				}
+			}
+			left.finishPublication();
+			checkEndpoints(left);
+			try (var file = Files.newOutputStream(payload);
+					var writer = new LmdbSnapshotSection.Writer(new LmdbSnapshotOutput(descriptor, file), account, 1);
+					var hold = refuse ? account.tryCharge(MemoryKind.PENDING, account.availableBytes()) : null) {
+				if (refuse) {
+					assertThat(hold).isNotNull();
+				}
+				long before = account.totalChargedBytes();
+				writer.writePostings(left::writeSnapshot);
+				assertThat(account.totalChargedBytes()).isEqualTo(before);
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		long bytes = Files.size(payload);
+		if (!refuse) {
+			assertThat(bytes).isPositive();
+		} else {
+			assertThat(bytes).isZero();
+		}
+		try (var file = FileChannel.open(payload);
+				var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), file);
+				var reader = new LmdbSnapshotSection.Reader(in, account, 1)) {
+			var restored = new LmdbTrigramIndex[1];
+			try {
+				reader.read(section -> restored[0] = LmdbTrigramIndex.readSnapshot(section, account));
+				assertThat(in.restore.deferredLexicalBytes).isEqualTo(bytes);
+				if (refuse) {
+					assertThat(in.restore.mappedPostingBatches).isZero();
+					assertThat(in.restore.inlinePostingBatches).isGreaterThanOrEqualTo(FRAMES - 1);
+				} else if (shift != 0) {
+					assertThat(in.restore.mappedPostingBatches).isGreaterThanOrEqualTo(FRAMES - 4);
+				}
+				assertThat(file.position()).isEqualTo(bytes);
+				checkEndpoints(restored[0]);
+				var cursor = restored[0].candidateBatches("abc", true, null);
+				assertThat(cursor).isNotNull();
+				long[] actual = new long[WIDTH];
+				long[] expected = new long[WIDTH];
+				for (int frame = FRAMES - 1; frame >= 0; frame--) {
+					for (int i = 0; i < WIDTH; i++) {
+						expected[i] = syntheticId(frame * WIDTH + i);
+					}
+					Arrays.sort(expected);
+					assertThat(cursor.applyAsInt(actual)).isEqualTo(WIDTH);
+					assertThat(actual).containsExactly(expected);
+				}
+				assertThat(cursor.applyAsInt(actual)).isZero();
+			} finally {
+				if (restored[0] != null) {
+					restored[0].close();
+				}
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.nativeLexicalPostings", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.trigramExtraCharacters", value = "")
+	void shiftedFramesAndPartialTailSpanMultipleDonors(boolean refuse, @TempDir Path directory) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(64L << 20);
+		var sampling = new LmdbTrigramIndex.Sampling(0, LmdbLexicalAnchors.ALL);
+		var alphabet = LmdbTrigramIndex.Alphabet.of("");
+		var descriptor = new ByteArrayOutputStream();
+		Path payload = directory.resolve("multi-donor");
+		int total = 3 * WIDTH + 1;
+		try (var index = LmdbTrigramIndex.create(account, sampling, 1L << 22, alphabet, false)) {
+			addWorkerRange(index, 0, total);
+			// The first shifted frame needs the preceding single ID and the entire seven-ID donor.
+			// The 35 shifted frames cross a verification leaf. The final 131 IDs span three donors.
+			for (int length : new int[] { 7, 35 * WIDTH + 101, 9, 13 }) {
+				try (var donor = LmdbTrigramIndex.create(account, sampling, 1L << 22, alphabet, false)) {
+					addWorkerRange(donor, total, length);
+					try (var hold = account.tryCharge(MemoryKind.PENDING, account.availableBytes())) {
+						assertThat(hold).isNotNull();
+						index.absorbWorker(donor);
+					}
+				}
+				total += length;
+			}
+			index.finishPublication();
+			checkDonatedFrames(index, total);
+			try (var file = Files.newOutputStream(payload);
+					var writer = new LmdbSnapshotSection.Writer(new LmdbSnapshotOutput(descriptor, file), account, 1);
+					var hold = refuse ? account.tryCharge(MemoryKind.PENDING, account.availableBytes()) : null) {
+				if (refuse) {
+					assertThat(hold).isNotNull();
+				}
+				long before = account.totalChargedBytes();
+				writer.writePostings(index::writeSnapshot);
+				assertThat(account.totalChargedBytes()).isEqualTo(before);
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		try (var file = FileChannel.open(payload);
+				var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), file);
+				var reader = new LmdbSnapshotSection.Reader(in, account, 1)) {
+			var restored = new LmdbTrigramIndex[1];
+			try {
+				reader.read(section -> restored[0] = LmdbTrigramIndex.readSnapshot(section, account));
+				if (refuse) {
+					assertThat(file.size()).isZero();
+					assertThat(in.restore.mappedPostingBatches).isZero();
+					assertThat(in.restore.inlinePostingBatches).isGreaterThanOrEqualTo(38);
+				} else {
+					assertThat(in.restore.mappedPostingBatches).isGreaterThanOrEqualTo(35);
+					assertThat(in.restore.postingLeaves).isGreaterThanOrEqualTo(2);
+				}
+				assertThat(in.restore.deferredLexicalBytes).isEqualTo(file.size());
+				assertThat(file.position()).isEqualTo(file.size());
+				checkDonatedFrames(restored[0], total);
+			} finally {
+				if (restored[0] != null) {
+					restored[0].close();
+				}
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void addWorkerRange(LmdbTrigramIndex index, int first, int length) {
+		char[] text = "AbC".toCharArray();
+		for (int i = first; i < first + length; i++) {
+			index.add(syntheticId(i), text, text.length, 1);
+		}
+		index.sealWorker();
+	}
+
+	private static void checkDonatedFrames(LmdbTrigramIndex index, int total) {
+		var cursor = index.candidateBatches("abc", true, null);
+		assertThat(cursor).isNotNull();
+		long[] actual = new long[WIDTH];
+		for (int end = total; end > 0;) {
+			int start = (end - 1) / WIDTH * WIDTH;
+			long[] expected = new long[end - start];
+			for (int i = start; i < end; i++) {
+				expected[i - start] = syntheticId(i);
+			}
+			Arrays.sort(expected);
+			assertThat(cursor.applyAsInt(actual)).isEqualTo(expected.length);
+			assertThat(Arrays.copyOf(actual, expected.length)).containsExactly(expected);
+			end = start;
+		}
+		assertThat(cursor.applyAsInt(actual)).isZero();
 	}
 
 	private static long syntheticId(int i) {

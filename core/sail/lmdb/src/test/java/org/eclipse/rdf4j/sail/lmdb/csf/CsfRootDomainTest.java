@@ -24,13 +24,22 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.math.BigInteger;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
@@ -39,10 +48,453 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountCursor;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class CsfRootDomainTest {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void concurrentRestoredReadersShareOneColdBlockAndReleaseTheirPins(boolean ranksOnly) throws Exception {
+		long before = CsfAdaptiveMemory.claimedBytes();
+		CsfRootDomain.Route route;
+		byte[] image = locatorImage(true);
+		if (ranksOnly) {
+			try (var in = new DataInputStream(new ByteArrayInputStream(image));
+					var source = new CsfCheckpoint.Reader(in, null, null)) {
+				var original = CsfRootDomain.Route.readSnapshot(source);
+				try {
+					image = writeLocator(original, 0);
+				} finally {
+					original.release();
+				}
+			}
+		}
+		try (var in = new DataInputStream(new ByteArrayInputStream(image));
+				var source = new CsfCheckpoint.Reader(in, null, null)) {
+			route = CsfRootDomain.Route.readSnapshot(source);
+		}
+		try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+			long reserved = CsfAdaptiveMemory.claimedBytes();
+			assertThat(route.loadedPriorBlocks()).isZero();
+			var ready = new CyclicBarrier(8);
+			var readers = new ArrayList<Future<Void>>();
+			for (int i = 0; i < ready.getParties(); i++) {
+				int lane = i;
+				readers.add(workers.submit(() -> {
+					route.retain();
+					try {
+						ready.await();
+						for (int rank = 256 * 64 + lane; rank < 512 * 64; rank += ready.getParties()) {
+							assertThat(route.reference(rank)).isEqualTo(locatorReference(rank, true));
+						}
+						return null;
+					} finally {
+						route.release();
+					}
+				}));
+			}
+			for (var reader : readers) {
+				reader.get();
+			}
+			assertThat(route.loadedPriorBlocks()).isOne();
+			assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(reserved);
+		} finally {
+			route.release();
+		}
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+	}
+
+	@Test
+	void restoredLocatorRejectsMissingGroupsAndUnencodablePageSpans() throws IOException {
+		long before = CsfAdaptiveMemory.claimedBytes();
+		for (int groups : new int[] { 255, 256 }) {
+			var bytes = new ByteArrayOutputStream();
+			try (var out = new DataOutputStream(bytes)) {
+				out.writeInt(0);
+				out.writeLong(2);
+				out.writeInt(256);
+				for (int i = 0; i < 256; i++) {
+					out.writeLong(-1L);
+				}
+				out.writeInt(groups);
+				int pages = groups == 255 ? 16 : 1;
+				out.writeInt(pages);
+				for (int i = 0; i < groups; i++) {
+					out.writeLong(i % 16 == 0 && i / 16 < pages ? 1 : 0);
+				}
+				for (int page = 0; page < pages; page++) {
+					out.writeInt(page);
+					out.writeInt(page * 1024);
+				}
+			}
+			assertRejectedLocator(bytes.toByteArray());
+		}
+		byte[] image = locatorImage(false);
+		// The last page is strictly increasing but outside the claimed physical page count.
+		ByteBuffer.wrap(image).putInt(image.length - 8, Integer.MAX_VALUE);
+		assertRejectedLocator(image);
+		// A regular route still needs room for all of its pages after its starting page.
+		int routeOffset = Integer.BYTES + Long.BYTES + Integer.BYTES + 513 * Long.BYTES;
+		ByteBuffer.wrap(image).putInt(routeOffset, 0).putInt(routeOffset + Integer.BYTES, Integer.MAX_VALUE);
+		assertRejectedLocator(image);
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+	}
+
+	private static void assertRejectedLocator(byte[] image) throws IOException {
+		try (var in = new DataInputStream(new ByteArrayInputStream(image));
+				var source = new CsfCheckpoint.Reader(in, null, null)) {
+			assertThatThrownBy(() -> CsfRootDomain.Route.readSnapshot(source).release())
+					.isInstanceOf(IOException.class);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void rankOnlyCheckpointReconstructsOnlyAddressedPageStarts(boolean continuation) throws IOException {
+		long before = CsfAdaptiveMemory.claimedBytes();
+		byte[] original = locatorImage(continuation);
+		byte[] compact;
+		try (var source = new CsfCheckpoint.Reader(new DataInputStream(new ByteArrayInputStream(original)), null,
+				null)) {
+			var route = CsfRootDomain.Route.readSnapshot(source);
+			try {
+				compact = writeLocator(route, 0);
+				assertThat(compact.length).isEqualTo(original.length - (513 - 1) * Long.BYTES
+						- 513 * Long.BYTES + Integer.BYTES
+						- (continuation ? Long.BYTES : 0));
+				try (var in = new DataInputStream(new ByteArrayInputStream(compact));
+						var retained = new CsfCheckpoint.Reader(in, null, null)) {
+					CsfRootDomain.Route.verifySnapshot(retained, route);
+					assertThat(in.read()).isEqualTo(-1);
+				}
+				assertThat(route.loadedPriorBlocks()).isZero();
+			} finally {
+				route.release();
+			}
+		}
+		for (int shift : new int[] { 0, 17 }) {
+			try (var in = new DataInputStream(new ByteArrayInputStream(compact));
+					var source = new CsfCheckpoint.Reader(in, null, null)) {
+				var route = CsfRootDomain.Route.readSnapshot(source);
+				try {
+					assertThat(in.read()).isEqualTo(-1);
+					assertThat(route.firstPage()).isEqualTo(shift);
+					int rows = 513 * 64;
+					int span = 16384 + Math.ceilDiv(rows - 16384, 257) + (continuation ? 1 : 0);
+					route.checkPartition(shift, span, rows);
+					int page = 16384 + (continuation ? 1 : 0);
+					route.checkHead(16384, page, 16384);
+					assertThatThrownBy(() -> route.checkHead(16384, page, 16385)).isInstanceOf(IOException.class);
+					assertThatThrownBy(() -> route.checkHead(16384, page + 1, 16384)).isInstanceOf(IOException.class);
+					assertThatThrownBy(() -> route.checkPartition(shift + 1, span, rows))
+							.isInstanceOf(IOException.class);
+					assertThatThrownBy(() -> route.checkPartition(shift, span + 1, rows))
+							.isInstanceOf(IOException.class);
+					assertThatThrownBy(() -> route.checkPartition(shift, span, rows - 1))
+							.isInstanceOf(IOException.class);
+					assertThat(route.supportsWords()).isEqualTo(!continuation);
+					assertThat(route.regular()).isFalse();
+					byte[] shifted = writeLocator(route, 17);
+					assertThat(route.loadedPriorBlocks()).isZero();
+					long delta = ImmutablePagedQuadCsfIndex.packLocalReference(shift, 0)
+							- ImmutablePagedQuadCsfIndex.packLocalReference(0, 0);
+					int last = 513 * 64 - 1;
+					assertThat(route.reference(last)).isEqualTo(locatorReference(last, continuation) + delta);
+					assertThat(route.loadedPriorBlocks()).isOne();
+					for (int rank = 0; rank <= last; rank++) {
+						assertThat(route.reference(rank)).isEqualTo(locatorReference(rank, continuation) + delta);
+					}
+					assertThat(route.loadedPriorBlocks()).isEqualTo(3);
+					compact = shifted;
+				} finally {
+					route.release();
+				}
+			}
+		}
+		int offset = Integer.BYTES + Long.BYTES + 3 * Integer.BYTES;
+		assertThat(ByteBuffer.wrap(compact).getInt(offset)).isEqualTo(-513);
+		assertRejectedLocator(ByteBuffer.wrap(compact.clone()).putInt(offset, Integer.MIN_VALUE).array());
+		assertRejectedLocator(ByteBuffer.wrap(compact.clone()).putInt(offset + 8, Integer.MAX_VALUE).array());
+		// The second head must advance even without a redundant page-start bitmap.
+		assertRejectedLocator(ByteBuffer.wrap(compact.clone()).putInt(offset + 24, 0).array());
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 255, 256, 257 })
+	void locatorThresholdHandlesPartialWordAndTrailingContinuationPages(int groups) throws IOException {
+		long before = CsfAdaptiveMemory.claimedBytes();
+		int rows = (groups - 1) * 64 + 3;
+		int heads = Math.ceilDiv(rows, 1000);
+		var bytes = new ByteArrayOutputStream();
+		try (var out = new DataOutputStream(bytes)) {
+			out.writeInt(0);
+			out.writeLong(2);
+			out.writeInt(groups);
+			for (int i = 0; i < groups; i++) {
+				out.writeLong(i == groups - 1 ? 7 : -1L);
+			}
+			out.writeInt(groups);
+			out.writeInt(heads + 2);
+			long[] starts = new long[groups];
+			for (int rank = 0; rank < rows; rank += 1000) {
+				starts[rank >>> 6] |= 1L << (rank & 63);
+			}
+			for (long word : starts) {
+				out.writeLong(word);
+			}
+			for (int i = 0; i < heads; i++) {
+				out.writeInt(i);
+				out.writeInt(i * 1000);
+			}
+			out.writeLong(0);
+			out.writeLong(0);
+		}
+		byte[] image = bytes.toByteArray();
+		for (int pass = 0; pass < 3; pass++) {
+			try (var in = new DataInputStream(new ByteArrayInputStream(image));
+					var source = new CsfCheckpoint.Reader(in, null, null)) {
+				var route = CsfRootDomain.Route.readSnapshot(source);
+				try {
+					assertThat(in.read()).isEqualTo(-1);
+					assertThat(route.supportsWords()).isFalse();
+					assertThat(route.loadedPriorBlocks()).isZero();
+					image = writeLocator(route, 0);
+					int intervalSaving = (groups - 1) * Long.BYTES;
+					assertThat(image.length).isEqualTo(bytes.size() - intervalSaving
+							- (groups < 256 ? 0 : groups * 8 + 12));
+					int rank = rows - 1;
+					assertThat(route.reference(rank)).isEqualTo(
+							ImmutablePagedQuadCsfIndex.packLocalReference(rank / 1000, rank % 1000));
+					assertThat(route.loadedPriorBlocks()).isEqualTo(groups < 256 ? 0 : 1);
+				} finally {
+					route.release();
+				}
+			}
+		}
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+	}
+
+	private static byte[] writeLocator(CsfRootDomain.Route route, int shift) throws IOException {
+		var bytes = new ByteArrayOutputStream();
+		try (var out = new DataOutputStream(bytes);
+				var target = new CsfCheckpoint.Writer(out, new ByteArrayOutputStream())) {
+			CsfRootDomain.Route.writeSnapshot(target, route, shift);
+		}
+		return bytes.toByteArray();
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 0, 2, 6 })
+	void restoredIntervalKeepsExactRanksAcrossPinnedEdits(int tag) throws IOException {
+		long before = CsfAdaptiveMemory.claimedBytes();
+		int first = 79;
+		int count = 3 * 4096 + 127;
+		long[] words = new long[Math.ceilDiv(first + count, Long.SIZE)];
+		for (int i = first; i < first + count; i++) {
+			words[i >>> 6] |= 1L << (i & 63);
+		}
+		var original = new CsfRootDomain(tag, words);
+		var bytes = new ByteArrayOutputStream();
+		try (var out = new DataOutputStream(bytes)) {
+			original.writeSnapshot(out);
+		}
+		byte[] encoded = bytes.toByteArray();
+		assertThat(encoded.length).isEqualTo(Long.BYTES + 3 * Integer.BYTES);
+		var interner = new CsfDomainInterner();
+		try (var in = new DataInputStream(new ByteArrayInputStream(encoded))) {
+			var restored = CsfRootDomain.readSnapshot(in, interner);
+			try {
+				assertThat(in.read()).isEqualTo(-1);
+				assertThat(restored).isEqualTo(original).hasSameHashCodeAs(original);
+				assertThat(interner.intern(original)).isSameAs(restored);
+				assertThat(CsfAdaptiveMemory.claimedBytes() - before).isBetween(1L, 256L);
+				for (int i = 0; i < words.length; i++) {
+					assertThat(restored.spanWord(i)).isEqualTo(words[i]);
+				}
+				for (int i = 0; i < count; i++) {
+					long key = intervalKey(tag, first + i);
+					assertThat(restored.select(i)).isEqualTo(key);
+					assertThat(restored.rank(key)).isEqualTo(i);
+					assertThat(restored.lowerBound(key, count)).isEqualTo(i);
+				}
+				var edits = mock(ImmutablePagedQuadCsfIndex.RowUpdateSource.class);
+				int[] slots = { first - 1, 4096, 8191, first + count };
+				for (int i = 0; i < slots.length; i++) {
+					when(edits.rowAt(i)).thenReturn(intervalKey(tag, slots[i]));
+					when(edits.tombstoneAt(i)).thenReturn(i == 1 || i == 2);
+				}
+				var changed = restored.edit(edits, 0, slots.length, count, count);
+				assertThat(changed).isNotNull();
+				try {
+					int rank = 0;
+					for (int slot = first - 1; slot <= first + count; slot++) {
+						long key = intervalKey(tag, slot);
+						int oldRank = slot < first || slot >= first + count ? -1 : slot - first;
+						assertThat(restored.rank(key)).isEqualTo(oldRank);
+						if (slot == 4096 || slot == 8191) {
+							assertThat(changed.domain.rank(key)).isEqualTo(-1);
+						} else {
+							assertThat(changed.domain.select(rank)).isEqualTo(key);
+							assertThat(changed.domain.rank(key)).isEqualTo(rank++);
+						}
+					}
+					assertThat(rank).isEqualTo(count);
+					for (int i = 0; i < slots.length; i++) {
+						when(edits.tombstoneAt(i)).thenReturn(i == 0 || i == 3);
+					}
+					var reverted = changed.domain.edit(edits, 0, slots.length, count, count);
+					assertThat(reverted).isNotNull();
+					try {
+						assertThat(reverted.domain).isSameAs(restored);
+					} finally {
+						reverted.release();
+					}
+				} finally {
+					changed.release();
+				}
+			} finally {
+				restored.release();
+			}
+		}
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+	}
+
+	private static long intervalKey(int tag, int slot) {
+		return tag == 0 ? ((long) (slot >>> 1) << 7) + 2 + (slot & 1) * 4 : ((long) slot << 7) + tag;
+	}
+
+	@Test
+	void intervalRejectsMalformedCoordinatesBeforeAdmission() {
+		long before = CsfAdaptiveMemory.claimedBytes();
+		byte[] valid = ByteBuffer.allocate(20).putLong(2).putInt(-65).putInt(17).putInt(4096).array();
+		for (byte[] invalid : new byte[][] {
+				ByteBuffer.wrap(valid.clone()).putLong(0, 4).array(),
+				ByteBuffer.wrap(valid.clone()).putLong(0, 130).array(),
+				ByteBuffer.wrap(valid.clone()).putLong(0, Long.MAX_VALUE - 0x7ffffL + 2).array(),
+				ByteBuffer.wrap(valid.clone()).putInt(8, Integer.MIN_VALUE).array(),
+				ByteBuffer.wrap(valid.clone()).putInt(8, -66).array(),
+				ByteBuffer.wrap(valid.clone()).putInt(12, -1).array(),
+				ByteBuffer.wrap(valid.clone()).putInt(16, 0).array(),
+				ByteBuffer.wrap(valid.clone()).putInt(16, Integer.MAX_VALUE).array(),
+				Arrays.copyOf(valid, valid.length - 1) }) {
+			var input = new DataInputStream(new ByteArrayInputStream(invalid));
+			assertThatThrownBy(() -> CsfRootDomain.readSnapshot(input, new CsfDomainInterner()).release())
+					.isInstanceOf(IOException.class);
+			assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void intervalAndBitmapShareOneReservationInEitherReadOrder(boolean intervalFirst) throws IOException {
+		long before = CsfAdaptiveMemory.claimedBytes();
+		int words = 1024;
+		var bitmap = ByteBuffer.allocate(12 + words * Long.BYTES).putLong(2).putInt(words);
+		while (bitmap.hasRemaining()) {
+			bitmap.putLong(-1L);
+		}
+		byte[] interval = ByteBuffer.allocate(20).putLong(2).putInt(-words).putInt(0).putInt(words * 64).array();
+		byte[] first = intervalFirst ? interval : bitmap.array();
+		byte[] second = intervalFirst ? bitmap.array() : interval;
+		var interner = new CsfDomainInterner();
+		var owner = CsfRootDomain.readSnapshot(new DataInputStream(new ByteArrayInputStream(first)), interner);
+		try {
+			long once = CsfAdaptiveMemory.claimedBytes();
+			var alias = CsfRootDomain.readSnapshot(new DataInputStream(new ByteArrayInputStream(second)), interner);
+			try {
+				assertThat(alias).isSameAs(owner);
+				assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(once);
+				owner.verifySnapshot(new DataInputStream(new ByteArrayInputStream(second)));
+			} finally {
+				alias.release();
+			}
+			assertThat(owner.rank(intervalKey(2, words * 64 - 1))).isEqualTo(words * 64 - 1);
+		} finally {
+			owner.release();
+		}
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void restoredLocatorBindsOnlyTheRequestedPrefixBlock(boolean continuation) throws IOException {
+		long before = CsfAdaptiveMemory.claimedBytes();
+		byte[] image = locatorImage(continuation);
+		CsfRootDomain.Route route;
+		try (var in = new DataInputStream(new ByteArrayInputStream(image));
+				var source = new CsfCheckpoint.Reader(in, null, null)) {
+			route = CsfRootDomain.Route.readSnapshot(source);
+		}
+		try {
+			long reserved = CsfAdaptiveMemory.claimedBytes();
+			assertThat(route.supportsWords()).isEqualTo(!continuation);
+			assertThat(route.loadedPriorBlocks()).isZero();
+			int last = 513 * 64 - 1;
+			assertThat(route.reference(last)).isEqualTo(locatorReference(last, continuation));
+			assertThat(route.loadedPriorBlocks()).isOne();
+			for (int rank = last; rank >= 0; rank--) {
+				assertThat(route.reference(rank)).isEqualTo(locatorReference(rank, continuation));
+			}
+			assertThat(route.loadedPriorBlocks()).isEqualTo(3);
+			assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(reserved);
+			try (var in = new DataInputStream(new ByteArrayInputStream(image));
+					var source = new CsfCheckpoint.Reader(in, null, null)) {
+				CsfRootDomain.Route.verifySnapshot(source, route);
+				assertThat(in.read()).isEqualTo(-1);
+			}
+		} finally {
+			route.release();
+		}
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+		// A fabricated ordinal cannot be used with the authentically decoded page-start words.
+		image[image.length - (continuation ? 9 : 1)] ^= 1;
+		assertRejectedLocator(image);
+		assertThat(CsfAdaptiveMemory.claimedBytes()).isEqualTo(before);
+	}
+
+	private static long locatorReference(int rank, boolean continuation) {
+		int dense = 256 * 64;
+		int page = rank < dense ? rank : dense + (rank - dense) / 257;
+		int row = rank < dense ? 0 : (rank - dense) % 257;
+		return ImmutablePagedQuadCsfIndex.packLocalReference(page + (continuation && page > 0 ? 1 : 0), row);
+	}
+
+	private static byte[] locatorImage(boolean continuation) throws IOException {
+		int groups = 513;
+		int dense = 256 * 64;
+		var image = new ByteArrayOutputStream();
+		try (var out = new DataOutputStream(image)) {
+			out.writeInt(0);
+			out.writeLong(2);
+			out.writeInt(groups);
+			for (int group = 0; group < groups; group++) {
+				out.writeLong(-1L);
+			}
+			int heads = dense + Math.ceilDiv(groups * 64 - dense, 257);
+			out.writeInt(groups);
+			out.writeInt(heads + (continuation ? 1 : 0));
+			var starts = new long[groups];
+			Arrays.fill(starts, 0, 256, -1L);
+			for (int rank = dense; rank < groups * 64; rank += 257) {
+				starts[rank >>> 6] |= 1L << (rank & 63);
+			}
+			for (long word : starts) {
+				out.writeLong(word);
+			}
+			for (int page = 0; page < heads; page++) {
+				out.writeInt(page + (continuation && page > 0 ? 1 : 0));
+				out.writeInt(page < dense ? page : dense + (page - dense) * 257);
+			}
+			if (continuation) {
+				out.writeLong(0);
+			}
+		}
+		return image.toByteArray();
+	}
+
 	@Test
 	void sharedRanksReplacePackedRoots() {
 		String property = "rdf4j.lmdb.directAdjacency.rootDomains";
