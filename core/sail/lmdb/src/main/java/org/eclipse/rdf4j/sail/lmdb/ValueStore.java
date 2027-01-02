@@ -13745,6 +13745,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	final class WorkerDictionaryReader implements SailClosable {
 		// Count native payload lookups, since a reducing kernel may consume its entire input before emitting a row.
 		private static final int READS_PER_LEASE = 1_024;
+		private final boolean releaseAfterBatch;
 
 		private final LexicalBuildSnapshot build;
 		private final ReadContext context;
@@ -13775,6 +13776,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 		// Eager workers only read explicit page IDs. Leave the thread's ordinary lookups untouched.
 		private WorkerDictionaryReader(LexicalBuildSnapshot build) {
+			releaseAfterBatch = false;
 			this.build = build;
 			lexicalWork = new LexicalScanWork();
 			context = null;
@@ -13783,7 +13785,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			epoch = null;
 		}
 
-		private WorkerDictionaryReader(ReadContext context, ValueStoreRevision.Lazy revision, EpochReservation epoch) {
+		private WorkerDictionaryReader(ReadContext context, ValueStoreRevision.Lazy revision, EpochReservation epoch,
+				boolean releaseAfterBatch) {
+			this.releaseAfterBatch = releaseAfterBatch;
 			this.build = null;
 			lexicalWork = null;
 			this.context = context;
@@ -14114,7 +14118,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					}
 				}
 			} finally {
-				finishRead(stamp);
+				try {
+					// Avoid reacquiring a potentially blocked resize barrier on speculative worker exit.
+					if (releaseAfterBatch && reader != null) {
+						releaseReader();
+					}
+				} finally {
+					finishRead(stamp);
+				}
 			}
 		}
 
@@ -14407,6 +14418,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 		/** Reserve the paired epoch independently so map growth may retire the parent reader safely. */
 		SailClosable openWorkerDictionaryReader() {
+			return openWorkerDictionaryReader(false);
+		}
+
+		SailClosable openProjectionReader() {
+			return openWorkerDictionaryReader(true);
+		}
+
+		private SailClosable openWorkerDictionaryReader(boolean releaseAfterBatch) {
 			ValueStoreRevision.Lazy stable = stableRevision;
 			if (stable == null || isRetiredOrClosed() || !provesCommittedStatementIds()) {
 				return null;
@@ -14416,7 +14435,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				return null;
 			}
 			try {
-				return new WorkerDictionaryReader(readContext.get(), stable, epoch);
+				return new WorkerDictionaryReader(readContext.get(), stable, epoch, releaseAfterBatch);
 			} catch (RuntimeException | Error failure) {
 				epoch.close();
 				throw failure;

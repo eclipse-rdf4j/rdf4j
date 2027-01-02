@@ -5054,6 +5054,12 @@ final class NativeRowsIteration
 			from = stop;
 		}
 		trace.producerReady(snapshot);
+		long bytes = trace.projectionPreparationBytes();
+		if (bytes > 0 && from == end && row != null && (packedPage == null || packedPage.available())) {
+			NativeProjectionWorkers.prepare(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()), bytes,
+					() -> closed || ownerCloseRequested || cancellation.cancellationPublished(),
+					() -> trace.projectionWork(snapshot));
+		}
 	}
 
 	private void consumeLimitSlot() {

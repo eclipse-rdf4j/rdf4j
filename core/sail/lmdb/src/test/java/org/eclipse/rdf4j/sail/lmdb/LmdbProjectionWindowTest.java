@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 
@@ -23,6 +24,8 @@ import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
 class LmdbProjectionWindowTest {
 	private static final String QUERY = "SELECT ?s ?value WHERE { ?s <urn:observed-read:p> ?value }";
@@ -88,6 +91,69 @@ class LmdbProjectionWindowTest {
 				.containsEntry("ioProducerPeakBatchDemandsActual", 2L)
 				.containsEntry("ioProducerLaterDemandNanosActual", 50L)
 				.containsEntry("ioProducerDemandWithLead1msNanosActual", 50L);
+	}
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void preparedSnapshotPreservesSelectedRows(@TempDir File directory) {
+		String key = "rdf4j.lmdb.parallel.threads";
+		String previous = System.setProperty(key, "2");
+		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(false)
+				.setValueCacheSize(0)
+				.setValueOverlayEnabled(false)
+				.setInlineLiterals(false);
+		var repository = new SailRepository(new LmdbStore(directory, config));
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI("urn:observed-read:p");
+			connection.begin();
+			for (int i = 0; i < 1025; i++) {
+				connection.add(vf.createIRI("urn:s:" + i), predicate, vf.createLiteral("row " + i));
+			}
+			connection.commit();
+			connection.begin(IsolationLevels.SNAPSHOT);
+			var query = (SailTupleQuery) connection.prepareTupleQuery(QUERY + " OFFSET 257 LIMIT 511");
+			query.setLmdbResultCacheRequested(false);
+			var expected = new ArrayList<String>();
+			for (boolean prepare : new boolean[] { false, true }) {
+				try (var trace = LmdbIoTrace.open()) {
+					if (prepare) {
+						trace.enableProjectionPreparation();
+					}
+					var rows = new ArrayList<String>();
+					try (var result = query.evaluate()) {
+						while (result.hasNext()) {
+							var row = result.next();
+							String id = row.getValue("s").stringValue().substring(6);
+							assertThat(row.getValue("value").stringValue()).isEqualTo("row " + id);
+							rows.add(id);
+						}
+					}
+					assertThat(rows).hasSize(511).doesNotHaveDuplicates();
+					var metrics = trace.metrics();
+					if (prepare) {
+						assertThat(rows).isEqualTo(expected);
+						assertThat(metrics.getOrDefault("ioPreparedIdsActual", 0L)).isBetween(128L, 1022L);
+						assertThat(metrics).containsEntry("ioPreparationRefusalsActual", 0L);
+					} else {
+						expected.addAll(rows);
+						assertThat(metrics).doesNotContainKey("ioPreparedIdsActual");
+					}
+				}
+			}
+			connection.rollback();
+		} finally {
+			try {
+				repository.shutDown();
+			} finally {
+				if (previous == null) {
+					System.clearProperty(key);
+				} else {
+					System.setProperty(key, previous);
+				}
+			}
+		}
 	}
 
 	@Test

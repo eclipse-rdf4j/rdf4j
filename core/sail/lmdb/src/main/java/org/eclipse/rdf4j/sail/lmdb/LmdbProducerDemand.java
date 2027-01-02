@@ -15,7 +15,7 @@ import java.util.Map;
 
 /** One worker's bounded observations. No address, transaction handle or value object is retained. */
 final class LmdbProducerDemand {
-	private static final int CAPACITY = 32768;
+	static final int CAPACITY = 32768;
 	private static final int MASK = CAPACITY * 2 - 1;
 	private final long[] keys = new long[MASK + 1];
 	private final boolean[] used = new boolean[MASK + 1];
@@ -107,6 +107,19 @@ final class LmdbProducerDemand {
 			}
 		}
 		classificationNanos += System.nanoTime() - start;
+	}
+
+	int copyAbsent(long[] ids) {
+		int count = 0;
+		if (ready) {
+			for (int i = 0; i < size; i++) {
+				int slot = occupied[i];
+				if (state[slot] == ABSENT && ValueIds.getIdType(keys[slot]) != ValueIds.T_TRIPLE) {
+					ids[count++] = keys[slot];
+				}
+			}
+		}
+		return count;
 	}
 
 	void ready(long now) {

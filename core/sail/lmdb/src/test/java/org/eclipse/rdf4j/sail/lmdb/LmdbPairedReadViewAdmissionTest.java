@@ -671,6 +671,13 @@ class LmdbPairedReadViewAdmissionTest {
 					assertEquals(4, visits.get());
 					assertEquals(slots - 1, dictionary.availableReadTxnSlots(TxnManager.POOL_SIZE, 0),
 							"successful worker keeps one lease until release");
+					try (var speculative = snapshot.openProjectionReader()) {
+						assertNotNull(speculative);
+						assertTrue(projectedBatch(snapshot, ids, visits, () -> false));
+						assertEquals(6, visits.get());
+						assertEquals(slots - 1, dictionary.availableReadTxnSlots(TxnManager.POOL_SIZE, 0),
+								"speculative success must refund its own lease inside the batch barrier");
+					}
 				} finally {
 					dictionary.setAdmissionObserverForTest(null);
 				}
