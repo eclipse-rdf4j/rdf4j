@@ -331,6 +331,10 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		return options;
 	}
 
+	boolean requiresStartupRestore() {
+		return requireRestore && options.buildOnStart();
+	}
+
 	private AdjacencyState<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet> applierState() {
 		return applier.state();
 	}
@@ -785,6 +789,12 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				return !writeTransactionBlocksAdjacency();
 			}
 			if (remaining <= 0 || closed) {
+				return false;
+			}
+			// A diagnostic restore must report the first failed publication. A later maintenance retry
+			// can lose the original reason, and a suspended initial import itself needs a connection.
+			if (requiresStartupRestore() && (applier.suspended() || applier.retryPending())
+					&& applierState().status() != AdjacencyState.Status.SERVING) {
 				return false;
 			}
 			// Publication can finish between a wait slice and the idle check. Read the published

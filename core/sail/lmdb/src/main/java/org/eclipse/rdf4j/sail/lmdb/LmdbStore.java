@@ -222,6 +222,7 @@ public class LmdbStore extends AbstractNotifyingSail
 	// Only unmapped private files, never a live worker or native store. Guarded by initializationLock.
 	private LmdbRangeBacking.FilesOwner deferredFiles;
 	private volatile LmdbQueryWarmup queryWarmup;
+	private volatile RequiredStartup requiredStartup;
 	private boolean offlineMaintenance;
 	private PreparedBulkStore.Snapshot preparedBulkSnapshot;
 	private LmdbBackupServiceImpl backupService;
@@ -569,7 +570,12 @@ public class LmdbStore extends AbstractNotifyingSail
 		super.init();
 		LmdbSailStore current = backingStore;
 		if (!offlineMaintenance && isInitialized() && current != null) {
-			current.startBackgroundMaintenanceAfterInitialization();
+			RequiredStartup required = requiredStartup;
+			if (required == null) {
+				current.startBackgroundMaintenanceAfterInitialization();
+			} else {
+				required.start();
+			}
 			LmdbQueryWarmup warmup = queryWarmup;
 			if (warmup != null) {
 				warmup.startOnce();
@@ -704,12 +710,16 @@ public class LmdbStore extends AbstractNotifyingSail
 				}
 			};
 
+			var adjacency = backingStore.directAdjacencyStore();
+			requiredStartup = !offlineMaintenance && adjacency != null && adjacency.requiresStartupRestore()
+					? new RequiredStartup(backingStore)
+					: null;
 			if (!offlineMaintenance && isNativeQueryEngineEnabled()) {
 				// Discover providers once during repository startup. Query preparation still pins the
 				// current functions, including registrations made after this store was opened.
 				FunctionRegistry.getInstance();
 				TupleFunctionRegistry.getInstance();
-				if (backingStore.directAdjacencyStore() != null && config.getDirectAdjacencyBuildOnStart()
+				if (requiredStartup == null && adjacency != null && config.getDirectAdjacencyBuildOnStart()
 						&& explicitEvalStratFactory == null) {
 					queryWarmup = new LmdbQueryWarmup(this::openWarmupConnection);
 				}
@@ -918,6 +928,55 @@ public class LmdbStore extends AbstractNotifyingSail
 	@Override
 	public boolean isWritable() {
 		return isWritable;
+	}
+
+	// AbstractSail publishes initialized before init() schedules maintenance. A concurrent first client may
+	// win that race. Serialize scheduling only, never wait for the applier under the lifecycle lock.
+	private static final class RequiredStartup {
+		private final LmdbSailStore owner;
+		private volatile boolean admitted;
+
+		RequiredStartup(LmdbSailStore owner) {
+			this.owner = owner;
+		}
+
+		synchronized void start() {
+			owner.startBackgroundMaintenanceAfterInitialization();
+		}
+
+		void await() {
+			start();
+			var adjacency = owner.directAdjacencyStore();
+			try {
+				if (!adjacency.awaitCurrentRevisionReady(Long.MAX_VALUE, TimeUnit.NANOSECONDS)) {
+					throw new SailException("Required adjacency checkpoint unavailable: "
+							+ adjacency.lastBuildFailureDescription());
+				}
+				admitted = true;
+			} catch (InterruptedException interrupted) {
+				Thread.currentThread().interrupt();
+				throw new InterruptedSailException(interrupted);
+			}
+		}
+	}
+
+	@Override
+	public NotifyingSailConnection getConnection() throws SailException {
+		var connection = super.getConnection();
+		RequiredStartup required = requiredStartup;
+		if (required != null && !required.admitted) {
+			try {
+				required.await();
+				if (!connection.isOpen()) {
+					throw new SailException("LMDB store closed during required restore");
+				}
+			} catch (RuntimeException | Error failure) {
+				try (connection) {
+					throw failure;
+				}
+			}
+		}
+		return connection;
 	}
 
 	@Override
