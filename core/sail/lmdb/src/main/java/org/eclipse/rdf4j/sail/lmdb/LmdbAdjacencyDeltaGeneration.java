@@ -774,7 +774,7 @@ final class LmdbAdjacencyDeltaGeneration {
 		return count;
 	}
 
-	private int rowIndex(long rawKey, int plane, long rawPredicateId) {
+	int rowIndex(long rawKey, int plane, long rawPredicateId) {
 		int low = 0;
 		int high = rowKeys.length - 1;
 		while (low <= high) {

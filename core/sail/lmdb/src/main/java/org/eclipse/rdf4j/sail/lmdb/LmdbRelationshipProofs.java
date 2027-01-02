@@ -221,9 +221,13 @@ final class LmdbRelationshipProofs {
 	static PairCorrection pendingStar(LmdbAdjacencyReadView view, long first, long second, TripleStore store,
 			Txn txn, LmdbDirectAdjacencyStore direct, Runnable poll,
 			ToLongBiFunction<NativeAdjacency, NativeAdjacency> reduce) {
-		int pending = view.pendingRows();
+		if (!view.servesSnapshot() || view.fullyApplied() || first <= 0 || second <= 0 || first == second) {
+			return null;
+		}
+		var changes = view.changes(first, second, PLANE_OUTGOING_EXPLICIT, MAX_CORRECTION_ROWS);
+		int pending = changes.capacity();
 		var overlays = view.state().overlays();
-		if (pending <= 0 || pending > MAX_CORRECTION_ROWS || first <= 0 || second <= 0 || first == second
+		if (pending <= 0
 				|| overlays != null && overlays.generationCount() > MAX_CORRECTION_ROWS
 				|| view.snapshotRevision() != txn.snapshotRevision() || view.base().csfBase() == null
 				|| store.statementAccessResiduals(txn, null, 1, first, -1, -1) != 0) {
@@ -236,11 +240,10 @@ final class LmdbRelationshipProofs {
 				return null;
 			}
 			long[] keys = new long[pending];
-			int size = view.collectPendingSubjects(first, second, keys);
+			int size = changes.orderedKeys(keys, 0);
 			if (size <= 0) {
 				return null;
 			}
-			Arrays.sort(keys, 0, size);
 			try (var left = direct.bindRetainedAdjacency(view, first, true, true);
 					var right = direct.bindRetainedAdjacency(view, second, true, true)) {
 				if (left == null || right == null) {
@@ -251,9 +254,6 @@ final class LmdbRelationshipProofs {
 				int remaining = 4096;
 				for (int i = 0; i < size; i++) {
 					long key = keys[i];
-					if (i > 0 && key == keys[i - 1]) {
-						continue;
-					}
 					poll.run();
 					if (key <= 0) {
 						return null;
@@ -315,7 +315,8 @@ final class LmdbRelationshipProofs {
 			return null;
 		}
 		var rows = view.state().overlays();
-		int pending = view.pendingRows(first, second);
+		var changes = view.changes(first, second, PLANE_INCOMING_EXPLICIT, MAX_CORRECTION_ROWS);
+		int pending = changes.capacity();
 		long applied = rows == null ? 0 : rows.latestRowCount();
 		if (pending < 0 || pending > MAX_CORRECTION_ROWS || rows != null && !rows.supportsLatestCursor()) {
 			return null;
@@ -360,8 +361,10 @@ final class LmdbRelationshipProofs {
 					}
 				}
 			}
-			size = view.collectPendingIncomingKeys(first, second, keys, size);
-			Arrays.sort(keys, 0, size);
+			size = changes.orderedKeys(keys, size);
+			if (size < 0) {
+				return null;
+			}
 			// A weighted base row can also be a hub. Check the old degrees before decoding
 			// either neighbor stream, even when the pending replacement is small.
 			var budget = new Budget(poll, MAX_SEEK_DEGREE);
@@ -371,9 +374,6 @@ final class LmdbRelationshipProofs {
 			int roots = 0;
 			try (var old = new BaseRows(poll)) {
 				for (int i = 0; i < size; i++) {
-					if (i != 0 && keys[i] == keys[i - 1]) {
-						continue;
-					}
 					poll.run();
 					long key = keys[i];
 					if (key <= 0) {

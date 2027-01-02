@@ -54,7 +54,6 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyDeltaApplier.OldRun;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyDeltaGeneration.SearchContext;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMetrics.FallbackReason;
-import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyOverlaySet.LatestRowNode;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPlaneStatistics.NodeProfile;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPublishedState.AdjacencyServingState;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDirectAdjacencyCommitDelta.PendingTable;
@@ -2836,17 +2835,17 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			boolean trackSinglePageContextMiss) {
 		LmdbAdjacencyPublishedState state = view.state();
 		long snapshot = view.snapshotRevision();
-		for (PendingTable pending : state.pending()) {
-			if (pending.revision() <= snapshot && pending.touches(rawKey, plane, rawPredicateId)) {
-				return ResolvedRow.PENDING;
-			}
+		if (view.touchesPending(rawKey, plane, rawPredicateId)) {
+			return ResolvedRow.PENDING;
 		}
 		LmdbAdjacencyOverlaySet overlays = state.overlays();
-		if (overlays != null) {
-			ResolvedRow overlay = resolveOverlayRow(overlays, snapshot, rawKey, plane, rawPredicateId);
-			if (overlay != null) {
-				return overlay;
-			}
+		long location = view.overlayRow(rawKey, plane, rawPredicateId);
+		if (location >= 0) {
+			var generation = overlays.generation((int) (location >>> 32));
+			long found = generation.handleAt((int) location);
+			return found == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE
+					? ResolvedRow.EXACT_EMPTY
+					: new ResolvedRow(found, generation.catalog(), null, false);
 		}
 		LmdbInMemoryAdjacencyIndex base = state.base();
 		boolean trackBaseMiss = trackSinglePageContextMiss && overlays == null && state.pending().length == 0
@@ -2867,36 +2866,6 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		return handle == LmdbInMemoryAdjacencyIndex.NOT_FOUND
 				? ResolvedRow.EXACT_EMPTY
 				: new ResolvedRow(handle, base.arenaCatalog(), null, false);
-	}
-
-	/** Returns null when the base still owns the row at this revision. */
-	private static ResolvedRow resolveOverlayRow(LmdbAdjacencyOverlaySet overlays, long snapshot, long rawKey,
-			int plane, long rawPredicateId) {
-		LatestRowNode latest = overlays.findLatest(rawKey, plane, rawPredicateId);
-		if (latest != null) {
-			LmdbAdjacencyDeltaGeneration generation = latest.generation();
-			if (generation.revision() <= snapshot) {
-				long found = generation.handleAt(latest.rowIndex());
-				return found == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE
-						? ResolvedRow.EXACT_EMPTY
-						: new ResolvedRow(found, generation.catalog(), null, false);
-			}
-			// The newest version is in the future: preserve the older snapshot's generation search.
-			for (int i = overlays.generationCount() - 1; i >= 0; i--) {
-				generation = overlays.generation(i);
-				if (generation.revision() > snapshot) {
-					continue;
-				}
-				long found = generation.find(rawKey, plane, rawPredicateId);
-				if (found == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE) {
-					return ResolvedRow.EXACT_EMPTY;
-				}
-				if (found != LmdbAdjacencyDeltaGeneration.NO_VERSION) {
-					return new ResolvedRow(found, generation.catalog(), null, false);
-				}
-			}
-		}
-		return null;
 	}
 
 	// ------------------------------------------------------------------
@@ -3888,12 +3857,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				|| !base.supportsPredicateEnumeration(plane)) {
 			return FallbackReason.PREDICATE_ENUMERATION_INCOMPLETE;
 		}
-		for (PendingTable pending : state.pending()) {
-			if (pending.revision() <= view.snapshotRevision() && pending.touchesNode(key, plane)) {
-				return FallbackReason.PENDING_ROW;
-			}
-		}
-		return null;
+		return view.touchesPending(key, plane, 0) ? FallbackReason.PENDING_ROW : null;
 	}
 
 	/**

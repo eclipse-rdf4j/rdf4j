@@ -457,6 +457,29 @@ final class LmdbAdjacencyOverlaySet {
 		return low;
 	}
 
+	// The high word names a generation in this immutable set, the low word its row.
+	// A tombstone is a location too. Only a negative result permits consulting the base.
+	long visibleRow(long key, int plane, long predicate, int visible) {
+		if (visible == 0) {
+			return -1;
+		}
+		var newest = findLatest(key, plane, predicate);
+		if (newest == null) {
+			return -1;
+		}
+		if (newest.generationIndex < visible) {
+			return ((long) newest.generationIndex << 32) | newest.rowIndex;
+		}
+		// Only this key's newest replacement lies beyond the pinned cutoff.
+		for (int i = visible - 1; i >= 0; i--) {
+			int row = generation(i).rowIndex(key, plane, predicate);
+			if (row >= 0) {
+				return ((long) i << 32) | row;
+			}
+		}
+		return -1;
+	}
+
 	boolean findLatest(long rawKey, int plane, long rawPredicateId, LatestRowLookup result) {
 		LatestRowNode node = findLatest(rawKey, plane, rawPredicateId);
 		if (node == null) {

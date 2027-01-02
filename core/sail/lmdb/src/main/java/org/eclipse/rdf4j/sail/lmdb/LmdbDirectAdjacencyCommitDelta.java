@@ -1291,9 +1291,10 @@ final class LmdbDirectAdjacencyCommitDelta {
 		static final int MAX_PREDICATE_ROWS = 64;
 		private static final int SLOTS = 128;
 		private static final int HEAD = SLOTS;
-		private static final int COUNT = 2 * SLOTS;
-		private static final int NEXT = 3 * SLOTS;
-		private final int[] incoming;
+		private static final int SUBJECTS = 2 * SLOTS;
+		private static final int COUNT = 3 * SLOTS;
+		private static final int NEXT = 4 * SLOTS;
+		private final int[] directory;
 		private final long predicateMask;
 		private final long[] rawKeys;
 		private final long[] rawPredicates;
@@ -1336,9 +1337,9 @@ final class LmdbDirectAdjacencyCommitDelta {
 			this.maxRawKey = size == 0 ? 0 : rawKeys[size - 1];
 			long columnBytes = ((long) rawKeys.length + rawPredicates.length) * Long.BYTES + planes.length;
 			// Keep the optional directory within the seal workspace and bound retained cost per commit.
-			incoming = mixed && size > 512 && size <= 65536 ? indexIncoming() : null;
-			if (incoming != null) {
-				columnBytes += 16L + Integer.BYTES * incoming.length;
+			directory = mixed && size > 512 && size <= 65536 ? indexDirections() : null;
+			if (directory != null) {
+				columnBytes += 16L + Integer.BYTES * directory.length;
 			}
 			this.sharedCharge = sealWorkspace == null ? null
 					: new LmdbAdjacencySharedCharge(sealWorkspace, columnBytes);
@@ -1380,9 +1381,9 @@ final class LmdbDirectAdjacencyCommitDelta {
 			return predicateMask;
 		}
 
-		// One-based row references. Representatives cover every plane, chains only explicit incoming rows.
+		// One-based row references. Representatives cover every plane, chains cover both explicit planes.
 		// Reverse construction preserves the original unsigned row order without a second sort.
-		private int[] indexIncoming() {
+		private int[] indexDirections() {
 			int[] index = new int[NEXT + size];
 			for (int i = size - 1; i >= 0; i--) {
 				int slot = slot(index, rawPredicates[i]);
@@ -1390,10 +1391,14 @@ final class LmdbDirectAdjacencyCommitDelta {
 					return null;
 				}
 				index[slot] = i + 1;
-				if (planes[i] == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
-					index[NEXT + i] = index[HEAD + slot];
-					index[HEAD + slot] = i + 1;
-					index[COUNT + slot]++;
+				// Each row belongs to one chain. Mixed tables have at most 65,535 rows
+				// for any one predicate, so two unsigned counts fit in one word.
+				boolean outgoing = planes[i] == LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT;
+				if (outgoing || planes[i] == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+					int head = (outgoing ? SUBJECTS : HEAD) + slot;
+					index[NEXT + i] = index[head];
+					index[head] = i + 1;
+					index[COUNT + slot] += outgoing ? 1 << 16 : 1;
 				}
 			}
 			return index;
@@ -1412,21 +1417,33 @@ final class LmdbDirectAdjacencyCommitDelta {
 		}
 
 		private int lookup(int column, long predicate) {
-			int slot = slot(incoming, predicate);
+			int slot = slot(directory, predicate);
 			// A failed insertion would have discarded the entire directory.
-			return slot < 0 ? 0 : incoming[column + slot];
+			return slot < 0 ? 0 : directory[column + slot];
 		}
 
 		int predicateScanRows() {
-			return incoming == null ? size : 0;
+			return directory == null ? size : 0;
 		}
 
 		int correctionRows(long first, long second) {
-			return incoming == null ? size : lookup(COUNT, first) + (first == second ? 0 : lookup(COUNT, second));
+			return correctionRows(first, second, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+		}
+
+		int correctionRows(long first, long second, int plane) {
+			if ((planeMask & (1 << plane)) == 0) {
+				return 0;
+			}
+			if (directory == null || plane >= LmdbAdjacencyPlane.PLANE_OUTGOING_INFERRED) {
+				return size;
+			}
+			int shift = plane == LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT ? 16 : 0;
+			return (lookup(COUNT, first) >>> shift & 0xffff)
+					+ (first == second ? 0 : lookup(COUNT, second) >>> shift & 0xffff);
 		}
 
 		boolean touchesPredicate(long predicate) {
-			if (incoming != null) {
+			if (directory != null) {
 				return lookup(0, predicate) != 0;
 			}
 			if ((predicateMask & predicateBit(predicate)) == 0) {
@@ -1440,33 +1457,31 @@ final class LmdbDirectAdjacencyCommitDelta {
 			return false;
 		}
 
-		int collectOutgoingKeys(long first, long second, long[] keys, int count) {
-			for (int i = 0; i < size; i++) {
-				if (planes[i] == LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT
-						&& (rawPredicates[i] == first || rawPredicates[i] == second)) {
-					keys[count++] = rawKeys[i];
-				}
-			}
-			return count;
+		int collectIncomingKeys(long first, long second, long[] keys, int count) {
+			return collectKeys(first, second, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, keys, count);
 		}
 
-		int collectIncomingKeys(long first, long second, long[] keys, int count) {
-			if (incoming != null) {
-				int a = lookup(HEAD, first);
-				int b = first == second ? 0 : lookup(HEAD, second);
+		int collectKeys(long first, long second, int plane, long[] keys, int count) {
+			if ((planeMask & (1 << plane)) == 0) {
+				return count;
+			}
+			if (directory != null && plane < LmdbAdjacencyPlane.PLANE_OUTGOING_INFERRED) {
+				int head = plane == LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT ? SUBJECTS : HEAD;
+				int a = lookup(head, first);
+				int b = first == second ? 0 : lookup(head, second);
 				while (a != 0 || b != 0) {
 					if (b == 0 || (a != 0 && a < b)) {
 						keys[count++] = rawKeys[a - 1];
-						a = incoming[NEXT + a - 1];
+						a = directory[NEXT + a - 1];
 					} else {
 						keys[count++] = rawKeys[b - 1];
-						b = incoming[NEXT + b - 1];
+						b = directory[NEXT + b - 1];
 					}
 				}
 				return count;
 			}
 			for (int i = 0; i < size; i++) {
-				if (planes[i] == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+				if (planes[i] == plane
 						&& (rawPredicates[i] == first || rawPredicates[i] == second)) {
 					keys[count++] = rawKeys[i];
 				}

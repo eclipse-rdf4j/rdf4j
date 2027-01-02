@@ -327,6 +327,18 @@ class LmdbDirectAdjacencyRowResolutionTest {
 				assertThat(early.pendingRows()).isGreaterThan(4096);
 				assertThat(early.pendingRows(other, other)).isEqualTo(2);
 				assertThat(early.pendingRows(other, other + 1)).isEqualTo(3);
+				var subjects = early.changes(other, other + 1, LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT, 4);
+				assertThat(subjects.coverage()).isEqualTo(LmdbAdjacencyReadView.Coverage.CORRECTABLE);
+				assertThat(subjects.capacity()).isEqualTo(4);
+				var merged = new long[] { 111, -3, 0, 0, 0, 0 };
+				assertThat(subjects.orderedKeys(merged, 2)).isEqualTo(5);
+				assertThat(Arrays.copyOf(merged, 5)).containsExactly(111, 112, 114, 115, -3);
+				assertThat(subjects.mayTouch(113)).isFalse();
+				assertThat(subjects.mayTouch(115)).isTrue();
+				var refused = early.changes(other, other + 1, LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT, 3);
+				assertThat(refused.coverage()).isEqualTo(LmdbAdjacencyReadView.Coverage.OVER_BUDGET);
+				assertThat(refused.orderedKeys(merged, 0)).isNegative();
+				assertThat(refused.mayTouch(111)).isTrue();
 				assertThat(early.pendingRows(absent, absent)).isZero();
 				assertThat(early.completeForPredicate(absent, true)).isTrue();
 				assertThat(early.completeForPredicate(absent, false)).isFalse();
@@ -339,6 +351,30 @@ class LmdbDirectAdjacencyRowResolutionTest {
 			}
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void orderedCorrectionsRespectGraphDirectionAndPinnedCutoff() {
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var first = pendingIncoming(1, PREDICATE, 3);
+		var second = pendingIncoming(2, PREDICATE, 3);
+		var future = pendingIncoming(3, PREDICATE, 4);
+		try (var pin = pendingView(2, first, second, future);
+				var gap = pendingView(3, first, future)) {
+			var changes = pin.changes(PREDICATE, PREDICATE, incoming, 6);
+			assertThat(changes.capacity()).isEqualTo(6);
+			long[] keys = new long[6];
+			assertThat(changes.orderedKeys(keys, 0)).isEqualTo(4);
+			assertThat(Arrays.copyOf(keys, 4)).containsExactly(KEY + 1, KEY + 2, KEY + 3, KEY + 4);
+			assertThat(changes.mayTouch(KEY + 5)).isFalse();
+			assertThat(changes.mayTouch(KEY + 4)).isTrue();
+			assertThat(pin.changes(PREDICATE, PREDICATE, LmdbAdjacencyPlane.PLANE_INCOMING_INFERRED, 0)
+					.coverage()).isEqualTo(LmdbAdjacencyReadView.Coverage.UNCHANGED);
+			var unknown = gap.changes(PREDICATE, PREDICATE, incoming, 8);
+			assertThat(unknown.coverage()).isEqualTo(LmdbAdjacencyReadView.Coverage.INCOMPLETE);
+			assertThat(unknown.mayTouch(KEY + 99)).isTrue();
+			assertThat(unknown.orderedKeys(keys, 0)).isNegative();
+		}
 	}
 
 	private static LmdbAdjacencyReadView pendingView(long snapshot, PendingTable... tables) {
@@ -370,6 +406,7 @@ class LmdbDirectAdjacencyRowResolutionTest {
 	private static void assertNoGenerationSearch(LmdbAdjacencyDeltaGeneration... generations) {
 		for (LmdbAdjacencyDeltaGeneration generation : generations) {
 			verify(generation, never()).find(anyLong(), anyInt(), anyLong());
+			verify(generation, never()).rowIndex(anyLong(), anyInt(), anyLong());
 		}
 	}
 
@@ -439,6 +476,8 @@ class LmdbDirectAdjacencyRowResolutionTest {
 			when(generation.rowPredicateAt(0)).thenReturn(predicate);
 			when(generation.handleAt(0)).thenReturn(handle);
 			when(generation.catalog()).thenReturn(catalog);
+			when(generation.rowIndex(anyLong(), anyInt(), anyLong())).thenReturn(-1);
+			when(generation.rowIndex(key, plane, predicate)).thenReturn(0);
 			when(generation.find(anyLong(), anyInt(), anyLong())).thenAnswer(
 					invocation -> invocation.<Long>getArgument(0) == key && invocation.<Integer>getArgument(1) == plane
 							&& invocation.<Long>getArgument(2) == predicate

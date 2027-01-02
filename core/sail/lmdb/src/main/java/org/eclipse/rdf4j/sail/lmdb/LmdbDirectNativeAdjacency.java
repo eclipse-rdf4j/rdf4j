@@ -112,7 +112,6 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	/** One non-shared group-search hint for this operator-owned adjacency request. */
 	private final LmdbAdjacencyLookupContext searchContext = new LmdbAdjacencyLookupContext();
 	private final LmdbAdjacencyRunCodec.RunCursor runCursor = new LmdbAdjacencyRunCodec.RunCursor();
-	private final LmdbAdjacencyOverlaySet.LatestRowLookup latestRowLookup = new LmdbAdjacencyOverlaySet.LatestRowLookup();
 	/** Independent of the payload cursor so a degree probe cannot evict a materialized run. */
 	private ImmutablePagedQuadCsfIndex.RowCursor baseMetadataCursor;
 	private static final int SHORT_RUN_LIMIT = 8;
@@ -471,24 +470,13 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 	}
 
 	private long overlayHandle(long key) {
-		if (applicableGenerationCount == overlays.generationCount()) {
-			if (overlays.findLatest(key, plane, predicate, latestRowLookup)) {
-				long handle = latestRowLookup.generation().handleAt(latestRowLookup.rowIndex());
-				return handle == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE ? NOT_FOUND
-						: packHandle(latestRowLookup.generationIndex() + 1, handle);
-			}
-		} else {
-			for (int i = applicableGenerationCount - 1; i >= 0; i--) {
-				long found = overlays.generation(i).find(key, plane, predicate);
-				if (found == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE) {
-					return NOT_FOUND;
-				}
-				if (found != LmdbAdjacencyDeltaGeneration.NO_VERSION) {
-					return packHandle(i + 1, found);
-				}
-			}
+		long location = overlays.visibleRow(key, plane, predicate, applicableGenerationCount);
+		if (location < 0) {
+			return LmdbAdjacencyDeltaGeneration.NO_VERSION;
 		}
-		return LmdbAdjacencyDeltaGeneration.NO_VERSION;
+		int generation = (int) (location >>> 32);
+		long handle = overlays.generation(generation).handleAt((int) location);
+		return handle == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE ? NOT_FOUND : packHandle(generation + 1, handle);
 	}
 
 	private long findUnmemoized(long key) {
