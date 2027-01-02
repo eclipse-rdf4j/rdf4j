@@ -36,6 +36,128 @@ class CompactCsfSeekCopyTest {
 	}
 
 	@Test
+	void lateSeekUsesExistingPagePrefix() {
+		var encoder = new CompactCsfPageEncoder();
+		var layout = new CompactCsfPageEncoder.Layout();
+		// Vary the row length to obtain a normally funded prefix from unused slab space.
+		for (int size = 10_922; size > 8_192; size -= 31) {
+			var data = new CsfPageData();
+			long[] neighbors = appendNeighbors(data, 0, size, 0);
+			assertThat(encoder.tryMeasure(data, false, 0, layout)).isTrue();
+			int shift = CompactCsfPageAccelerators.prefixStrideShift(layout.acceleratorDescriptor,
+					CompactCsfPageAccelerators.NEIGHBOR_PREFIX_CODE_SHIFT);
+			if (shift < 0 || shift > 2) {
+				continue;
+			}
+			long address = UnsafeAccess.allocateZeroed(layout.capacity + PackedLongVector.READ_TAIL_PADDING);
+			try {
+				encoder.writeNative(data, layout, address);
+				var reader = new CompactCsfPageReader(address);
+				var polls = new AtomicInteger();
+				int last = size - 1;
+				assertThat(reader.lowerBound(0, 0, neighbors[last], 0, polls::incrementAndGet)).isEqualTo(last);
+				assertThat(reader.neighborAtOrdinal(0, last)).isEqualTo(neighbors[last]);
+				// One poll per 256 scanned fibers, plus entry and search setup.
+				assertThat(polls.get()).isBetween(1, (1 << shift) + 2);
+				var stop = new IllegalStateException("cancel prefix seek");
+				assertThatThrownBy(() -> reader.lowerBound(0, neighbors.length / 2, neighbors[last], 0, () -> {
+					throw stop;
+				})).isSameAs(stop);
+				assertThat(reader.lowerBound(0, neighbors.length / 2, neighbors[last], 0)).isEqualTo(last);
+				return;
+			} finally {
+				UnsafeAccess.free(address);
+			}
+		}
+		throw new AssertionError("no normally encoded prefix at stride <= 1024");
+	}
+
+	@Test
+	void pageWidePrefixesRespectClipsUnsignedKeysAndRebinding() {
+		var reader = new CompactCsfPageReader();
+		long address = UnsafeAccess.allocateZeroed(65536 + PackedLongVector.READ_TAIL_PADDING);
+		try {
+			var encoder = new CompactCsfPageEncoder();
+			var layout = new CompactCsfPageEncoder.Layout();
+			int covered = 0;
+			for (int size : new int[] { 1025, 2047, 2048, 2049, 4095, 4096, 4097, 8193 }) {
+				var data = new CsfPageData();
+				// Prior rows make the tail origin unaligned and wrap the page-wide cumulative sum.
+				for (int r = 0; r < 2; r++) {
+					data.beginRow(id(r));
+					data.appendPair(id(1), 0, true);
+					data.appendPair(-126L, 0, true);
+					data.endRow();
+				}
+				data.beginRow(id(2));
+				long[] keys = new long[size];
+				long[] graphs = new long[size];
+				for (int i = 0; i < size; i++) {
+					keys[i] = Long.MIN_VALUE - id(size / 2) + id(i) + 2;
+					graphs[i] = i % 2 == 0 ? 0 : id(5);
+					data.appendPair(keys[i], graphs[i], true);
+				}
+				data.endRow();
+				assertThat(encoder.tryMeasure(data, false, 0, layout)).isTrue();
+				int shift = CompactCsfPageAccelerators.prefixStrideShift(layout.acceleratorDescriptor,
+						CompactCsfPageAccelerators.NEIGHBOR_PREFIX_CODE_SHIFT);
+				if (shift >= 0 && shift <= 2) {
+					covered++;
+				}
+				encoder.writeNative(data, layout, address);
+				reader.resolve(address);
+				assertThat(reader.neighborAtOrdinal(2, 1)).isEqualTo(keys[1]);
+				for (int boundary = 0; boundary <= size; boundary += 256) {
+					for (int delta = -3; delta <= 1; delta++) {
+						int at = Math.max(0, Math.min(size - 1, boundary + delta));
+						for (int from : new int[] { 0, at, at + 1, size }) {
+							checkSeek(reader, keys, graphs, from, keys[at], graphs[at]);
+							checkSeek(reader, keys, graphs, from, keys[at], graphs[at] + 1);
+							checkSeek(reader, keys, graphs, from, keys[at] - 1, -1);
+						}
+					}
+				}
+				checkSeek(reader, keys, graphs, 0, -1, 0);
+				checkSeek(reader, keys, graphs, 0, keys[1], 0);
+				reader.invalidatePage();
+			}
+			assertThat(covered).isPositive();
+		} finally {
+			reader.invalidatePage();
+			UnsafeAccess.free(address);
+		}
+	}
+
+	private static void checkSeek(CompactCsfPageReader reader, long[] keys, long[] graphs, int from, long key,
+			long graph) {
+		int expected = from;
+		while (expected < keys.length && (Long.compareUnsigned(keys[expected], key) < 0
+				|| keys[expected] == key && Long.compareUnsigned(graphs[expected], graph) < 0)) {
+			expected++;
+		}
+		assertThat(reader.lowerBound(2, from, key, graph)).isEqualTo(expected);
+		if (expected < keys.length) {
+			assertThat(reader.neighborAtOrdinal(2, expected)).isEqualTo(keys[expected]);
+			assertThat(reader.contextAtOrdinal(2, expected)).isEqualTo(graphs[expected]);
+		}
+	}
+
+	private static long[] appendNeighbors(CsfPageData data, int row, int size, long offset) {
+		long[] neighbors = new long[size];
+		long[] contexts = new long[size];
+		int[] starts = new int[size];
+		int[] counts = new int[size];
+		for (int i = 0; i < size; i++) {
+			neighbors[i] = offset + id(i);
+			contexts[i] = id(3);
+			starts[i] = i;
+			counts[i] = 1;
+		}
+		data.appendRow(id(row), neighbors, starts, counts, contexts, size, size);
+		return neighbors;
+	}
+
+	@Test
 	void lateMixedCopyPollsWhileSkippingPriorFibersAndContexts() {
 		ImmutablePagedQuadCsfIndex.BuildPlan plan;
 		try (var sizing = ImmutablePagedQuadCsfIndex.sizingBuilder(1)) {

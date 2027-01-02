@@ -978,7 +978,16 @@ final class PackedLongVector {
 
 	private static long nativeExternalPrefixValue(long address, int size, int endOrdinal, long prefixAddress,
 			long[] prefixes, int strideShift) {
-		if (endOrdinal <= 0) {
+		return nativeExternalPrefixValue(address, size, endOrdinal, prefixAddress, prefixes, strideShift, null);
+	}
+
+	/** Sum to a logical lane from a validated external prefix. Aligned lookups read no packed lanes. */
+	static long nativeExternalPrefixValue(long address, int size, int endOrdinal, long prefixAddress,
+			long[] prefixes, int strideShift, Runnable poll) {
+		if (endOrdinal < 0 || endOrdinal > size) {
+			throw new IllegalArgumentException("prefix ordinal out of range: " + endOrdinal + " of " + size);
+		}
+		if (endOrdinal == 0) {
 			return 0;
 		}
 		int blockCount = nativeBlockCount(address);
@@ -996,6 +1005,9 @@ final class PackedLongVector {
 					: prefixes[prefixIndex];
 		}
 		for (int b = anchor; b < block; b++) {
+			if (poll != null) {
+				poll.run();
+			}
 			long blockAddress = address
 					+ UnsafeAccess.getIntLE(address + HEADER_BYTES + (long) b * Integer.BYTES);
 			sum = sumNativeBlock(blockAddress, 0, expectedBlockCount(size, b), sum);

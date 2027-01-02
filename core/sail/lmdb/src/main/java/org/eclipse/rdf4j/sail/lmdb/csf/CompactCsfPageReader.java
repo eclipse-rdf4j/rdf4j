@@ -19,6 +19,11 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 /** Allocation-light decoder for one immutable compact CSF page. */
 class CompactCsfPageReader {
 
+	// Bound the unindexed portion of a seek to at most four packed blocks.
+	private static final int MAX_SEEK_SHIFT = 2;
+	private static final int MAX_SEEK_STRIDE = PackedLongVector.BLOCK_SIZE << MAX_SEEK_SHIFT;
+	private static final int NEARBY_FIBERS = 16;
+
 	private long address;
 
 	/** Valid only while the immutable page owner is retained. */
@@ -901,6 +906,68 @@ class CompactCsfPageReader {
 		int first = resume ? cached : 0;
 		long value = resume ? decodedNeighbor : PackedLongVector.nativeGet(firstNeighborsAddress(), rowIndex);
 		int tail = start - rowIndex;
+		if (size - first > MAX_SEEK_STRIDE) {
+			int shift = neighborPrefixShift();
+			// Never trigger adaptive construction on a seek. A ready prefix belongs to this binding.
+			long[] heap = null;
+			if (shift < 0 && adaptiveNeighbor != null && adaptiveNeighbor.ready) {
+				heap = adaptiveNeighbor.prefixes;
+				shift = adaptiveNeighbor.prefixShift;
+			}
+			if (shift >= 0 && shift <= MAX_SEEK_SHIFT) {
+				return seekSingleContext(start, tail, first, size, value, fromOrdinal, neighbor, context, poll,
+						shift, heap);
+			}
+		}
+		return scanSingleContext(start, tail, first, size, value, fromOrdinal, neighbor, context, poll);
+	}
+
+	private int seekSingleContext(int start, int tail, int first, int size, long value, int fromOrdinal,
+			long neighbor, long context, Runnable poll, int shift, long[] heap) {
+		// Preserve short seeks and nearby cursor hits before consulting the page-wide prefixes.
+		if (fromOrdinal < first + NEARBY_FIBERS) {
+			int limit = first + NEARBY_FIBERS;
+			int hit = scanSingleContext(start, tail, first, limit, value, fromOrdinal, neighbor, context, poll);
+			if (hit < limit) {
+				return hit;
+			}
+		}
+		if (poll != null) {
+			poll.run();
+		}
+		long prefix = heap == null ? neighborPrefixAddress() : 0;
+		long tails = neighborTailsAddress();
+		int lanes = fiberCount - rowCount;
+		int stride = PackedLongVector.BLOCK_SIZE << shift;
+		// The prefix omits each row's first neighbor. Only reconstructed keys within this row
+		// are unsigned ordered. Subtract the prefix at the known fiber with wrapping arithmetic.
+		long bias = value - PackedLongVector.nativeExternalPrefixValue(tails, lanes, tail + first,
+				prefix, heap, shift, poll);
+		int low = (tail + fromOrdinal) / stride + 1;
+		int high = (tail + size - 1) / stride;
+		while (low <= high) {
+			int mid = (low + high) >>> 1;
+			int boundary = mid * stride;
+			long key = bias + PackedLongVector.nativeExternalPrefixValue(tails, lanes, boundary,
+					prefix, heap, shift, poll);
+			if (Long.compareUnsigned(key, neighbor) <= 0) {
+				first = boundary - tail;
+				value = key;
+				low = mid + 1;
+			} else {
+				high = mid - 1;
+			}
+		}
+		if (first < fromOrdinal) {
+			first = fromOrdinal;
+			value = bias + PackedLongVector.nativeExternalPrefixValue(tails, lanes, tail + first,
+					prefix, heap, shift, poll);
+		}
+		return scanSingleContext(start, tail, first, size, value, fromOrdinal, neighbor, context, poll);
+	}
+
+	private int scanSingleContext(int start, int tail, int first, int size, long value, int fromOrdinal,
+			long neighbor, long context, Runnable poll) {
 		for (int i = first; i < size; i++) {
 			if (poll != null && (i & 255) == 0) {
 				poll.run();
@@ -1007,6 +1074,9 @@ class CompactCsfPageReader {
 				return flag(CompactCsfPageFormat.FLAG_COMMON_CONTEXT)
 						? UnsafeAccess.headerLongLE(address + CompactCsfPageFormat.COMMON_CONTEXT_AT)
 						: PackedLongVector.nativeGet(firstContextsAddress(), start + targetOrdinal);
+			}
+			if (decodedFiber == start + targetOrdinal) {
+				return decodedNeighbor;
 			}
 			long firstNeighbor = PackedLongVector.nativeGet(firstNeighborsAddress(), rowIndex);
 			return targetOrdinal == 0 ? firstNeighbor
