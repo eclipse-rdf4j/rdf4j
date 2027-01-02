@@ -984,7 +984,7 @@ class CompactCsfPageReader {
 			}
 			if (cmp == 0 && context != 0) {
 				long actual = flag(CompactCsfPageFormat.FLAG_COMMON_CONTEXT)
-						? UnsafeAccess.headerLongLE(address + CompactCsfPageFormat.COMMON_CONTEXT_AT)
+						? commonContext()
 						: PackedLongVector.nativeGet(firstContextsAddress(), start + i);
 				if (Long.compareUnsigned(actual, context) < 0) {
 					continue;

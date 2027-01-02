@@ -250,4 +250,36 @@ class CompactCsfSeekCopyTest {
 			}
 		}
 	}
+
+	@Test
+	void verificationReusesTheExactSeekResult() {
+		var encoder = new CompactCsfPageEncoder();
+		var layout = new CompactCsfPageEncoder.Layout();
+		// Find a real page without room for an optional neighbor prefix.
+		for (int size = 4096; size < 8192; size += 13) {
+			var data = new CsfPageData();
+			long[] keys = appendNeighbors(data, 0, size, 0);
+			assertThat(encoder.tryMeasure(data, false, 0, layout)).isTrue();
+			if (CompactCsfPageAccelerators.prefixStrideShift(layout.acceleratorDescriptor,
+					CompactCsfPageAccelerators.NEIGHBOR_PREFIX_CODE_SHIFT) >= 0) {
+				continue;
+			}
+			long address = UnsafeAccess.allocateZeroed(layout.capacity + PackedLongVector.READ_TAIL_PADDING);
+			try {
+				encoder.writeNative(data, layout, address);
+				var reader = new CompactCsfPageReader(address);
+				long attempts = CsfAdaptiveMemory.promotions() + CsfAdaptiveMemory.refusals();
+				for (int i = size - 1; i >= size - 4; i--) {
+					int hit = reader.lowerBound(0, 0, keys[i], 0);
+					assertThat(hit).isEqualTo(i);
+					assertThat(reader.neighborAtOrdinal(0, hit)).isEqualTo(keys[i]);
+				}
+				assertThat(CsfAdaptiveMemory.promotions() + CsfAdaptiveMemory.refusals()).isEqualTo(attempts);
+				return;
+			} finally {
+				UnsafeAccess.free(address);
+			}
+		}
+		throw new AssertionError("no unaccelerated test page");
+	}
 }
