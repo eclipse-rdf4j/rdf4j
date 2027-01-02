@@ -308,7 +308,7 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 				var block = plane.block(page);
 				int at = block.offset(plane.local(page));
 				for (int i = 0; i < PAGE_TAGS; i++) {
-					int entry = pageTag(block.data, at, i);
+					int entry = pageTag(block.data(), at, i);
 					if (entry == 0) {
 						break;
 					}
@@ -346,11 +346,11 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 			int at = block.offset(page - plane.groupStart(group));
 			// The sign bit certifies weighted tags. A page winner additionally requires every
 			// literal to carry an ordinary (non-directional) language tag.
-			if (block.data[at + 6] >= 0 || block.data[at + 8] == 0) {
+			if (block.data()[at + 6] >= 0 || block.data()[at + 8] == 0) {
 				return false;
 			}
 			for (int i = 0; i < PAGE_TAGS; i++) {
-				int entry = pageTag(block.data, at, i);
+				int entry = pageTag(block.data(), at, i);
 				if (entry == 0) {
 					break;
 				}

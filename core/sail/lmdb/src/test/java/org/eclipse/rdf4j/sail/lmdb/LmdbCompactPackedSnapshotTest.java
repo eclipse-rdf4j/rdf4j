@@ -46,6 +46,150 @@ class LmdbCompactPackedSnapshotTest {
 	private static final long FLAT = 256L + ROOTS * (Long.BYTES + Integer.BYTES);
 
 	@Test
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.dualAccess", value = "true")
+	void sealedDirectoryAndIdsSurviveCloseCancellationAndResave(@TempDir Path root) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var canonical = canonicalBytes();
+		var digests = new LmdbCompactLiteralPostings.DomainDigests();
+		try (var index = indexFixture()) {
+			var domain = index.keyDomain(0, 1);
+			var file = root.resolve("sealed");
+			byte[] seal;
+			byte[] descriptor;
+			try (var owner = restore(domain, canonical, account)) {
+				seal = owner.sealDomain(domain, 1, digests);
+				descriptor = writeSealed(domain, owner, account, file);
+			}
+			if (checkInlineFallback(domain, descriptor, account, file)) {
+				return;
+			}
+			var work = new LmdbSnapshotInput.RestoreWork();
+			LmdbCompactLiteralPostings retained;
+			try (var owner = readSealed(domain, descriptor, account, file, work, seal)) {
+				assertThat(work.deferredLexicalBytes).isGreaterThan((long) ROOTS * Long.BYTES);
+				assertThat(owner.residentSmallPosting("o11", false)).isNotNull();
+				assertThat(work.compactMappedIds).isEqualTo(ROOTS);
+				assertThat(work.compactSavedDirectories).isOne();
+				assertThat(work.compactSavedSlices).isGreaterThan(2L);
+				retained = owner.retain();
+			}
+			var copy = root.resolve("resaved");
+			try (retained) {
+				long before = account.totalChargedBytes();
+				try {
+					Thread.currentThread().interrupt();
+					assertThatThrownBy(() -> retained.rootRank(id(FIRST)))
+							.isInstanceOf(UncheckedIOException.class)
+							.hasCauseInstanceOf(InterruptedIOException.class);
+				} finally {
+					Thread.interrupted();
+				}
+				assertThat(work.integrity.intact()).isTrue();
+				assertThat(retained.rootRank(id(FIRST))).isEqualTo(FIRST);
+				assertThat(retained.rootRank(id(ROOTS))).isEqualTo(-ROOTS - 1);
+				var screen = retained.exclusions("o11", false);
+				assertThat(screen).isNotNull();
+				assertThat(screen.test(id(FIRST - 1))).isTrue();
+				assertThat(screen.test(id(FIRST))).isFalse();
+				assertThat(screen.test(id(ROOTS - 1))).isFalse();
+				checkCandidates(retained);
+				assertThat(snapshot(retained)).isEqualTo(canonical);
+				assertThat(account.totalChargedBytes()).isEqualTo(before);
+				assertThat(writeSealed(domain, retained, account, copy)).isEqualTo(descriptor);
+				assertThat(Files.mismatch(file, copy)).isEqualTo(-1);
+			}
+			assertThat(work.integrity.slabsReleased()).isTrue();
+			var wrong = seal.clone();
+			wrong[0] ^= 1;
+			var mismatch = new LmdbSnapshotInput.RestoreWork();
+			try (var owner = readSealed(domain, descriptor, account, copy, mismatch, wrong)) {
+				assertThatThrownBy(() -> owner.candidates("zzz", false)).isInstanceOf(UncheckedIOException.class);
+				assertThat(mismatch.integrity.intact()).isFalse();
+			}
+			var damaged = new LmdbSnapshotInput.RestoreWork();
+			var content = Files.readAllBytes(file);
+			content[content.length - 16384] ^= 1;
+			Files.write(file, content);
+			try (var owner = readSealed(domain, descriptor, account, file, damaged, seal)) {
+				assertThatThrownBy(() -> owner.rootRank(id(FIRST))).isInstanceOf(UncheckedIOException.class);
+				assertThat(damaged.integrity.intact()).isFalse();
+			}
+			assertThat(damaged.integrity.slabsReleased()).isTrue();
+			var invalid = new LmdbSnapshotInput.RestoreWork();
+			var misdirected = authenticatedRanks(canonical, FIRST, ROOTS - 1, account, file, true);
+			try (var owner = readSealed(domain, misdirected, account, file, invalid, seal)) {
+				assertThat(invalid.integrity.intact()).isTrue();
+				assertThatThrownBy(() -> owner.exclusions("o11", false)).isInstanceOf(UncheckedIOException.class);
+				assertThat(invalid.integrity.intact()).isFalse();
+			}
+			assertThat(invalid.integrity.slabsReleased()).isTrue();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static byte[] writeSealed(KeyDomain domain, LmdbCompactLiteralPostings owner,
+			LmdbAdjacencyMemoryAccount account, Path file) throws IOException {
+		var descriptor = new ByteArrayOutputStream();
+		try (var payload = Files.newOutputStream(file);
+				var out = new LmdbSnapshotOutput(descriptor, payload);
+				var writer = new LmdbSnapshotSection.Writer(out, account, 7)) {
+			writer.writePostings(section -> owner.writeSealedSnapshot(section, domain));
+		}
+		return descriptor.toByteArray();
+	}
+
+	private static LmdbCompactLiteralPostings readSealed(KeyDomain domain, byte[] descriptor,
+			LmdbAdjacencyMemoryAccount account, Path file, LmdbSnapshotInput.RestoreWork work, byte[] seal)
+			throws IOException {
+		var result = new LmdbCompactLiteralPostings[1];
+		try (var payload = FileChannel.open(file);
+				var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor), payload, null, work);
+				var reader = new LmdbSnapshotSection.Reader(in, account, 7)) {
+			reader.read(section -> result[0] = LmdbCompactLiteralPostings.readSealed(section, account, domain,
+					1, seal, new LmdbCompactLiteralPostings.DomainDigests()));
+			assertEquals(-1, in.read());
+			assertEquals(payload.size(), payload.position());
+			return result[0];
+		} catch (IOException | RuntimeException | Error failure) {
+			if (result[0] != null) {
+				result[0].close();
+			}
+			throw failure;
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", value = "true")
+	void refusedNavigationScratchPreservesOrdinaryOwner(@TempDir Path root) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var canonical = canonicalBytes();
+		try (var index = indexFixture()) {
+			var domain = index.keyDomain(0, 1);
+			var file = root.resolve("refused");
+			var descriptor = new ByteArrayOutputStream();
+			try (var owner = restore(domain, canonical, account);
+					var payload = Files.newOutputStream(file);
+					var out = new LmdbSnapshotOutput(descriptor, payload);
+					var writer = new LmdbSnapshotSection.Writer(out, account, 7)) {
+				account.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.BUILD_COUNTERS);
+				try {
+					writer.writePostings(section -> owner.writeSealedSnapshot(section, domain));
+				} finally {
+					account.clearRefusalForTest();
+				}
+			}
+			var work = new LmdbSnapshotInput.RestoreWork();
+			try (var owner = readPacked(domain, descriptor.toByteArray(), account, file, work)) {
+				assertThat(work.compactMappedIds).isZero();
+				assertThat(work.compactComparedKeys).isEqualTo(ROOTS);
+				assertThat(snapshot(owner)).isEqualTo(canonical);
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void primaryDomainSealChecksEveryIdWithoutReopeningCsfRoots() throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
 		byte[] canonical = canonicalBytes();
@@ -475,6 +619,11 @@ class LmdbCompactPackedSnapshotTest {
 
 	private static byte[] authenticatedRanks(byte[] canonical, int boundary, int last,
 			LmdbAdjacencyMemoryAccount account, Path file) throws IOException {
+		return authenticatedRanks(canonical, boundary, last, account, file, false);
+	}
+
+	private static byte[] authenticatedRanks(byte[] canonical, int boundary, int last,
+			LmdbAdjacencyMemoryAccount account, Path file, boolean misdirected) throws IOException {
 		var descriptor = new ByteArrayOutputStream();
 		try (var payload = Files.newOutputStream(file);
 				var out = new LmdbSnapshotOutput(descriptor, payload);
@@ -484,9 +633,13 @@ class LmdbCompactPackedSnapshotTest {
 				section.writeInt(source.getInt());
 				section.writeInt(source.getInt());
 				section.writeInt(-source.getInt());
-				section.writeInt(2);
-				for (int i = 0; i < ROOTS; i++) {
-					section.writeLong(source.getLong());
+				section.writeInt(misdirected ? -2 : 2);
+				if (misdirected) {
+					source.position(source.position() + ROOTS * Long.BYTES);
+				} else {
+					for (int i = 0; i < ROOTS; i++) {
+						section.writeLong(source.getLong());
+					}
 				}
 				section.writeLong((long) feature("hmr") << 32);
 				section.writeLong(((long) feature("o11") << 32) | boundary);
@@ -503,7 +656,21 @@ class LmdbCompactPackedSnapshotTest {
 					}
 				}
 				section.append(MemorySegment.ofArray(ranks));
+				if (misdirected) {
+					section.append(MemorySegment.ofArray(canonical).asSlice(12, (long) ROOTS * Long.BYTES));
+				}
 				section.finishExtent();
+				if (misdirected) {
+					// Two groups with a structurally valid but false absence for the second list.
+					section.writeInt(2);
+					section.writeInt(FIRST + 2);
+					section.writeInt(ROOTS);
+					section.writeInt(2);
+					section.writeLong(1);
+					section.writeInt(0);
+					section.writeLong(2);
+					section.writeInt(FIRST);
+				}
 			});
 		}
 		return descriptor.toByteArray();
@@ -645,21 +812,25 @@ class LmdbCompactPackedSnapshotTest {
 			retained = owner.bytes();
 			assertThat(account.totalChargedBytes()).isEqualTo(retained);
 			assertThat(owner.eventCount()).isEqualTo(ROOTS);
-			var batches = (LmdbCompactLiteralPostings.RankedBatches) owner.candidateBatches("o11", false, null);
-			assertThat(batches).isNotNull();
-			long[] buffer = new long[997];
-			int rank = FIRST;
-			for (int n; (n = batches.applyAsInt(buffer)) > 0;) {
-				for (int lane = 0; lane < n; lane++, rank++) {
-					assertEquals(rank, batches.rank(lane));
-					assertEquals(id(rank), buffer[lane]);
-				}
-			}
-			assertThat(rank).isEqualTo(ROOTS);
+			checkCandidates(owner);
 			assertThat(snapshot(owner)).isEqualTo(canonical);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 		return retained;
+	}
+
+	private static void checkCandidates(LmdbCompactLiteralPostings owner) {
+		var batches = (LmdbCompactLiteralPostings.RankedBatches) owner.candidateBatches("o11", false, null);
+		assertThat(batches).isNotNull();
+		long[] buffer = new long[997];
+		int rank = FIRST;
+		for (int n; (n = batches.applyAsInt(buffer)) > 0;) {
+			for (int lane = 0; lane < n; lane++, rank++) {
+				assertEquals(rank, batches.rank(lane));
+				assertEquals(id(rank), buffer[lane]);
+			}
+		}
+		assertThat(rank).isEqualTo(ROOTS);
 	}
 
 	private static void checkCancelled(KeyDomain domain, byte[] canonical) {

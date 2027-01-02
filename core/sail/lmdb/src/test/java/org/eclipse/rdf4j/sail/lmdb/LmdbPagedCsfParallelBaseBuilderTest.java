@@ -733,7 +733,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 				int[] weights = p == 2 ? new int[] { 514, 1, 511 } : new int[] { 513, 2, 511 };
 				for (int page = 0; page < weights.length; page++) {
 					var block = plane.block(page);
-					assertThat(block.data[block.offset(plane.local(page)) + 5]).isEqualTo(weights[page] * 5);
+					assertThat(block.data()[block.offset(plane.local(page)) + 5]).isEqualTo(weights[page] * 5);
 				}
 			}
 		}
@@ -896,7 +896,7 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 				var incoming = table.plane(plane);
 				assertThat(incoming.known).isOne();
 				assertThat(incoming.block(0).literal(0)).isTrue();
-				assertThat(incoming.block(0).data[0]).isEqualTo(100);
+				assertThat(incoming.block(0).data()[0]).isEqualTo(100);
 				assertThat(incoming.block(1).literal(incoming.block(1).offset(1))).isFalse();
 			}
 		}
@@ -1407,13 +1407,13 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 				assertThat(updated.sharedPages).isEqualTo(64);
 				assertThat(updated.copiedPages).isEqualTo(64);
 				assertThat(updated.missingPages).isOne();
-				assertThat(updated.plane(1).block(0).data).isSameAs(old.plane(1).block(0).data);
-				assertThat(updated.plane(1).block(65).data).isNotSameAs(old.plane(1).block(64).data);
+				assertThat(updated.plane(1).block(0).data()).isSameAs(old.plane(1).block(0).data());
+				assertThat(updated.plane(1).block(65).data()).isNotSameAs(old.plane(1).block(64).data());
 			}
 			var plane = updated.plane(1);
-			assertThat(plane.block(64).data[0]).isZero();
+			assertThat(plane.block(64).data()[0]).isZero();
 			assertThat(plane.sum).isEqualTo(127 * 128 / 2);
-			assertThat(plane.block(128).data[0]).isEqualTo(128);
+			assertThat(plane.block(128).data()[0]).isEqualTo(128);
 			assertThat(account.totalChargedBytes()).isEqualTo(updated.bytes);
 		}
 		assertThat(account.totalChargedBytes()).isZero();

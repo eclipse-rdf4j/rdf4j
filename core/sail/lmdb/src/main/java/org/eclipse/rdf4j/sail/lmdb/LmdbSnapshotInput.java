@@ -114,6 +114,7 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		long lexicalVerifyNanos;
 		long primaryDescriptorVerifiedBytes;
 		long deferredDescriptorBytes;
+		long mappedLexicalBlocks;
 		long companionDescriptorVerifiedBytes;
 		long descriptorVerifyNanos;
 		long skippedPayloadBytes;
@@ -134,6 +135,9 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		long companionCompactDecodeNanos;
 		long compactSealedKeys;
 		long compactComparedKeys;
+		long compactMappedIds;
+		long compactSavedDirectories;
+		long compactSavedSlices;
 		long companionRankDecodeNanos;
 
 		void verifiedFrame(boolean companion, int bytes, long start) {
@@ -173,6 +177,7 @@ public final class LmdbSnapshotInput extends DataInputStream {
 					+ ", csfVerifyNanos=" + csfVerifyNanos + ", lexicalVerifyNanos=" + lexicalVerifyNanos
 					+ ", primaryDescriptorVerifiedBytes=" + primaryDescriptorVerifiedBytes
 					+ ", deferredDescriptorBytes=" + deferredDescriptorBytes
+					+ ", mappedLexicalBlocks=" + mappedLexicalBlocks
 					+ ", companionDescriptorVerifiedBytes=" + companionDescriptorVerifiedBytes
 					+ ", descriptorVerifyNanos=" + descriptorVerifyNanos + ", descriptorDecodeNanos="
 					+ descriptorDecodeNanos
@@ -193,6 +198,9 @@ public final class LmdbSnapshotInput extends DataInputStream {
 					+ ", companionCompactDecodeNanos=" + companionCompactDecodeNanos
 					+ ", compactSealedKeys=" + compactSealedKeys
 					+ ", compactComparedKeys=" + compactComparedKeys
+					+ ", compactMappedIds=" + compactMappedIds
+					+ ", compactSavedDirectories=" + compactSavedDirectories
+					+ ", compactSavedSlices=" + compactSavedSlices
 					+ ", companionRankDecodeNanos=" + companionRankDecodeNanos
 					+ ", companionOtherDecodeNanos=" + companionOtherDecodeNanos
 					+ ", deferredCsfRoutingBytes=" + deferredCsfRoutingBytes;

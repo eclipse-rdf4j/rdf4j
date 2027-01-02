@@ -449,7 +449,7 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 		}
 		target[0] = 0;
 		for (int i = 0; i < length; i++) {
-			LmdbInMemoryAdjacencyIndex.mergeLexicalGroup(target, 0, block.data, block.offset(i));
+			LmdbInMemoryAdjacencyIndex.mergeLexicalGroup(target, 0, block.data(), block.offset(i));
 		}
 		target[0] = 0;
 		return true;
@@ -478,13 +478,13 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 		long total = 0;
 		for (int i = 0; i < length; i++) {
 			int offset = block.offset(i);
-			long weights = block.data[offset + LmdbInMemoryAdjacencyIndex.IRI_WORDS - 1];
+			long weights = block.data()[offset + LmdbInMemoryAdjacencyIndex.IRI_WORDS - 1];
 			if (weights <= 0) {
 				return false;
 			}
 			total += (int) weights;
 			if ((weights >>> 32) != 0) {
-				int decision = LmdbLexicalAccumulator.classifyIri(block.data, offset, prefix);
+				int decision = LmdbLexicalAccumulator.classifyIri(block.data(), offset, prefix);
 				if (decision == 0) {
 					return false;
 				}

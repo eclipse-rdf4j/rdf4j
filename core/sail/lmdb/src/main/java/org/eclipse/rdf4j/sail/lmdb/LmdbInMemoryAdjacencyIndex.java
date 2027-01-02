@@ -299,7 +299,12 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		this.planeStatistics = planeStatistics;
 		relationships = new LmdbRelationshipProofs(csfBase.predicateCount());
 		planeStatistics.attachBase(metadataCharge);
-		planeKinds = PlaneKinds.build(this, previous, folded);
+		try {
+			planeKinds = PlaneKinds.build(this, previous, folded);
+		} catch (RuntimeException | Error failure) {
+			planeStatistics.releaseColumns();
+			throw failure;
+		}
 	}
 
 	PlaneKindWeights planeKindWeights(long predicate, int plane, boolean rows) {
@@ -1124,7 +1129,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			}
 			var block = p.block(page);
 			int at = block == null ? 0 : block.offset(p.local(page));
-			return block != null && block.literal(at) ? block.data[at + 5] : -1;
+			return block != null && block.literal(at) ? block.data()[at + 5] : -1;
 		}
 		return learnedLexicalLengthSum(ordinal, plane, pages, page);
 	}
@@ -1222,7 +1227,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			if (block != null && block.literal(at) && bounds.length >= PAGE_BOUND_WORDS) {
 				if (!publish) {
 					int copied = Math.min(bounds.length, block.literalWidth());
-					System.arraycopy(block.data, at, bounds, 0, copied);
+					System.arraycopy(block.data(), at, bounds, 0, copied);
 					Arrays.fill(bounds, copied, bounds.length, 0L);
 					if (bounds.length > LmdbPageSummaries.LITERAL_WORDS) {
 						bounds[LmdbPageSummaries.LITERAL_WORDS] = block.absentBands(p.local(page));
@@ -1335,7 +1340,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			var block = p.block(first);
 			if (block != null && block.literals == LEXICAL_GROUP_PAGES) {
 				target[0] = 0;
-				System.arraycopy(block.data, block.summary() + 1, target, 1, PAGE_BOUND_WORDS - 1);
+				System.arraycopy(block.data(), block.summary() + 1, target, 1, PAGE_BOUND_WORDS - 1);
 				return true;
 			}
 		}

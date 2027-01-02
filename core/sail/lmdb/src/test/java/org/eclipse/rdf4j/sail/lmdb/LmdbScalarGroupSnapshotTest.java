@@ -21,15 +21,119 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
 
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbScalarGroupSnapshotTest {
 	// Both scalars have high byte 7 and occupy the same page and group slices.
 	private static final int LEFT = 0x07ff;
 	private static final int RIGHT = 0x07c6;
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", value = "true")
+	void mappedGroupsVerifyOnlyDemandedFrames(boolean damaged, @TempDir Path directory) throws IOException {
+		int groups = 512;
+		int pages = groups * 64;
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var base = base();
+		when(base.keyDomain(0, 1).pageCount()).thenReturn((long) pages);
+		when(base.csfBase().quadCount(0, 1)).thenReturn((long) pages);
+		var original = new ByteArrayOutputStream();
+		try (var out = new DataOutputStream(original)) {
+			out.writeLong(0);
+			out.writeInt(-1);
+			out.writeInt(1);
+			out.writeInt(pages);
+			out.writeLong(0);
+			out.writeLong(0);
+			out.writeBoolean(false);
+			for (int group = 0; group < groups; group++) {
+				out.writeInt(12);
+				out.writeLong(0);
+				out.writeInt(64);
+				out.writeInt(64);
+				out.writeInt(0);
+				out.writeLong(64);
+				for (int page = 0; page <= 64; page++) {
+					out.writeLong(group);
+					out.writeLong(-2);
+					out.write(new byte[80]);
+				}
+			}
+			out.writeInt(0);
+			out.writeInt(0);
+			out.writeBoolean(false);
+			out.writeInt(-1);
+			out.writeInt(-1);
+			out.writeInt(-1);
+		}
+		var encoded = new ByteArrayOutputStream();
+		try (var in = new LmdbSnapshotInput(new ByteArrayInputStream(original.toByteArray()), null);
+				var table = LmdbPageSummaries.readSnapshot(in, base, account);
+				var out = new LmdbSnapshotOutput(encoded, OutputStream.nullOutputStream())) {
+			table.writeSnapshot(out, base);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		int frame = 1 << 20;
+		byte[] raw = encoded.toByteArray();
+		var image = ByteBuffer.allocate(raw.length + 32 * Math.ceilDiv(raw.length, frame)).put(raw);
+		var digest = LmdbSnapshotCodec.sha256();
+		for (int at = 0; at < raw.length; at += frame) {
+			digest.update(raw, at, Math.min(frame, raw.length - at));
+			image.put(digest.digest());
+		}
+		digest.update(image.array(), raw.length, image.capacity() - raw.length);
+		byte[] root = digest.digest();
+		if (damaged) {
+			image.array()[frame + 1234] ^= 1;
+		}
+		var path = Files.write(directory.resolve("columns"), image.array());
+		var files = new LmdbSnapshotFiles(directory, account);
+		var work = new LmdbSnapshotInput.RestoreWork();
+		LmdbPageSummaries restored;
+		try (var data = FileChannel.open(path);
+				var in = new LmdbSnapshotInput(files.new FrameReader(data, root, work, false, account), null, null,
+						work)) {
+			restored = LmdbPageSummaries.readSnapshot(in, base, account);
+		}
+		try (restored) {
+			assertThat(work.deferredDescriptorBytes).isGreaterThanOrEqualTo(frame);
+			assertThat(work.mappedLexicalBlocks).isEqualTo(groups);
+			assertThat(files.canSeal()).isFalse();
+			assertThat(restored.bytes).isEqualTo(account.totalChargedBytes());
+			assertThat(restored.plane(1).block(pages - 1).data()[0]).isEqualTo(groups - 1);
+			assertThat(restored.plane(1).block(0).data()[0]).isZero();
+			var middle = restored.plane(1).block(200 * 64);
+			if (damaged) {
+				assertThatThrownBy(middle::data).isInstanceOf(UncheckedIOException.class);
+				assertThat(files.descriptorIntact()).isFalse();
+			} else {
+				assertThat(middle.data()[0]).isEqualTo(200);
+				var copy = new ByteArrayOutputStream();
+				try (var out = new LmdbSnapshotOutput(copy, OutputStream.nullOutputStream())) {
+					restored.writeSnapshot(out, base);
+				}
+				assertThat(copy.toByteArray()).isEqualTo(raw);
+			}
+		}
+		assertThat(files.canSeal()).isEqualTo(!damaged);
+		assertThat(account.totalChargedBytes()).isZero();
+	}
 
 	@Test
 	void restoresDistinctGroupMasksWithinOneShard() throws IOException {

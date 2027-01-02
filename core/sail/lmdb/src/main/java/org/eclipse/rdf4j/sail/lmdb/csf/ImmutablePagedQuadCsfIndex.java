@@ -2506,7 +2506,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				descriptor.writeLong(partitionQuads(p));
 			}
 		}
-		try (var target = new CsfCheckpoint.Writer(descriptor, payload, direct, splitDigest)) {
+		// A live handover still needs the original contiguous prefix receipt.
+		boolean residentDirectories = splitDigest && handover == null;
+		try (var target = new CsfCheckpoint.Writer(descriptor, payload, direct, splitDigest, residentDirectories)) {
 			for (int p = 0; p < partitions; p++) {
 				if (!splitDigest) {
 					descriptor.writeInt(partitionSize(p));
