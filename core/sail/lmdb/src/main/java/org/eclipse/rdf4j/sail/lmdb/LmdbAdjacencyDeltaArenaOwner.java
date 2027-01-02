@@ -75,16 +75,19 @@ final class LmdbAdjacencyDeltaArenaOwner implements AutoCloseable {
 	}
 
 	@Override
-	public synchronized void close() {
-		if (references <= 0) {
-			throw new IllegalStateException("delta arena owner released more times than retained");
+	public void close() {
+		synchronized (this) {
+			if (references <= 0) {
+				throw new IllegalStateException("delta arena owner released more times than retained");
+			}
+			if (references == 1 && currentReferences != 0) {
+				throw new IllegalStateException("current delta arena owner reached its final reference");
+			}
+			if (--references != 0) {
+				return;
+			}
 		}
-		if (references == 1 && currentReferences != 0) {
-			throw new IllegalStateException("current delta arena owner reached its final reference");
-		}
-		if (--references == 0) {
-			arena.close();
-			charge.close();
-		}
+		// The final physical close can include a JVM handshake. Leave the owner lock first.
+		arena.retireDelta(charge);
 	}
 }

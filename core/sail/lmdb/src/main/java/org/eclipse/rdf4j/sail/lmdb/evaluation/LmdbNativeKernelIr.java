@@ -1020,6 +1020,24 @@ final class LmdbNativeKernelIr {
 			return best;
 		}
 
+		/** A range on either member of an equal pair can be checked on the first column. */
+		FilterRangeUnsigned pairedRange(long region) {
+			if (Long.bitCount(region) != 2) {
+				return null;
+			}
+			int i = Long.numberOfTrailingZeros(region);
+			int j = Long.numberOfTrailingZeros(region & (region - 1));
+			int eq = guards[i] instanceof FilterCompareId ? i : j;
+			int other = eq == i ? j : i;
+			if (guards[eq] instanceof FilterCompareId compare && !compare.negated
+					&& Long.bitCount(dependencies[eq]) == 2
+					&& guards[other] instanceof FilterRangeUnsigned range && dependencies[other] != 0
+					&& (dependencies[eq] & dependencies[other]) != 0) {
+				return range;
+			}
+			return null;
+		}
+
 		/** With one varying column, unbounded cross-column inequalities benefit from separate mask passes. */
 		boolean fuseUnary(long region, int position) {
 			if (Long.bitCount(region) > 1 && finiteDomain(region, position) == null) {
@@ -2423,7 +2441,12 @@ final class LmdbNativeKernelIr {
 		final KernelTermKindProof pageProof;
 		final KernelScalar.Operation scalar;
 		final KernelScalar.Direct direct;
+		final KernelScalar.PackedInstruction packed;
 		final KernelFilterTree tree;
+		final String maskShape;
+		final int[] literalProbe;
+		final int[] foldedProbe;
+		final int[][] maskProbes;
 		final boolean observed;
 
 		FilterValue(int filterId, Operand[] args) {
@@ -2440,6 +2463,61 @@ final class LmdbNativeKernelIr {
 
 		FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof,
 				KernelScalar.Binding binding) {
+			this(filterId, args, reusable, pageProof, binding, null);
+		}
+
+		FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof,
+				KernelScalar.Binding binding, KernelScalar.PackedInstruction packed) {
+			this(filterId, args, reusable, pageProof, binding, packed, null);
+		}
+
+		FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof,
+				KernelScalar.Binding binding, KernelScalar.PackedInstruction packed, String maskShape) {
+			this(filterId, args, reusable, pageProof, binding, packed, maskShape, null, null, null);
+		}
+
+		FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof,
+				KernelScalar.Binding binding, KernelScalar.PackedInstruction packed,
+				LmdbNativeStructuralFilter.MaskTree mask, int[] literalProbe) {
+			this(filterId, args, reusable, pageProof, binding, packed, mask, literalProbe, null);
+		}
+
+		FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof,
+				KernelScalar.Binding binding, KernelScalar.PackedInstruction packed,
+				LmdbNativeStructuralFilter.MaskTree mask, int[] literalProbe, int[] foldedProbe) {
+			this(filterId, args, reusable, pageProof, binding, packed, mask == null ? null : mask.shape(),
+					literalProbe, foldedProbe, mask);
+		}
+
+		// Keep only the proof words. The membership keys stay in the bound worker.
+		private static void collectProbes(LmdbNativeStructuralFilter.MaskTree mask, int[][] probes, int index) {
+			if (mask.left() == null) {
+				probes[index] = mask.probe();
+			} else {
+				collectProbes(mask.left(), probes, index);
+				collectProbes(mask.right(), probes, index + mask.left().leaves());
+			}
+		}
+
+		private FilterValue(int filterId, Operand[] args, boolean reusable, KernelTermKindProof pageProof,
+				KernelScalar.Binding binding, KernelScalar.PackedInstruction packed, String maskShape,
+				int[] literalProbe, int[] foldedProbe, LmdbNativeStructuralFilter.MaskTree mask) {
+			if (reusable && mask != null && mask.canSkipPrefix()) {
+				int[][] probes = new int[mask.leaves()][];
+				collectProbes(mask, probes, 0);
+				int words = 0;
+				for (int[] probe : probes) {
+					words += probe == null ? 0 : probe.length;
+				}
+				// Bound the whole generated site, allowing one longer leaf beside short anchors.
+				maskProbes = words <= NativeLexicalProbe.MAX_GENERATED_WORDS ? probes : null;
+			} else {
+				maskProbes = null;
+			}
+			this.literalProbe = reusable && maskShape == null ? literalProbe : null;
+			this.foldedProbe = reusable && maskShape == null && literalProbe == null ? foldedProbe : null;
+			this.maskShape = reusable ? maskShape : null;
+			this.packed = packed;
 			this.scalar = binding == null ? null : binding.operation();
 			this.direct = binding == null ? null : binding.direct();
 			this.tree = !reusable || binding == null || binding.tree() == null ? null : binding.tree().shape();
@@ -2453,20 +2531,33 @@ final class LmdbNativeKernelIr {
 			this.pageProof = pageProof == KernelTermKindProof.unknown() ? null : pageProof;
 		}
 
+		// Even without a compiled tree, this branch changes the generated callback sequence.
+		boolean probesUnaryMemo() {
+			return reusable && args.length == 1 && scalar != null && direct == null && packed == null;
+		}
+
 		@Override
 		void key(StringBuilder key) {
 			key.append("fv(").append(filterId);
+			if (maskShape != null) {
+				key.append(",mask=").append(maskShape);
+			}
 			for (Operand arg : args) {
 				key.append(',').append(arg.token());
 			}
 			if (scalar != null) {
 				key.append(",scalar=").append(scalar);
-				if (direct != null) {
+				if (probesUnaryMemo()) {
+					key.append(",unaryMemo");
+				}
+				if (packed != null) {
+					packed.key(key.append(",packed="));
+				} else if (direct != null) {
 					key.append(",fragment=").append(direct.ir().shapeKey());
 				} else if (tree != null) {
 					tree.key(key);
 				}
-				if ((direct != null || tree != null) && observed) {
+				if ((direct != null || tree != null || packed != null) && observed) {
 					key.append(",observed");
 				}
 			}
@@ -2479,6 +2570,9 @@ final class LmdbNativeKernelIr {
 		@Override
 		void requirements(Requirements requirements) {
 			requirements.hooks = true;
+			if (packed != null) {
+				packed.requirements(requirements);
+			}
 			for (Operand arg : args) {
 				requirements.operand(arg);
 			}
@@ -3028,6 +3122,7 @@ final class LmdbNativeKernelIr {
 		final Operand[] args;
 		final int dstCol;
 		final boolean effectful;
+		final boolean pureInline;
 
 		BindHook(int bindId, Operand[] args, int dstCol) {
 			// A closure without an explicit scalar-effect proof may capture mutable or source-bound state. Keep it
@@ -3037,6 +3132,11 @@ final class LmdbNativeKernelIr {
 		}
 
 		BindHook(int bindId, Operand[] args, int dstCol, boolean effectful) {
+			this(bindId, args, dstCol, effectful, false);
+		}
+
+		BindHook(int bindId, Operand[] args, int dstCol, boolean effectful, boolean pureInline) {
+			this.pureInline = pureInline;
 			if (args.length > LmdbNativeAggregateCompiler.MAX_NATIVE_SLOTS) {
 				throw new IllegalArgumentException("bind arguments exceed the native slot limit");
 			}
@@ -3896,7 +3996,55 @@ final class LmdbNativeKernelIr {
 		 * intermediate one first.
 		 */
 		final boolean resumable;
+		final BindHook[] slicedBinds;
 		private final String shapeKey;
+
+		/** Direct inputs are saved at their producer. Dependent hooks read the earlier result at emission. */
+		int slicedInputColumn(BindHook bind) {
+			EnumerateAdjKeys keys = (EnumerateAdjKeys) pipeline.getFirst();
+			int input = bind.args[0].index;
+			return input == keys.keyCol || input == keys.valueCol ? bind.dstCol : input;
+		}
+
+		/** Every hook feeds the row sink, directly or through later pure unary hooks. */
+		private BindHook[] slicedOutputBinds() {
+			if (!resumable || !(terminal instanceof Emit emit) || emit.distinct || emit.mods.orderKeys != null
+					|| emit.mods.offset == 0 || pipeline.size() < 2 || pipeline.size() > Long.SIZE + 1
+					|| !(pipeline.getFirst() instanceof EnumerateAdjKeys keys) || keys.wildcard || keys.ctxActive()
+					|| keys.sipDriven || keys.keyCol < 0 || keys.keyCol >= Long.SIZE
+					|| keys.valueCol < 0 || keys.valueCol >= Long.SIZE || !(pipeline.getLast() instanceof BindHook)) {
+				return null;
+			}
+			long needed = 0L;
+			for (int col : emit.cols) {
+				if (col >= 0 && col < Long.SIZE) {
+					needed |= 1L << col;
+				}
+			}
+			long written = 0L;
+			BindHook[] binds = new BindHook[pipeline.size() - 1];
+			for (int i = binds.length - 1; i >= 0; i--) {
+				if (!(pipeline.get(i + 1) instanceof BindHook bind) || bind.effectful || !bind.pureInline
+						|| bind.args.length != 1 || bind.args[0].kind != Operand.COL
+						|| bind.dstCol == keys.keyCol || bind.dstCol == keys.valueCol
+						|| bind.dstCol < 0 || bind.dstCol >= Long.SIZE || (needed & (1L << bind.dstCol)) == 0L) {
+					return null;
+				}
+				long target = 1L << bind.dstCol;
+				written |= target;
+				needed &= ~target;
+				int input = bind.args[0].index;
+				if (input != keys.keyCol && input != keys.valueCol) {
+					if (input < 0 || input >= Long.SIZE || (written & (1L << input)) != 0L) {
+						return null;
+					}
+					needed |= 1L << input;
+				}
+				binds[i] = bind;
+			}
+			long producer = (1L << keys.keyCol) | (1L << keys.valueCol);
+			return (needed & ~producer) == 0L ? binds : null;
+		}
 
 		private static boolean boundedGroupShape(Terminal terminal, AggregateStateMode mode, boolean boundedOrder) {
 			if (terminal instanceof Emit rows) {
@@ -4150,8 +4298,12 @@ final class LmdbNativeKernelIr {
 					? -1
 					: vectorTail;
 			this.joinedCount = joinedCount(this);
+			this.slicedBinds = slicedOutputBinds();
 			StringBuilder key = new StringBuilder("ir1:");
-			producerSchedules.key(key);
+			if (slicedBinds != null) {
+				key.append("sliceBind").append(slicedBinds.length).append(';');
+			}
+			producerSchedules.key(key, this);
 			if (wildcardMultiplicityTail != null) {
 				key.append("wm1;");
 			}

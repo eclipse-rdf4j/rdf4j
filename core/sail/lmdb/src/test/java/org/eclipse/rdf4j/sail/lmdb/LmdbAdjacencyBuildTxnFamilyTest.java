@@ -12,11 +12,13 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.LongAdder;
 
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
@@ -31,6 +33,115 @@ class LmdbAdjacencyBuildTxnFamilyTest {
 	void tearDown() throws Exception {
 		if (tripleStore != null) {
 			tripleStore.close();
+		}
+	}
+
+	@Test
+	void sparseCatalogFitsWithoutChargingEveryPredicateForAFullPage(@TempDir File dataDir) throws Exception {
+		tripleStore = new TripleStore(dataDir, new LmdbStoreConfig("spoc,posc"), null);
+		tripleStore.startTransaction();
+		for (int subject = 0; subject < 16; subject++) {
+			for (int predicate = 0; predicate < 1024; predicate++) {
+				tripleStore.storeTriple(uri(1000 + subject), uri(20000 + predicate), uri(30000 + subject), 0, true);
+				tripleStore.storeTriple(uri(1000 + subject), uri(20000 + predicate), uri(30000 + subject), uri(9),
+						true);
+			}
+		}
+		tripleStore.commit();
+
+		long budget = 96L << 20;
+		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(budget);
+		try (LmdbAdjacencyBuildTxnFamily family = new LmdbAdjacencyBuildTxnFamily(tripleStore, 1);
+				LmdbInMemoryAdjacencyIndex index = LmdbPagedCsfBaseBuilder.build(family,
+						LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 16, 1, new LmdbAdjacencyMetrics())) {
+			assertThat(index.statementCount()).isEqualTo(32768);
+			assertThat(index.incidenceCount()).isEqualTo(65536);
+			assertThat(index.findRun(uri(1015), LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT, uri(21023)))
+					.isPositive();
+			assertThat(index.findRun(uri(30000), LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, uri(20000)))
+					.isPositive();
+		}
+		assertThat(account.highWaterBytes()).isLessThanOrEqualTo(budget);
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void scannerBatchesProgressAndFlushesPartialFailures(@TempDir File dataDir) throws Exception {
+		tripleStore = new TripleStore(dataDir, new LmdbStoreConfig("spoc,posc"), null);
+		tripleStore.startTransaction();
+		for (int i = 0; i < 4097; i++) {
+			tripleStore.storeTriple(uri(1), uri(2), uri(3 + i), 0, true);
+		}
+		tripleStore.commit();
+
+		Progress incoming = new Progress();
+		Progress outgoing = new Progress();
+		try (TxnManager.Txn txn = tripleStore.getTxnManager().createReadTxn()) {
+			LmdbAdjacencyTripleStoreScanner scanner = new LmdbAdjacencyTripleStoreScanner(tripleStore, txn,
+					txn.snapshotRevision(), false, incoming, outgoing);
+			assertPlanes(scanner, true, true, LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT);
+			assertThat(outgoing.sum()).isEqualTo(4097);
+			assertThat(incoming.sum()).isZero();
+			assertPlanes(scanner, false, true, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+			assertThat(incoming.sum()).isEqualTo(4097);
+
+			RuntimeException stop = new RuntimeException("stop inside second batch");
+			AdjacencySourceScanner.GroupConsumer stopping = new AdjacencySourceScanner.GroupConsumer() {
+				int pairs;
+
+				@Override
+				public void begin(long key, long predicate, int plane) {
+				}
+
+				@Override
+				public void pair(long neighbor, long context) {
+					if (++pairs == 2050) {
+						throw stop;
+					}
+				}
+
+				@Override
+				public void end() {
+				}
+			};
+			assertThatThrownBy(() -> scanner.scanOutgoing(true, stopping)).isSameAs(stop);
+			assertThat(outgoing.sum()).isEqualTo(4097 + 2050);
+			assertThat(incoming.updates).containsExactly(2048L, 2048L, 1L);
+			assertThat(outgoing.updates).containsExactly(2048L, 2048L, 1L, 2048L, 2L);
+		}
+	}
+
+	private static final class Progress extends LongAdder {
+		private static final long serialVersionUID = 1L;
+		final List<Long> updates = new ArrayList<>();
+
+		@Override
+		public void add(long value) {
+			updates.add(value);
+			super.add(value);
+		}
+	}
+
+	@Test
+	void planeCountsStayWithThePinnedFamilyAcrossCommits(@TempDir File dataDir) throws Exception {
+		tripleStore = new TripleStore(dataDir, new LmdbStoreConfig("spoc,posc").setAutoGrow(false), null);
+		tripleStore.startTransaction();
+		tripleStore.storeTriple(uri(1), uri(2), uri(3), 0, true);
+		tripleStore.commit();
+		try (var pinned = new LmdbAdjacencyBuildTxnFamily(tripleStore, 1)) {
+			tripleStore.startTransaction();
+			tripleStore.storeTriple(uri(1), uri(2), uri(3), uri(4), true);
+			tripleStore.storeTriple(uri(5), uri(6), uri(7), 0, false);
+			tripleStore.commit();
+			try (var fresh = new LmdbAdjacencyBuildTxnFamily(tripleStore, 1)) {
+				assertThat(pinned.activeStreamCount()).isEqualTo(2);
+				assertThat(fresh.activeStreamCount()).isEqualTo(4);
+				for (int plane = 0; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane++) {
+					boolean explicit = LmdbAdjacencyPlane.isExplicit(plane);
+					assertThat(pinned.planeStatementCount(plane)).isEqualTo(explicit ? 1 : 0);
+					assertThat(fresh.planeStatementCount(plane)).isEqualTo(explicit ? 2 : 1);
+				}
+			}
 		}
 	}
 
@@ -78,6 +189,112 @@ class LmdbAdjacencyBuildTxnFamilyTest {
 				occupied.get(i).close();
 			}
 		}
+	}
+
+	@Test
+	void nonPowerOfTwoRangeCountsSpreadCutsAcrossTheWholeIndex(@TempDir File dataDir) throws Exception {
+		tripleStore = new TripleStore(dataDir, new LmdbStoreConfig("spoc,posc"), null);
+		long predicate = uri(10);
+		int statements = 8192;
+		tripleStore.startTransaction();
+		for (int i = 0; i < statements; i++) {
+			tripleStore.storeTriple(uri(1000 + i), predicate, uri(10000), 0, true);
+		}
+		tripleStore.commit();
+
+		try (LmdbAdjacencyBuildTxnFamily family = new LmdbAdjacencyBuildTxnFamily(tripleStore)) {
+			AdjacencySourceScanner scanner = family.primary();
+			for (int plane : new int[] { LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT,
+					LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT }) {
+				for (int target : new int[] { 24, 12, 20, 32 }) {
+					var ranges = scanner.planRanges(plane, LmdbAdjacencyCoverage.full(), new long[] { predicate },
+							target);
+					assertThat(ranges).hasSize(target);
+					List<Integer> sizes = rangeSizes(scanner, plane, LmdbAdjacencyCoverage.full(), ranges);
+					assertThat(sizes.stream().mapToInt(Integer::intValue).sum()).isEqualTo(statements);
+					int interval = statements / Integer.highestOneBit(target);
+					assertThat(sizes).as("plane %s, target %s", plane, target)
+							.allMatch(size -> size > 0 && size <= interval + 1);
+				}
+			}
+		}
+	}
+
+	@Test
+	void incomingPredicateCutsBalanceSeparatedObjectIds(@TempDir File dataDir) throws Exception {
+		tripleStore = new TripleStore(dataDir, new LmdbStoreConfig("spoc,posc"), null);
+		long predicate = uri(10);
+		int statements = 8192;
+		tripleStore.startTransaction();
+		for (int i = 0; i < statements; i++) {
+			long object = i == statements - 1 ? uri(1L << 34) : uri(10000 + i);
+			tripleStore.storeTriple(uri(1000 + i), predicate, object, 0, true);
+		}
+		tripleStore.commit();
+
+		try (LmdbAdjacencyBuildTxnFamily family = new LmdbAdjacencyBuildTxnFamily(tripleStore)) {
+			AdjacencySourceScanner scanner = family.primary();
+			int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			var coverage = LmdbAdjacencyCoverage.full();
+			var ranges = scanner.planRanges(plane, coverage, new long[] { predicate }, 8);
+			List<Integer> sizes = rangeSizes(scanner, plane, coverage, ranges);
+			assertThat(sizes.stream().mapToInt(Integer::intValue).sum()).isEqualTo(statements);
+			assertThat(sizes).hasSize(8).allMatch(size -> size > 0 && size <= statements / 4);
+		}
+	}
+
+	@Test
+	void selectedIncomingCutsUseOnlyPinnedObjects(@TempDir File dataDir) throws Exception {
+		tripleStore = new TripleStore(dataDir, new LmdbStoreConfig("spoc,posc").setAutoGrow(false), null);
+		long predicate = uri(10);
+		tripleStore.startTransaction();
+		for (int i = 0; i < 8192; i++) {
+			tripleStore.storeTriple(uri(1000 + i), predicate, uri(10000 + i), 0, true);
+		}
+		tripleStore.storeTriple(uri(9), uri(11), uri(10000), 0, true);
+		tripleStore.commit();
+
+		try (var family = new LmdbAdjacencyBuildTxnFamily(tripleStore, 1)) {
+			var scanner = family.primary();
+			var coverage = LmdbAdjacencyCoverage.selected(new long[] { predicate }, Set.of());
+			int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			// Rotate both metadata pages while keeping the original scan pinned.
+			for (int i = 0; i < 3; i++) {
+				tripleStore.startTransaction();
+				tripleStore.storeTriple(uri(i + 1), predicate, uri(10000), 0, true);
+				tripleStore.commit();
+			}
+			var ranges = scanner.planRanges(plane, coverage, new long[] { predicate }, 8);
+			assertThat(ranges).hasSize(8);
+			assertThat(rangeSizes(scanner, plane, coverage, ranges).stream().mapToInt(Integer::intValue).sum())
+					.isEqualTo(8192);
+		}
+	}
+
+	private static List<Integer> rangeSizes(AdjacencySourceScanner scanner, int plane, LmdbAdjacencyCoverage coverage,
+			AdjacencySourceScanner.ScanRange[] ranges) throws Exception {
+		List<Integer> sizes = new ArrayList<>();
+		for (var range : ranges) {
+			var counter = new AdjacencySourceScanner.GroupConsumer() {
+				int pairs;
+
+				@Override
+				public void begin(long key, long p, int sourcePlane) {
+				}
+
+				@Override
+				public void pair(long neighbor, long context) {
+					pairs++;
+				}
+
+				@Override
+				public void end() {
+				}
+			};
+			scanner.scanRange(plane, coverage, range, counter);
+			sizes.add(counter.pairs);
+		}
+		return sizes;
 	}
 
 	@Test

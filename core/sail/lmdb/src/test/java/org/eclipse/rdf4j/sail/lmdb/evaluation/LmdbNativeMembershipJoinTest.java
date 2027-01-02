@@ -287,6 +287,30 @@ public class LmdbNativeMembershipJoinTest {
 		assertThat(source.rowsDelivered).isEqualTo(512L);
 	}
 
+	@Test
+	void minusChecksVisiblePredicateEvenAfterMembershipBuild() throws Exception {
+		var source = new CountingMembershipSource(512);
+		var row = LmdbNativeFactorizedQuoteTest.row(source);
+		var pattern = new PatternPlan(Term.slot(0), Term.constantSlot(1, 7L), Term.unbound(), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 512);
+		row.slots[1] = 7L;
+		try (var cursor = new MinusCursor(EmptyCursor.INSTANCE, pattern, 3L, row)) {
+			for (int i = 0; i <= 64; i++) {
+				row.slots[0] = 100L + i;
+				row.recomputeBoundMask();
+				cursor.membershipProbe.test(row);
+			}
+			assertThat(cursor.membershipProbe.membership).isNotNull();
+			assertThat(cursor.hasCompatibleRight()).isTrue();
+			row.slots[1] = 8L;
+			assertThat(cursor.hasCompatibleRight()).isFalse();
+			row.slots[1] = UNKNOWN;
+			row.recomputeBoundMask();
+			assertThat(cursor.hasCompatibleRight()).isTrue();
+			assertThat(row.slots[1]).isEqualTo(UNKNOWN);
+		}
+	}
+
 	private static final class CountingMembershipSource implements NativeLmdbQuerySource {
 		private final int sweepRows;
 		private long rowsDelivered;

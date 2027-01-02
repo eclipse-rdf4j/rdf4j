@@ -1,0 +1,5 @@
+{"query": "SELECT (COUNT(*) AS ?count) WHERE { ?s <http://www.wikidata.org/prop/direct/P402> ?v .  }", "result": 439674, "ms": 35.95262498129159}
+{"query": "SELECT (COUNT(*) AS ?count) WHERE { ?s <http://www.wikidata.org/prop/direct/P402> ?v . FILTER(isLiteral(?v)) }", "result": 439673, "ms": 6.481874966993928}
+{"query": "SELECT (COUNT(*) AS ?count) WHERE { ?s <http://www.wikidata.org/prop/direct/P402> ?v . FILTER(isLiteral(?v) && CONTAINS(STR(?v), \"123\")) }", "result": 3032, "ms": 116.74325005151331}
+{"query": "SELECT (COUNT(*) AS ?count) WHERE { ?s <http://www.wikidata.org/prop/direct/P402> ?v . FILTER(isLiteral(?v) && STRLEN(STR(?v)) > STRLEN(REPLACE(STR(?v), \"123\", \"\"))) }", "result": 3032, "ms": 1577.2960419999436}
+{"query": "SELECT (COUNT(*) AS ?count) WHERE { ?s <http://www.wikidata.org/prop/direct/P402> ?v . FILTER(isLiteral(?v) && CONTAINS(STR(?v), \"Troms\u00f8\u0416\u07c6\")) }", "result": 0, "ms": 7.577541982755065}

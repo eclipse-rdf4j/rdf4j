@@ -53,6 +53,7 @@ final class LmdbNativeHashJoin {
 	static final int DEFAULT_MAX_BUILD_ROWS = 1 << 20;
 
 	static final AtomicLong BUILDS = new AtomicLong();
+	static final AtomicLong DIRECT_BUILDS = new AtomicLong();
 	static final AtomicLong PROBE_BATCHES = new AtomicLong();
 	/** Probes answered from the build-time chain count instead of walking the duplicate chain (gap-analysis G1/G2). */
 	static final AtomicLong COUNTED_CHAIN_PROBES = new AtomicLong();
@@ -600,6 +601,43 @@ final class LmdbNativeHashJoin {
 		if (!safeContextKeys(left, right, keyMask)) {
 			return null;
 		}
+		if (row.kernelPricing != null && row.boundMask() == 0L && multiJoin.children.length == 2
+				&& multiJoin.children[0] == left && multiJoin.children[1] == right) {
+			return row.kernelPricing.choose(multiJoin, left, right, row, keyMask, schedule);
+		}
+		return chooseKernel(multiJoin, left, right, row, keyMask, schedule);
+	}
+
+	/**
+	 * Generated and interpreted peers compare the same orientations against the same chain. Keep only the last
+	 * comparison, including a decline. The surrounding admission round pins the source and restores this scope before
+	 * the opener can bind any access. The serial gate also depends on the remaining query budget.
+	 */
+	static final class KernelPricing {
+		private MultiJoinPlan join;
+		private KernelSchedule schedule;
+		private boolean ordered;
+		private long remaining;
+		private KernelHashPlan decision;
+
+		private KernelHashPlan choose(MultiJoinPlan input, PatternPlan left, PatternPlan right, RowState row,
+				long keyMask, KernelSchedule requested) {
+			long bytes = requested.workers() == 1 ? row.memoryScope.regularRemainingBytes() : 0L;
+			if (join != input || !requested.equals(schedule) || ordered != row.encounterOrderRequired
+					|| remaining != bytes) {
+				var chosen = chooseKernel(input, left, right, row, keyMask, requested);
+				join = input;
+				schedule = requested;
+				ordered = row.encounterOrderRequired;
+				remaining = bytes;
+				decision = chosen;
+			}
+			return decision;
+		}
+	}
+
+	private static KernelHashPlan chooseKernel(MultiJoinPlan multiJoin, PatternPlan left, PatternPlan right,
+			RowState row, long keyMask, KernelSchedule schedule) {
 		double leftRows = left.estimateForBoundMask(row.boundMask(), row.source);
 		double rightRows = right.estimateForBoundMask(row.boundMask(), row.source);
 		if (!(Math.max(leftRows, rightRows) >= row.properties().hashJoinMinRows())) {
@@ -731,10 +769,12 @@ final class LmdbNativeHashJoin {
 			// EnumerateDomain binds one complete run, including repeated neighbors in separate contexts.
 			// Its array length is the exact degree, never the predicate-wide number of distinct keys.
 			if (probe.s.isConstant() && !probe.s.hasSlot() && probe.o.hasSlot() && !probe.o.isConstant()) {
-				return row.source.exactDegree(probe.p.constant, probe.s.constant, true);
+				return PatternPlan.RunDegree.lookup(row.source, probe.p.constant, probe.s.constant, true,
+						probe.runDegree());
 			}
 			if (probe.o.isConstant() && !probe.o.hasSlot() && probe.s.hasSlot() && !probe.s.isConstant()) {
-				return row.source.exactDegree(probe.p.constant, probe.o.constant, false);
+				return PatternPlan.RunDegree.lookup(row.source, probe.p.constant, probe.o.constant, false,
+						probe.runDegree());
 			}
 			return probe.s.hasSlot() && !probe.s.isConstant() && probe.o.hasSlot() && !probe.o.isConstant()
 					? row.source.adjacencyKeyDomainCardinality(probe.p.constant, true)
@@ -816,9 +856,49 @@ final class LmdbNativeHashJoin {
 		}
 
 		BatchCursor open(MultiJoinPlan plan, RowState row, int capacity) {
-			BatchCursor cursor = new HashJoinBatchCursor(new MultiJoinPlan(plan.children, new MaskedFilter[0]),
+			var hash = new HashJoinBatchCursor(new MultiJoinPlan(plan.children, new MaskedFilter[0]),
 					probe, build, row, keySlots, capacity, maxBuildRows, buildRowsEstimate);
-			return FilterBatchCursor.wrapAll(cursor, plan.filters, row);
+			BatchCursor cursor = hash;
+			if (plan.filters.length == 0 || !(build instanceof PatternPlan other) || row.encounterOrderRequired
+					|| row.hashedExpressionDomains || row.remainingDemand().bounded()
+					|| !LmdbNativeStructuralPlan.cleanInput(row)) {
+				return FilterBatchCursor.wrapAll(cursor, plan.filters, row);
+			}
+			long keys = HashJoinBatchCursor.maskOf(keySlots);
+			if (probe.o.hasSlot() && probe.o.slot == other.o.slot) {
+				return FilterBatchCursor.wrapSharedKey(cursor, plan.filters, row, keys, probe, other);
+			}
+			// Keep all key predicates at their original positions. At most one remaining condition
+			// can own a posting, and only for a fresh object from one mandatory producer.
+			MaskedFilter candidate = null;
+			for (var condition : plan.filters) {
+				if (condition.mask != 0 && (condition.mask & ~keys) == 0
+						&& condition.filter.capabilities().replaySafe()
+						&& condition.filter.capabilities().correlationReads() == condition.mask) {
+					continue;
+				}
+				if (candidate != null || Long.bitCount(condition.mask) != 1
+						|| ((probe.producedMask() ^ other.producedMask()) & condition.mask) == 0
+						|| condition.filter.batchReadMask() != condition.mask) {
+					return FilterBatchCursor.wrapAll(cursor, plan.filters, row);
+				}
+				candidate = condition;
+			}
+			if (candidate == null) {
+				return FilterBatchCursor.wrapAll(cursor, plan.filters, row);
+			}
+			PatternPlan labels = (probe.producedMask() & candidate.mask) != 0 ? probe : other;
+			if (labels.o.slot != Long.numberOfTrailingZeros(candidate.mask)) {
+				return FilterBatchCursor.wrapAll(cursor, plan.filters, row);
+			}
+			if (labels == probe && plan.filters.length == 1 && JoinedObjectPosting.eligible(candidate)) {
+				hash.probeFilter = candidate.filter;
+			}
+			for (var condition : plan.filters) {
+				cursor = new FilterBatchCursor(cursor, condition.filter, row, condition.mask,
+						condition == candidate ? labels : null);
+			}
+			return cursor;
 		}
 
 		BatchCursor openBushy(JoinPlan plan, RowState row, int capacity) {
@@ -842,6 +922,11 @@ final class HashJoinBatchCursor implements BatchCursor {
 	final int capacity;
 	final int maxBuildRows;
 	PrimitiveHashJoinTable table;
+	private LmdbDirectAddressJoin direct;
+	private LmdbNativeLexicalCandidates.PostingFilter posting;
+	NativeBooleanFilter probeFilter;
+	private JoinedObjectPosting probePosting;
+	private int rejectedChains;
 	BatchCursor probeCursor;
 	NativeBatch probeBatch;
 	/** Intermediate hashes during hashing; prefetched first-bucket words after entryBatch(). */
@@ -884,7 +969,7 @@ final class HashJoinBatchCursor implements BatchCursor {
 		}
 		if (!initialized) {
 			initialized = true;
-			if (!build()) {
+			if (!build(true)) {
 				if (buildCancelled) {
 					close();
 					return 0;
@@ -896,6 +981,9 @@ final class HashJoinBatchCursor implements BatchCursor {
 		if (fallback != null) {
 			return fallback.fill(output);
 		}
+		if (direct != null) {
+			return fillDirect(output);
+		}
 		if (table.payloadCount == 0) {
 			close();
 			return 0;
@@ -905,6 +993,62 @@ final class HashJoinBatchCursor implements BatchCursor {
 		// multiplicity instead of pointer-chasing the duplicate chain.
 		return table.uniqueKeys ? fillUnique(output)
 				: payloadSlots.length == 0 ? fillCountedChains(output) : fillChained(output);
+	}
+
+	// The enclosing filter owns the posting. Only screen new duplicate chains,
+	// never a continuation that already contributed to an earlier batch.
+	void borrowPosting(int slot, LmdbNativeLexicalCandidates.PostingFilter filter) {
+		if (keySlots.length == 1 && keySlots[0] == slot) {
+			posting = filter;
+		}
+	}
+
+	private boolean rejectChain() {
+		long id = probeBatch.get(keySlots[0], currentProbeRow);
+		if (id <= 0 || !posting.rejects(id)) {
+			return false;
+		}
+		LmdbNativeProbeDeadline.poll(rejectedChains++);
+		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalHashRejectedChainsActual", 1);
+		return true;
+	}
+
+	private int fillDirect(NativeBatch output) throws IOException {
+		int rows = 0;
+		int tick = 0;
+		while (rows < output.capacity) {
+			if (LmdbNativeFactorRows.cancelled(row, ++tick)) {
+				close();
+				return 0;
+			}
+			if (currentPayload < 0) {
+				if (probeIndex >= probeCount) {
+					if (probeCursor.fill(probeBatch) == 0) {
+						break;
+					}
+					probeCount = probeBatch.selectedCount;
+					probeIndex = 0;
+					if (probeCount == 0) {
+						continue;
+					}
+				}
+				currentProbeRow = probeBatch.selection[probeIndex++];
+				currentPayload = direct.first(probeBatch.get(keySlots[0], currentProbeRow));
+				if (currentPayload < 0) {
+					continue;
+				}
+				if (posting != null && direct.next(currentPayload) >= 0 && rejectChain()) {
+					currentPayload = -1;
+					continue;
+				}
+			}
+			copyBatchRow(probeBatch, currentProbeRow, output, rows);
+			if (mergePayload(output, rows, currentPayload)) {
+				rows++;
+			}
+			currentPayload = direct.next(currentPayload);
+		}
+		return finishOutput(output, rows);
 	}
 
 	private int fillUnique(NativeBatch output) throws IOException {
@@ -937,6 +1081,11 @@ final class HashJoinBatchCursor implements BatchCursor {
 				if (currentPayload < 0) {
 					continue;
 				}
+				if ((posting != null && table.next[currentPayload] >= 0 && rejectChain())
+						|| (probeFilter != null && !acceptProbe())) {
+					currentPayload = -1;
+					continue;
+				}
 			}
 			copyBatchRow(probeBatch, currentProbeRow, output, outputRows);
 			if (mergePayload(output, outputRows, currentPayload)) {
@@ -945,6 +1094,25 @@ final class HashJoinBatchCursor implements BatchCursor {
 			currentPayload = table.next[currentPayload];
 		}
 		return finishOutput(output, outputRows);
+	}
+
+	// Decide on the first matching probe, before any output. A refusal leaves the outer
+	// batch filter in charge throughout. Never check a chain continuation a second time.
+	private boolean acceptProbe() throws IOException {
+		if (probePosting == null) {
+			if (table.next[currentPayload] >= 0) {
+				probePosting = JoinedObjectPosting.open(probe, probeFilter, row, probeCount);
+			}
+			if (probePosting == null) {
+				probeFilter = null;
+				return true;
+			}
+		}
+		return probePosting.accept(probeBatch.get(probe.o.slot, currentProbeRow));
+	}
+
+	boolean verifiedProbe(NativeBooleanFilter filter) {
+		return probePosting != null && probePosting.verifies(filter);
 	}
 
 	/** Copies of the current probe row still owed by the counted-chain mode. */
@@ -962,7 +1130,7 @@ final class HashJoinBatchCursor implements BatchCursor {
 				if (count == END_OF_PROBE) {
 					break;
 				}
-				if (count <= 0) {
+				if (count <= 0 || (count > 1 && posting != null && rejectChain())) {
 					continue;
 				}
 				remainingChainCopies = count;
@@ -1047,14 +1215,50 @@ final class HashJoinBatchCursor implements BatchCursor {
 	}
 
 	boolean build() throws IOException {
+		// Factor cursors require hash buckets and chain statistics.
+		return build(false);
+	}
+
+	private boolean build(boolean allowDirect) throws IOException {
+		try {
+			return buildTable(allowDirect);
+		} catch (IOException | RuntimeException | Error failure) {
+			releaseLedger();
+			throw failure;
+		}
+	}
+
+	private boolean buildTable(boolean allowDirect) throws IOException {
 		if (LmdbNativeHashJoin.byteAdmissionEnabled() && !preflight()) {
 			LmdbNativeHashJoin.PREFLIGHT_REFUSALS.incrementAndGet();
 			return false;
 		}
-		table = new PrimitiveHashJoinTable(keySlots.length, payloadSlots.length);
+		if (allowDirect && keySlots.length == 1) {
+			direct = LmdbDirectAddressJoin.stage(row, payloadSlots.length, maxBuildRows, buildRowsEstimate,
+					reservation == null ? 0L : reservation.bytes());
+		}
+		if (direct == null) {
+			table = new PrimitiveHashJoinTable(keySlots.length, payloadSlots.length);
+		}
 		boolean swept = build instanceof PatternPlan ? sweepPattern((PatternPlan) build) : sweepSubplan();
 		if (!swept) {
 			return false;
+		}
+		if (direct != null) {
+			if (direct.allocateIndex()) {
+				for (int i = direct.size() - 1; i >= 0; i--) {
+					if (cancelBuild()) {
+						return false;
+					}
+					direct.prepend(i);
+				}
+				// The index owns a separate charge. Hash conversion can no longer be needed.
+				direct.releaseConversion();
+				releaseHashReservation();
+				LmdbNativeHashJoin.DIRECT_BUILDS.incrementAndGet();
+			} else if (!materializeHash()) {
+				return false;
+			}
 		}
 		LmdbNativeHashJoin.BUILDS.incrementAndGet();
 		if (!(build instanceof PatternPlan)) {
@@ -1123,18 +1327,55 @@ final class HashJoinBatchCursor implements BatchCursor {
 
 	/** Adds one build row under the row-cap and byte-admission guards. False when the build must be abandoned. */
 	private boolean addTableRow(long[] slots) {
-		if (LmdbNativeFactorRows.cancelled(row, ++buildTick)) {
-			buildCancelled = true;
-			table = null;
-			releaseLedger();
+		if (cancelBuild()) {
 			return false;
 		}
-		if (table.payloadCount >= maxBuildRows) {
+		if ((direct == null ? table.payloadCount : direct.size()) >= maxBuildRows) {
 			table = null;
 			releaseLedger();
 			LmdbNativeHashJoin.CAP_FALLBACKS.incrementAndGet();
 			return false;
 		}
+		if (direct != null) {
+			if (direct.append(slots[keySlots[0]], slots, payloadSlots)) {
+				return true;
+			}
+			if (!materializeHash()) {
+				return false;
+			}
+		}
+		return appendHash(slots);
+	}
+
+	private boolean cancelBuild() {
+		if (!LmdbNativeFactorRows.cancelled(row, ++buildTick)) {
+			return false;
+		}
+		buildCancelled = true;
+		table = null;
+		releaseLedger();
+		return true;
+	}
+
+	// Recover the original table from staged rows without reopening either source or disturbing row bindings.
+	private boolean materializeHash() {
+		table = new PrimitiveHashJoinTable(keySlots.length, payloadSlots.length);
+		long[] scratch = new long[row.slots.length];
+		for (int i = 0; i < direct.size(); i++) {
+			if (cancelBuild()) {
+				return false;
+			}
+			direct.copyTo(i, scratch, keySlots[0], payloadSlots);
+			if (!appendHash(scratch)) {
+				return false;
+			}
+		}
+		direct.close();
+		direct = null;
+		return true;
+	}
+
+	private boolean appendHash(long[] slots) {
 		table.add(slots, keySlots, payloadSlots);
 		if (reservation != null && !coverTableBytes()) {
 			table = null;
@@ -1168,6 +1409,14 @@ final class HashJoinBatchCursor implements BatchCursor {
 	}
 
 	private void releaseLedger() {
+		if (direct != null) {
+			direct.close();
+			direct = null;
+		}
+		releaseHashReservation();
+	}
+
+	private void releaseHashReservation() {
 		if (reservation != null) {
 			reservation.close();
 			reservation = null;
@@ -1177,7 +1426,7 @@ final class HashJoinBatchCursor implements BatchCursor {
 	boolean mergePayload(NativeBatch output, int outputRow, int payload) {
 		for (int i = 0; i < payloadSlots.length; i++) {
 			int slot = payloadSlots[i];
-			long value = table.payload(payload, i);
+			long value = direct == null ? table.payload(payload, i) : direct.payload(payload, i);
 			long current = output.get(slot, outputRow);
 			if (current != UNKNOWN && current != value) {
 				return false;
@@ -1254,7 +1503,7 @@ final class HashJoinBatchCursor implements BatchCursor {
 			table = null;
 			probeBatch = null;
 		}
-		try {
+		try (var screen = probePosting) {
 			releaseLedger();
 		} catch (RuntimeException | Error problem) {
 			if (failure == null)

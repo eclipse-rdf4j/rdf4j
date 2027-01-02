@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterRangeUnsi
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterResidual;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.FilterValue;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.HashBuild;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.HashProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.LeftGroup;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.LexicalFrameLeftJoin;
@@ -245,9 +246,25 @@ final class LmdbNativeProducerSchedule {
 			}
 		}
 
-		void key(StringBuilder key) {
+		void key(StringBuilder key, Kernel kernel) {
 			for (LmdbNativeProducerSchedule schedule : ordered) {
 				schedule.key(key);
+				// Include every emitted word, even on hash collisions and after predicate rebinding.
+				var filter = schedule.incomingFilter(kernel);
+				if (filter != null && filter.literalProbe != null) {
+					key.append("lp1").append(Arrays.toString(filter.literalProbe)).append(';');
+				} else if (filter != null && filter.foldedProbe != null) {
+					key.append("fp1").append(Arrays.toString(filter.foldedProbe)).append(';');
+				} else if (filter != null && filter.maskProbes != null) {
+					key.append("mp1").append(Arrays.deepToString(filter.maskProbes)).append(';');
+				} else if (filter == null) {
+					int[] wildcard = schedule.wildcardProbe();
+					if (wildcard != null) {
+						key.append("wp1").append(Arrays.toString(wildcard)).append(';');
+					} else if (schedule.wildcardFoldedProbe() != null) {
+						key.append("wf1").append(Arrays.toString(schedule.wildcardFoldedProbe())).append(';');
+					}
+				}
 			}
 		}
 	}
@@ -476,7 +493,21 @@ final class LmdbNativeProducerSchedule {
 				saved[INPUT].set(col);
 			}
 		}
-		boolean contextObserved = layout.contextCol >= 0 && (fold ? observed.get(layout.contextCol) : true);
+		// This terminal consumes only the key and the number of visible quads. Keep the streaming
+		// group accumulator, including when one logical key spans several page fragments.
+		boolean streamingCount = ordinal == 0 && position == 0 && end == 2 && nodes.size() == end
+				&& terminal == null && consumer instanceof Aggregate count
+				&& count.groupCols.length == 1 && count.groupCols[0] == layout.rootCol
+				&& count.outputs.length == 1 && count.outputs[0].kind == LmdbNativeKernelIr.AGG_COUNT_STAR
+				&& !count.outputs[0].hookDistinct
+				&& nodes.getFirst() instanceof EnumerateAdjKeys keys && !keys.wildcard && !keys.bySubject
+				&& nodes.get(1) instanceof FilterValue filter && filter.args.length == 1
+				&& isColumn(filter.args[0], keys.keyCol) && instructionGrains.getFirst() == ROOT;
+		if (streamingCount) {
+			outputMask = 1 << ROOT;
+		}
+		boolean contextObserved = !streamingCount && layout.contextCol >= 0
+				&& (!fold || observed.get(layout.contextCol));
 		int[][] savedColumns = new int[GRAINS][];
 		for (int g = 0; g < GRAINS; g++) {
 			programs.set(g, List.copyOf(programs.get(g)));
@@ -501,6 +532,79 @@ final class LmdbNativeProducerSchedule {
 		return site != null && site.filter() >= 0 && programs.get(ROOT).size() == 1;
 	}
 
+	/** Only the first reusable test on an incoming root can prune before the wildcard loop. */
+	int wildcardFilter() {
+		boolean incoming = producer instanceof EnumerateWildcard wildcard && !wildcard.bySubject
+				|| producer instanceof EnumerateAdjKeys keys && keys.wildcard && !keys.bySubject;
+		if (incoming && layout.rootCol >= 0 && instructionGrains.length > 0 && instructionGrains[0] == ROOT
+				&& programs.get(ROOT).getFirst() instanceof FilterValue filter && filter.reusable
+				&& filter.args.length == 1 && filter.args[0].kind == Operand.COL
+				&& filter.args[0].index == layout.rootCol) {
+			return filter.filterId;
+		}
+		return -1;
+	}
+
+	int[] wildcardFoldedProbe() {
+		return wildcardFilter() < 0 ? null : ((FilterValue) programs.get(ROOT).getFirst()).foldedProbe;
+	}
+
+	/** A wildcard changes planes at runtime. Only mandatory tests may be combined across conjuncts. */
+	int[] wildcardProbe() {
+		if (wildcardFilter() < 0) {
+			return null;
+		}
+		var filter = (FilterValue) programs.get(ROOT).getFirst();
+		if (filter.literalProbe != null || filter.maskProbes == null || filter.maskShape.indexOf('|') >= 0) {
+			return filter.literalProbe;
+		}
+		int[] required = null;
+		for (int[] probe : filter.maskProbes) {
+			required = NativeLexicalProbe.conjoin(required, probe);
+		}
+		return required;
+	}
+
+	FilterValue incomingFilter(Kernel kernel) {
+		if (!(producer instanceof EnumerateAdjKeys keys) || keys.bySubject) {
+			return null;
+		}
+		var site = pageSite(kernel);
+		return site != null && site.filter() >= 0 ? (FilterValue) programs.get(ROOT).getFirst() : null;
+	}
+
+	// Only offer a mask site here. The hooks check placement, effects and both
+	// predicate directions against the bound requests before funding any mask.
+	static int sharedObjectJoin(Kernel kernel, EnumerateAdjKeys keys) {
+		var nodes = kernel.pipeline;
+		if (nodes.size() < 3) {
+			return -1;
+		}
+		boolean hash = nodes.getFirst() instanceof HashBuild;
+		int at = hash ? 1 : 0;
+		if (nodes.get(at++) != keys) {
+			return -1;
+		}
+		int object = keys.bySubject ? keys.valueCol : keys.keyCol;
+		boolean eligible = false;
+		while (at < nodes.size() && nodes.get(at) instanceof FilterValue filter) {
+			if (filter.args.length != 1 || filter.args[0].kind != Operand.COL) {
+				return -1;
+			}
+			eligible |= filter.probesUnaryMemo() && filter.args[0].index == object;
+			at++;
+		}
+		if (!eligible || at >= nodes.size()) {
+			return -1;
+		}
+		if (hash) {
+			return nodes.get(at) instanceof HashProbe probe && probe.keys.length == 1
+					&& probe.keys[0].kind == Operand.COL && probe.keys[0].index == object ? at : -1;
+		}
+		return keys.bySubject && nodes.get(at) instanceof Probe probe && probe.key.kind == Operand.COL
+				&& probe.key.index == object ? at : -1;
+	}
+
 	PageSite pageSite(Kernel kernel) {
 		if (!(producer instanceof EnumerateAdjKeys keys) || keys.wildcard || keys.keyCol < 0) {
 			return null;
@@ -517,11 +621,20 @@ final class LmdbNativeProducerSchedule {
 							|| terminal.kind == LmdbNativeKernelIr.AGG_COUNT && terminal.col == keys.keyCol);
 			return new PageSite(filter.filterId, -1, reduce);
 		}
+		// A shared-object posting can prune this enumeration. No filter can
+		// be skipped and no weight can be reduced for surviving rows.
+		if (!aggregate && sharedObjectJoin(kernel, keys) >= 0) {
+			return new PageSite(-1, -1, false);
+		}
 		if (terminal != null && instructionGrains.length == 0 && terminal.kind == LmdbNativeKernelIr.AGG_SUM
 				&& terminal.lexicalInput != null && terminal.col == keys.keyCol) {
 			return new PageSite(-1, terminal.lexicalInput.bindId(), true);
 		}
 		return null;
+	}
+
+	boolean streamingRootCount() {
+		return !aggregate && outputMask == 1 << ROOT && layout.deliveryGrain == QUAD;
 	}
 
 	int programMask() {
@@ -854,7 +967,7 @@ final class LmdbNativeProducerSchedule {
 				.append(firstIndex)
 				.append("->")
 				.append(nextIndex)
-				.append(aggregate ? ",aggregate," : ",rows,")
+				.append(aggregate ? ",aggregate," : streamingRootCount() ? ",streamingCount," : ",rows,")
 				.append(Arrays.toString(instructionGrains));
 		for (int level = 0; level < GRAINS; level++) {
 			key.append(';').append(level).append(':');

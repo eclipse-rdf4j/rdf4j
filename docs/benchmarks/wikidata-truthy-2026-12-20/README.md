@@ -1,6 +1,18 @@
 # SPARQLoscope on Wikidata Truthy with RDF4J LMDB
 
-See also the [later deployment and numeric range profile](range-results.md).
+The [RDF4J extension](rdf4j-extension/README.md) adds 18 separately scored label-search queries.
+
+The [enabled-first run](rdf4j-extension/lexical-options/feature-first-06e42de7.md) and
+[earlier control-first run](rdf4j-extension/lexical-options/feature-first-46b2d642.md)
+compare feature-first postings on the same format-10 dataset. Each comparison includes
+the original queries, the extension and 18 additional search controls.
+
+See the [fresh format-10 bulk load](format-10-load.md) for import times and storage costs.
+
+See the [later Truthy rerun with held-out filters](semantic-rerun.md).
+
+See also the [numeric range profile](range-results.md) and the
+[21 December semantic summary results](semantic-results.md).
 
 On 20 December 2026 a 6.2.0-SNAPSHOT development build completed **105 of 105 queries**
 over 7,919,157,949 explicit statements. The geometric mean of the per-query times was
@@ -33,7 +45,9 @@ exceeds this RDF4J dataset's maximum version. No cross-engine answer equivalence
 * [Per-query TSV](comparison.tsv) pairs all 105 names with the medians from
   [Fluree's raw data](https://github.com/fluree/benchmark-db/blob/19fba6b57086ff7d1e33a320b0b29cd5eae78605/benchmarks/sparqloscope/reports/wikidata-truthy/engines/fluree.tsv).
   A ratio above one means higher RDF4J latency. Delta is RDF4J minus Fluree in ms.
-* The client ran alphabetically, one request at a time. Each query had one warmup then
+* The client used the filename order in [the manifest](inputs.sha256), one request at a time.
+  Keep the extension when sorting filenames. For example, `regex-3-contains.sparql` and
+  `regex-3-fixed.sparql` preceded `regex-3.sparql`. Each query had one warmup then
   up to three timed requests. Before another timed request it stopped if elapsed timed
   milliseconds plus the last duration would exceed 300,000 (each rounded to whole ms).
   Only `strbefore` had one measured run (196.061 s). All others had three.

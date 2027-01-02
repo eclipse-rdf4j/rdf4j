@@ -28,9 +28,16 @@ import org.eclipse.rdf4j.query.TupleQueryResult;
 @InternalUseOnly
 public interface Utf8BindingSet extends BindingSet {
 
-	/** An IRI, blank node ID or xsd:string label. The producer owns the bytes and never mutates them. */
+	/**
+	 * An IRI, blank node ID, or string label. Only a non-directional language literal has a non-null language. The
+	 * producer owns the bytes and never mutates them.
+	 */
 	@InternalUseOnly
-	record Term(Value.Type type, byte[] lexical) implements Serializable {
+	record Term(Value.Type type, byte[] lexical, String language) implements Serializable {
+		public Term(Value.Type type, byte[] lexical) {
+			this(type, lexical, null);
+		}
+
 		/** Decode only for a consumer that needs the ordinary model representation. */
 		public Value toValue() {
 			var factory = SimpleValueFactory.getInstance();
@@ -38,7 +45,7 @@ public interface Utf8BindingSet extends BindingSet {
 			return switch (type) {
 			case IRI -> factory.createIRI(text);
 			case BNode -> factory.createBNode(text);
-			case Literal -> factory.createLiteral(text);
+			case Literal -> language == null ? factory.createLiteral(text) : factory.createLiteral(text, language);
 			default -> throw new IllegalStateException("Unexpected UTF-8 projection");
 			};
 		}

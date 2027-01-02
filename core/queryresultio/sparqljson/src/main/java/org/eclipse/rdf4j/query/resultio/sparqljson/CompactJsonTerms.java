@@ -22,7 +22,7 @@ import tools.jackson.core.JsonGenerator;
 /** One detached batch and one set of writer settings. Column names stay with the live generator. */
 final class CompactJsonTerms implements AutoCloseable {
 	private static final int MAX_TERMS = 128;
-	private static final int MAX_LEXICAL_BYTES = 512;
+	private static final int MAX_TEXT_UNITS = 512;
 	private static final int MAX_ENCODED_BYTES = 16 * 1024;
 	private static final Encoded SEEN = new Encoded(new byte[0]);
 	private static final Encoded ASCII_TWICE = new Encoded(new byte[0]);
@@ -38,11 +38,16 @@ final class CompactJsonTerms implements AutoCloseable {
 		this.plainStrings = plainStrings;
 	}
 
+	/** Each UTF-8 byte or language tag character can require up to six bytes after JSON escaping. */
+	static long textUnits(Term term) {
+		return term.lexical().length + (term.language() == null ? 0L : term.language().length());
+	}
+
 	void write(JsonGenerator generator, Term term) {
 		Encoded token = terms.get(term);
 		if (token == null) {
 			// The first occurrence goes directly to the response. Never buffer unique values.
-			if (terms.size() < MAX_TERMS && term.lexical().length <= MAX_LEXICAL_BYTES) {
+			if (terms.size() < MAX_TERMS && textUnits(term) <= MAX_TEXT_UNITS) {
 				terms.put(term, SEEN);
 			}
 		} else if (token == SEEN || token == ASCII_TWICE || token == ASCII_THREE) {
@@ -64,7 +69,7 @@ final class CompactJsonTerms implements AutoCloseable {
 					identifiers.writeValidatedAscii(generator, lexical, blank);
 					return;
 				}
-			} else if (128 + 6 * lexical.length <= remaining) {
+			} else if (128 + 6 * textUnits(term) <= remaining) {
 				// Allow for the complete object envelope and six bytes per escaped control character.
 				var output = new ByteArrayOutputStream();
 				try (var fragment = AbstractSPARQLJSONWriter.createFragmentGenerator(output)) {

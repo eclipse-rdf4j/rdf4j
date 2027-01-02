@@ -21,6 +21,7 @@ import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
+import java.util.function.ToLongBiFunction;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -42,7 +43,12 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.ValueResolutionScope;
+import org.eclipse.rdf4j.sail.lmdb.ValueStore;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 
 /**
  * Query source over a compiled plan's synthetic id spaces. Two lifetimes share this class:
@@ -74,6 +80,8 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	/** Runtime interner of this evaluation; null on the compile-scoped carrier. */
 	private final NativeExecutionContext context;
 	private final LmdbNativeTermAuthority authority;
+	/** Verified inline namespace for this evaluation source only. Never share the worker's mutable decoder. */
+	private volatile ValueStore inlineDateStore;
 	private NativeGeneratedKeyPlan generatedKeyPlan = NativeGeneratedKeyPlan.NONE;
 	private NativeGeneratedKeyAuthority generatedKeyAuthority;
 	/**
@@ -244,6 +252,10 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 		return generatedKeyAuthority;
 	}
 
+	boolean hiddenOrderKey(CopyBinding assignment) {
+		return generatedKeyAuthority != null && generatedKeyPlan.orderOnly() && generatedKeyPlan.accepts(assignment);
+	}
+
 	/** Installs the query's generated-key policy on a sibling facade while retaining that facade's store authority. */
 	void installGeneratedKeyPolicy(NativeGeneratedKeyPlan proof) {
 		if (proof == null || proof.isEmpty() || context == null) {
@@ -279,19 +291,51 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 		if (generatedKeyAuthority != null && generatedKeyPlan.discards(assignment)) {
 			return LmdbNativeAggregateCompiler.NULL_CONTEXT_ID;
 		}
-		if (value != null && value.plainStringLiteral() && generatedKeyAuthority != null
-				&& generatedKeyPlan.accepts(assignment) && !context.hasQueryScopedValues()) {
-			return generatedKeyAuthority.internString(value.label());
+		boolean generated = generatedKeyAuthority != null && generatedKeyPlan.accepts(assignment);
+		// Sort compares values and can mix stored and local IDs. GROUP and DISTINCT need a single key space.
+		if (row != null && (!generated || generatedKeyPlan.orderOnly())) {
+			long unchanged = row.unchangedStoredInputId(value);
+			if (unchanged != UNKNOWN) {
+				return unchanged;
+			}
 		}
-		if (generatedKeyAuthority != null && generatedKeyPlan.accepts(assignment)) {
+		if (generated) {
+			if (value != null && value.plainStringLiteral() && !context.hasQueryScopedValues()) {
+				return generatedKeyAuthority.internString(value.label());
+			}
 			return internComputedValue(assignment, toValue(value), positionMask);
 		}
-		// Terminal and discarded outputs never need a row-origin search. Ordinary inputs retain store-first identity.
-		long unchangedStoredInputId = row == null ? UNKNOWN : row.unchangedStoredInputId(value);
-		if (unchangedStoredInputId != UNKNOWN) {
-			return unchangedStoredInputId;
+		long id = inlineDateTime(value);
+		if (id != UNKNOWN) {
+			ValuePosition.validateMask(positionMask);
+			return id;
 		}
 		return internComputedValue(assignment, toValue(value), positionMask);
+	}
+
+	/** Keep a computed packed dateTime in its owning store's ID space without formatting and parsing it again. */
+	private long inlineDateTime(LmdbNativeValueCodec.DecodedValue value) {
+		long id = value == null ? 0L : value.packedCalendarId();
+		if (id <= 0 || ValueIds.getIdType(id) != ValueIds.T_DATETIME || value.calendarHasNegativeZeroOffset()
+				|| !acceptsInlineArithmetic()) {
+			return UNKNOWN;
+		}
+		if (!(delegate.idSpace() instanceof ValueStore store) || !authority.ownsStoreIds(store)
+				|| authority.kind(id) != NativeIdKind.STORE) {
+			return UNKNOWN;
+		}
+		if (inlineDateStore != store) {
+			// The default codec factory creates fresh decoder caches. Only retain the identity proof, never a
+			// dictionary lookup or an ID. The format and authority checks still apply to every computed value.
+			var codec = nativeValueCodec();
+			if (codec == null || codec.storeForSource(this) != store) {
+				return UNKNOWN;
+			}
+			inlineDateStore = store;
+		}
+		var format = store.getFormat();
+		return KernelTermKindProof.validatedInline(id, format) && format.usesZeroFractionDateTimeIds()
+				&& LmdbNativePackedCalendar.valid(ValueIds.T_DATETIME, ValueIds.getValue(id)) ? id : UNKNOWN;
 	}
 
 	/** Makes this evaluation's context inheritable by semantic-native steps invoked recursively on the same thread. */
@@ -466,7 +510,17 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 
 	@Override
 	public SailClosable openWorkerDictionaryReader() {
-		return delegate.openWorkerDictionaryReader();
+		var scope = delegate.openWorkerDictionaryReader();
+		var telemetry = context == null ? null : context.dictionaryTelemetry();
+		if (telemetry != null) {
+			try {
+				telemetry.observe(scope);
+			} catch (RuntimeException | Error failure) {
+				KernelRuntime.closeResource(scope, failure);
+				throw failure;
+			}
+		}
+		return scope;
 	}
 
 	@Override
@@ -872,6 +926,12 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 			}
 
 			@Override
+			public boolean prepareNodeDomainIntersection(boolean outerBySubject, boolean existsBySubject)
+					throws IOException {
+				return inner.prepareNodeDomainIntersection(outerBySubject, existsBySubject);
+			}
+
+			@Override
 			public NodeDomainIntersection nodeDomainIntersection(boolean leftBySubject, boolean rightBySubject)
 					throws IOException {
 				return inner.nodeDomainIntersection(leftBySubject, rightBySubject);
@@ -975,6 +1035,42 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	}
 
 	@Override
+	public double estimatedLiteralPageFraction(long predicate) {
+		return synthetic(predicate) ? 0 : delegate.estimatedLiteralPageFraction(predicate);
+	}
+
+	@Override
+	public boolean hasTrigramMembership(long predicate, long key) {
+		return !synthetic(predicate) && delegate.hasTrigramMembership(predicate, key);
+	}
+
+	@Override
+	public TrigramWork estimatedTrigramWork(long predicate, long key) {
+		return synthetic(predicate) ? TrigramWork.UNKNOWN : delegate.estimatedTrigramWork(predicate, key);
+	}
+
+	@Override
+	public PairCorrection pendingStarCount(long first, long second, Runnable poll,
+			ToLongBiFunction<NativeAdjacency, NativeAdjacency> reduce) {
+		return synthetic(first) || synthetic(second) ? null : delegate.pendingStarCount(first, second, poll, reduce);
+	}
+
+	@Override
+	public PairCorrection correctedPairCount(long first, long second, Runnable poll) {
+		return synthetic(first) || synthetic(second) ? null : delegate.correctedPairCount(first, second, poll);
+	}
+
+	@Override
+	public long pendingLexicalWeight(long predicate, LexicalReduction reduction, Runnable poll) {
+		return synthetic(predicate) ? -1 : delegate.pendingLexicalWeight(predicate, reduction, poll);
+	}
+
+	@Override
+	public boolean hasStoredUnitRelationProof(long first, long second, boolean bySubject) {
+		return !synthetic(first) && !synthetic(second) && delegate.hasStoredUnitRelationProof(first, second, bySubject);
+	}
+
+	@Override
 	public OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 		return synthetic(predicate) ? OptionalLong.empty()
 				: delegate.adjacencyKeyDomainCardinality(predicate, bySubject);
@@ -1025,6 +1121,57 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	@Override
 	public AccessStatistics statistics(StorageRequest request) {
 		return requestUsesBackingIds(request) ? backingAccessMetadata().statistics(request) : AccessStatistics.UNKNOWN;
+	}
+
+	@Override
+	public OptionalLong largestIncomingPredicate() {
+		return backingAccessMetadata().largestIncomingPredicate();
+	}
+
+	@Override
+	public NativeAdjacency.CalendarTotals calendarTotals(long predicate) {
+		return synthetic(predicate) ? null : backingAccessMetadata().calendarTotals(predicate);
+	}
+
+	@Override
+	public OptionalLong incomingPairCount() {
+		return backingAccessMetadata().incomingPairCount();
+	}
+
+	@Override
+	public OptionalLong largestIncomingPredicate(int rank) {
+		return backingAccessMetadata().largestIncomingPredicate(rank);
+	}
+
+	@Override
+	public LexicalSegmentEstimate foldedSegmentEstimate(long predicate, String needle) {
+		return synthetic(predicate) ? null : backingAccessMetadata().foldedSegmentEstimate(predicate, needle);
+	}
+
+	@Override
+	public LexicalPostingTrial lexicalTrialPrice(long predicate, String needle, boolean lower) {
+		return synthetic(predicate) ? null : backingAccessMetadata().lexicalTrialPrice(predicate, needle, lower);
+	}
+
+	@Override
+	public LexicalPostingProfile residentSmallPosting(long predicate, String needle, boolean lower) {
+		return synthetic(predicate) ? null : backingAccessMetadata().residentSmallPosting(predicate, needle, lower);
+	}
+
+	@Override
+	public LexicalPostingProfile residentResidualPosting(long predicate, String needle, boolean lower) {
+		return synthetic(predicate) ? null : backingAccessMetadata().residentResidualPosting(predicate, needle, lower);
+	}
+
+	@Override
+	public LexicalPostingProfile lexicalPostings(long predicate, String needle, boolean lower) {
+		return synthetic(predicate) ? null : backingAccessMetadata().lexicalPostings(predicate, needle, lower);
+	}
+
+	@Override
+	public int skippablePostingFrames(long predicate, String needle, long ids, boolean lower, int minimum) {
+		return synthetic(predicate) ? 0
+				: backingAccessMetadata().skippablePostingFrames(predicate, needle, ids, lower, minimum);
 	}
 
 	@Override

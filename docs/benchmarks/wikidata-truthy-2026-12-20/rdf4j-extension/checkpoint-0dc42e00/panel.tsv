@@ -1,0 +1,5 @@
+snapshot	mappings	page_bytes	pages	resident_pages	mapped_gib	resident_gib	resident_pct	full	partial	empty	dirty_pages	swapped_pages
+vmmap	83	16384	84548	84548	1.2901	1.2901	100.0	83	0	0	0	0
+region	83	16384	84548	83478	1.2901	1.273773	98.734	82	0	1	0	0
+first	83	16384	84548	61416	1.2901	0.937134	72.64	60	0	23	0	0
+second	83	16384	84548	53347	1.2901	0.814011	63.097	52	9	22	0	0

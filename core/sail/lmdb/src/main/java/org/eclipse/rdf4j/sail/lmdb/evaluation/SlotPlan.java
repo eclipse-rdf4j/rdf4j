@@ -274,8 +274,8 @@ interface SlotPlan {
 		if (plan instanceof PatternPlan || plan instanceof MultiValuePatternPlan || plan instanceof TupleFunctionPlan) {
 			return plan.producedMask();
 		}
-		if (plan instanceof ValuesPlan) {
-			return ((ValuesPlan) plan).bindsAllSlotsEveryRow ? plan.producedMask() : 0L;
+		if (plan instanceof ValuesPlan values) {
+			return values.assuredMask;
 		}
 		if (plan instanceof FilterPlan) {
 			return assuredMask(((FilterPlan) plan).arg);

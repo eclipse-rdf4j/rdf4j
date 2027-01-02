@@ -124,7 +124,12 @@ class NativeCensusCostQuoteTest {
 				query.setForcedLmdbExecutionStrategy(LmdbNativeCensusAggregate.PATH);
 				try (var result = query.evaluate()) {
 					assertThat(result.hasNext()).isTrue();
-					assertThat(((Literal) result.next().getValue("count")).longValue()).isEqualTo(9L);
+					var solution = result.next();
+					assertThat(((Literal) solution.getValue("count")).longValue()).isEqualTo(9L);
+					if (!recipe.extraChannel.isEmpty()) {
+						assertThat(((Literal) solution.getValue("iris")).longValue())
+								.isEqualTo(recipe == Recipe.PAGE_MULTIPLE_CHANNELS ? 9L : 6L);
+					}
 					assertThat(result.hasNext()).isFalse();
 				}
 				GenericPlanNode plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
@@ -144,18 +149,22 @@ class NativeCensusCostQuoteTest {
 				JsonNode total = census.path("total");
 				long visitedPages = countMetric(plan, "nativeAdjacencyPagesVisitedActual");
 				long reducedShards = countMetric(plan, "nativeAdjacencyShardsReducedActual");
-				if (recipe == Recipe.UNIFORM_SHARDS) {
-					assertThat(reducedShards).as("uniform graphs reduce whole shards").isPositive();
+				long planeSummaries = Math.max(0L, countMetric(plan, "nativeAdjacencyPlaneMetadataReadsActual"));
+				long summaries = Math.max(0L, reducedShards) + planeSummaries;
+				if (recipe != Recipe.MIXED_CONTEXT) {
+					if (recipe.extraChannel.isEmpty()) {
+						assertThat(planeSummaries).isZero();
+						assertThat(reducedShards).as("one or two shards per two-root predicate").isBetween(3L, 6L);
+					} else {
+						assertThat(summaries).as("one shard or plane histogram per predicate").isEqualTo(3L);
+					}
 					assertThat(visitedPages).as("shard reduction skips page visits").isEqualTo(-1L);
 				} else {
-					assertThat(visitedPages).as("mixed contexts or term kinds require pages").isPositive();
-					if (recipe != Recipe.MIXED_CONTEXT) {
-						assertThat(reducedShards).as("term kinds require page headers").isEqualTo(-1L);
-					}
+					assertThat(planeSummaries).isZero();
+					assertThat(visitedPages).as("mixed contexts require pages").isPositive();
 				}
 				// Only visited grains publish counters. A mixed graph may also have uniform shards.
 				long pages = Math.max(0L, visitedPages);
-				long shards = Math.max(0L, reducedShards);
 				long headers = countMetric(plan, "nativeAdjacencyHeaderBulkCountPagesActual");
 				long roots = countMetric(plan, "nativeAdjacencyRootIdsDecodedActual");
 				long neighbors = countMetric(plan, "nativeAdjacencyNeighborIdsDecodedActual");
@@ -163,11 +172,17 @@ class NativeCensusCostQuoteTest {
 				for (long count : new long[] { headers, roots, neighbors, contexts }) {
 					assertThat(count).as("the census execution counter is present").isNotNegative();
 				}
-				// A mixed page contributes one update per populated term kind. A mixed graph still
-				// needs individual quads. Derive counts from execution, independent of page boundaries.
+				// A histogram replaces the bulk update. Count each populated kind once per predicate.
 				long kinds = countMetric(plan, "nativeAdjacencyKindCountContributionsActual");
-				assertThat(kinds).isNotNegative();
-				double contributions = shards + headers + kinds + (neighbors == 0L ? roots : neighbors);
+				long histograms = countMetric(plan, "nativeAdjacencyKindCountHeadersActual");
+				assertThat(histograms).isEqualTo(recipe.extraChannel.isEmpty() ? -1L : summaries);
+				assertThat(kinds).isEqualTo(switch (recipe) {
+				case MIXED_SUBJECTS, NEIGHBOR -> 6L;
+				case PAGE_MULTIPLE_CHANNELS -> 3L;
+				default -> 0L;
+				});
+				double contributions = (recipe.extraChannel.isEmpty() ? summaries : kinds)
+						+ headers + (neighbors == 0L ? roots : neighbors);
 				double decoded = roots + neighbors + contexts
 						+ (recipe.extraChannel.isEmpty() ? 0D : contributions);
 				assertThat(contributions).isPositive();
@@ -187,7 +202,7 @@ class NativeCensusCostQuoteTest {
 						() -> assertThat(total.path("INTERPRETED_ROW").path("expected").asDouble())
 								.isEqualTo(contributions),
 						() -> assertThat(total.path("SCANNED_ROW").path("expected").asDouble())
-								.isEqualTo(3D + shards + 2D * pages + contributions),
+								.isEqualTo(3D + summaries + 2D * pages + contributions),
 						() -> assertThat(total.path("INDEX_SEEK").path("expected").asDouble()).isEqualTo(3D),
 						() -> assertThat(total.path("DECODED_ROW").path("expected").asDouble())
 								.isEqualTo(decoded));

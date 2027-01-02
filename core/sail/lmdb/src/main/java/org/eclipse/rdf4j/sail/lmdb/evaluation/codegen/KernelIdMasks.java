@@ -16,6 +16,8 @@ import java.util.Arrays;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.sail.lmdb.LmdbVectorSupport;
 
 /**
  * Bounded primitive-ID selection kernels. Selection words are -1 (accept) or 0 (reject). A null input is a broadcast
@@ -29,6 +31,45 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
  */
 @Experimental
 public final class KernelIdMasks {
+	private static final boolean VECTOR = LmdbVectorSupport.probe("ids", () -> KernelIdVectorKernel.probe());
+
+	/** Let the emitter omit the vector branch entirely on scalar-only installations. */
+	@InternalUseOnly
+	public static boolean vectorEnabled() {
+		return VECTOR;
+	}
+
+	/** Shared with generated Janino classes. Retain scalar loops for short windows. */
+	@InternalUseOnly
+	public static boolean vectorWindow(int size) {
+		if (VECTOR && size >= 64) {
+			return true;
+		}
+		LmdbVectorSupport.declineIds(VECTOR, true);
+		return false;
+	}
+
+	/** Each pick is the full guard's all-ones or zero mask. Duplicate keys select a weight only once. */
+	@InternalUseOnly
+	public static long vectorFinite(long[] ids, long[] weights, int size, long a, long pa, long b, long pb,
+			long c, long pc, long d, long pd) {
+		if ((pa | pb | pc | pd) == 0) {
+			LmdbVectorSupport.declineIds(VECTOR, false);
+			return 0;
+		}
+		long fill = pa != 0 ? a : pb != 0 ? b : pc != 0 ? c : d;
+		LmdbVectorSupport.recordIds();
+		return KernelIdVectorKernel.finite(ids, weights, size, pa != 0 ? a : fill, pb != 0 ? b : fill,
+				pc != 0 ? c : fill, pd != 0 ? d : fill);
+	}
+
+	/** An optional second column must be exactly equal. The caller has checked bounds and unsigned low <= high. */
+	@InternalUseOnly
+	public static long vectorRange(long[] ids, long[] peer, long[] weights, int size, long low, long high) {
+		LmdbVectorSupport.recordIds();
+		return KernelIdVectorKernel.range(ids, peer, weights, size, low, high);
+	}
+
 	private KernelIdMasks() {
 	}
 

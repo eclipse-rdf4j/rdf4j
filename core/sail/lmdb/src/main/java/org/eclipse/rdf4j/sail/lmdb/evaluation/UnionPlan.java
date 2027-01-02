@@ -20,6 +20,11 @@ import java.io.IOException;
 import java.util.HashMap;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.query.algebra.Str;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.MembershipFilter;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.IdCapability;
 
@@ -188,6 +193,8 @@ final class FilterPlan implements SlotPlan {
 	private final long groupedReads;
 	/** Optional exact term-kind condition retained from the filter algebra for page-grain prefiltering. */
 	final LmdbNativeTermKindFilter termKindFilter;
+	/** Cost hint on an execution-local copy only. The original filter still runs on every surviving row. */
+	final double snapshotPassFraction;
 
 	FilterPlan(SlotPlan arg, NativeBooleanFilter filter, long filterMask) {
 		this(arg, filter, filterMask, null);
@@ -195,6 +202,12 @@ final class FilterPlan implements SlotPlan {
 
 	FilterPlan(SlotPlan arg, NativeBooleanFilter filter, long filterMask,
 			LmdbNativeTermKindFilter termKindFilter) {
+		this(arg, filter, filterMask, termKindFilter, Double.NaN);
+	}
+
+	FilterPlan(SlotPlan arg, NativeBooleanFilter filter, long filterMask,
+			LmdbNativeTermKindFilter termKindFilter, double snapshotPassFraction) {
+		this.snapshotPassFraction = snapshotPassFraction;
 		this.arg = arg;
 		this.filter = filter;
 		this.filterMask = filterMask;
@@ -258,7 +271,7 @@ final class FilterPlan implements SlotPlan {
 			return new RowBatchCursor(new FilterCursor(input, filter, row), row);
 		}
 		BatchCursor batch = arg.openBatch(row, capacity);
-		return batch == null ? null : new FilterBatchCursor(batch, filter, row, reads);
+		return batch == null ? null : FilterBatchCursor.direct(batch, this, row, reads);
 	}
 
 	@Override
@@ -324,6 +337,12 @@ final class FilterCursor implements FactorizedRowCursor {
 	final NativeBooleanFilter filter;
 	final RowState row;
 	final NativeScalarFilterAttempt scalarFilterAttempt;
+	JoinedPosting joinedPosting;
+	PatternPlan membershipLabels;
+	private long membershipPredicate;
+	private MembershipFilter membership;
+	private Wildcard wildcard;
+	private JoinCursor postingJoin;
 	boolean closed;
 	long scalarFilterCalls;
 	// The probe deadline is cooperative: a low-selectivity filter can reject rows for arbitrarily long without the
@@ -343,6 +362,60 @@ final class FilterCursor implements FactorizedRowCursor {
 			LmdbNativeProbeDeadline.poll(++probePollTick);
 			if (row != null) {
 				row.cancellation.poll(probePollTick);
+			}
+			if (membershipLabels != null) {
+				if (membershipLabels.p.hasSlot()) {
+					if (wildcard == null) {
+						wildcard = new Wildcard(membershipLabels);
+					}
+					wildcard.observe(row.slots[wildcard.predicateSlot], row.slots[wildcard.objectSlot]);
+					if (probePollTick == JoinedPosting.SAMPLE) {
+						membership = wildcard.open(filter, row);
+						membershipLabels = null;
+					}
+				} else if (MembershipFilter.ready(row, probePollTick)) {
+					membershipPredicate = membershipLabels.p.constant;
+					membership = MembershipFilter.openJoined(membershipLabels, filter, row, probePollTick);
+					if (membership != null && arg instanceof JoinCursor join && join.patternRight == membershipLabels
+							&& join.replaySlots == null) {
+						postingJoin = join;
+					} else if (membership != null) {
+						// A buffered join already carries gap proofs across its selected rows.
+						membership.enableSequentialAccess();
+					}
+					membershipLabels = null;
+				}
+			}
+			if (membership != null && (wildcard == null || row.slots[wildcard.predicateSlot] == wildcard.predicate)) {
+				if (postingJoin != null && joinedPosting == null
+						&& membership.needsBufferedScreen(probePollTick == JoinedPosting.SAMPLE)) {
+					membership.screenBufferedJoin(postingJoin, filter);
+				}
+				int decision = membership.decision(row);
+				if (wildcard == null ? membership.unproductive()
+						&& !membership.tryPrefixDirectory(row, membershipPredicate, filter, probePollTick)
+						: wildcard.scatter.retire(row.slots[wildcard.objectSlot], decision < 0)
+								|| membership.sparseRejections()) {
+					// Leave the ordinary posting filter available for unknown IDs.
+					var retired = membership;
+					membership = null;
+					retired.close();
+				}
+				if (decision != 0) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipRowsActual", 1);
+					filter.recordPageOutcome(decision > 0, 1);
+					if (decision > 0) {
+						return true;
+					}
+					if (membership != null && postingJoin != null) {
+						membership.skipBufferedMisses(postingJoin);
+					}
+					continue;
+				}
+			}
+			if (joinedPosting != null && joinedPosting.rejects(row, filter, arg)) {
+				filter.recordPageOutcome(false, 1);
+				continue;
 			}
 			RowCursor previous = row == null ? null : row.expressionProducer;
 			if (row != null) {
@@ -364,6 +437,102 @@ final class FilterCursor implements FactorizedRowCursor {
 		return false;
 	}
 
+	// Sample only rows already pulled. A recurring predicate can justify one pinned exclusion
+	// view, but the vote proves nothing about the current binding or any sibling predicate.
+	static final class Wildcard {
+		private final int predicateSlot;
+		private final int objectSlot;
+		private final MembershipFilter.Scatter scatter = new MembershipFilter.Scatter();
+		private long predicate;
+		private int votes;
+		private int sampledBatches;
+		private int postingSize = -1;
+
+		Wildcard(PatternPlan labels) {
+			predicateSlot = labels.p.slot;
+			objectSlot = labels.o.slot;
+		}
+
+		private void observe(long current, long object) {
+			if (current > 0 && object > 0 && ValueIds.isLiteralReference(object)) {
+				if (votes == 0) {
+					predicate = current;
+				}
+				votes += current == predicate ? 1 : -1;
+			}
+		}
+
+		boolean retryEmptySample() {
+			// A predicate-major prefix can fill the first batch with resource edges alone.
+			// Never retry a refused membership or sample a short result batch again.
+			return sampledBatches == 1 && predicate == 0;
+		}
+
+		MembershipFilter openBatch(NativeBatch batch, NativeBooleanFilter filter, RowState row) throws IOException {
+			sampledBatches++;
+			// Sample the delivered selection, including when predicates are clustered by physical plane.
+			if (batch.selectedCount < JoinedPosting.SAMPLE) {
+				sampledBatches = 0;
+				return null;
+			}
+			for (int i = 0; i < JoinedPosting.SAMPLE; i++) {
+				int lane = batch.selection[(int) ((long) i * batch.selectedCount / JoinedPosting.SAMPLE)];
+				observe(batch.get(predicateSlot, lane), batch.get(objectSlot, lane));
+			}
+			return open(filter, row);
+		}
+
+		boolean exclude(NativeBatch batch, MembershipFilter membership, NativeBooleanFilter filter, RowState row) {
+			if (sampledBatches == 2) {
+				sampledBatches = 0;
+				postingSize = membership.tinyPosting(row, predicate, filter);
+			}
+			int kept = 0;
+			boolean retire = false;
+			for (int i = 0; i < batch.selectedCount; i++) {
+				row.cancellation.poll(i);
+				int lane = batch.selection[i];
+				if (!retire && batch.get(predicateSlot, lane) == predicate) {
+					long id = batch.get(objectSlot, lane);
+					if (postingSize >= 0) {
+						if (membership.outsidePosting(id, postingSize)) {
+							continue;
+						}
+						batch.selection[kept++] = lane;
+						continue;
+					}
+					boolean rejected = membership.rejects(row, id);
+					retire = scatter.retire(id, rejected) || membership.sparseRejections();
+					if (rejected) {
+						continue;
+					}
+				}
+				batch.selection[kept++] = lane;
+			}
+			int rejected = batch.selectedCount - kept;
+			if (rejected > 0) {
+				filter.recordPageOutcome(false, rejected);
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipRowsActual", rejected);
+				batch.selectedCount = kept;
+			}
+			return retire;
+		}
+
+		private MembershipFilter open(NativeBooleanFilter filter, RowState row) throws IOException {
+			if (votes < JoinedPosting.SAMPLE / 4) {
+				return null;
+			}
+			if (row.remainingDemand().bounded()) {
+				return MembershipFilter.openJoinedExclusions(predicate, objectSlot, filter, row);
+			}
+			var screen = MembershipFilter.openExclusions(predicate, objectSlot, filter, row);
+			if (screen != null) {
+				screen.enableSequentialAccess();
+			}
+			return screen;
+		}
+	}
+
 	@Override
 	public void close() {
 		if (closed) {
@@ -371,8 +540,14 @@ final class FilterCursor implements FactorizedRowCursor {
 		}
 		closed = true;
 		Throwable failure = null;
+		failure = KernelRuntime.closeResource(membership, failure);
+		membership = null;
 		failure = KernelRuntime.closeResource(arg, failure);
 		failure = KernelRuntime.closeResource(filter::close, failure);
+		if (joinedPosting != null) {
+			failure = KernelRuntime.closeResource(joinedPosting.posting, failure);
+			joinedPosting = null;
+		}
 		if (scalarFilterAttempt != null && scalarFilterCalls != 0L) {
 			long calls = scalarFilterCalls;
 			failure = KernelRuntime.closeResource(() -> scalarFilterAttempt.record(calls), failure);
@@ -392,6 +567,125 @@ final class FilterCursor implements FactorizedRowCursor {
 	public NativeExpressionDomainPolicy.Input expressionInput() {
 		// Removing rows preserves dependency-prefix order; this does not assert exact post-filter N/D.
 		return arg.expressionInput();
+	}
+
+	/** A necessary test for an already bound object, never a replacement for the original FILTER. */
+	static final class JoinedPosting {
+		private static final int SAMPLE = 64;
+		private final PatternPlan labels;
+		private final long driverRows;
+		private final LmdbNativeLexicalCandidates.Anchors choices;
+		private final LmdbNativeLexicalCandidates.NeedleValues.Search search;
+		private long needle;
+		private int remaining = SAMPLE;
+		private long occupied;
+		private long previous;
+		private boolean rejected;
+		private LmdbNativeLexicalCandidates.PostingFilter posting;
+
+		private JoinedPosting(PatternPlan labels, long driverRows, LmdbNativeLexicalCandidates.Anchors choices,
+				LmdbNativeLexicalCandidates.NeedleValues.Search search) {
+			this.labels = labels;
+			this.driverRows = driverRows;
+			this.choices = choices;
+			this.search = search;
+		}
+
+		static JoinedPosting prepare(MaskedFilter condition, MultiJoinPlan.OrderedPlan plan) {
+			var start = LmdbNativeLexicalCandidates.Start.matchPair(plan.order, condition);
+			if (start == null || start.probe() != LmdbNativeLexicalCandidates.Probe.JOIN
+					|| start.check() != plan.order[0] || start.labels() != plan.order[1]
+					|| (start.mask() & start.check().producedMask()) != 0
+					|| start.filter().batchReadMask() != start.mask() || !start.filter().capabilities().replaySafe()
+					|| start.check().population.objectDegree() <= SAMPLE) {
+				return null;
+			}
+			var choices = LmdbNativeLexicalCandidates.anchors(start.filter(), start.labels().o.slot);
+			return choices == null ? null
+					: new JoinedPosting(start.labels(), start.check().population.objectDegree(), choices, null);
+		}
+
+		static JoinedPosting boundNeedle(MaskedFilter condition, JoinCursor join) {
+			var labels = join.patternRight;
+			if (labels == null || join.replaySlots != null || Long.bitCount(condition.mask) != 2
+					|| !LmdbNativeValueRunExtrema.unrestrictedObjects(labels)
+					|| !condition.filter.capabilities().replaySafe()) {
+				return null;
+			}
+			var search = LmdbNativeLexicalCandidates.NeedleValues.searchPlan(condition.filter, condition.mask);
+			if (search == null || (condition.mask & (1L << labels.o.slot)) == 0
+					|| (labels.producedMask() & (1L << search.slot())) != 0) {
+				return null;
+			}
+			return new JoinedPosting(labels, 0, null, search);
+		}
+
+		// The right cursor already buffered these rows under the current prefix. Only open
+		// a screen for a sustained probe, and never reuse a rejection across request terms.
+		private void rebind(RowState row, NativeBooleanFilter filter, JoinCursor join, long term) throws IOException {
+			if (posting != null) {
+				posting.close();
+				posting = null;
+			}
+			needle = 0;
+			previous = 0;
+			if (term <= 0 || join.patternBatchRows != JoinCursor.PATTERN_BATCH_ROWS) {
+				return;
+			}
+			needle = term;
+			posting = LmdbNativeLexicalCandidates.PostingFilter.openFactorized(labels, filter, row,
+					join.patternBatchRows, search);
+			if (posting != null) {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
+			}
+		}
+
+		boolean rejects(RowState row, NativeBooleanFilter filter, RowCursor input) throws IOException {
+			long id = row.slots[labels.o.slot];
+			if (search != null) {
+				long term = row.slots[search.slot()];
+				if (term != needle) {
+					rebind(row, filter, (JoinCursor) input, term);
+				}
+			} else if (remaining > 0) {
+				// Count occupied buckets as a conservative distinct-ID sample, not a membership proof.
+				if (id > 0) {
+					occupied |= 1L << ((id * 0x9e3779b97f4a7c15L) >>> 58);
+				}
+				if (--remaining == 0 && input instanceof JoinCursor join
+						&& join.leftCursor instanceof PatternRowCursor left) {
+					posting = open(row, filter, left.rawPulls);
+					if (posting != null) {
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalNestedPostingFiltersActual", 1);
+					}
+				}
+				return false;
+			}
+			if (posting == null || id <= 0) {
+				return false;
+			}
+			if (id != previous) {
+				previous = id;
+				rejected = posting.rejects(id);
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingProbesActual", 1);
+			}
+			if (rejected) {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingRejectsActual", 1);
+			}
+			return rejected;
+		}
+
+		private LmdbNativeLexicalCandidates.PostingFilter open(RowState row, NativeBooleanFilter filter,
+				long consumed) throws IOException {
+			if (consumed <= 0 || consumed >= driverRows || occupied == 0) {
+				return null;
+			}
+			// Estimate distinct probes per raw driver row, including misses. Cap at one per row
+			// so a single unusually productive first subject cannot inflate the remaining work.
+			double probesPerRow = Long.bitCount(occupied) / (double) Math.max(SAMPLE, consumed);
+			double probes = (driverRows - consumed) * probesPerRow;
+			return LmdbNativeLexicalCandidates.PostingFilter.openNested(labels, filter, row, choices, probes);
+		}
 	}
 }
 
@@ -480,6 +774,7 @@ final class ExtensionCursor implements FactorizedRowCursor {
 	int probePollTick;
 	boolean closed;
 	final NativeExecutionPhaseEvent.Span executionPhase;
+	private OrderKeys orderKeys;
 
 	ExtensionCursor(RowCursor arg, CopyBinding[] copies, RowState row) {
 		boolean replaySafe = true;
@@ -506,7 +801,10 @@ final class ExtensionCursor implements FactorizedRowCursor {
 				RowCursor previous = row.expressionProducer;
 				row.expressionProducer = arg;
 				try {
-					if (bindCopies(copies, row)) {
+					if (probePollTick == OrderKeys.START && orderKeys == null && copies.length == 1) {
+						orderKeys = OrderKeys.tryOpen(copies[0], row);
+					}
+					if (bindCopies(copies, row, orderKeys)) {
 						return true;
 					}
 				} finally {
@@ -525,6 +823,10 @@ final class ExtensionCursor implements FactorizedRowCursor {
 
 	/** Shared by scalar and grouped extension; assignment order and null-on-error must not diverge. */
 	static boolean bindCopies(CopyBinding[] copies, RowState row) throws IOException {
+		return bindCopies(copies, row, null);
+	}
+
+	static boolean bindCopies(CopyBinding[] copies, RowState row, OrderKeys orderKeys) throws IOException {
 		// Expressions in this extension share labeled BNODE state, but not the state of a previous solution.
 		row.beginLogicalSolution();
 		for (CopyBinding copy : copies) {
@@ -533,7 +835,7 @@ final class ExtensionCursor implements FactorizedRowCursor {
 				row.bindSummary(copy.targetSlot, summary);
 				continue;
 			}
-			long id = copy.value(row);
+			long id = orderKeys == null ? copy.value(row) : orderKeys.value(copy, row);
 			if (id == UNKNOWN) {
 				if (!copy.setNullOnError)
 					continue;
@@ -553,6 +855,9 @@ final class ExtensionCursor implements FactorizedRowCursor {
 			return;
 		closed = true;
 		try {
+			if (orderKeys != null) {
+				orderKeys.close();
+			}
 			release();
 		} finally {
 			try {
@@ -573,6 +878,75 @@ final class ExtensionCursor implements FactorizedRowCursor {
 	@Override
 	public long multiplicity() {
 		return arg instanceof FactorizedRowCursor factorized ? factorized.multiplicity() : 1L;
+	}
+
+	/** A subject may recur with many labels. Keep only IDs within this cursor and its term authority. */
+	static final class OrderKeys implements AutoCloseable {
+		static final int START = 32;
+		private static final int SLOTS = 512;
+		private static final long BYTES = 2L * SLOTS * Long.BYTES + 512;
+		private final int slot;
+		private final LmdbQueryMemoryManager.Reservation reservation;
+		private volatile long[] pairs = new long[2 * SLOTS];
+
+		private OrderKeys(int slot, LmdbQueryMemoryManager.Reservation reservation) {
+			this.slot = slot;
+			this.reservation = reservation;
+			reservation.evictCacheOnPressure(() -> {
+				pairs = null;
+				return BYTES;
+			});
+		}
+
+		static OrderKeys tryOpen(CopyBinding copy, RowState row) {
+			if (!(row.source instanceof SyntheticValueSource source) || !source.hiddenOrderKey(copy)
+					|| row.hashedExpressionDomains || copy.computedValue == null) {
+				return null;
+			}
+			var plan = copy.scalarPlan();
+			if (plan == null || !plan.canReuseAcrossSolutions() || Long.bitCount(plan.dependencyMask()) != 1
+					|| copy.requiredMask() != plan.dependencyMask() || !(plan.expression() instanceof Str str)
+					|| !(str.getArg() instanceof Var var) || var.hasValue()) {
+				return null;
+			}
+			var reservation = source.executionContext().memoryLedger().reserveIfAvailable(BYTES);
+			if (reservation == null) {
+				return null;
+			}
+			try {
+				return new OrderKeys(Long.numberOfTrailingZeros(plan.dependencyMask()), reservation);
+			} catch (RuntimeException | Error failure) {
+				reservation.close();
+				throw failure;
+			}
+		}
+
+		long value(CopyBinding copy, RowState row) {
+			long input = row.id(slot);
+			long[] table = pairs;
+			if (table == null || input == UNKNOWN || input == LmdbNativeAggregateCompiler.NULL_CONTEXT_ID
+					|| row.summaryCell(slot) != null || row.termAuthority().kind(input) != NativeIdKind.STORE) {
+				return copy.value(row);
+			}
+			int index = (LongCountMap.mix(input) & (SLOTS - 1)) * 2;
+			if (table[index] == input) {
+				NativeExpressionDomain.checkReader(row);
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "nativeOrderKeyHitsActual", 1L);
+				return table[index + 1];
+			}
+			long result = copy.value(row);
+			if (result != UNKNOWN && pairs != null) {
+				table[index] = input;
+				table[index + 1] = result;
+			}
+			return result;
+		}
+
+		@Override
+		public void close() {
+			pairs = null;
+			reservation.close();
+		}
 	}
 }
 
@@ -823,6 +1197,12 @@ final class MinusCursor implements FactorizedRowCursor {
 		if (boundComparisonMask() == 0L) {
 			return false;
 		}
+		// Equality folding can fix a shared variable to a constant. Neither the adjacency lookup nor the
+		// membership key tests that slot, so check compatibility before accepting a probe or memo hit.
+		if (right instanceof PatternPlan pattern
+				&& !constantsAgree(pattern, sharedMask | row.lexicalInputMask, row, null, 0)) {
+			return false;
+		}
 		// The right pattern may be all that is left of an OPTIONAL that can never match. It then leaves a shared
 		// variable of the left row unbound, which only the independent evaluation below can compare.
 		boolean assuredRight = (row.boundMask() & sharedMask & ~assuredRightMask) == 0L;
@@ -850,7 +1230,9 @@ final class MinusCursor implements FactorizedRowCursor {
 			// emit a row with those variables unbound. Use the cheap existence probe while membership admission warms
 			// up; only the eventual membership build performs the unbound sweep.
 			PatternPlan pattern = (PatternPlan) right;
-			try (PatternCursor cursor = pattern.openRawForExistence(row)) {
+			PatternCursor cursor = pattern.openRawForExistence(row);
+			Throwable primary = null;
+			try {
 				boolean matched = false;
 				long[] quad;
 				// The raw cursor applies neither the named-graph scope nor a repeated variable; binding a quad does.
@@ -863,6 +1245,11 @@ final class MinusCursor implements FactorizedRowCursor {
 				}
 				membershipProbe.recordDirectResult(matched);
 				return matched;
+			} catch (IOException | RuntimeException | Error failure) {
+				primary = failure;
+				throw failure;
+			} finally {
+				KernelRuntime.closeCursor(cursor, primary);
 			}
 		}
 		boolean adjacencyEligible = adjacencyProbe != null && assuredRight;
@@ -901,6 +1288,21 @@ final class MinusCursor implements FactorizedRowCursor {
 		return result;
 	}
 
+	static boolean constantsAgree(PatternPlan pattern, long visible, RowState row, NativeBatch batch, int physical) {
+		return compatible(pattern.s, visible, row, batch, physical)
+				&& compatible(pattern.p, visible, row, batch, physical)
+				&& compatible(pattern.o, visible, row, batch, physical)
+				&& compatible(pattern.c, visible, row, batch, physical);
+	}
+
+	private static boolean compatible(Term term, long visible, RowState row, NativeBatch batch, int physical) {
+		if (!term.bindConstant || (visible & 1L << term.slot) == 0L) {
+			return true;
+		}
+		long id = batch == null ? row.slots[term.slot] : batch.get(term.slot, physical);
+		return id == UNKNOWN || id == term.constant || sameTermByAuthority(row, id, term.constant);
+	}
+
 	boolean openAndCheckRight() throws IOException {
 		long leftBoundMask = boundComparisonMask();
 		if ((leftBoundMask & ~assuredRightMask) == 0L) {
@@ -920,9 +1322,7 @@ final class MinusCursor implements FactorizedRowCursor {
 		NativeRowDemand previousDemand = row.demand;
 		row.demand = NativeRowDemand.FIRST;
 		try {
-			try (RowCursor cursor = right.open(row)) {
-				return cursor.next();
-			}
+			return probeRight(true, 0L);
 		} finally {
 			row.demand = previousDemand;
 			restoreSlots(clearedCount);
@@ -943,36 +1343,50 @@ final class MinusCursor implements FactorizedRowCursor {
 		NativeRowDemand previousDemand = row.demand;
 		row.demand = leftBoundMask == 0L ? NativeRowDemand.ALL : NativeRowDemand.FIRST;
 		try {
+			return probeRight(false, leftBoundMask);
+		} finally {
+			row.demand = previousDemand;
+			restoreSlots(clearedCount);
+		}
+	}
+
+	private boolean probeRight(boolean correlated, long leftBoundMask) throws IOException {
+		RowCursor cursor = right.open(row);
+		Throwable primary = null;
+		try {
+			if (correlated) {
+				return cursor.next();
+			}
 			// SPARQL MINUS evaluates the right side independently, then tests compatibility per solution. Correlating
 			// shared left values into the right plan is usually a useful semi-join, but is unsound for alternatives
 			// that leave every shared variable unbound: such a row has an empty domain intersection and must not remove
 			// the left row. Iterate until a genuinely compatible right solution is found.
-			try (RowCursor cursor = right.open(row)) {
-				while (cursor.next()) {
-					LmdbNativeProbeDeadline.poll(++probePollTick);
-					row.cancellation.poll(probePollTick);
-					long overlap = leftBoundMask & boundComparisonMask();
-					if (overlap == 0L) {
-						continue;
-					}
-					boolean compatible = true;
-					for (int i = 0; i < sharedSlots.length; i++) {
-						int slot = sharedSlots[i];
-						if ((overlap >>> slot & 1L) != 0L && row.slots[slot] != leftSharedValues[i]
-								&& !sameTermByAuthority(row.slots[slot], leftSharedValues[i])) {
-							compatible = false;
-							break;
-						}
-					}
-					if (compatible) {
-						return true;
+			while (cursor.next()) {
+				LmdbNativeProbeDeadline.poll(++probePollTick);
+				row.cancellation.poll(probePollTick);
+				long overlap = leftBoundMask & boundComparisonMask();
+				if (overlap == 0L) {
+					continue;
+				}
+				boolean compatible = true;
+				for (int i = 0; i < sharedSlots.length; i++) {
+					int slot = sharedSlots[i];
+					if ((overlap >>> slot & 1L) != 0L && row.slots[slot] != leftSharedValues[i]
+							&& !sameTermByAuthority(row, row.slots[slot], leftSharedValues[i])) {
+						compatible = false;
+						break;
 					}
 				}
-				return false;
+				if (compatible) {
+					return true;
+				}
 			}
+			return false;
+		} catch (IOException | RuntimeException | Error failure) {
+			primary = failure;
+			throw failure;
 		} finally {
-			row.demand = previousDemand;
-			restoreSlots(clearedCount);
+			KernelRuntime.closeCursor(cursor, primary);
 		}
 	}
 
@@ -990,7 +1404,7 @@ final class MinusCursor implements FactorizedRowCursor {
 	 * A raw id mismatch between an island-written id and a left value is not proof of a term mismatch: one side may
 	 * hold an evaluation-scoped id for the same RDF term (M-A1b). Store-only plans keep the exact raw comparison.
 	 */
-	private boolean sameTermByAuthority(long leftId, long rightId) {
+	private static boolean sameTermByAuthority(RowState row, long leftId, long rightId) {
 		if (row.source instanceof SyntheticValueSource) {
 			LmdbNativeTermAuthority authority = ((SyntheticValueSource) row.source).authority();
 			return authority != null && authority.sameRdfTerm(leftId, rightId);
@@ -1020,6 +1434,9 @@ final class MinusCursor implements FactorizedRowCursor {
 final class ValuesPlan implements SlotPlan {
 	final ValuesRow[] rows;
 	final long producedMask;
+	/** Slots supplied by every row. UNDEF omits the slot from that row, independently of its siblings. */
+	final long assuredMask;
+
 	/**
 	 * True when every row binds every slot of {@link #producedMask}. UNDEF rows make the mask a union, not a guarantee
 	 * — such plans must not join the reorderable bag, whose planners treat produced slots as bound.
@@ -1034,25 +1451,19 @@ final class ValuesPlan implements SlotPlan {
 	ValuesPlan(ValuesRow[] rows, boolean exactFilterRewrite) {
 		this.rows = rows;
 		this.exactFilterRewrite = exactFilterRewrite;
-		long mask = 0L;
-		for (ValuesRow row : rows) {
-			for (int slot : row.slots) {
-				mask |= 1L << slot;
-			}
-		}
-		this.producedMask = mask;
-		boolean complete = true;
+		long produced = 0L;
+		long assured = -1L;
 		for (ValuesRow row : rows) {
 			long rowMask = 0L;
 			for (int slot : row.slots) {
 				rowMask |= 1L << slot;
 			}
-			if (rowMask != mask) {
-				complete = false;
-				break;
-			}
+			produced |= rowMask;
+			assured &= rowMask;
 		}
-		this.bindsAllSlotsEveryRow = complete;
+		this.producedMask = produced;
+		this.assuredMask = assured & produced;
+		this.bindsAllSlotsEveryRow = assuredMask == producedMask;
 	}
 
 	@Override

@@ -26,7 +26,7 @@ import java.util.OptionalLong;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.junit.jupiter.api.Test;
 
-class LmdbNativeAggregatePartialReductionCostTest {
+public class LmdbNativeAggregatePartialReductionCostTest {
 
 	@Test
 	void globalCountsReduceEachKernelWindowLocallyAndEachWorkerOnTheCoordinator() throws Exception {
@@ -123,22 +123,37 @@ class LmdbNativeAggregatePartialReductionCostTest {
 
 	private static NativeAggregatePhysicalPlan.Work quote(int[] groups, boolean distinct, long pages, long roots,
 			long quads, long values) throws Exception {
-		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
-		NativeLmdbQuerySource.NativeProbe probe = mock(NativeLmdbQuerySource.NativeProbe.class);
 		NativeLmdbQuerySource.NativeAdjacency adjacency = mock(NativeLmdbQuerySource.NativeAdjacency.class);
-		when(source.newProbe(any())).thenReturn(probe);
-		when(source.hasCanonicalIds()).thenReturn(true);
-		when(probe.adjacency(9L, true)).thenReturn(adjacency);
 		when(adjacency.keyCount()).thenReturn(roots);
 		when(adjacency.quadCount()).thenReturn(quads);
 		when(adjacency.pageCount()).thenReturn(pages);
-		when(source.adjacencyKeyDomainCardinality(9L, true)).thenReturn(OptionalLong.of(roots));
-		when(source.adjacencyKeyDomainCardinality(9L, false)).thenReturn(OptionalLong.of(values));
+		return quote(groups, distinct, pages, roots, quads, values, adjacency, 9L, true);
+	}
+
+	public static void assertOverlayQuote(NativeLmdbQuerySource.NativeAdjacency adjacency, long predicate, long roots,
+			long quads) throws Exception {
+		var work = quote(new int[] { 0, 1 }, true, 1L, roots, quads, 7L, adjacency, predicate, false);
+		assertThat(work.input().highRows()).isEqualTo(quads);
+		assertThat(work.coordinator().high(GROUP_UPDATE)).isPositive();
+	}
+
+	private static NativeAggregatePhysicalPlan.Work quote(int[] groups, boolean distinct, long pages, long roots,
+			long quads, long values, NativeLmdbQuerySource.NativeAdjacency adjacency, long predicate, boolean bySubject)
+			throws Exception {
+		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
+		NativeLmdbQuerySource.NativeProbe probe = mock(NativeLmdbQuerySource.NativeProbe.class);
+		when(source.newProbe(any())).thenReturn(probe);
+		when(source.hasCanonicalIds()).thenReturn(true);
+		when(probe.adjacency(predicate, bySubject)).thenReturn(adjacency);
+		when(source.exactPredicateCount(predicate)).thenReturn(OptionalLong.of(quads));
+		when(source.adjacencyKeyDomainCardinality(predicate, bySubject)).thenReturn(OptionalLong.of(roots));
+		when(source.adjacencyKeyDomainCardinality(predicate, !bySubject)).thenReturn(OptionalLong.of(values));
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("s", 0, "o", 1), null);
 		layout.freeze(List.of("s", "o"));
 		RowState row = new RowState(source, layout, EmptyBindingSet.getInstance());
 		try {
-			var input = new PatternPlan(Term.slot(0), Term.constant(9L), Term.slot(1), Term.unbound(),
+			var input = new PatternPlan(Term.slot(bySubject ? 0 : 1), Term.constant(predicate),
+					Term.slot(bySubject ? 1 : 0), Term.unbound(),
 					ContextConstraint.UNRESTRICTED, false, quads);
 			var output = distinct ? LmdbNativeKernelIr.AggregateOutput.countDistinct(1)
 					: LmdbNativeKernelIr.AggregateOutput.countStar();
@@ -158,7 +173,7 @@ class LmdbNativeAggregatePartialReductionCostTest {
 							LmdbNativeKernelBindings.ENC_LONG_COUNT) });
 			var bindings = new LmdbNativeKernelBindings(
 					new LmdbNativeKernelBindings.AdjacencyRequest[] {
-							new LmdbNativeKernelBindings.AdjacencyRequest(9L, true, true)
+							new LmdbNativeKernelBindings.AdjacencyRequest(predicate, bySubject, true)
 					}, new long[0], new int[0], new LmdbNativeKernelBindings.DomainRequest[0],
 					new LmdbNativeKernelBindings.FilterHook[0], new int[] { 0, 1 }, List.of(), groupLayout, false);
 			var lowered = new LmdbNativeKernelLowering.Lowered(kernel, bindings);

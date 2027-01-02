@@ -20,6 +20,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -78,7 +79,9 @@ class LmdbNativeFactorizedRowDomainTest {
 			// Prime the view's size cache before the cursor publishes anything.
 			assertThat(row.view.size()).isEqualTo(prebound ? 1 : 0);
 			var failure = new IllegalStateException("controlled filter failure");
+			var seen = new ArrayList<Long>();
 			NativeBooleanFilter filter = current -> {
+				seen.add(current.id(0));
 				assertThat(current.boundMask()).as("domain inherited by EXISTS").isEqualTo(3L);
 				assertThat(current.view.size()).isEqualTo(2);
 				assertThat(current.view.isEmpty()).isFalse();
@@ -88,9 +91,12 @@ class LmdbNativeFactorizedRowDomainTest {
 				}
 				return current.id(0) != 11L;
 			};
-			var root = new LmdbNativeFactorizedRows.KeysOnlyRoot(pattern, true, 0,
-					new NativeBooleanFilter[] { filter });
-			try (RowCursor cursor = root.open(row)) {
+			var root = new LmdbNativeFactorizedRows.KeysOnlyRoot(pattern, true, 0);
+			// As in openPrefix, the chain owns depth-zero filters even when the root is the entire prefix.
+			var order = new SlotPlan[] { pattern };
+			var plan = new MultiJoinPlan(order, new MaskedFilter[] { new MaskedFilter(filter, 3L) });
+			var ordered = new MultiJoinPlan.OrderedPlan(order, new int[] { 0 });
+			try (RowCursor cursor = plan.openChainFrom(ordered, root.open(row), 1, row)) {
 				assertThat(row.boundMask()).isEqualTo(2L);
 				assertThat(row.view.size()).isOne();
 				assertThat(row.id(1)).isEqualTo(PREDICATE);
@@ -107,6 +113,12 @@ class LmdbNativeFactorizedRowDomainTest {
 					}
 				}
 			}
+			switch (finish) {
+			case BEFORE_FIRST -> assertThat(seen).isEmpty();
+			case EARLY_CLOSE -> assertThat(seen).containsExactly(11L, 12L);
+			case EXHAUSTED -> assertThat(seen).containsExactly(11L, 12L, 13L);
+			case FILTER_FAILURE -> assertThat(seen).containsExactly(11L);
+			}
 			assertThat(row.slots).containsExactly(UNKNOWN, prebound ? PREDICATE : UNKNOWN, UNKNOWN);
 			assertThat(row.boundMask()).isEqualTo(entryMask);
 			assertThat(row.mark()).isEqualTo(entryMark);
@@ -119,7 +131,7 @@ class LmdbNativeFactorizedRowDomainTest {
 	void conflictingPredicateDoesNotOpenAProbeOrChangeTheRow() throws Exception {
 		RowState row = row();
 		row.bind(1, 99L);
-		var root = new LmdbNativeFactorizedRows.KeysOnlyRoot(pattern, true, 0, new NativeBooleanFilter[0]);
+		var root = new LmdbNativeFactorizedRows.KeysOnlyRoot(pattern, true, 0);
 		try (RowCursor cursor = root.open(row)) {
 			assertThat(cursor.next()).isFalse();
 		}

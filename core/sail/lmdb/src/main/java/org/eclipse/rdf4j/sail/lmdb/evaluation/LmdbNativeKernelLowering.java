@@ -508,6 +508,8 @@ final class LmdbNativeKernelLowering {
 		 * deliberately NOT part of the kernel shape key, because the generated source never depends on it.
 		 */
 		final boolean strictOrderCompare;
+		// Bind-time producer order for explain only. Never part of the generated kernel shape.
+		final SlotPlan[] rowOrder;
 
 		Lowered(Kernel kernel, LmdbNativeKernelBindings bindings) {
 			this(kernel, bindings, null);
@@ -519,17 +521,13 @@ final class LmdbNativeKernelLowering {
 
 		Lowered(Kernel kernel, LmdbNativeKernelBindings bindings, String planBridgeReason,
 				boolean strictOrderCompare) {
-			this(kernel, bindings, planBridgeReason, strictOrderCompare, null);
-		}
-
-		private Lowered(Kernel kernel, LmdbNativeKernelBindings bindings, String planBridgeReason,
-				boolean strictOrderCompare, DistinctRowInput distinctRowInput) {
-			this(kernel, bindings, planBridgeReason, strictOrderCompare, distinctRowInput, null);
+			this(kernel, bindings, planBridgeReason, strictOrderCompare, null, null, null);
 		}
 
 		private Lowered(Kernel kernel, LmdbNativeKernelBindings bindings, String planBridgeReason,
 				boolean strictOrderCompare, DistinctRowInput distinctRowInput,
-				LmdbNativePhysicalAccessTrace.Attempt trace) {
+				LmdbNativePhysicalAccessTrace.Attempt trace, SlotPlan[] rowOrder) {
+			this.rowOrder = rowOrder;
 			this.trace = trace;
 			this.distinctRowInput = distinctRowInput;
 			this.kernel = kernel;
@@ -547,22 +545,23 @@ final class LmdbNativeKernelLowering {
 			}
 			attempt.kernel(lowered);
 			return new Lowered(lowered.kernel, bindings, planBridgeReason, strictOrderCompare, distinctRowInput,
-					attempt);
+					attempt, rowOrder);
 		}
 
 		Lowered withTelemetry(Kernel.TelemetryMode mode) {
 			Kernel variant = kernel.withTelemetry(mode);
 			return variant == kernel ? this
-					: new Lowered(variant, bindings, planBridgeReason, strictOrderCompare, distinctRowInput);
+					: new Lowered(variant, bindings, planBridgeReason, strictOrderCompare, distinctRowInput, null,
+							rowOrder);
 		}
 
 		Lowered withStrictOrderCompare(boolean strict) {
 			return strict == strictOrderCompare ? this
-					: new Lowered(kernel, bindings, planBridgeReason, strict, distinctRowInput);
+					: new Lowered(kernel, bindings, planBridgeReason, strict, distinctRowInput, null, rowOrder);
 		}
 
 		Lowered withDistinctRowInput(DistinctRowInput input) {
-			return new Lowered(kernel, bindings, planBridgeReason, strictOrderCompare, input);
+			return new Lowered(kernel, bindings, planBridgeReason, strictOrderCompare, input, null, rowOrder);
 		}
 	}
 
@@ -840,7 +839,7 @@ final class LmdbNativeKernelLowering {
 		LmdbNativeKernelBindings sunk = keyCount == 0 ? bindings
 				: bindings.withAdjacenciesAndColumns(bindings.adjacencies, bindings.columnEngineSlots, true);
 		OUTPUT_MODS_LOWERINGS.incrementAndGet();
-		return new Lowered(kernel, sunk, null, strictCompare);
+		return new Lowered(kernel, sunk, null, strictCompare, null, null, lowered.rowOrder);
 	}
 
 	/**
@@ -1328,7 +1327,7 @@ final class LmdbNativeKernelLowering {
 			}
 		}
 		Lowered lowered = builder.buildAggregate(groupSlots, aggregates, having,
-				distinctExpected(arg, row, groupSlots.length > 0));
+				distinctExpected(arg, row, groupSlots.length > 0, aggregates));
 		if (lowered == null) {
 			return aggregateDeclineOrBridge(arg, row, groupSlots, aggregates, having, declineTarget, builder.reason);
 		}
@@ -1655,7 +1654,7 @@ final class LmdbNativeKernelLowering {
 				}
 				if (admitted) {
 					Lowered lowered = factored.buildAggregate(groupSlots, aggregates, having,
-							distinctExpected(arg, row, groupSlots.length > 0));
+							distinctExpected(arg, row, groupSlots.length > 0, aggregates));
 					if (lowered != null && LmdbNativeKernelIr.factorPlan(lowered.kernel) != null)
 						return lowered;
 				}
@@ -1663,11 +1662,12 @@ final class LmdbNativeKernelLowering {
 		}
 		bridge.lowerPlanRows(arg, requiredMask, countsOnly);
 		return bridge.buildAggregate(groupSlots, aggregates, having,
-				distinctExpected(arg, row, groupSlots.length > 0));
+				distinctExpected(arg, row, groupSlots.length > 0, aggregates));
 	}
 
-	private static int distinctExpected(SlotPlan arg, RowState row, boolean grouped) {
-		if (grouped) {
+	private static int distinctExpected(SlotPlan arg, RowState row, boolean grouped, AggregateSpec[] aggregates) {
+		// Sizing a DISTINCT set may probe a mapped root for a bound input. No other accumulator uses this hint.
+		if (grouped || Arrays.stream(aggregates).noneMatch(spec -> spec.distinct)) {
 			// A total-row estimate is not a per-group estimate. Keep the bounded default rather than multiply a large
 			// guess by every group.
 			return 16;
@@ -1843,6 +1843,7 @@ final class LmdbNativeKernelLowering {
 		private static final int UNASSIGNED_DOMAIN = -2;
 
 		final RowState row;
+		private SlotPlan[] rowOrder;
 		private AccessAssignment accesses = AccessAssignment.EMPTY;
 		final long entryMask;
 		/** Outer values hidden while a lexical-frame OPTIONAL lowers both arms, until an arm binds the slot itself. */
@@ -2865,6 +2866,9 @@ final class LmdbNativeKernelLowering {
 				// A selected one-shot subquery must remain on the driving edge when lowering this chain.
 				SlotPlan[] order = exclusive ? multiJoin.derivedPlan(row.boundMask() | availableBindings()).order
 						: multiJoin.derivedPlanForLowering(row, availableBindings()).order;
+				if (top && row.runtimePlan != null) {
+					rowOrder = order;
+				}
 				// Under DISTINCT sinking (plan 32 M4), branches whose fresh variables are all projected away
 				// contribute existence only — they lower to Exists semijoins AFTER the spine has produced their
 				// anchor variables, instead of multiplying rows the DISTINCT would collapse anyway.
@@ -3604,7 +3608,9 @@ final class LmdbNativeKernelLowering {
 			bindHooks.add(new LmdbNativeKernelBindings.BindHook(copy, argSlots));
 			boolean effectful = scalarPlan == null || !scalarCanReuseAcrossSolutions(scalarPlan)
 					|| !copy.encounterOrderReplaySafe;
-			currentDepthNodes().add(new LmdbNativeKernelIr.BindHook(bindHooks.size() - 1, args, target, effectful));
+			// Only a pure, worker-bindable inline expression reads registers without solution or interning state.
+			currentDepthNodes().add(new LmdbNativeKernelIr.BindHook(bindHooks.size() - 1, args, target, effectful,
+					bindHooks.getLast().registerInput));
 			rememberReusableScalar(copy, scalarPlan, args, target);
 			BIND_HOOK_LOWERINGS.incrementAndGet();
 			return true;
@@ -3906,7 +3912,7 @@ final class LmdbNativeKernelLowering {
 					if (!lowerPatternAsScan(physicalPattern, true)) {
 						return false;
 					}
-					scanSites.set(slot, scanSites.get(slot).forOccurrence(selected.occurrence()));
+					scanSites.set(slot, scanSites.get(slot).forOccurrence(selected));
 					return appendPhysicalBindings(physical, true);
 				}
 			}
@@ -3980,7 +3986,7 @@ final class LmdbNativeKernelLowering {
 			if (!ctxActive && physicalPattern.s.isConstant() && !physicalPattern.s.hasSlot()
 					&& !physicalPattern.o.isConstant() && physicalPattern.o.hasSlot()
 					&& slotFresh(physicalPattern.o.slot)) {
-				int domain = patternDomainIndex(physicalPattern.p.constant, physicalPattern.s.constant, true, selected);
+				int domain = patternDomainIndex(physicalPattern, true, selected);
 				int column = newColumn(physicalPattern.o.slot);
 				boolean sortedKeys = patternDomainHasSemanticOrder();
 				if (sortedKeys) {
@@ -3995,8 +4001,7 @@ final class LmdbNativeKernelLowering {
 			if (!ctxActive && physicalPattern.o.isConstant() && !physicalPattern.o.hasSlot()
 					&& !physicalPattern.s.isConstant() && physicalPattern.s.hasSlot()
 					&& slotFresh(physicalPattern.s.slot)) {
-				int domain = patternDomainIndex(physicalPattern.p.constant, physicalPattern.o.constant, false,
-						selected);
+				int domain = patternDomainIndex(physicalPattern, false, selected);
 				int column = newColumn(physicalPattern.s.slot);
 				boolean sortedKeys = patternDomainHasSemanticOrder();
 				if (sortedKeys) {
@@ -4046,11 +4051,13 @@ final class LmdbNativeKernelLowering {
 			if (subject == null && object == null && physicalPattern.s.hasSlot() && physicalPattern.o.hasSlot()) {
 				// Both endpoints fresh: enumerate the predicate's key domain. Valid at any depth — nested loops
 				// make a cartesian with earlier producers exact (e.g. a single-row VALUES seed before this).
-				int adj = adjacency(selected, physicalPattern.p.constant, true, true);
+				boolean forward = selected == null || selected.bySubject();
+				int adj = adjacency(selected, physicalPattern.p.constant, forward, true);
 				int keyColumn = newColumn(physicalPattern.s.slot);
 				int valueColumn = newColumn(physicalPattern.o.slot);
-				currentDepthNodes().add(new LmdbNativeKernelIr.EnumerateAdjKeys(adj, keyColumn, valueColumn,
-						ctxProject ? newColumn(physicalPattern.c.slot) : -1, ctxMatch, ctxExclude));
+				var keys = new LmdbNativeKernelIr.EnumerateAdjKeys(adj, keyColumn, valueColumn,
+						ctxProject ? newColumn(physicalPattern.c.slot) : -1, ctxMatch, ctxExclude);
+				currentDepthNodes().add(forward ? keys : keys.reversed());
 				witnessCtxLowering(ctxActive);
 				return appendPhysicalBindings(physical, true);
 			}
@@ -4641,9 +4648,42 @@ final class LmdbNativeKernelLowering {
 						orderedCompare.constantOnLeft), filterDepth);
 				return true;
 			}
+			var binding = filterHooks.get(filterId).scalar;
+			KernelScalar.PackedInstruction instruction = null;
+			if (bits == 1 && delegate instanceof LmdbNativePredicateProof.PackedFilter packed
+					&& packed.slot() == argSlots[0] && binding != null
+					&& binding.operation() == KernelScalar.Operation.PACKED) {
+				instruction = packed.proof().lower(this::constantIndex);
+			} else if ((bits == 2 || bits == 3) && delegate instanceof LmdbNativePredicateProof.OrderedPairFilter pair
+					&& pair.batchReadMask() == mask && binding != null
+					&& binding.operation() == KernelScalar.Operation.PACKED) {
+				instruction = pair.proof().lower(this::constantIndex);
+			}
 			placeFilter(new LmdbNativeKernelIr.FilterValue(filterId, args, filterReusable(delegate),
-					delegate.pageProof(argSlots), filterHooks.get(filterId).scalar), filterDepth);
+					delegate.pageProof(argSlots), binding, instruction, lexicalMask(delegate, argSlots),
+					literalProbe(delegate, argSlots), filterHooks.get(filterId).foldedWords()), filterDepth);
 			return true;
+		}
+
+		private static int[] literalProbe(NativeBooleanFilter filter, int[] slots) {
+			if (slots.length != 1) {
+				return null;
+			}
+			var single = LmdbNativeStructuralFilter.tryCreate(filter, slots[0]);
+			int[] probe = single == null ? null : NativeLexicalProbe.compile(single.pageOperation());
+			return probe != null && probe.length <= NativeLexicalProbe.MAX_GENERATED_WORDS ? probe : null;
+		}
+
+		private static LmdbNativeStructuralFilter.MaskTree lexicalMask(NativeBooleanFilter filter, int[] slots) {
+			if (slots.length != 1) {
+				return null;
+			}
+			if (filter instanceof FragmentTruthFilter fragment) {
+				filter = fragment.exactFilter();
+			}
+			return filter instanceof LmdbNativeCompiledBoolean scalar && scalar.scalarPlan() != null
+					? scalar.scalarPlan().lexicalMask(slots[0])
+					: null;
 		}
 
 		/** Worker rebinding and replay across different mappings are independent proofs. */
@@ -6271,7 +6311,9 @@ final class LmdbNativeKernelLowering {
 			NativeBooleanFilter delegate = inspectFilter(masked.filter);
 			filterHooks.add(new LmdbNativeKernelBindings.FilterHook(masked, argSlots));
 			pipeline.add(new LmdbNativeKernelIr.FilterValue(filterHooks.size() - 1, args,
-					filterReusable(delegate), delegate.pageProof(argSlots), filterHooks.getLast().scalar));
+					filterReusable(delegate), delegate.pageProof(argSlots), filterHooks.getLast().scalar, null,
+					lexicalMask(delegate, argSlots), literalProbe(delegate, argSlots),
+					filterHooks.getLast().foldedWords()));
 			return true;
 		}
 
@@ -6333,10 +6375,12 @@ final class LmdbNativeKernelLowering {
 		 * what lets the distinct-root-exists rewrite prove two union branches enumerate the same key set: their
 		 * {@code EnumerateDomain} nodes become literally identical. Literal (VALUES) domains are never shared.
 		 */
-		private int patternDomainIndex(long predicate, long key, boolean bySubject, PhysicalAccessPlan selected) {
+		private int patternDomainIndex(PatternPlan pattern, boolean bySubject, PhysicalAccessPlan selected) {
+			long predicate = pattern.p.constant;
+			long key = bySubject ? pattern.s.constant : pattern.o.constant;
 			if (selected != null) {
 				keyDomains.add(new LmdbNativeKernelBindings.DomainRequest(predicate, key, bySubject,
-						selected.requirement()));
+						selected.requirement(), pattern.runDegree()));
 				return keyDomains.size() - 1;
 			}
 			for (int i = 0; i < keyDomains.size(); i++) {
@@ -6346,7 +6390,8 @@ final class LmdbNativeKernelLowering {
 					return i;
 				}
 			}
-			keyDomains.add(new LmdbNativeKernelBindings.DomainRequest(predicate, key, bySubject));
+			keyDomains.add(new LmdbNativeKernelBindings.DomainRequest(predicate, key, bySubject, null,
+					pattern.runDegree()));
 			return keyDomains.size() - 1;
 		}
 
@@ -7130,7 +7175,8 @@ final class LmdbNativeKernelLowering {
 					planRequests.toArray(new LmdbNativeKernelBindings.PlanRequest[0]), null, false, 16,
 					kernelResiduals.toArray(new MaskedFilter[0]));
 			return new Lowered(kernel,
-					withVariablePredicateRequests(bindings.withKernelColumns(kernelEngineSlots()), kernel));
+					withVariablePredicateRequests(bindings.withKernelColumns(kernelEngineSlots()), kernel),
+					null, false, null, null, rowOrder);
 		}
 
 		private int[] emittedEngineSlots() {

@@ -57,6 +57,79 @@ public final class RegexCache {
 		}
 	}
 
+	/**
+	 * Compile the SPARQL REGEX built-in for both the generic and native evaluators. XPath's default end anchor requires
+	 * the end of the input. Java also accepts a position before a final line terminator.
+	 */
+	public static Pattern compileSparqlRegex(String regex, String flags) {
+		int bits = flags(flags);
+		try {
+			return compile(strictEndAnchors(regex, bits), bits);
+		} catch (PatternSyntaxException e) {
+			throw new ValueExprEvaluationException("Invalid regular expression: " + e.getMessage(), e);
+		}
+	}
+
+	private static String strictEndAnchors(String regex, int flags) {
+		if ((flags & (Pattern.LITERAL | Pattern.MULTILINE)) != 0 || regex.indexOf('$') < 0) {
+			return regex;
+		}
+		StringBuilder result = null;
+		int start = 0;
+		int depth = 0;
+		boolean firstMember = false;
+		boolean mayNegate = false;
+		boolean comments = (flags & Pattern.COMMENTS) != 0;
+		String lineEnds = (flags & Pattern.UNIX_LINES) == 0 ? "\r\n\u0085\u2028\u2029" : "\n";
+		for (int i = 0; i < regex.length(); i++) {
+			char c = regex.charAt(i);
+			if (comments && c == '#') {
+				while (i + 1 < regex.length() && lineEnds.indexOf(regex.charAt(i + 1)) < 0) {
+					i++;
+				}
+				continue;
+			}
+			if (comments && (c == ' ' || (c >= '\t' && c <= '\r'))) {
+				continue;
+			}
+			if (c == '\\') {
+				firstMember = false;
+				mayNegate = false;
+				if (++i < regex.length() && regex.charAt(i) == 'Q') {
+					int end = regex.indexOf("\\E", i + 1);
+					if (end < 0) {
+						break;
+					}
+					i = end + 1;
+				} else if (i < regex.length() && regex.charAt(i) == 'c') {
+					i++; // Java control escape consumes one more character.
+				}
+			} else if (c == '[') {
+				depth++;
+				firstMember = true;
+				mayNegate = true;
+			} else if (depth > 0) {
+				// A closing bracket is literal as the first member, including after negation.
+				if (c == ']' && !firstMember) {
+					depth--;
+				}
+				firstMember = mayNegate && c == '^';
+				mayNegate = false;
+			} else if (c == '(' && regex.startsWith("(?", i) && i + 2 < regex.length()
+					&& "idmsuxU-".indexOf(regex.charAt(i + 2)) >= 0) {
+				// Embedded Java flags can change multiline or comment mode inside groups. Keep Java semantics.
+				return regex;
+			} else if (c == '$') {
+				if (result == null) {
+					result = new StringBuilder(regex.length() + 1);
+				}
+				result.append(regex, start, i).append("\\z");
+				start = i + 1;
+			}
+		}
+		return result == null ? regex : result.append(regex, start, regex.length()).toString();
+	}
+
 	/** Reuse the compiled expression for these Java flag bits, preserving the caller's flag semantics. */
 	public static Pattern compile(String regex, int flags) {
 		try {

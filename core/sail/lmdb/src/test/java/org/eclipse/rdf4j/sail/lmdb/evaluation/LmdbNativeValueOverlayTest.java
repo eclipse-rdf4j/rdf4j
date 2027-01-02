@@ -110,6 +110,34 @@ class LmdbNativeValueOverlayTest {
 	}
 
 	@Test
+	void boundsStoredNeedlesBeforeCopying() throws Exception {
+		try (var dictionary = new LmdbNativeStringMatcherTest.ObservedStore(new File(directory, "needles"), false)) {
+			var codec = new LmdbNativeValueCodec(dictionary);
+			String full = "東".repeat(64);
+			String mixed = "Tromsø Ж ߆ 🦊 \uFFFD";
+			long[] ids = dictionary.insert(List.of(VF.createLiteral(full), VF.createLiteral(mixed),
+					VF.createLiteral("a".repeat(65)), VF.createLiteral("東".repeat(4096)),
+					VF.createLiteral(mixed, "en"), VF.createLiteral("27", XSD.INT),
+					VF.createLiteral(mixed, VF.createIRI("urn:custom"))));
+			for (boolean overlay : List.of(false, true)) {
+				if (overlay) {
+					dictionary.warmOverlay();
+				}
+				assertEquals(full, codec.storedNeedle(ids[0]));
+				assertEquals(mixed, codec.storedNeedle(ids[1]));
+				for (int i = 2; i < ids.length; i++) {
+					assertNull(codec.storedNeedle(ids[i]));
+				}
+				dictionary.injectRecord(ids[0], new byte[] { 1, 0, 0, (byte) 0xff }, overlay);
+				assertNull(codec.storedNeedle(ids[0]));
+				dictionary.injectRecord(ids[0], null, false);
+			}
+			dictionary.injectRecord(ids[0], new byte[] { 1, (byte) 250 }, false);
+			assertNull(codec.storedNeedle(ids[0]));
+		}
+	}
+
+	@Test
 	void storedNumericTestsReadLexicalBytes() throws Exception {
 		try (var dictionary = new LmdbNativeStringMatcherTest.ObservedStore(new File(directory, "numeric"), false);
 				var probe = new LmdbNativeStringMatcherTest.Probe(dictionary)) {

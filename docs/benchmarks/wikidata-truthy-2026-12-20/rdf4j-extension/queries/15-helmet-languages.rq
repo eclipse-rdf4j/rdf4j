@@ -1,0 +1,7 @@
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+SELECT ?language (COUNT(*) AS ?count) WHERE {
+  ?item rdfs:label ?label .
+  FILTER(CONTAINS(LCASE(STR(?label)), "helmet"))
+}
+GROUP BY (LANG(?label) AS ?language)
+ORDER BY ?language

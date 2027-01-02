@@ -24,6 +24,9 @@ import java.util.Set;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.order.AvailableStatementOrder;
+import org.eclipse.rdf4j.model.BNode;
+import org.eclipse.rdf4j.model.TripleTerm;
+import org.eclipse.rdf4j.model.impl.SimpleIRI;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.query.impl.ListBindingSet.ColumnLookup;
@@ -48,10 +51,66 @@ public class BindingSetAssignment extends AbstractQueryModelNode implements Tupl
 		return new PreparedRows(source);
 	}
 
+	/** Only our immutable VALUES snapshots can certify the absence of direct or nested blank nodes. */
+	@InternalUseOnly
+	public static boolean hasScalarSnapshot(BindingSetAssignment assignment) {
+		return assignment.getClass() == BindingSetAssignment.class
+				&& assignment.bindingSets instanceof PreparedRows prepared && prepared.shape().scalarOnly();
+	}
+
+	/** Returns the sole, always-bound column of an owned nonempty table of exact SimpleIRIs, or null. */
+	@InternalUseOnly
+	public static String preparedIriColumn(BindingSetAssignment assignment) {
+		return assignment.getClass() == BindingSetAssignment.class
+				&& assignment.bindingSets instanceof PreparedRows prepared
+						? prepared.shape().iriColumn()
+						: null;
+	}
+
+	private record Shape(boolean scalarOnly, String iriColumn) {
+	}
+
 	private static final class PreparedRows extends AbstractList<BindingSet>
 			implements Serializable, BindingSetAssignment.RepeatableBindingSetSource {
 		private static final long serialVersionUID = 1L;
 		private final List<BindingSet> rows;
+		private transient volatile Shape shape;
+
+		private Shape shape() {
+			Shape current = shape;
+			if (current == null) {
+				shape = current = inspect();
+			}
+			return current;
+		}
+
+		private Shape inspect() {
+			// Headers and cell references belong to the snapshot. Only certify runtime types,
+			// never equality or the contents of possibly mutable terms.
+			var lookup = new ColumnLookup();
+			boolean single = true;
+			String column = null;
+			for (BindingSet row : rows) {
+				lookup.select(row);
+				Set<String> names = row.getBindingNames();
+				single = single && names.size() == 1;
+				for (String name : names) {
+					if (name == null) {
+						return new Shape(false, null);
+					}
+					var value = lookup.getValue(name);
+					if (value instanceof BNode || value instanceof TripleTerm) {
+						return new Shape(false, null);
+					}
+					if (single) {
+						single = value != null && value.getClass() == SimpleIRI.class
+								&& (column == null || column.equals(name));
+						column = name;
+					}
+				}
+			}
+			return new Shape(true, single ? column : null);
+		}
 
 		private PreparedRows(Iterable<BindingSet> source) {
 			List<BindingSet> captured = new ArrayList<>();
@@ -193,9 +252,9 @@ public class BindingSetAssignment extends AbstractQueryModelNode implements Tupl
 			for (BindingSet set : source) {
 				Set<String> rowNames = set.getBindingNames();
 				lookup.select(set);
-				// Re-analyzing a filtered prepared table should not allocate a set per row when every row
+				// Analyzing a prepared table should not allocate a set per row when every row
 				// binds the same columns. Prove this using only freshly derived facts and the current row.
-				if (restricted && source instanceof PreparedRows && !firstRow
+				if (source instanceof PreparedRows && !firstRow
 						&& guaranteedNames.size() == possibleNames.size()) {
 					if (bindsExactly(rowNames, possibleNames, lookup)) {
 						continue;

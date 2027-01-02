@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from textwrap import dedent
 from unittest import mock
 
 import maven_workspace
+import mvnf
 
 
 SCRIPT = Path(__file__).with_name("mvnf.py")
@@ -277,6 +279,187 @@ class MvnfWorkspaceTest(unittest.TestCase):
 
             self.assertEqual("com.external", gav.group_id)
             self.assertEqual("9.0", gav.version)
+
+    def _nested_archive(self, outer: Path) -> Path:
+        self._write_minimal_repo(outer)
+        archive = outer / "logs" / "archive"
+        archive.mkdir(parents=True)
+        self._write_minimal_repo(archive)
+        (archive / ".git").rmdir()  # git archive omits the worktree marker.
+        scripts = Path("skills/mvnf/scripts")
+        canonical = archive / ".codex" / scripts
+        canonical.mkdir(parents=True)
+        for source in SCRIPT.parent.glob("*.py"):
+            if not source.name.startswith("test_"):
+                shutil.copyfile(source, canonical / source.name)
+        for alias in (".agent", ".claude"):
+            relative = Path(alias) / scripts / "mvnf.py"
+            (archive / relative).parent.mkdir(parents=True)
+            shutil.copyfile(AGENT_SCRIPT.parents[1] / relative, archive / relative)
+        agent = archive / "scripts/mvn-agent.py"
+        agent.parent.mkdir()
+        shutil.copyfile(AGENT_SCRIPT, agent)
+        return archive
+
+    def test_nested_source_archive_keeps_install_and_cleanup_inside_its_own_reactor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            outer = Path(tmp_dir).resolve()
+            archive = self._nested_archive(outer)
+            scripts = Path("skills/mvnf/scripts")
+            canonical = archive / ".codex" / scripts
+            agent = archive / "scripts/mvn-agent.py"
+            calls = archive / "calls.jsonl"
+            fake = self._write_workspace_fake_maven(archive, calls)
+
+            sentinel = outer / "module-path/target/surefire-reports/TEST-Keep.xml"
+            sentinel.parent.mkdir(parents=True)
+            sentinel.write_text("<testsuite/>", encoding="utf-8")
+            module = archive / "module-path"
+            for launcher, cwd, workspace in (
+                (canonical / "mvnf.py", module, "nested"),
+                (archive / ".agent" / scripts / "mvnf.py", module, "nested"),
+                (archive / ".claude" / scripts / "mvnf.py", module, "nested"),
+                (canonical / "mvnf.py", archive, None),
+                (SCRIPT, module, "external"),
+                (agent, module, "agent"),
+            ):
+                with self.subTest(launcher=launcher, workspace=workspace):
+                    if launcher == agent:
+                        command = [sys.executable, str(agent), "--workspace", workspace, "--mvn", str(fake),
+                                   "--", "compile"]
+                    else:
+                        command = self._mvnf_command(fake, workspace)
+                        command[1] = str(launcher)
+                    result = subprocess.run(command, cwd=cwd, env=self._environment(), text=True,
+                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+                    self.assertEqual(0, result.returncode, result.stdout)
+                    self.assertIn(f"Repo root: {archive}\n", result.stdout)
+            self.assertTrue((archive / ".mvnf/workspaces/nested").is_dir())
+            self.assertTrue(sentinel.is_file())
+            self.assertFalse((outer / ".mvnf").exists())
+            self.assertEqual(outer, maven_workspace.find_repo_root(outer / "module-path"))
+            self.assertEqual(archive, maven_workspace.find_repo_root(agent))
+
+    def test_outer_selector_ignores_nested_archive_duplicates_but_keeps_declared_modules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            outer = Path(tmp_dir).resolve()
+            archive = self._nested_archive(outer)
+            test = Path("module-path/src/test/java/example/ExampleTest.java")
+            for repo in (outer, archive):
+                (repo / test).parent.mkdir(parents=True)
+                (repo / test).touch()
+            # A declared Maven module can itself be a Git submodule.
+            (outer / "module-path/.git").write_text("gitdir: ../.git/modules/module-path\n", encoding="utf-8")
+            calls = outer / "calls.jsonl"
+            fake = self._write_workspace_fake_maven(outer, calls)
+            for alias in (".codex", ".agent", ".claude"):
+                with self.subTest(alias=alias):
+                    launcher = archive / alias / "skills/mvnf/scripts/mvnf.py"
+                    command = [sys.executable, str(launcher), "example.ExampleTest#first", "--mvn", str(fake)]
+                    result = subprocess.run(command, cwd=outer, env=self._environment(), text=True,
+                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+                    self.assertEqual(0, result.returncode, result.stdout)
+                    self.assertIn(f"Repo root: {outer}\nModule: module-path\n", result.stdout)
+                    self.assertIn("-Dtest=example.ExampleTest#first", self._read_calls(calls)[-1])
+            self.assertFalse((archive / ".mvnf").exists())
+
+    def test_foreign_archive_selection_stops_before_maven_and_report_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            outer = Path(tmp_dir).resolve()
+            archive = self._nested_archive(outer)
+            module = archive / "module-path"
+            test = module / "src/test/java/StaleTest.java"
+            test.parent.mkdir(parents=True)
+            test.touch()
+            calls = outer / "calls.jsonl"
+            fake = self._write_workspace_fake_maven(outer, calls)
+            for repo in (outer, archive):
+                sentinel = repo / "module-path/target/surefire-reports/TEST-Keep.xml"
+                sentinel.parent.mkdir(parents=True)
+                sentinel.write_text("<testsuite/>", encoding="utf-8")
+            for target in (
+                ["StaleTest#method"],
+                [str(test) + "#method"],
+                [str(module.relative_to(outer))],
+                ["--module", str(module), "StaleTest"],
+            ):
+                with self.subTest(target=target):
+                    command = [sys.executable, str(SCRIPT), *target, "--mvn", str(fake)]
+                    result = subprocess.run(command, cwd=outer / "module-path", env=self._environment(), text=True,
+                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+                    self.assertNotEqual(0, result.returncode, result.stdout)
+                    self.assertNotIn("Traceback", result.stdout)
+                    self.assertFalse(calls.exists(), result.stdout)
+            for repo in (outer, archive):
+                self.assertTrue((repo / "module-path/target/surefire-reports/TEST-Keep.xml").is_file())
+                self.assertFalse((repo / ".mvnf").exists())
+
+    def test_reactor_selectors_never_treat_archived_source_fragments_as_modules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            self._write_minimal_repo(root)
+            test = Path("src/test/java/sample/SelectedTest.java")
+            for directory in ("module-path", "logs/saved/module-path", "module-path/draft/module-path"):
+                path = root / directory / test
+                path.parent.mkdir(parents=True)
+                path.touch()
+            (root / "logs/saved/module-path/pom.xml").write_text("<project/>", encoding="utf-8")
+            for name in ("SelectedTest", "sample.SelectedTest#newCase"):
+                for forced in (None, "module-path"):
+                    with self.subTest(selector=name, module=forced):
+                        self.assertEqual(
+                            ("module-path", name),
+                            mvnf._infer_module_and_selector(root, name, forced),
+                        )
+
+    def test_selector_visits_declared_test_trees_including_profiles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "pom.xml").write_text(
+                "<project><modules><module>core</module></modules><profiles><profile>"
+                "<modules><module>extra</module></modules></profile></profiles></project>",
+                encoding="utf-8",
+            )
+            for module in ("core", "extra"):
+                directory = root / module
+                sources = directory / "src/test/kotlin/p"
+                sources.mkdir(parents=True)
+                (directory / "pom.xml").write_text("<project/>", encoding="utf-8")
+                (sources / "SharedTest.kt").touch()
+            (sources / "ProfileTest.kt").touch()
+            with mock.patch.object(mvnf.os, "walk", wraps=os.walk) as scan:
+                self.assertEqual(("extra", "ProfileTest"), mvnf._infer_module_and_selector(root, "ProfileTest", None))
+            self.assertTrue(scan.call_count)
+            for call in scan.call_args_list:
+                self.assertIn(Path(call.args[0]), {root / name / "src/test" for name in ("core", "extra")})
+            with self.assertRaisesRegex(SystemExit, "multiple modules"):
+                mvnf._infer_module_and_selector(root, "SharedTest", None)
+            self.assertEqual(
+                ("extra", "p.SharedTest"),
+                mvnf._infer_module_and_selector(root, "p.SharedTest", "extra"),
+            )
+
+    def test_minimal_reactor_can_declare_one_module_inside_a_nested_project(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            outer = Path(tmp_dir).resolve()
+            (outer / "pom.xml").write_text(
+                "<project><modules><module>vendor/core</module></modules></project>", encoding="utf-8"
+            )
+            vendor = outer / "vendor"
+            vendor.mkdir()
+            (vendor / ".git").mkdir()
+            (vendor / "pom.xml").write_text("<project/>", encoding="utf-8")
+            for module in ("core", "unrelated"):
+                test = vendor / module / "src/test/java/ExampleTest.java"
+                test.parent.mkdir(parents=True)
+                test.touch()
+                (vendor / module / "pom.xml").write_text("<project/>", encoding="utf-8")
+            for forced in (None, "vendor/core"):
+                with self.subTest(forced=forced):
+                    self.assertEqual(
+                        ("vendor/core", "ExampleTest"),
+                        mvnf._infer_module_and_selector(outer, "ExampleTest", forced),
+                    )
 
     def test_cli_workspace_precedence_injects_isolated_paths_and_uses_gav_reports(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -1120,6 +1303,267 @@ class MvnfWorkspaceTest(unittest.TestCase):
             )
             self.assertEqual(0, workspace_result.returncode, workspace_result.stdout)
             self.assertIn("deprecated", workspace_result.stdout.lower())
+
+    def _install_fixture(self, root: Path) -> tuple[Path, Path, Path]:
+        self._write_minimal_repo(root)
+        calls = root / "fake-maven-calls.jsonl"
+        fake_mvn = self._write_workspace_fake_maven(root, calls)
+        workspace = root / ".mvnf/workspaces/check"
+        for file in (
+            root / ".m2_repo/external.jar",
+            root / "module-path/src/main/java/Main.java",
+            root / "module-path/src/test/java/Test.java",
+            workspace / "repository/com/example/module-a/1.0-SNAPSHOT/module-a-1.0-SNAPSHOT.jar",
+            workspace / "build/com.example/module-a/1.0-SNAPSHOT/classes/Main.class",
+            workspace / "build/com.example/module-a/1.0-SNAPSHOT/test-classes/Test.class",
+        ):
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(b"v1")
+        return fake_mvn, calls, workspace
+
+    def test_focused_rerun_reuses_current_install_but_executes_new_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            fake_mvn, calls, workspace = self._install_fixture(root)
+            reports = workspace / "build/com.example/module-a/1.0-SNAPSHOT/surefire-reports"
+            for method in ("first", "second"):
+                result = self._run_mvnf(root, fake_mvn, workspace="check", forwarded=("-Dtest=Test#" + method,))
+                self.assertEqual(0, result.returncode, result.stdout)
+                self.assertFalse((reports / "stale.txt").exists())
+                self.assertTrue((reports / "TEST-WorkspaceExampleTest.xml").is_file())
+                (reports / "stale.txt").write_text("discard", encoding="utf-8")
+            commands = self._read_calls(calls)
+            self.assertEqual(["--version", "install", "verify", "--version", "verify"], [c[-1] for c in commands])
+            self.assertIn("-Dtest=Test#second", commands[-1])
+            self.assertEqual(2, len(list((workspace / "logs").glob("*/verify.log"))))
+
+    def test_test_only_edits_require_verification_but_no_dependency_install(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            fake_mvn, calls, workspace = self._install_fixture(root)
+            test = root / "module-path/src/test/java/Test.java"
+            for change in ("unchanged", "edit", "add", "remove"):
+                with self.subTest(change=change):
+                    if change == "edit":
+                        test.write_text("backdated", encoding="utf-8")
+                        os.utime(test, (1, 1))
+                    elif change == "add":
+                        test.with_name("Other.java").write_text("new", encoding="utf-8")
+                    elif change == "remove":
+                        test.unlink()
+                    result = self._run_mvnf(root, fake_mvn, workspace="check")
+                    self.assertEqual(0, result.returncode, result.stdout)
+            commands = self._read_calls(calls)
+            self.assertEqual(1, sum(c[-1] == "install" for c in commands))
+            self.assertEqual(4, sum(c[-1] == "verify" for c in commands))
+
+    def test_changed_dependency_settings_outputs_and_untracked_sources_require_rebuild(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            fake_mvn, calls, workspace = self._install_fixture(root)
+            home = root / "test-home"
+            for path in (
+                None,
+                root / "src/main/java/Dependency.java",
+                root / "src/main/java/Added.java",
+                root / "src/main/java/Added.java",
+                root / ".m2_repo/external.jar",
+                workspace / "repository/com/example/module-a/1.0-SNAPSHOT/module-a-1.0-SNAPSHOT.jar",
+                workspace / "build/com.example/module-a/1.0-SNAPSHOT/classes/Main.class",
+                home / ".m2/settings.xml",
+                root / ".mvn/jvm.config",
+                workspace / "verified-install.json",
+            ):
+                with self.subTest(path=path):
+                    if path is not None:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        if path.name == "Added.java" and path.exists():
+                            path.unlink()
+                        else:
+                            path.write_bytes(b"changed")
+                            os.utime(path, (1, 1))
+                    result = self._run_mvnf(root, fake_mvn, workspace="check", environment={"HOME": str(home)})
+                    self.assertEqual(0, result.returncode, result.stdout)
+                    self.assertEqual("install", self._read_calls(calls)[-2][-1], result.stdout)
+
+    def test_toolchain_profile_and_explicit_clean_never_silently_reuse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            fake_mvn, calls, workspace = self._install_fixture(root)
+            for forwarded, env, options in (
+                ((), {}, ()),
+                (("-Pother",), {}, ()),
+                (("-Pother",), {"JAVA_HOME": str(root / "other-jdk")}, ()),
+                ((), {}, ("--no-offline",)),
+                ((), {}, ()),
+                ((), {}, ("--clean",)),
+            ):
+                result = self._run_mvnf(root, fake_mvn, workspace="check", forwarded=forwarded,
+                                        environment=env, runner_arguments=options)
+                self.assertEqual(0, result.returncode, result.stdout)
+                self.assertEqual("install", self._read_calls(calls)[-2][-1], result.stdout)
+            self.assertIn("clean", self._read_calls(calls)[-2])
+
+    def test_failed_install_does_not_leave_an_older_receipt_reusable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            fake_mvn, calls, workspace = self._install_fixture(root)
+            fake_mvn.write_text(fake_mvn.read_text().replace(
+                'if "install" in arguments:', 'if "install" in arguments and Path("fail").is_file():\n'
+                '    raise SystemExit(5)\nif "install" in arguments:'), encoding="utf-8")
+            first = self._run_mvnf(root, fake_mvn, workspace="check")
+            self.assertEqual(first.returncode, 0, first.stdout)
+            (root / "fail").touch()
+            failed = self._run_mvnf(root, fake_mvn, workspace="check", runner_arguments=("--clean",))
+            self.assertEqual(failed.returncode, 5, failed.stdout)
+            self.assertFalse((workspace / "verified-install.json").exists())
+            (root / "fail").unlink()
+            last = self._run_mvnf(root, fake_mvn, workspace="check")
+            self.assertEqual(last.returncode, 0, last.stdout)
+            self.assertEqual("install", self._read_calls(calls)[-2][-1], last.stdout)
+
+    def test_source_drift_during_build_cannot_certify_a_later_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            fake_mvn, calls, workspace = self._install_fixture(root)
+            fake_mvn.write_text(fake_mvn.read_text().replace(
+                'if "install" in arguments:', 'if "install" in arguments:\n'
+                '    Path("module-path/src/main/java/Main.java").write_text("changed")'), encoding="utf-8")
+            result = self._run_mvnf(root, fake_mvn, workspace="check")
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertFalse((workspace / "verified-install.json").exists())
+            self.assertIn("changed during", result.stdout)
+
+    def test_external_workspace_lifecycle_invalidates_install_proof(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            fake_mvn, calls, workspace = self._install_fixture(root)
+            result = self._run_mvnf(root, fake_mvn, workspace="check")
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertTrue((workspace / "verified-install.json").is_file())
+            external = subprocess.run(
+                [sys.executable, str(AGENT_SCRIPT), "--workspace", "check", "--mvn", str(fake_mvn), "--", "install"],
+                cwd=root, env=self._environment(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            self.assertEqual(0, external.returncode, external.stdout)
+            self.assertFalse((workspace / "verified-install.json").exists())
+
+    def test_npm_debug_logs_are_not_dependency_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            fake_mvn, calls, workspace = self._install_fixture(root)
+            logs = root / ".m2_repo/npm-cache/_logs"
+            logs.mkdir(parents=True)
+            for invocation in range(2):
+                (logs / f"debug-{invocation}.log").write_text("changed", encoding="utf-8")
+                result = self._run_mvnf(root, fake_mvn, workspace="check")
+                self.assertEqual(0, result.returncode, result.stdout)
+            self.assertEqual(1, sum(c[-1] == "install" for c in self._read_calls(calls)))
+            (logs.parent / "dependency.jar").write_bytes(b"real")
+            result = self._run_mvnf(root, fake_mvn, workspace="check")
+            self.assertEqual(0, result.returncode, result.stdout)
+            self.assertEqual("install", self._read_calls(calls)[-2][-1], result.stdout)
+
+    def test_failed_verify_consumes_install_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            fake_mvn, calls, workspace = self._install_fixture(root)
+            fake_mvn.write_text(fake_mvn.read_text().replace(
+                'if "verify" in arguments:', 'if "verify" in arguments and Path("fail").is_file():\n'
+                '    raise SystemExit(6)\nif "verify" in arguments:'), encoding="utf-8")
+            first = self._run_mvnf(root, fake_mvn, workspace="check")
+            self.assertEqual(first.returncode, 0, first.stdout)
+            (root / "fail").touch()
+            failed = self._run_mvnf(root, fake_mvn, workspace="check")
+            self.assertEqual(failed.returncode, 6, failed.stdout)
+            self.assertEqual("--version", self._read_calls(calls)[-2][-1])
+            self.assertFalse((workspace / "verified-install.json").exists())
+            (root / "fail").unlink()
+            last = self._run_mvnf(root, fake_mvn, workspace="check")
+            self.assertEqual(last.returncode, 0, last.stdout)
+            self.assertEqual("install", self._read_calls(calls)[-2][-1], last.stdout)
+
+    def test_unverified_populated_workspace_requires_clean_install(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            fake_mvn, calls, workspace = self._install_fixture(root)
+            for corrupt in (False, True):
+                if corrupt:
+                    (workspace / "verified-install.json").write_text("bad", encoding="utf-8")
+                result = self._run_mvnf(root, fake_mvn, workspace="check")
+                self.assertEqual(0, result.returncode, result.stdout)
+                self.assertIn("clean", self._read_calls(calls)[-2])
+
+    def test_pristine_workspace_installs_predecessors_without_selected_module(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            self._write_minimal_repo(root)
+            calls = root / "fake-maven-calls.jsonl"
+            fake_mvn = self._write_workspace_fake_maven(root, calls)
+            result = self._run_mvnf(root, fake_mvn, workspace="check")
+            self.assertEqual(0, result.returncode, result.stdout)
+            install, verify = self._read_calls(calls)[-2:]
+            self.assertIn("-pl", install)
+            self.assertEqual(".", install[install.index("-pl") + 1])
+            self.assertNotIn("module-path", install)
+            self.assertEqual("module-path", verify[verify.index("-pl") + 1])
+            self.assertNotIn("-am", verify)
+
+    def test_short_lived_version_probe_preserves_exit_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            self._write_minimal_repo(root)
+            with maven_workspace.registered_run(root, "fast", ["probe"]) as registration:
+                with mock.patch.object(os, "getpgid", side_effect=ProcessLookupError):
+                    with maven_workspace.tracked_maven_process(
+                        registration, [sys.executable, "-c", "raise SystemExit(7)"], cwd=root
+                    ) as child:
+                        self.assertEqual(7, child.wait(timeout=10))
+
+    def test_ordinary_pristine_producer_serves_a_second_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            self._write_minimal_repo(root)
+            calls = root / "fake-maven-calls.jsonl"
+            fake = self._write_workspace_fake_maven(root, calls)
+            parent = root / "pom.xml"
+            parent.write_text(parent.read_text().replace(
+                "<modules>", "<packaging>pom</packaging><modules><module>core/dependency</module>"
+            ).replace("<module>module-path", "<module>core/module-path"), encoding="utf-8")
+            (root / "core/dependency").mkdir(parents=True)
+            (root / "module-path").rename(root / "core/module-path")
+            target = root / "core/module-path/pom.xml"
+            pom = target.read_text().replace("</parent>", "<relativePath>../../pom.xml</relativePath></parent>")
+            (root / "core/dependency/pom.xml").write_text(pom.replace("module-a", "dependency"), encoding="utf-8")
+            target.write_text(pom.replace("</project>",
+                "<dependencies><dependency><groupId>com.example</groupId><artifactId>dependency</artifactId>"
+                "<version>1.0-SNAPSHOT</version></dependency></dependencies></project>"), encoding="utf-8")
+            # Install only the upstream closure and always build and verify the target in its own workspace.
+            fake.write_text(fake.read_text().replace('if "install" in arguments:', dedent("""\
+                if "install" in arguments:
+                    head = Path(next(a.split("=", 1)[1] for a in arguments if a.startswith("-Dmaven.repo.local.head=")))
+                    for name in ("dependency", "fake-parent"):
+                        base = head / "com/example" / name / "1.0-SNAPSHOT" / (name + "-1.0-SNAPSHOT")
+                        base.parent.mkdir(parents=True, exist_ok=True)
+                        Path(str(base) + ".pom").write_bytes(b"pom")
+                        if name == "dependency":
+                            Path(str(base) + ".jar").write_bytes(b"jar")
+                if "install" in arguments:""")).replace(
+                "reports.mkdir(parents=True, exist_ok=True)",
+                "reports.mkdir(parents=True, exist_ok=True)\n    (reports.parent / 'classes').mkdir(exist_ok=True)"),
+                encoding="utf-8")
+            for workspace, method in (("producer", "first"), ("consumer", "second")):
+                args = self._mvnf_command(fake, workspace, forwarded=("-Dtest=Test#" + method,))
+                args[args.index("module-path")] = "core/module-path"
+                result = subprocess.run(args, cwd=root, env=self._environment(), capture_output=True, text=True)
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            commands = self._read_calls(calls)
+            self.assertEqual(["--version", "install", "verify", "--version", "verify"], [c[-1] for c in commands])
+            self.assertEqual(".,core/dependency", commands[1][commands[1].index("-pl") + 1])
+            self.assertIn("shared snapshot", result.stdout)
+            self.assertIn("-Dtest=Test#second", commands[-1])
+            self.assertTrue((root / ".mvnf/workspaces/consumer/repository/com/example/dependency/1.0-SNAPSHOT/"
+                             "dependency-1.0-SNAPSHOT.jar").is_file())
 
     def test_sequential_workspace_runs_keep_unique_logs_and_tmp_roots(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

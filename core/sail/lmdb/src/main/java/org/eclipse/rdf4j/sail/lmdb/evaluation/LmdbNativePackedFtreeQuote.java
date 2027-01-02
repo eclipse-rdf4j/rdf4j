@@ -192,6 +192,11 @@ final class LmdbNativePackedFtreeQuote {
 		return roots == null ? Double.NaN : roots.count;
 	}
 
+	static boolean streamsDriver(LmdbNativePackedFtree.Plan plan, RowState row, SlotPlan driver) {
+		Roots roots = roots(plan, row, row.boundMask());
+		return roots != null && !roots.eager && roots.coveredPattern == driver;
+	}
+
 	private static Roots roots(LmdbNativePackedFtree.Plan plan, RowState row, long boundMask) {
 		NodePlan root = plan.root;
 		if (row.slots[root.slot] != UNKNOWN) {
@@ -225,22 +230,16 @@ final class LmdbNativePackedFtreeQuote {
 	}
 
 	private static Roots adjacencyRoots(RootSeed seed, RowState row, long boundMask) {
-		long predicate = seed.pattern.p.constant;
+		OptionalLong domain = seed.cardinality(row.source);
+		if (!knownCount(domain)) {
+			return null;
+		}
+		double count = domain.getAsLong();
 		if (seed.variableIsKey) {
-			OptionalLong domain = row.source.adjacencyKeyDomainCardinality(predicate, seed.bySubjectForVariableKey);
-			if (knownCount(domain)) {
-				// The adjacency key directory is walked once, lazily in chunks.
-				double keys = domain.getAsLong();
-				return new Roots(keys, new LmdbNativeWork.RowBounds(keys, keys),
-						LmdbNativeCostVectors.perRow(Feature.SCANNED_ROW, keys), false, null);
-			}
-			return null;
+			// The adjacency key directory is walked once, lazily in chunks.
+			return new Roots(count, new LmdbNativeWork.RowBounds(count, count),
+					LmdbNativeCostVectors.perRow(Feature.SCANNED_ROW, count), false, null);
 		}
-		OptionalLong degree = row.source.exactDegree(predicate, seed.constantNeighbor, seed.bySubjectForConstantKey);
-		if (!knownCount(degree)) {
-			return null;
-		}
-		double count = degree.getAsLong();
 		// A run's degree counts statements; context restrictions or duplicate neighbors may yield fewer root lanes.
 		return new Roots(count, new LmdbNativeWork.RowBounds(0D, count),
 				LmdbNativeCostVectors.pattern(seed.pattern, row, boundMask), false, seed.pattern);
@@ -346,13 +345,17 @@ final class LmdbNativePackedFtreeQuote {
 
 	/** The number of values a value-set filter on {@code node}'s own slot accepts, else {@code fallback}. */
 	private static double acceptedValues(NodePlan node, double fallback) {
+		return acceptedValues(node.filters, node.slot, fallback);
+	}
+
+	private static double acceptedValues(MaskedFilter[] filters, int slot, double fallback) {
 		double values = Double.NaN;
-		for (MaskedFilter masked : node.filters) {
+		for (MaskedFilter masked : filters) {
 			NativeBooleanFilter filter = masked.filter;
 			if (filter instanceof RecordingNativeBooleanFilter recording) {
 				filter = recording.delegate;
 			}
-			if (filter instanceof ValueSetFilter valueSet && valueSet.slot == node.slot) {
+			if (filter instanceof ValueSetFilter valueSet && valueSet.slot == slot) {
 				values = Double.isNaN(values) ? valueSet.accepted.length : Math.min(values, valueSet.accepted.length);
 			}
 		}
@@ -383,6 +386,57 @@ final class LmdbNativePackedFtreeQuote {
 			}
 		}
 		return total;
+	}
+
+	/**
+	 * Ordered MIN/MAX workers append membership markers and value events to a shared NativeTypedGroupStore. Its
+	 * membership, encounter and final output sorts precede publication. For a star with a single fixed neighbor,
+	 * estimate surviving group keys from that neighbor's already observed degree. Treating it as an average object can
+	 * reduce millions of groups to a handful on a skewed class predicate.
+	 */
+	static LmdbNativeCostVector extremaSort(SlotPlan input, RowState row, int[] groups, AggregateSpec[] aggregates) {
+		if (!(input instanceof MultiJoinPlan join) || groups.length != 1 || aggregates.length == 0
+				|| row.boundMask() != 0L || row.source == null) {
+			return null;
+		}
+		for (var spec : aggregates) {
+			if (spec.distinct || spec.kind != AggKind.MIN && spec.kind != AggKind.MAX) {
+				return null;
+			}
+		}
+		double keys = Double.POSITIVE_INFINITY;
+		double share = Double.NaN;
+		for (var child : join.children) {
+			if (!(child instanceof PatternPlan pattern) || !pattern.plainPredicate()
+					|| pattern.s.slot != groups[0] && pattern.o.slot != groups[0]) {
+				return null;
+			}
+			boolean subjects = pattern.s.slot == groups[0];
+			double domain = LmdbNativeFanOutFacts.keyDomain(row.source, pattern.p.constant, subjects);
+			if (!(domain > 0D)) {
+				return null;
+			}
+			keys = Math.min(keys, domain);
+			if ((subjects ? pattern.o : pattern.s).isConstant()) {
+				long degree = subjects ? pattern.population.objectDegree() : pattern.population.subjectDegree();
+				if (degree < 0 || !Double.isNaN(share)) {
+					return null;
+				}
+				share = Math.min(1D, degree / domain);
+			}
+		}
+		if (!Double.isFinite(share)) {
+			return null;
+		}
+		// One representative per lane and surviving group, ignoring extra fan-out. Neither the overlap nor
+		// the number of eligible values is proven. Preserve a zero floor and an unknown ceiling.
+		// A value set on the group key narrows the estimated sort input even when another slot drives
+		// the partition. A value set on a neighbor need not reduce the number of groups.
+		double rows = Math.min(keys * share, acceptedValues(join.filters, groups[0], keys));
+		double events = rows * (aggregates.length + 1D);
+		double comparisons = (2D * events * Math.log(Math.max(1D, events))
+				+ rows * Math.log(Math.max(1D, rows))) / Math.log(2D);
+		return estimated(Feature.SORT_N_LOG2_N, comparisons, true);
 	}
 
 	/** A sampled count can be zero even when that physical operation will execute. */

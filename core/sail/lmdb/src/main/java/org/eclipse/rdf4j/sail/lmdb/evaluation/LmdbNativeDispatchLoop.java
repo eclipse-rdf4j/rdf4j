@@ -230,7 +230,13 @@ final class LmdbNativeDispatchLoop<C, T> {
 			Map<String, String> captured = new LinkedHashMap<>();
 			Map<String, String> previous = LmdbNativeAttemptMetrics.installDeclineCapture(captured);
 			Set<NativeAccessRequirement> denied = Set.copyOf(exclusions);
+			var previousPricing = sharedRow == null ? null : sharedRow.kernelPricing;
 			try {
+				if (sharedRow != null) {
+					sharedRow.kernelPricing = point == LmdbNativeDecisionPoint.ROW && sharedRow.boundMask() == 0L
+							? new LmdbNativeHashJoin.KernelPricing()
+							: null;
+				}
 				for (LmdbNativeStrategy<C, T> strategy : requested) {
 					int before = captured.size();
 					LmdbNativeAdmission<T> admission = strategy.admit(context, denied);
@@ -269,6 +275,9 @@ final class LmdbNativeDispatchLoop<C, T> {
 					LmdbNativeAttemptMetrics.recordDecline(explainTarget, strategy.id(), reason);
 				}
 			} finally {
+				if (sharedRow != null) {
+					sharedRow.kernelPricing = previousPricing;
+				}
 				LmdbNativeAttemptMetrics.installDeclineCapture(previous);
 				captured.forEach(declines::putIfAbsent);
 			}

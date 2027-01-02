@@ -186,6 +186,21 @@ public class GeneratedValueKeysIntegrationTest {
 	}
 
 	@Test
+	void hiddenSubjectSortKeyUsesLocalIdentity() {
+		String query = "SELECT ?s ?v WHERE { ?s ex:label ?v FILTER(CONTAINS(LCASE(STR(?v)), 'alpha')) } "
+				+ "ORDER BY STR(?s) LIMIT 65536";
+		List<BindingSet> expected = rows(query, Mode.GENERIC);
+		assertEquals(3, expected.size());
+		assertEquals(expected, rows(query, Mode.STORE_FIRST));
+		for (Mode mode : List.of(Mode.LOCAL_NATIVE, Mode.LOCAL_INTERPRETED, Mode.LOCAL_COMPILED)) {
+			long before = NativeGeneratedKeyPlan.ACTIVATIONS.get();
+			assertEquals(expected, rows(query, mode), mode.name());
+			assertTrue(NativeGeneratedKeyPlan.ACTIVATIONS.get() > before,
+					mode + " should keep the hidden STR sort key local to the query");
+		}
+	}
+
+	@Test
 	void simpleGeneratedDistinctActivatesWithoutAnOverlay() {
 		String query = "SELECT DISTINCT ?k WHERE { ?s ex:label ?v BIND(LCASE(?v) AS ?k) }";
 		Map<BindingSet, Long> expected = bag(rows(query, Mode.GENERIC));

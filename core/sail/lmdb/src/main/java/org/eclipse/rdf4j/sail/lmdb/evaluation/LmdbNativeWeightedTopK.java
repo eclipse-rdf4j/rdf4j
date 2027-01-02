@@ -38,6 +38,8 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 	private final AggContext values;
 	private final KernelRuntime.LongIntMap groups;
 	private final long[] counts;
+	private final boolean countOnly;
+	private long visitedRows;
 	private final long[] minima;
 	private final long[] maxima;
 	private final long[] examined;
@@ -46,23 +48,28 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 	private long pruned;
 	private long workerLabels;
 	private int output;
+	private Refinement refinement;
+	private Object edgeSpace;
+	private Object witnessSpace;
+	private long witnessPruned;
 
 	private LmdbNativeWeightedTopK(NativeGroupIteration owner, KernelRuntime.LongIntMap groups, int capacity,
-			AggContext values) {
+			AggContext values, boolean countOnly) {
+		this.countOnly = countOnly;
 		this.owner = owner;
 		this.values = values;
 		this.groups = groups;
 		counts = new long[capacity];
-		minima = new long[capacity];
-		maxima = new long[capacity];
-		examined = new long[capacity];
-		compare = new boolean[capacity];
+		minima = countOnly ? null : new long[capacity];
+		maxima = countOnly ? null : new long[capacity];
+		examined = countOnly ? null : new long[capacity];
+		compare = countOnly ? null : new boolean[capacity];
 	}
 
 	record Result(List<BindingSet> rows, String route) {
 	}
 
-	static Result execute(NativeGroupIteration owner, RowState row, long predicate, long witness)
+	static Result execute(NativeGroupIteration owner, RowState row, long predicate, long witness, boolean countOnly)
 			throws IOException {
 		long capacity = row.source.adjacencyKeyDomainCardinality(predicate, false).orElse(-1L);
 		// LongIntMap uses a power-of-two table with at least twice the expected domain.
@@ -89,6 +96,13 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 				requested = workers;
 			}
 		}
+		// Keep the ordinary planner for serial counts and less concentrated groups.
+		if (countOnly && (requested == 1 || subjects / capacity < 1024
+				|| LmdbNativeWork.parallelCost(subjects, requested) >= row.source
+						.adjacencyKeyDomainCardinality(witness, true)
+						.orElse(-1L))) {
+			return null;
+		}
 		// Reserve the coordinator and each worker's two cursors, map and primitive group state.
 		long bytes = 81920L + StructuralCountCursor.WORKSPACE_BYTES + 2L * BATCH * Long.BYTES + 96L * capacity;
 		try (var memory = owner.resultLedger().reserveIfAvailable(bytes)) {
@@ -101,14 +115,17 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 				if (edges == null || witnesses == null || edges.pageCount() < 1 || witnesses.pageCount() < 0
 						|| edges.quadCount() <= 0 || witnesses.quadCount() <= 0
 						|| edges.quadCount() > Long.MAX_VALUE / witnesses.quadCount()
-						|| !covered(edges, row.cancellation)) {
+						|| !countOnly && !covered(edges, row.cancellation)) {
 					return null;
 				}
 				boolean parallel = requested > 1;
 				try (var groups = new KernelRuntime.LongIntMap((int) capacity);
-						var phase = NativeExecutionPhaseEvent.start(parallel ? "adjacency-weighted-top-k-parallel"
-								: "adjacency-weighted-top-k", row.cancellation)) {
-					var reduction = new LmdbNativeWeightedTopK(owner, groups, (int) capacity, owner.aggContext);
+						var phase = NativeExecutionPhaseEvent.start(countOnly ? "adjacency-weighted-count"
+								: parallel ? "adjacency-weighted-top-k-parallel"
+										: "adjacency-weighted-top-k",
+								row.cancellation)) {
+					var reduction = new LmdbNativeWeightedTopK(owner, groups, (int) capacity, owner.aggContext,
+							countOnly);
 					int workers = 1;
 					if (parallel) {
 						workers = reduction.tryParallel(row, predicate, witness, edges.pageCount(),
@@ -119,7 +136,8 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 						}
 					} else {
 						try (var reader = row.source.openWorkerDictionaryReader()) {
-							if (!reduction.scan(edges, witnesses, 0, edges.pageCount(), row.cancellation, false)) {
+							if (!reduction.scan(edges, witnesses, 0, edges.pageCount(), row.cancellation, false,
+									false)) {
 								return null;
 							}
 						} finally {
@@ -132,12 +150,27 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 						row.runtimePlan.structuralAccess(route, witness, true);
 						row.runtimePlan.activate(route, new SlotPlan[0]);
 					}
-					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyExtremaWorkersActual", workers);
-					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyExtremaSkippedActual",
-							reduction.pruned);
-					if (parallel) {
-						LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "adjacencyExtremaWorkerLabelsActual",
-								reduction.workerLabels);
+					if (countOnly) {
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyWeightedCountWorkersActual",
+								workers);
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyWeightedCountGroupsActual",
+								groups.size());
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyWeightedCountPagesActual",
+								edges.pageCount());
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyWeightedCountRowsActual",
+								reduction.visitedRows);
+					} else {
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyExtremaWorkersActual",
+								workers);
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyExtremaSkippedActual",
+								reduction.pruned);
+						if (parallel) {
+							LmdbNativeExplain.addObservedMetric(row.telemetryTarget,
+									"adjacencyExtremaWorkerLabelsActual",
+									reduction.workerLabels);
+							LmdbNativeExplain.addObservedMetric(row.telemetryTarget,
+									"adjacencyExtremaWitnessPrunedActual", reduction.witnessPruned);
+						}
 					}
 					var result = new Result(reduction.rank(), route);
 					phase.complete();
@@ -147,7 +180,11 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 		}
 	}
 
-	private static boolean competitive(long subjects, int workers, long capacity, long pages) {
+	private boolean competitive(long subjects, int workers, long capacity, long pages) {
+		if (countOnly) {
+			return workers > 1
+					&& LmdbNativeWork.parallelCost(subjects, workers) + (double) workers * capacity < subjects;
+		}
 		// Charge each page for the first and last subject of every group, two possible witnessed
 		// page winners and both lexical bounds. Merging can compare two extrema per worker and group.
 		double seedsAndBounds = pages * (2D * capacity + 4D);
@@ -162,22 +199,29 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 				return 0;
 			}
 			int workers = tasks.grantedWorkers();
-			// Each worker owns a disjoint slice of the page masks and at most two cached IRI labels per group.
+			// Each worker owns disjoint page masks and two cached IRI labels per group. Shared seeds
+			// can keep another two labels per group alive after their original worker improves them.
 			if (edgePages > Integer.MAX_VALUE / ROW_WORDS) {
 				return 0;
 			}
-			long scratch = edgePages * (ROW_WORDS + 1) * Long.BYTES
-					+ workers * (4096L + counts.length * (256L + 4L * CACHED_CHARS));
-			try (var locals = owner.resultLedger().reserveIfAvailable(bytes * workers + scratch)) {
-				return locals != null && parallel(row, predicate, witness, edgePages, witnessPages, workers)
-						? workers
-						: 0;
+			long scratch = countOnly ? workers * 4096L
+					: edgePages * (ROW_WORDS + 1) * Long.BYTES
+							+ workers * (4096L + counts.length * (288L + 4L * CACHED_CHARS))
+							+ 128L + counts.length * (256L + 4L * CACHED_CHARS);
+			try (var locals = owner.resultLedger().reserveIfAvailable(bytes * workers + scratch);
+					var prefixes = locals == null || countOnly || edgePages / workers < 64 ? null
+							: owner.resultLedger()
+									.reserveIfAvailable(workers * LmdbNativeValueCodec.SCAN_NAMESPACE_BYTES)) {
+				return locals != null
+						&& parallel(row, predicate, witness, edgePages, witnessPages, workers, prefixes != null)
+								? workers
+								: 0;
 			}
 		}
 	}
 
 	private boolean parallel(RowState row, long predicate, long witness, long edgePages, long witnessPages,
-			int workers) throws IOException {
+			int workers, boolean cachePrefixes) throws IOException {
 		var stop = new NativeCancellationToken(row.cancellation);
 		var cancellation = NativeLmdbQuerySource.captureCursorCancellation(stop);
 		var deadline = LmdbNativeProbeDeadline.currentOrNull();
@@ -199,46 +243,69 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 						return false;
 					}
 				}
-				long from = 0;
-				for (int i = 0; i < workers; i++) {
-					stop.check();
-					var source = sources[i];
-					var context = NativeExecutionContext.captureWorkerContext();
-					int index = i;
-					long start = from;
-					long end = start + edgePages / workers + (i < edgePages % workers ? 1 : 0);
-					from = end;
-					futures.add(LmdbNativeParallelPipelines.pool().submit(() -> {
-						try (var scope = context.activate();
-								var token = NativeCancellationToken.inherit(stop);
-								var inherited = LmdbNativeProbeDeadline.inherit(deadline);
-								var reader = source.openWorkerDictionaryReader();
-								var probe = source.newProbe(cancellation.forWorker());
-								var edges = probe.adjacency(predicate, true);
-								var witnesses = probe.adjacency(witness, true)) {
-							if (edges == null || witnesses == null || edges.pageCount() != edgePages
-									|| witnesses.pageCount() != witnessPages) {
+				// Drain from the coordinator. Workers must never block waiting for unscheduled siblings.
+				for (int phase = 0; phase < (countOnly ? 1 : 2); phase++) {
+					boolean refine = phase == 1;
+					long from = 0;
+					for (int i = 0; i < workers; i++) {
+						stop.check();
+						var source = sources[i];
+						var context = NativeExecutionContext.captureWorkerContext();
+						int index = i;
+						long start = from;
+						long end = start + edgePages / workers + (i < edgePages % workers ? 1 : 0);
+						from = end;
+						if (refine && parts[index].edgeSpace == null) {
+							continue;
+						}
+						futures.add(LmdbNativeParallelPipelines.pool().submit(() -> {
+							try (var scope = context.activate();
+									var token = NativeCancellationToken.inherit(stop);
+									var inherited = LmdbNativeProbeDeadline.inherit(deadline);
+									var reader = countOnly ? null : source.openWorkerDictionaryReader();
+									var probe = source.newProbe(cancellation.forWorker());
+									var edges = probe.adjacency(predicate, true);
+									var witnesses = refine
+											&& (parts[index].witnessSpace == null || predicate == witness)
+													? null
+													: probe.adjacency(witness, true)) {
+								if (edges == null || edges.pageCount() != edgePages) {
+									return false;
+								}
+								if (refine) {
+									var proof = witnesses != null
+											&& parts[index].witnessSpace == witnesses.runHandleSpace()
+													? witnesses
+													: null;
+									return parts[index].edgeSpace == edges.runHandleSpace()
+											&& parts[index].refinement.finish(edges, start, end, stop, proof);
+								}
+								if (witnesses == null || witnesses.pageCount() != witnessPages) {
+									return false;
+								}
+								parts[index] = worker(source);
+								return parts[index].scan(edges, witnesses, start, end, stop, true, cachePrefixes);
+							} catch (Throwable failure) {
+								stop.requestCancellation();
+								throw failure;
+							}
+						}));
+					}
+					if (!refine && !countOnly) {
+						var failure = NativeStructuralWorkers.drain(futures, null, stop, null);
+						if (failure != null) {
+							futures.clear();
+							NativeStructuralWorkers.rethrow(failure);
+						}
+						row.cancellation.check();
+						for (var future : futures) {
+							if (!future.resultNow()) {
 								return false;
 							}
-							var local = new AggContext(source, owner.strictCompare);
-							try {
-								var map = new KernelRuntime.LongIntMap(counts.length);
-								try {
-									parts[index] = new LmdbNativeWeightedTopK(owner, map, counts.length, local);
-								} finally {
-									if (parts[index] == null) {
-										map.close();
-									}
-								}
-								return parts[index].scan(edges, witnesses, start, end, stop, true);
-							} finally {
-								local.close();
-							}
-						} catch (Throwable failure) {
-							stop.requestCancellation();
-							throw failure;
 						}
-					}));
+						futures.clear();
+						shareSeeds(parts);
+					}
 				}
 			} catch (RuntimeException | Error failure) {
 				primary = failure;
@@ -254,7 +321,7 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 				}
 			}
 			// Range order retains the serial group's first-encounter order for tied counts.
-			try (var reader = row.source.openWorkerDictionaryReader()) {
+			try (var reader = countOnly ? null : row.source.openWorkerDictionaryReader()) {
 				for (var part : parts) {
 					merge(part);
 				}
@@ -265,8 +332,58 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 		} finally {
 			for (var part : parts) {
 				if (part != null) {
-					part.groups.close();
+					try {
+						part.values.close();
+					} finally {
+						part.groups.close();
+					}
 				}
+			}
+		}
+	}
+
+	private LmdbNativeWeightedTopK worker(NativeLmdbQuerySource source) {
+		var local = new AggContext(source, owner.strictCompare);
+		try {
+			var map = new KernelRuntime.LongIntMap(counts.length);
+			try {
+				return new LmdbNativeWeightedTopK(owner, map, counts.length, local, countOnly);
+			} catch (RuntimeException | Error failure) {
+				map.close();
+				throw failure;
+			}
+		} catch (RuntimeException | Error failure) {
+			local.close();
+			throw failure;
+		}
+	}
+
+	/**
+	 * Share only witnessed, bounded labels for the same canonical group. Local ordinals differ by worker. Groups are
+	 * interned in merge order to preserve count ties. Uncached long labels retain local refinement.
+	 */
+	private void shareSeeds(LmdbNativeWeightedTopK[] parts) {
+		var low = new String[counts.length];
+		var high = new String[counts.length];
+		for (var part : parts) {
+			owner.cancellation.check();
+			for (int i = 0; i < part.groups.size(); i++) {
+				int group = groups.getOrInsert(part.groups.keyAt(i));
+				String min = part.refinement.low[i];
+				String max = part.refinement.high[i];
+				if (min != null && (low[group] == null || min.compareTo(low[group]) < 0)) {
+					low[group] = min;
+				}
+				if (max != null && (high[group] == null || max.compareTo(high[group]) > 0)) {
+					high[group] = max;
+				}
+			}
+		}
+		for (var part : parts) {
+			for (int i = 0; i < part.groups.size(); i++) {
+				int group = groups.get(part.groups.keyAt(i));
+				part.refinement.seedLow[i] = low[group];
+				part.refinement.seedHigh[i] = high[group];
 			}
 		}
 	}
@@ -274,10 +391,15 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 	private void merge(LmdbNativeWeightedTopK part) {
 		pruned += part.pruned;
 		workerLabels += part.workerLabels;
+		witnessPruned += part.witnessPruned;
+		visitedRows += part.visitedRows;
 		for (int i = 0; i < part.groups.size(); i++) {
 			owner.cancellation.poll(i);
 			int group = groups.getOrInsert(part.groups.keyAt(i));
 			counts[group] += part.counts[i];
+			if (countOnly) {
+				continue;
+			}
 			if (minima[group] == 0 || less(part.minima[i], minima[group])) {
 				minima[group] = part.minima[i];
 			}
@@ -299,7 +421,7 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 	}
 
 	private boolean scan(NativeAdjacency edges, NativeAdjacency witnesses, long from, long to,
-			NativeCancellationToken cancellation, boolean bounded) {
+			NativeCancellationToken cancellation, boolean bounded, boolean cachePrefixes) {
 		try (var pages = bounded ? edges.openPageCursor(from, to) : edges.openPageCursor()) {
 			if (pages == null || !pages.advance()) {
 				return false;
@@ -311,9 +433,18 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 				if (degrees == null) {
 					return false;
 				}
-				var refinement = bounded ? new Refinement((int) (to - from)) : null;
-				return scan(edges, pages, degrees, from, to, cancellation, refinement)
-						&& (refinement == null || refinement.finish(edges, from, to, cancellation));
+				refinement = bounded && !countOnly ? new Refinement((int) (to - from), cachePrefixes) : null;
+				if (!scan(edges, pages, degrees, from, to, cancellation, refinement)) {
+					return false;
+				}
+				if (countOnly) {
+					return true;
+				}
+				// Only a pinned immutable base can reopen the same physical rows. A view without
+				// that proof must finish now, while its original page coordinates are still valid.
+				edgeSpace = bounded ? edges.runHandleSpace() : null;
+				witnessSpace = bounded ? witnesses.runHandleSpace() : null;
+				return !bounded || edgeSpace != null || refinement.finish(edges, from, to, cancellation, null);
 			}
 		}
 	}
@@ -324,15 +455,18 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 		int localPage = 0;
 		do {
 			cancellation.check();
-			if (!LmdbNativeValueRunExtrema.iriBounds(edges, pages, page++, bounds)) {
+			page++;
+			if (!countOnly && !LmdbNativeValueRunExtrema.iriBounds(edges, pages, page - 1, bounds)) {
 				// A mixed page may have IRI bounds for just a subset of the subjects.
 				return false;
 			}
 			if (refinement != null && pages.rowCount() > ROW_WORDS * Long.SIZE) {
 				return false;
 			}
+			int rows = pages.rowCount();
+			visitedRows += rows;
 			boolean unit = pages.hasUnitFiberWeights();
-			for (int i = 0, rows = pages.rowCount(); i < rows; i++) {
+			for (int i = 0; i < rows; i++) {
 				cancellation.poll(tick++);
 				long subject = pages.rowAt(i);
 				long degree = degrees.degree(subject);
@@ -372,6 +506,9 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 	private void add(long subject, long key, long weight, long page, Refinement refinement) {
 		int group = groups.getOrInsert(key);
 		counts[group] += weight;
+		if (countOnly) {
+			return;
+		}
 		if (refinement != null) {
 			refinement.observe(group, subject);
 			return;
@@ -403,17 +540,20 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 		private final long[] last = new long[counts.length];
 		private final String[] low = new String[counts.length];
 		private final String[] high = new String[counts.length];
+		private final String[] seedLow = new String[counts.length];
+		private final String[] seedHigh = new String[counts.length];
 		private final LmdbNativeValueCodec codec;
 		private long touched;
 		private long comparisons;
 		private long matched;
 
-		Refinement(int pages) {
+		Refinement(int pages, boolean cachePrefixes) {
 			witnessed = new long[pages * ROW_WORDS];
 			present = new long[pages];
 			var dictionary = values.source.nativeValueCodec();
 			var store = dictionary == null ? null : dictionary.storeForSource(values.source);
-			codec = store == null ? null : new LmdbNativeValueCodec(store, 0);
+			codec = store == null ? null
+					: cachePrefixes ? LmdbNativeValueCodec.extremaWorker(store) : new LmdbNativeValueCodec(store, 0);
 		}
 
 		void observe(int group, long subject) {
@@ -486,8 +626,70 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 			}
 		}
 
-		boolean finish(NativeAdjacency edges, long from, long to, NativeCancellationToken cancellation) {
-			try (var pages = edges.openPageCursor(from, to)) {
+		// Seeds are witnesses in this group, potentially in a different range. A local improvement
+		// can subsequently make this interval even narrower. Neither test changes the final local IDs.
+		private boolean coveredByWinners(int group, String lower, String upper) {
+			boolean noLower = seedLow[group] != null && lower.compareTo(seedLow[group]) >= 0
+					|| lower.compareTo(minimum(group)) >= 0;
+			return noLower && (seedHigh[group] != null && upper.compareTo(seedHigh[group]) <= 0
+					|| upper.compareTo(maximum(group)) <= 0);
+		}
+
+		// Every selected subject also occurs on the witness side. Its ordered page can
+		// rule out improvements when unwitnessed outliers widen the grouping page.
+		private final class WitnessBounds {
+			private final long[] ids = new long[2];
+			private long ordinal = -1;
+			private long first;
+			private long last;
+			private long covered;
+			private int hits;
+			private boolean done;
+
+			boolean excludes(NativeAdjacency view, AdjacencyPageCursor pages, long id, int group,
+					NativeCancellationToken cancellation) {
+				if (done) {
+					return false;
+				}
+				while (ordinal < 0 || Long.compareUnsigned(id, last) > 0) {
+					cancellation.check();
+					ordinal += pages.skipBeforeNextRoot(ignored -> id);
+					if (!pages.advance() || !pages.orderedRowIds()) {
+						done = true;
+						return false;
+					}
+					ordinal++;
+					first = pages.firstRow();
+					last = pages.lastRow();
+					covered = 0;
+					hits = 0;
+				}
+				if (Long.compareUnsigned(id, first) < 0) {
+					return false;
+				}
+				// Counted subjects are known to exist on both sides of this snapshot.
+				// Only fetch the two bounds when several candidates share this page.
+				if (++hits == 8 && LmdbNativeValueRunExtrema.iriBounds(view, pages, ordinal, ids)
+						&& (ids[0] != bounds[0] || ids[1] != bounds[1])) {
+					long all = groups.size() == Long.SIZE ? -1L : (1L << groups.size()) - 1;
+					String lower = boundLabel(ids[0], all);
+					String upper = ids[0] == ids[1] ? lower : boundLabel(ids[1], all);
+					for (int g = 0; g < groups.size(); g++) {
+						// Optional proof work must not reread unbounded winner labels.
+						if (low[g] != null && high[g] != null && coveredByWinners(g, lower, upper)) {
+							covered |= 1L << g;
+						}
+					}
+				}
+				return (covered & (1L << group)) != 0;
+			}
+		}
+
+		boolean finish(NativeAdjacency edges, long from, long to, NativeCancellationToken cancellation,
+				NativeAdjacency witnesses) {
+			try (var pages = edges.openPageCursor(from, to);
+					var peer = witnesses == null ? null : witnesses.openPageCursor()) {
+				var proof = peer == null ? null : new WitnessBounds();
 				if (pages == null) {
 					return false;
 				}
@@ -504,7 +706,7 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 					String upper = bounds[0] == bounds[1] ? lower : boundLabel(bounds[1], candidates);
 					for (long bits = candidates; bits != 0; bits &= bits - 1) {
 						int group = Long.numberOfTrailingZeros(bits);
-						if (lower.compareTo(minimum(group)) >= 0 && upper.compareTo(maximum(group)) <= 0) {
+						if (coveredByWinners(group, lower, upper)) {
 							candidates &= ~(1L << group);
 						}
 					}
@@ -522,7 +724,16 @@ final class LmdbNativeWeightedTopK implements Supplier<NativeResultRow> {
 							}
 							int group = groups.get(pages.neighborAt(i, j));
 							if ((candidates & (1L << group)) != 0) {
-								consider(group, pages.rowAt(i));
+								long subject = pages.rowAt(i);
+								// An existing winner needs no comparison regardless of the witness bounds.
+								if (subject == minima[group] || subject == maxima[group]) {
+									continue;
+								}
+								if (proof != null && proof.excludes(witnesses, peer, subject, group, cancellation)) {
+									witnessPruned++;
+								} else {
+									consider(group, subject);
+								}
 							}
 						}
 					}

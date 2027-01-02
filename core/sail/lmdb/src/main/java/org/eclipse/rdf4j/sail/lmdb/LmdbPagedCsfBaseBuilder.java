@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -48,6 +49,10 @@ final class LmdbPagedCsfBaseBuilder {
 	private static final long REFERENCE_BYTES = 8;
 	private static final int RANGES_PER_WORKER = 4;
 	private static final long MODELED_WORKER_SCRATCH_BYTES = 1L << 20;
+	// Allow the retired accumulator, initial shard list and short backing array per predicate.
+	private static final long RETIRED_PREDICATE_BYTES = 256;
+	// Extra headroom for the shared large page, grow copies and encoder scratch before taking a discount.
+	private static final long ORDERED_WORKER_HEADROOM = 4L << 20;
 	private static final long MODELED_RANGE_METADATA_BYTES = 160;
 	private static final int MIN_STAGING_BYTES = 1 << 16;
 	static final String EDGE_FANOUT_PROPERTY = "rdf4j.lmdb.adjacency.edgeFanout";
@@ -164,21 +169,26 @@ final class LmdbPagedCsfBaseBuilder {
 				sortedContexts);
 		long partitionCountLong = Math.multiplyExact((long) sortedPredicates.length,
 				ImmutablePagedQuadCsfIndex.PLANE_COUNT);
-		long wrapperMetadataBytes = Math.addExact(arrayBytes(sortedPredicates.length, Long.BYTES),
-				Math.addExact(arrayBytes(partitionCountLong, REFERENCE_BYTES),
-						Math.addExact(Math.multiplyExact(partitionCountLong, 64L), 2_048L)));
+		long wrapperMetadataBytes = wrapperMetadataBytes(sortedPredicates.length);
 		boolean trackFanout = Boolean.parseBoolean(System.getProperty(EDGE_FANOUT_PROPERTY, "true"));
+		long extraWorkerBytes = 0;
 		if (trackFanout) {
-			wrapperMetadataBytes = Math.addExact(wrapperMetadataBytes, arrayBytes(partitionCountLong, Long.BYTES));
+			long columnBytes = arrayBytes(partitionCountLong, Long.BYTES);
+			wrapperMetadataBytes = Math.addExact(wrapperMetadataBytes, columnBytes);
+			// Worker zero uses the final column. Allow one outer reference and its header
+			// per extra column so even a two-worker build reserves the entire directory.
+			extraWorkerBytes = Math.addExact(columnBytes, arrayBytes(1, REFERENCE_BYTES));
 		}
-		// Two signed-128 accumulator limbs per explicit incoming predicate, retained with the base.
-		wrapperMetadataBytes = Math.addExact(wrapperMetadataBytes, arrayBytes(sortedPredicates.length, 2 * Long.BYTES));
 		long fixedOutputBytes = Math.addExact(dictionaryPlan.capacityBytes(), wrapperMetadataBytes);
-		StreamingWorkspace workspace = planWorkspace(account, sortedPredicates.length, sortedContexts.length,
-				scanPlan, effectiveBuildThreads(sourceFamily, requestedBuildThreads, scanPlan), fixedOutputBytes);
-		scanPlan = coalesceRanges(scanPlan, workspace.workerCount);
-		workspace = planWorkspace(account, sortedPredicates.length, sortedContexts.length,
-				scanPlan, workspace.workerCount, fixedOutputBytes);
+		StreamingWorkspace workspace = planWorkspace(account, sourceFamily, sortedPredicates.length,
+				sortedContexts.length,
+				scanPlan, effectiveBuildThreads(sourceFamily, requestedBuildThreads, scanPlan), fixedOutputBytes,
+				extraWorkerBytes);
+		if (sourceFamily.construction() == null || sourceFamily.construction().hybrid()) {
+			scanPlan = coalesceRanges(scanPlan, workspace);
+		}
+		workspace = planWorkspace(account, sourceFamily, sortedPredicates.length, sortedContexts.length,
+				scanPlan, workspace.workerCount, fixedOutputBytes, extraWorkerBytes);
 		int effectiveBuildThreads = workspace.workerCount;
 		if (metrics != null) {
 			metrics.beginParallelBuild(requestedBuildThreads, effectiveBuildThreads, scanPlan.ranges.length);
@@ -213,7 +223,7 @@ final class LmdbPagedCsfBaseBuilder {
 						sortedContexts);
 
 				long[] squares = trackFanout ? new long[Math.toIntExact(partitionCountLong)] : null;
-				long[] integers = new long[Math.multiplyExact(sortedPredicates.length, 2)];
+				var integers = new LmdbIntegerSums.Base(sortedPredicates.length, wrapperMetadataCharge);
 				ScanTotals emittedTotals;
 				long passStarted = System.nanoTime();
 				ImmutablePagedQuadCsfIndex[] fragments = null;
@@ -221,7 +231,7 @@ final class LmdbPagedCsfBaseBuilder {
 				try {
 					StagingPool stages = new StagingPool(account, workspace, metrics);
 					streaming = streamRanges(sourceFamily, scanPlan, predicateOrdinals, sortedPredicates.length,
-							effectiveBuildThreads, csfBudget, stages, literalDatatypeLookup, lexical, squares,
+							csfBudget, stages, literalDatatypeLookup, lexical, squares,
 							integers);
 					emittedTotals = streaming.totals;
 					fragments = streaming.fragments;
@@ -229,10 +239,11 @@ final class LmdbPagedCsfBaseBuilder {
 					validateSymmetry(emittedTotals);
 					validateSourceFamily(sourceFamily);
 					long mergeStart = System.nanoTime();
-					csf = ImmutablePagedQuadCsfIndex.mergeMaterializedFragments(fragments, csfBudget);
+					csf = LmdbCsfFragments.merge(fragments, csfBudget);
 					log.debug("Adjacency merge: nanos={}", System.nanoTime() - mergeStart);
-				} finally {
-					closeFragments(fragments);
+				} catch (IOException | RuntimeException | Error failure) {
+					LmdbCsfFragments.closeAll(fragments, failure);
+					throw failure;
 				}
 				if (metrics != null) {
 					metrics.recordPass3(emittedTotals.sourceVisits, System.nanoTime() - passStarted);
@@ -256,7 +267,12 @@ final class LmdbPagedCsfBaseBuilder {
 				if (coverage.isFull() && nodePredicateOptions.enabled()) {
 					try {
 						nodePredicateIndex = LmdbNodePredicateIndex.build(csf, predicateCatalog, account,
-								nodePredicateOptions, lexical::beforeProjectionReservation, requestedBuildThreads);
+								nodePredicateOptions, lexical::beforeProjectionReservation, requestedBuildThreads,
+								sourceFamily.construction());
+					} catch (LmdbNodePredicateIndex.ProjectionStorageException e) {
+						nodePredicateIndex = null;
+						log.warn("Cannot seal optional node-predicate projection. Keeping the primary adjacency "
+								+ "and using LMDB for bound-node predicate enumeration", e.getCause());
 					} catch (LmdbAdjacencyMemoryRefusedException e) {
 						nodePredicateIndex = null;
 						log.warn("Node-predicate projection refused by the memory account; the paged adjacency base "
@@ -266,11 +282,12 @@ final class LmdbPagedCsfBaseBuilder {
 				}
 
 				if (!deferLexical) {
-					lexical.finish();
+					lexical.finish(csf);
 				}
 				validateSourceFamily(sourceFamily);
 				catalog = LmdbAdjacencyArenaCatalog.of(dictionaryArena, csf);
-				sharedDictionaryCharge = new LmdbAdjacencySharedCharge(dictionaryCharge.transfer());
+				sharedDictionaryCharge = new LmdbAdjacencySharedCharge(dictionaryCharge, dictionaryArena);
+				dictionaryArena = null;
 				persistentWrapperMetadata = wrapperMetadataCharge.transfer();
 				long statements = Math.addExact(emittedTotals.pairs[0], emittedTotals.pairs[2]);
 				long incidences = emittedTotals.totalPairs();
@@ -278,36 +295,29 @@ final class LmdbPagedCsfBaseBuilder {
 						predicateCatalog, contextCatalog, coverage, csf, nodePredicateIndex, sharedDictionaryCharge,
 						new Charge[0],
 						persistentWrapperMetadata, statements, incidences,
-						LmdbAdjacencyPlaneStatistics.fromCsf(sortedPredicates, csf, squares));
-				index.installIntegerSums(integers);
+						LmdbAdjacencyPlaneStatistics.fromCsf(sortedPredicates, csf, squares, integers.finish()));
 				catalog = null;
 				nodePredicateIndex = null;
 				sharedDictionaryCharge = null;
 				persistentWrapperMetadata = null;
 				// The catalog owns the primary CSF; the base owns the subject projection.
-				dictionaryArena.close();
-				dictionaryArena = null;
 				csf.close();
 				csf = null;
 				try {
+					index.buildRelationships(account, null, null);
 					if (deferLexical) {
 						lexical.transferTo(index);
 					} else {
 						lexical.install(index, sortedPredicates.length);
 					}
-					index.buildDegreeSynopses(account, Integer.getInteger(DEGREE_SYNOPSIS_DIRECTIONS_PROPERTY, 0),
-							() -> {
-								if (Thread.currentThread().isInterrupted()) {
-									throw new CancellationException("adjacency degree synopsis build cancelled");
-								}
-							});
+					buildDegreeSynopses(index, account);
+					if (metrics != null) {
+						metrics.recordCursorTelemetry(sourceFamily.telemetry());
+						metrics.finishParallelBuild(System.nanoTime() - started);
+					}
 				} catch (RuntimeException | Error failure) {
 					index.close();
 					throw failure;
-				}
-				if (metrics != null) {
-					metrics.recordCursorTelemetry(sourceFamily.telemetry());
-					metrics.finishParallelBuild(System.nanoTime() - started);
 				}
 				success = true;
 				return index;
@@ -326,7 +336,7 @@ final class LmdbPagedCsfBaseBuilder {
 						persistentWrapperMetadata.close();
 					}
 					if (dictionaryArena != null) {
-						dictionaryArena.close();
+						dictionaryArena.retireDelta(dictionaryCharge);
 					}
 					if (csf != null) {
 						csf.close();
@@ -336,56 +346,125 @@ final class LmdbPagedCsfBaseBuilder {
 		}
 	}
 
+	static void buildDegreeSynopses(LmdbInMemoryAdjacencyIndex index, LmdbAdjacencyMemoryAccount account) {
+		index.buildDegreeSynopses(account, Integer.getInteger(DEGREE_SYNOPSIS_DIRECTIONS_PROPERTY, 0), () -> {
+			if (Thread.currentThread().isInterrupted()) {
+				throw new CancellationException("adjacency degree synopsis build cancelled");
+			}
+		});
+	}
+
 	private static StreamingPass streamRanges(AdjacencySourceFamily sourceFamily, ScanPlan scanPlan,
-			PredicateOrdinalMap predicateOrdinals, int predicateCount, int workerCount,
+			PredicateOrdinalMap predicateOrdinals, int predicateCount,
 			ImmutablePagedQuadCsfIndex.MemoryBudget budget, StagingPool stages,
 			ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup literalDatatypeLookup, LmdbLexicalBuildCoordinator lexical,
-			long[] squares, long[] integers) throws IOException {
+			long[] squares, LmdbIntegerSums.Base integers) throws IOException {
 		ScanRange[] ranges = scanPlan.ranges;
+		int workerCount = stages.workspace.workerCount;
+		boolean ordered = Arrays.stream(ranges).anyMatch(ScanRange::predicateFirst);
 		ImmutablePagedQuadCsfIndex[] fragments = new ImmutablePagedQuadCsfIndex[ranges.length];
 		ScanTotals[] rangeTotals = new ScanTotals[ranges.length];
+		// A worker can claim multiple ranges in any plane. Its column lives for the
+		// whole pass, independent of range order and the number of fragments.
+		long[][] privateSquares = squares != null && workerCount > 1 ? new long[workerCount - 1][squares.length] : null;
 		try {
-			RangeExecution execution = runRangeTasks(sourceFamily, workerCount, ranges, lexical,
+			RangeExecution execution = runRangeTasks(sourceFamily, stages.workspace, ranges, lexical,
 					(range, scanner, cancelled, worker) -> {
 						long start = System.nanoTime();
 						long cpu = lexical.cpuTime();
 						log.debug("Streaming adjacency range {} in plane {}", range.ordinal, range.plane);
-						try (ImmutablePagedQuadCsfIndex.Builder builder = ImmutablePagedQuadCsfIndex
-								.streamingBuilder(predicateCount, budget, PRECHARGED_STAGING_BUDGET,
-										MIN_STAGING_BYTES, literalDatatypeLookup, stages,
-										streamingRange(ranges, range, predicateOrdinals))) {
+						var shape = streamingRange(ranges, range, predicateOrdinals);
+						var owner = sourceFamily.construction();
+						var placement = owner != null && owner.accepts(shape.predicateFirst()) ? owner : null;
+						// Protect one real incoming window from competing row-leading writers.
+						long reserve = owner != null && ordered ? owner.windowLimit : 0;
+						boolean rowShards = owner != null && !shape.predicateFirst() && owner.acceptsRowShards(reserve);
+						var windowStages = rowShards || placement != null && placement.hybrid()
+								? cappedStages(stages)
+								: stages;
+						try (var stream = placement == null ? null
+								: new LmdbRangeStream(placement, budget, range.plane, shape.predicateFirst(),
+										window -> ImmutablePagedQuadCsfIndex.streamingBuilder(predicateCount, window,
+												PRECHARGED_STAGING_BUDGET, MIN_STAGING_BYTES, literalDatatypeLookup,
+												windowStages, shape));
+								var builder = placement != null ? null
+										: ImmutablePagedQuadCsfIndex.streamingBuilder(
+												predicateCount, budget, PRECHARGED_STAGING_BUDGET, MIN_STAGING_BYTES,
+												literalDatatypeLookup, windowStages, shape)) {
+							if (rowShards) {
+								mapRowShards(builder, owner, budget, range.plane, reserve);
+							}
+							long[] column = worker == 0 || privateSquares == null ? squares
+									: privateSquares[worker - 1];
 							rangeTotals[range.ordinal] = scanPlane(scanner, range.plane, range.coverage,
-									range.sourceRange, predicateOrdinals, builder, cancelled, squares, integers);
-							fragments[range.ordinal] = builder.finishIndex();
+									range.sourceRange, predicateOrdinals, builder, stream, cancelled, column, integers);
+							fragments[range.ordinal] = stream == null ? builder.finishIndex() : stream.finishIndex();
+							checkCancelled(cancelled);
 							ScanTotals totals = rangeTotals[range.ordinal];
 							lexical.completed(range.ordinal, range.plane, fragments[range.ordinal], worker,
 									start, cpu, range.estimatedPairs, totals.sourceVisits, totals.pairs[range.plane],
 									totals.firstPredicate, totals.lastPredicate);
+						} catch (UncheckedIOException failure) {
+							if (!rowShards) {
+								throw failure;
+							}
+							throw failure.getCause();
 						}
 					});
+			// All writers have joined. Only complete interior rows have contributed so
+			// far. ScanTotals.merge still joins boundary degrees before squaring them.
+			if (privateSquares != null) {
+				for (long[] column : privateSquares) {
+					for (int i = 0; i < column.length; i++) {
+						if ((i & 0xffff) == 0 && Thread.currentThread().isInterrupted()) {
+							throw new CancellationException("parallel paged CSF build cancelled");
+						}
+						if (column[i] != 0) {
+							squares[i] = LmdbAdjacencyPlaneStatistics.combine(squares[i], column[i]);
+						}
+					}
+				}
+			}
 			return new StreamingPass(fragments, ScanTotals.merge(rangeTotals, squares), execution);
 		} catch (IOException | RuntimeException | Error failure) {
-			closeFragments(fragments);
+			LmdbCsfFragments.closeAll(fragments, failure);
 			throw failure;
 		}
 	}
 
+	private static void mapRowShards(ImmutablePagedQuadCsfIndex.Builder builder, LmdbRangeBacking.Build owner,
+			ImmutablePagedQuadCsfIndex.MemoryBudget budget, int plane, long reserve) {
+		// Keep enough capacity for alignment, the descriptor and the verification window. A small
+		// shared allowance may decline this entirely and keep the ordinary anonymous shards.
+		builder.mapCompletedShards(owner.windowLimit / 2, bytes -> {
+			var charge = owner.child.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, bytes, owner.windowLimit);
+			return charge == null ? null : charge::close;
+		}, source -> {
+			try {
+				return LmdbRangeBacking.consume(source, owner, budget, plane, LmdbRangeBacking.Output.PRIMARY, reserve);
+			} catch (IOException failure) {
+				throw new UncheckedIOException(failure);
+			}
+		});
+	}
+
 	private static StreamingRange streamingRange(ScanRange[] ranges, ScanRange range,
 			PredicateOrdinalMap ordinals) {
+		boolean predicateFirst = range.predicateFirst();
 		int nextOrdinal = range.ordinal + 1;
 		if (nextOrdinal == ranges.length || ranges[nextOrdinal].plane != range.plane) {
-			return new StreamingRange(range.estimatedPairs, true, -1, 0);
+			return new StreamingRange(range.estimatedPairs, true, -1, 0, predicateFirst);
 		}
 		AdjacencySourceScanner.ScanRange next = ranges[nextOrdinal].sourceRange;
 		if (range.sourceRange == null || next == null) {
 			// Predicate-coverage ranges own disjoint partitions.
-			return new StreamingRange(range.estimatedPairs, true, -1, 0);
+			return new StreamingRange(range.estimatedPairs, true, -1, 0, predicateFirst);
 		}
 		if (!touches(range.sourceRange, next)) {
 			// Selected-predicate runs can be separated by uncovered key space.
 			boolean differentPredicate = range.sourceRange.predicateConstrained() && next.predicateConstrained()
 					&& range.sourceRange.constrainedPredicate() != next.constrainedPredicate();
-			return new StreamingRange(range.estimatedPairs, differentPredicate, -1, 0);
+			return new StreamingRange(range.estimatedPairs, differentPredicate, -1, 0, predicateFirst);
 		}
 		int partition = -1;
 		if (next.startsWithContinuation()) {
@@ -394,13 +473,14 @@ final class LmdbPagedCsfBaseBuilder {
 				partition = ordinal * ImmutablePagedQuadCsfIndex.PLANE_COUNT + range.plane;
 			}
 		}
-		return new StreamingRange(range.estimatedPairs, true, partition, next.continuationRow());
+		return new StreamingRange(range.estimatedPairs, true, partition, next.continuationRow(), predicateFirst);
 	}
 
 	private static ScanTotals scanPlane(AdjacencySourceScanner scanner, int expectedPlane,
 			LmdbAdjacencyCoverage coverage, AdjacencySourceScanner.ScanRange sourceRange,
 			PredicateOrdinalMap predicateOrdinals,
-			ImmutablePagedQuadCsfIndex.Builder target, AtomicBoolean cancelled, long[] squares, long[] integers)
+			ImmutablePagedQuadCsfIndex.Builder target, LmdbRangeStream stream, AtomicBoolean cancelled, long[] squares,
+			LmdbIntegerSums.Base integers)
 			throws IOException {
 		ScanTotals totals = new ScanTotals();
 		int constrainedOrdinal = sourceRange != null && sourceRange.predicateConstrained()
@@ -458,6 +538,10 @@ final class LmdbPagedCsfBaseBuilder {
 									+ sourceRange.continuationPredicate() + "/" + sourceRange.continuationRow()
 									+ " but source began " + predicate + "/" + key);
 						}
+					}
+					if (stream != null) {
+						stream.beginRow(ordinal, key, continuation);
+					} else if (continuation) {
 						target.beginContinuationRow(ordinal, expectedPlane, key);
 					} else {
 						target.beginRow(ordinal, expectedPlane, key);
@@ -473,7 +557,11 @@ final class LmdbPagedCsfBaseBuilder {
 					checkCancelled(cancelled);
 				}
 				if (accepted) {
-					target.pair(neighbor, context);
+					if (stream == null) {
+						target.pair(neighbor, context);
+					} else {
+						stream.pair(neighbor, context);
+					}
 					totals.pairs[expectedPlane] = Math.incrementExact(totals.pairs[expectedPlane]);
 				}
 			}
@@ -481,10 +569,14 @@ final class LmdbPagedCsfBaseBuilder {
 			@Override
 			public void end() {
 				if (accepted) {
-					target.endRow();
+					if (stream == null) {
+						target.endRow();
+					} else {
+						stream.endRow();
+					}
 					if (numbers != null) {
 						numbers.add(partition / ImmutablePagedQuadCsfIndex.PLANE_COUNT, object,
-								totals.pairs[expectedPlane] - start);
+								totals.pairs[expectedPlane] - start, continued ? 0 : 1);
 					}
 					if (squares != null) {
 						totals.row(squares, partition, totals.pairs[expectedPlane] - start, continued);
@@ -493,10 +585,19 @@ final class LmdbPagedCsfBaseBuilder {
 				accepted = false;
 			}
 		};
-		scanner.scanRange(expectedPlane, coverage, sourceRange, consumer);
+		try {
+			scanner.scanRange(expectedPlane, coverage, sourceRange, consumer);
+		} catch (UncheckedIOException failure) {
+			if (stream == null) {
+				throw failure;
+			}
+			throw failure.getCause();
+		}
 		checkCancelled(cancelled);
 		scanner.ensureSnapshotValid();
-		target.finishPlane(expectedPlane);
+		if (stream == null) {
+			target.finishPlane(expectedPlane);
+		}
 		if (numbers != null) {
 			numbers.flush();
 		}
@@ -504,18 +605,14 @@ final class LmdbPagedCsfBaseBuilder {
 		return totals;
 	}
 
-	private static void closeFragments(ImmutablePagedQuadCsfIndex[] fragments) {
-		if (fragments == null) {
-			return;
-		}
-		for (ImmutablePagedQuadCsfIndex fragment : fragments) {
-			if (fragment != null) {
-				fragment.close();
-			}
-		}
+	static long wrapperMetadataBytes(int predicates) {
+		long partitions = Math.multiplyExact((long) predicates, ImmutablePagedQuadCsfIndex.PLANE_COUNT);
+		return Math.addExact(LmdbRelationshipProofs.bytes(predicates) + arrayBytes(predicates, Long.BYTES),
+				Math.addExact(arrayBytes(partitions, REFERENCE_BYTES),
+						Math.addExact(Math.multiplyExact(partitions, 64L), 2_048L)));
 	}
 
-	private static LmdbAdjacencyArenaSizingPlan dictionaryPlan(long regionBytes, long[] predicates,
+	static LmdbAdjacencyArenaSizingPlan dictionaryPlan(long regionBytes, long[] predicates,
 			long[] contexts) {
 		LmdbAdjacencyArenaSizingPlan plan = new LmdbAdjacencyArenaSizingPlan(regionBytes);
 		if (predicates.length > 0) {
@@ -572,6 +669,9 @@ final class LmdbPagedCsfBaseBuilder {
 		AdjacencySourceScanner primary = sourceFamily.primary();
 		int targetRanges = Math.toIntExact(
 				Math.min(Integer.MAX_VALUE, Math.multiplyExact((long) requestedThreads, RANGES_PER_WORKER)));
+		if (sourceFamily.construction() != null && !sourceFamily.construction().hybrid()) {
+			targetRanges = 32;
+		}
 		int predicateTargetRanges = Math.min(sortedPredicates.length, targetRanges);
 		for (int plane = 0; plane < ImmutablePagedQuadCsfIndex.PLANE_COUNT; plane++) {
 			if (!sourceFamily.isPlaneActive(plane)) {
@@ -664,15 +764,22 @@ final class LmdbPagedCsfBaseBuilder {
 				&& Arrays.equals(left.keyRange().highKeyExclusive(), right.keyRange().lowKey());
 	}
 
-	private static ScanPlan coalesceRanges(ScanPlan plan, int workers) {
+	private static ScanPlan coalesceRanges(ScanPlan plan, StreamingWorkspace workspace) {
 		List<ScanRange> merged = new ArrayList<>(plan.ranges.length);
 		for (int first = 0; first < plan.ranges.length;) {
 			int plane = plan.ranges[first].plane;
 			int end = first;
 			long pairs = 0;
 			boolean known = true;
+			// RangeClaims restricts interleaved work to general workers. Extra cuts there flush
+			// partially filled pages for every open predicate without adding concurrency.
+			int workers = workspace.generalWorkers;
 			while (end < plan.ranges.length && plan.ranges[end].plane == plane) {
-				long estimate = plan.ranges[end++].estimatedPairs;
+				ScanRange range = plan.ranges[end++];
+				if (range.predicateFirst()) {
+					workers = workspace.workerCount;
+				}
+				long estimate = range.estimatedPairs;
 				known &= estimate > 0;
 				pairs = Math.addExact(pairs, estimate);
 			}
@@ -713,36 +820,141 @@ final class LmdbPagedCsfBaseBuilder {
 				source, left.estimatedPairs + right.estimatedPairs);
 	}
 
-	private static StreamingWorkspace planWorkspace(LmdbAdjacencyMemoryAccount account, int predicateCount,
-			int contextCount, ScanPlan scanPlan, int workerCount, long fixedOutputBytes) {
+	private static StreamingWorkspace planWorkspace(LmdbAdjacencyMemoryAccount account,
+			AdjacencySourceFamily sourceFamily, int predicateCount,
+			int contextCount, ScanPlan scanPlan, int workerCount, long fixedOutputBytes, long extraWorkerBytes) {
 		long rootFloor = Math.multiplyExact(1L + scanPlan.ranges.length,
 				ImmutablePagedQuadCsfIndex.modeledStreamingRootFloorBytes(predicateCount));
 		long available = Math.max(0, account.availableBytes() - Math.addExact(fixedOutputBytes, rootFloor));
 		long sharedScratch = Math.addExact(scanPlan.metadataBytes,
 				Math.addExact(PredicateOrdinalMap.modeledBytes(predicateCount),
 						3 * arrayBytes((long) predicateCount + contextCount, Long.BYTES)));
-		int activePredicates = 0;
+		// Workers claim distinct ranges. The largest k reservations cover every possible
+		// set of k active scans, including work stealing and lexical scheduling order.
+		long[] costs = new long[scanPlan.ranges.length];
+		int orderedRanges = 0;
+		long orderedCost = 0;
 		for (ScanRange range : scanPlan.ranges) {
-			int rangePredicates = range.sourceRange != null && range.sourceRange.predicateConstrained() ? 1
-					: range.predicateTo - range.predicateFrom;
-			activePredicates = Math.max(activePredicates, rangePredicates);
+			long cost = range.scratchBytes(predicateCount, sourceFamily.planeStatementCount(range.plane),
+					sourceFamily.primary());
+			costs[range.ordinal] = cost;
+			if (range.predicateFirst()) {
+				orderedRanges++;
+				orderedCost = Math.max(orderedCost, cost);
+			}
 		}
+		Arrays.sort(costs);
 		long minimumStage = ImmutablePagedQuadCsfIndex.modeledStreamingStagingBytes(MIN_STAGING_BYTES);
 		long minimumSeal = ImmutablePagedQuadCsfIndex.modeledStreamingSealBytes(MIN_STAGING_BYTES);
-		long workerScratch = MODELED_WORKER_SCRATCH_BYTES + minimumStage
-				+ ImmutablePagedQuadCsfIndex.modeledStreamingWorkerScratchBytes(predicateCount, activePredicates);
-		long temporaryAllowance = available / 10;
-		long budgetWorkers = Math.max(0, temporaryAllowance - sharedScratch) / workerScratch;
-		long hardLimitWorkers = Math.max(0, available - sharedScratch) / (workerScratch + minimumSeal);
-		workerCount = (int) Math.min(workerCount, Math.min(Math.max(1, budgetWorkers), hardLimitWorkers));
+		boolean bounded = sourceFamily.construction() != null && !sourceFamily.construction().hybrid();
+		// One serialized conversion can overlap every scanner's finished fragment. Its source closes before
+		// verification, so that worker needs the larger of the two spans, not both. Price this overlap only
+		// when widening beyond one worker. A smaller serial range can still fit under the live account.
+		long parallelAvailable = bounded ? available - LmdbRangeBacking.SCRATCH : available;
+		long parallelSeal = bounded ? Math.max(minimumSeal, LmdbRangeBacking.LIMIT) : minimumSeal;
+		long temporaryAllowance = available / (bounded ? 2 : 10);
+		long orderedWorkerBytes = MODELED_WORKER_SCRATCH_BYTES + minimumStage + orderedCost + extraWorkerBytes;
+		boolean paired = orderedRanges > 0 && orderedRanges < costs.length
+				&& hasPairedScans(scanPlan, sourceFamily);
+		long generalBytes = sharedScratch;
+		long scratchBytes = 0;
+		int limit = Math.min(workerCount, costs.length);
+		int generalWorkers = 0;
+		int bestScore = 0;
+		workerCount = 0;
+		for (int general = 1; general <= limit; general++) {
+			long workerBytes = MODELED_WORKER_SCRATCH_BYTES + minimumStage + costs[costs.length - general]
+					+ (general == 1 ? 0 : extraWorkerBytes);
+			// The first worker may exceed the soft allowance, never the hard seal limit.
+			if (workerBytes > available - generalBytes - general * minimumSeal
+					|| general > 1 && (workerBytes > temporaryAllowance - generalBytes
+							|| workerBytes > parallelAvailable - generalBytes - general * parallelSeal)) {
+				break;
+			}
+			generalBytes += workerBytes;
+			// Additional workers can only claim predicate-first ranges. Reserve their maximum
+			// cost, including a private fanout column and room to seal every active worker.
+			long spare = Math.min(Math.max(0, temporaryAllowance - generalBytes) / orderedWorkerBytes,
+					Math.max(0, parallelAvailable - generalBytes - general * parallelSeal)
+							/ (orderedWorkerBytes + parallelSeal));
+			int ordered = (int) Math.min(Math.min(limit - general, orderedRanges), spare);
+			int width = general + ordered;
+			// Paired scans read each quad twice. Only general workers can do the interleaved
+			// half. Prefer greater useful concurrency, keeping more flexible workers on ties.
+			int score = paired ? general + Math.min(general, ordered) : general;
+			if (score >= bestScore) {
+				bestScore = score;
+				generalWorkers = general;
+				workerCount = width;
+				scratchBytes = generalBytes + ordered * orderedWorkerBytes;
+			}
+		}
 		if (workerCount == 0) {
 			throw new LmdbAdjacencyMemoryRefusedException(
 					"paged CSF build-workspace reservation cannot fit the minimum worker and shard output");
 		}
-		long scratchBytes = sharedScratch + workerCount * workerScratch;
-		return new StreamingWorkspace(workerCount, sharedScratch, scratchBytes,
-				Math.max(0, temporaryAllowance - scratchBytes),
+		return new StreamingWorkspace(workerCount, generalWorkers, sharedScratch, scratchBytes,
+				bounded ? 0 : Math.max(0, temporaryAllowance - scratchBytes),
 				rootFloor + workerCount * minimumSeal);
+	}
+
+	private static boolean hasPairedScans(ScanPlan plan, AdjacencySourceFamily source) {
+		int ordered = 0;
+		int oppositeOrdered = 0;
+		int interleaved = 0;
+		for (ScanRange range : plan.ranges) {
+			if (range.sourceRange == null || !range.coverage.isFull()) {
+				return false;
+			}
+			int plane = range.plane;
+			int opposite = LmdbAdjacencyPlane.of(!LmdbAdjacencyPlane.isOutgoing(plane),
+					LmdbAdjacencyPlane.isExplicit(plane));
+			long count = source.planeStatementCount(plane);
+			if (count <= 0 || count != source.planeStatementCount(opposite)) {
+				return false;
+			}
+			if (range.predicateFirst()) {
+				ordered |= 1 << plane;
+				oppositeOrdered |= 1 << opposite;
+			} else {
+				interleaved |= 1 << plane;
+			}
+		}
+		return (ordered & interleaved) == 0 && oppositeOrdered == interleaved;
+	}
+
+	// Bound the pages still waiting to seal when a streaming window reaches the rollover threshold.
+	// Optional capacity continues to use the same worker pool and parent account.
+	private static StreamingStagePolicy cappedStages(StagingPool pool) {
+		return new StreamingStagePolicy() {
+			private long available = 4L << 20;
+
+			@Override
+			public long initialGrowthAllowance() {
+				return Math.min(available, pool.initialGrowthAllowance());
+			}
+
+			@Override
+			public ImmutablePagedQuadCsfIndex.MemoryReservation tryGrow(long bytes, long seal, long pending) {
+				if (bytes > available) {
+					return null;
+				}
+				var charge = pool.tryGrow(bytes, seal, pending);
+				if (charge == null) {
+					return null;
+				}
+				available -= bytes;
+				return () -> {
+					charge.close();
+					available += bytes;
+				};
+			}
+
+			@Override
+			public void recordPacking(long capacity, long admission, long ranges, long continuations) {
+				pool.recordPacking(capacity, admission, ranges, continuations);
+			}
+		};
 	}
 
 	private static final class StagingPool implements StreamingStagePolicy {
@@ -829,8 +1041,46 @@ final class LmdbPagedCsfBaseBuilder {
 				throws IOException;
 	}
 
-	private static RangeExecution runRangeTasks(AdjacencySourceFamily sourceFamily, int workerCount, ScanRange[] ranges,
-			LmdbLexicalBuildCoordinator lexical, RangeTask task) throws IOException {
+	// Two independent cursors over the same immutable priority order avoid a second
+	// queue allocation. Each range belongs to exactly one cursor. No scan holds the lock.
+	private static final class RangeClaims {
+		private final ScanRange[] order;
+		private final int generalWorkers;
+		private final boolean split;
+		private int nextGeneral;
+		private int nextOrdered;
+
+		RangeClaims(ScanRange[] order, StreamingWorkspace workspace) {
+			this.order = order;
+			generalWorkers = workspace.generalWorkers;
+			split = generalWorkers < workspace.workerCount;
+		}
+
+		synchronized ScanRange claim(int worker) {
+			if (!split) {
+				return nextGeneral < order.length ? order[nextGeneral++] : null;
+			}
+			if (worker < generalWorkers) {
+				while (nextGeneral < order.length) {
+					ScanRange range = order[nextGeneral++];
+					if (!range.predicateFirst()) {
+						return range;
+					}
+				}
+			}
+			while (nextOrdered < order.length) {
+				ScanRange range = order[nextOrdered++];
+				if (range.predicateFirst()) {
+					return range;
+				}
+			}
+			return null;
+		}
+	}
+
+	private static RangeExecution runRangeTasks(AdjacencySourceFamily sourceFamily, StreamingWorkspace workspace,
+			ScanRange[] ranges, LmdbLexicalBuildCoordinator lexical, RangeTask task) throws IOException {
+		int workerCount = workspace.workerCount;
 		// Keep scan boundaries, continuation tests and merge offsets in logical order.
 		ScanRange[] order = ranges;
 		if (lexical.enabled()) {
@@ -864,7 +1114,7 @@ final class LmdbPagedCsfBaseBuilder {
 		});
 		ExecutorCompletionService<Void> completion = new ExecutorCompletionService<>(executor);
 		List<Future<Void>> futures = new ArrayList<>(workerCount);
-		AtomicInteger nextRange = new AtomicInteger();
+		RangeClaims claims = new RangeClaims(executionOrder, workspace);
 		boolean cancelSourceFamily = false;
 		boolean restoreInterrupt = false;
 		try {
@@ -872,10 +1122,10 @@ final class LmdbPagedCsfBaseBuilder {
 				int workerOrdinal = worker;
 				futures.add(completion.submit(() -> {
 					AdjacencySourceScanner scanner = sourceFamily.workerScanner(workerOrdinal);
-					int ordinal;
-					while ((ordinal = nextRange.getAndIncrement()) < ranges.length) {
+					ScanRange range;
+					while ((range = claims.claim(workerOrdinal)) != null) {
 						checkCancelled(cancelled);
-						runRangeTask(task, executionOrder[ordinal], scanner, cancelled, activeWorkers,
+						runRangeTask(task, range, scanner, cancelled, activeWorkers,
 								maximumConcurrency, completedRanges, workerOrdinal);
 					}
 					return null;
@@ -1031,7 +1281,7 @@ final class LmdbPagedCsfBaseBuilder {
 		private final long[] pairs = new long[ImmutablePagedQuadCsfIndex.PLANE_COUNT];
 
 		// Defer the last row and any leading continuation to the ordered merge. Interior rows are
-		// complete, so each worker can accumulate locally and publish once per predicate.
+		// complete, so each worker can accumulate them in its private column.
 		private long continuation;
 		private int lastPartition = -1;
 		private long lastDegree;
@@ -1055,9 +1305,7 @@ final class LmdbPagedCsfBaseBuilder {
 
 		void flush(long[] squares) {
 			if (subtotal != 0) {
-				synchronized (squares) {
-					squares[lastPartition] = LmdbAdjacencyPlaneStatistics.combine(squares[lastPartition], subtotal);
-				}
+				squares[lastPartition] = LmdbAdjacencyPlaneStatistics.combine(squares[lastPartition], subtotal);
 				subtotal = 0;
 			}
 		}
@@ -1108,6 +1356,45 @@ final class LmdbPagedCsfBaseBuilder {
 				throw new IllegalArgumentException("invalid adjacency scan range");
 			}
 		}
+
+		private boolean predicateFirst() {
+			return sourceRange != null && sourceRange.keyRange().indexFieldSeq().startsWith("p");
+		}
+
+		private long scratchBytes(int predicateCount, long planeStatements, AdjacencySourceScanner scanner) {
+			int predicates = sourceRange != null && sourceRange.predicateConstrained() ? 1
+					: predicateTo - predicateFrom;
+			long general = ImmutablePagedQuadCsfIndex.modeledStreamingWorkerScratchBytes(predicateCount, predicates);
+			// One range reads at most the entire pinned plane. For each predicate its lifetime pair count
+			// bounds all three CsfPageData high waters (rows, fibers, contexts), even across page resets.
+			// Allow 16 KiB for the accumulator, initial arrays, growth slack and one open row. Per pair,
+			// two copies of 44 bytes at 1.5x growth plus the doubling unit-pair buffer fit in 256 bytes.
+			// Keep the full catalog arrays and the separate worker, staging and seal reservations.
+			if (planeStatements >= 0 && planeStatements < general / 256) {
+				long sparse = ImmutablePagedQuadCsfIndex.modeledStreamingWorkerScratchBytes(predicateCount, 0)
+						+ (16L << 10) * predicates + 256L * planeStatements;
+				general = Math.min(general, sparse);
+			}
+			// A full interleaved scan can revisit every predicate, but each disjoint range reads at most
+			// the complete run's quads. Retain a full pending page for every skipped or unproven predicate.
+			if (!predicateFirst() && coverage.isFull() && predicates == predicateCount
+					&& (sourceRange == null || !sourceRange.predicateConstrained())) {
+				var runs = scanner.completePredicateRuns(LmdbAdjacencyPlane.isExplicit(plane));
+				if (runs != null && runs.predicates() > 0 && runs.predicates() <= predicateCount
+						&& runs.statements() >= runs.predicates() && runs.statements() < general / 256) {
+					long bounded = ImmutablePagedQuadCsfIndex.modeledStreamingWorkerScratchBytes(predicateCount,
+							predicateCount - runs.predicates()) + (16L << 10) * runs.predicates()
+							+ 256L * runs.statements();
+					general = Math.min(general, bounded);
+				}
+			}
+			if (!predicateFirst() || predicates <= 1) {
+				return general;
+			}
+			long ordered = ImmutablePagedQuadCsfIndex.modeledStreamingWorkerScratchBytes(predicateCount, 1)
+					+ ORDERED_WORKER_HEADROOM + (predicates - 1L) * RETIRED_PREDICATE_BYTES;
+			return Math.min(general, ordered);
+		}
 	}
 
 	private record ScanPlan(ScanRange[] ranges, boolean partitioned, long metadataBytes) {
@@ -1125,7 +1412,8 @@ final class LmdbPagedCsfBaseBuilder {
 	private record RangeExecution(int completedRanges, int maximumConcurrency) {
 	}
 
-	private record StreamingWorkspace(int workerCount, long sharedScratchBytes, long scratchBytes, long optionalBytes,
+	private record StreamingWorkspace(int workerCount, int generalWorkers, long sharedScratchBytes, long scratchBytes,
+			long optionalBytes,
 			long outputHeadroom) {
 	}
 

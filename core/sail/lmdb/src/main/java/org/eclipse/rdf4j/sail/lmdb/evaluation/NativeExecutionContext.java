@@ -47,8 +47,11 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.Filter.ConditionBindingScope;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
+import org.eclipse.rdf4j.sail.lmdb.LmdbDictionaryReadTelemetry;
+import org.eclipse.rdf4j.sail.lmdb.LmdbIoTrace;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -71,7 +74,7 @@ import org.eclipse.rdf4j.sail.lmdb.model.RdfTermKey;
 @Experimental
 final class NativeExecutionContext implements AutoCloseable {
 	private static final ThreadLocal<NativeExecutionContext[]> BORROWED_PRODUCER_OWNERS = new ThreadLocal<>();
-	private static final WorkerContext NO_WORKER_CONTEXT = new WorkerContext(null, null, null);
+	private static final WorkerContext NO_WORKER_CONTEXT = new WorkerContext(null, null, null, null);
 	private static final QueryExecutionContext.Activation NO_WORKER_ACTIVATION = () -> {
 	};
 
@@ -120,22 +123,25 @@ final class NativeExecutionContext implements AutoCloseable {
 		QueryExecutionContext.ReplayContext context = QueryExecutionContext.captureReplayContext();
 		NativeExecutionContext[] borrowed = BORROWED_PRODUCER_OWNERS.get();
 		LmdbRuntimeProperties properties = LmdbRuntimeProperties.current();
-		if (context == null && borrowed == null && properties == null) {
+		var trace = LmdbIoTrace.current();
+		if (context == null && borrowed == null && properties == null && trace == null) {
 			return NO_WORKER_CONTEXT;
 		}
 		if (context != null) {
 			context.checkActive();
 		}
-		return new WorkerContext(context, borrowed, properties);
+		return new WorkerContext(context, borrowed, properties, trace);
 	}
 
 	static final class WorkerContext {
+		private final LmdbIoTrace trace;
 		private final QueryExecutionContext.ReplayContext context;
 		private final NativeExecutionContext[] borrowed;
 		private final LmdbRuntimeProperties properties;
 
 		private WorkerContext(QueryExecutionContext.ReplayContext context, NativeExecutionContext[] borrowed,
-				LmdbRuntimeProperties properties) {
+				LmdbRuntimeProperties properties, LmdbIoTrace trace) {
+			this.trace = trace;
 			this.context = context;
 			this.borrowed = borrowed;
 			this.properties = properties;
@@ -152,11 +158,13 @@ final class NativeExecutionContext implements AutoCloseable {
 			try {
 				QueryExecutionContext.Activation activation = context == null ? NO_WORKER_ACTIVATION
 						: context.activate();
-				if (producer == null && settings == null) {
+				if (producer == null && settings == null && trace == null) {
 					return activation;
 				}
+				var observation = trace == null ? null : trace.attach();
 				return () -> {
-					Throwable failure = KernelRuntime.closeResource(activation, null);
+					Throwable failure = KernelRuntime.closeResource(observation, null);
+					failure = KernelRuntime.closeResource(activation, failure);
 					failure = KernelRuntime.closeResource(settings, failure);
 					failure = KernelRuntime.closeResource(producer, failure);
 					if (failure != null) {
@@ -408,6 +416,10 @@ final class NativeExecutionContext implements AutoCloseable {
 
 	/** Owner of query-wide state; nested synthetic catalogs retain separate runtime-id maps but share this owner. */
 	private final NativeExecutionContext queryScopeOwner;
+	private volatile LmdbDictionaryReadTelemetry dictionaryTelemetry;
+	private volatile LmdbIoTrace io;
+	private boolean ownsTrace;
+	private TupleExpr dictionaryTarget;
 	/** The prepared operator that opened this execution, shared with workers and nested frames. */
 	private final PreparedEntry entry;
 	/** One terminal query signal; operator-local and worker tokens retain it as their parent. */
@@ -529,6 +541,35 @@ final class NativeExecutionContext implements AutoCloseable {
 				? new NativeExecutionContext(QueryExecutionPolicy.DEFAULT, null, memoryOnly,
 						Objects.requireNonNull(ledger))
 				: new NativeExecutionContext(parent, memoryOnly);
+	}
+
+	// One publication for the whole invocation, including child contexts and parallel sources.
+	void observeDictionary(TupleExpr target) {
+		NativeExecutionContext owner = queryScopeOwner;
+		if (owner.dictionaryTelemetry == null && LmdbNativeExplain.runtimeTelemetryEnabled(target)) {
+			synchronized (owner) {
+				if (owner.dictionaryTelemetry == null && !owner.closed) {
+					owner.dictionaryTarget = target;
+					var active = LmdbIoTrace.current();
+					owner.ownsTrace = active == null;
+					owner.io = active == null ? LmdbIoTrace.forEvaluation() : active;
+					owner.dictionaryTelemetry = owner.io.dictionary();
+				}
+			}
+		}
+	}
+
+	LmdbDictionaryReadTelemetry dictionaryTelemetry() {
+		var retained = queryScopeOwner.dictionaryTelemetry;
+		if (retained != null) {
+			return retained;
+		}
+		var trace = LmdbIoTrace.current();
+		return trace == null ? null : trace.dictionary();
+	}
+
+	LmdbIoTrace ioTrace() {
+		return queryScopeOwner.io;
 	}
 
 	NativeCancellationToken cancellation() {
@@ -1571,6 +1612,19 @@ final class NativeExecutionContext implements AutoCloseable {
 			genericContext = null;
 			genericContexts.clear();
 			valueCapturer = null;
+			if (dictionaryTelemetry != null) {
+				if (ownsTrace) {
+					io.close();
+					io.metrics()
+							.forEach((name, count) -> LmdbNativeExplain.addObservedMetric(
+									dictionaryTarget, name, count));
+					dictionaryTelemetry.finish((name, count) -> LmdbNativeExplain.addObservedMetric(
+							dictionaryTarget, name, count));
+				}
+				io = null;
+				dictionaryTelemetry = null;
+				dictionaryTarget = null;
+			}
 		}
 		return failure;
 	}

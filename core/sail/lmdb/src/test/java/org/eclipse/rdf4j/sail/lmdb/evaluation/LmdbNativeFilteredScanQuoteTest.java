@@ -36,6 +36,29 @@ class LmdbNativeFilteredScanQuoteTest {
 
 	private static final double INPUT = 10_000D;
 
+	@Test
+	void mappedRunsPriceOnlyMatchingIncomingSnapshot() {
+		var source = mock(NativeLmdbQuerySource.class);
+		var metadata = mock(NativeLmdbQuerySource.AccessMetadata.class);
+		when(source.costModelIdentity()).thenReturn(new Object());
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope(42, true));
+		LmdbNativeFilteredScanQuote.observePages(source, 11, 320, 10);
+		LmdbNativeFilteredScanQuote.observePages(source, 12, 320, 320);
+		var dense = LmdbNativeFilteredScanQuote.pageWork(source, 11, 640, 1000);
+		var sparse = LmdbNativeFilteredScanQuote.pageWork(source, 12, 640, 1000);
+		assertThat(dense.expected(Feature.DICTIONARY_MAPPED_RUN)).isEqualTo(20);
+		assertThat(sparse.expected(Feature.DICTIONARY_MAPPED_RUN)).isEqualTo(640);
+		assertThat(dense.high(Feature.DICTIONARY_MAPPED_RUN)).isEqualTo(1000);
+		assertThat(LmdbNativeStaticPrior.DEFAULT.expected(dense))
+				.isLessThan(LmdbNativeStaticPrior.DEFAULT.expected(sparse));
+		assertThat(LmdbNativeFilteredScanQuote.pageWork(source, 13, 640, 1000).isZero()).isTrue();
+		when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope(42, false));
+		assertThat(LmdbNativeFilteredScanQuote.pageWork(source, 11, 640, 1000).isZero()).isTrue();
+		when(metadata.scope()).thenReturn(new NativeLmdbQuerySource.SnapshotScope(43, true));
+		assertThat(LmdbNativeFilteredScanQuote.pageWork(source, 11, 640, 1000).isZero()).isTrue();
+	}
+
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void skewedRunsEvaluateOnceAndKeepRowFeedbackAndCancellation(boolean cancel) throws Exception {

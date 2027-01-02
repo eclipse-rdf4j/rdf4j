@@ -82,6 +82,8 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 	}
 
 	private int pageRow = -1;
+	private long[] matchingRows;
+	private boolean exactRows;
 	private int pageRows;
 	private int pageRootBatchFrom = -1;
 	private int pageRootBatchSize;
@@ -538,11 +540,35 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 	}
 
 	private boolean advancePageRoot() {
+		if (pageOrdinal < 0) {
+			return false;
+		}
+		if (pageOrdinal == 0 && reducePage && pageProgram != null && !graphSpanAccess) {
+			long weight = pageProgram.exactFilterWeight();
+			if (weight >= 0) {
+				// PageSite.reduce permits only COUNT(*) or COUNT of the bound root for
+				// a filter. The backend consumes a single weighted witness as for a
+				// reduced page. No later pull may restart the underlying enumeration.
+				pageOrdinal = -1;
+				if (weight == 0) {
+					return false;
+				}
+				if (!pages.advance() || pages.rowCount() <= 0) {
+					throw new IllegalStateException("Positive predicate weight without a root");
+				}
+				checkCancelled();
+				pageDecision = 1;
+				root = pages.firstRow();
+				rootQuads = weight;
+				rootReady = true;
+				return true;
+			}
+		}
 		for (;;) {
-			if (pageRow >= 0 && pageRow + 1 < pageRows) {
-				pageRow++;
+			if (pageRow >= 0 && pageRow + 1 < pageRows && selectPageRow(pageRow + 1)) {
 				return exposePageRoot();
 			}
+			matchingRows = null;
 			pageRow = -1;
 			pageRows = 0;
 			pageRootBatchFrom = -1;
@@ -552,7 +578,7 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 					if (pageOrdinal != 0L) {
 						pageProgram.finishPage();
 					}
-					int consumed = pageProgram.tryAdvanceShard(pages, reducePage);
+					int consumed = pageProgram.tryAdvanceShard(pages, reducePage, pageOrdinal);
 					if (consumed != 0) {
 						checkCancelled();
 						pageOrdinal += Math.abs(consumed);
@@ -591,7 +617,19 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 					throw new IllegalStateException("page cursor returned a negative row count");
 				}
 				if (pageRows > 0) {
-					pageRow = 0;
+					matchingRows = pageDecision == 0 && !reducePage && pageProgram != null
+							? pageProgram.matchingRows(pageOrdinal - 1, pageRows)
+							: null;
+					exactRows = matchingRows != null;
+					// A declined reduction may still prune roots. Candidate bits never
+					// bypass the original filter or replace the current root's weight.
+					if (!exactRows && pageDecision == 0 && pageProgram != null) {
+						matchingRows = pageProgram.candidateRows(pages, pageRows);
+					}
+					if (!selectPageRow(0)) {
+						matchingRows = null;
+						continue;
+					}
 					pageRootBatchFrom = -1;
 					pageRootBatchSize = 0;
 					if (pageDecision > 0 && reducePage) {
@@ -607,6 +645,36 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 				}
 			}
 		}
+	}
+
+	// Generated wildcard scans own page advancement. Share the interpreter's bit traversal
+	// without treating a candidate as proof of the filter or advancing any payload lane.
+	int nextWildcardRow(int start, int rows) {
+		if (pageProgram == null) {
+			return start;
+		}
+		if (start == 0) {
+			pageRows = rows;
+			matchingRows = pageProgram.candidateRows(pages, rows);
+		}
+		return selectPageRow(start) ? pageRow : rows;
+	}
+
+	private boolean selectPageRow(int start) {
+		if (matchingRows == null) {
+			pageRow = start;
+			return true;
+		}
+		int word = start >>> 6;
+		long bits = matchingRows[word] & (-1L << start);
+		while (bits == 0) {
+			if ((++word << 6) >= pageRows) {
+				return false;
+			}
+			bits = matchingRows[word];
+		}
+		pageRow = (word << 6) + Long.numberOfTrailingZeros(bits);
+		return true;
 	}
 
 	private boolean exposePageRoot() {
@@ -893,6 +961,19 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 		return pageDecision > 0;
 	}
 
+	/** Record a completed sole root test. A failed or interrupted evaluation supplies no observation. */
+	public boolean observeRootFilter(boolean accepted) {
+		if (pageProgram != null && pageRow >= 0) {
+			pageProgram.observeRootFilter(pageRow, accepted);
+		}
+		return accepted;
+	}
+
+	/** The current root passed the first pure filter, even if other rows in its page did not. */
+	public boolean rootFilterMatches() {
+		return pageDecision > 0 || exactRows;
+	}
+
 	boolean pageRejected() {
 		return pageDecision < 0;
 	}
@@ -905,22 +986,26 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 
 	/** Finds the first visible source mapping without requiring later contexts or invoking a scalar callback. */
 	public boolean hasAcceptedRootQuad(boolean match, long wantedContext, boolean excludeDefault) {
+		return firstAcceptedRootQuad(match, wantedContext, excludeDefault) >= 0L;
+	}
+
+	long firstAcceptedRootQuad(boolean match, long wantedContext, boolean excludeDefault) {
 		checkRoot();
 		if (rootQuads == 0L) {
-			return false;
+			return -1L;
 		}
 		if (!match && !excludeDefault || hasCommonContext()) {
-			return acceptedRootQuadCount(match, wantedContext, excludeDefault) > 0L;
+			return acceptedRootQuadCount(match, wantedContext, excludeDefault) > 0L ? 0L : -1L;
 		}
 		if (match && wantedContext < 0L) {
-			return false;
+			return -1L;
 		}
 		long wanted = match ? wantedContext : -1L;
 		for (long offset = 0L; offset < rootQuads;) {
 			long end = witnessSpanEnd(offset);
 			if (witnessSpan.hasCommonContext()) {
 				if (ContextSpan.acceptsContext(witnessSpan.commonContext(), wanted, null, excludeDefault)) {
-					return true;
+					return offset;
 				}
 				offset = end;
 				continue;
@@ -929,11 +1014,11 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 				checkCancelled();
 				copyRootContexts(offset, 1);
 				if (ContextSpan.acceptsContext(contexts[0], wanted, null, excludeDefault)) {
-					return true;
+					return offset;
 				}
 			}
 		}
-		return false;
+		return -1L;
 	}
 
 	/**
@@ -955,6 +1040,12 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 
 	/** Counts this fragment only when an accepted consumer actually needs its complete logical weight. */
 	public long acceptedRootQuadCount(boolean match, long wantedContext, boolean excludeDefault) {
+		return acceptedRootQuadCount(match, wantedContext, excludeDefault, -1L);
+	}
+
+	// The same root and graph restriction were checked before its filter. A known witness lets us
+	// skip all rejected contexts before it and count the witness once without copying that prefix again.
+	long acceptedRootQuadCount(boolean match, long wantedContext, boolean excludeDefault, long firstAccepted) {
 		ensureOpen();
 		if (!rootReady) {
 			throw new IllegalStateException("advanceRoot must succeed before testing a visible witness");
@@ -970,8 +1061,8 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 			return 0L;
 		}
 		long wanted = match ? wantedContext : -1L;
-		long accepted = 0L;
-		for (long offset = 0L; offset < rootQuads;) {
+		long accepted = firstAccepted < 0L ? 0L : 1L;
+		for (long offset = firstAccepted + 1L; offset < rootQuads;) {
 			long end = witnessSpanEnd(offset);
 			if (witnessSpan.hasCommonContext()) {
 				if (ContextSpan.acceptsContext(witnessSpan.commonContext(), wanted, null, excludeDefault)) {
@@ -1169,6 +1260,8 @@ public final class KernelAdjacencyCursor implements AutoCloseable {
 	private void resetReusable(KernelCancellation cancellation) {
 		ensureOpen();
 		this.cancellation = cancellation;
+		matchingRows = null;
+		exactRows = false;
 		pageRow = -1;
 		pageRows = 0;
 		pageRootBatchFrom = -1;

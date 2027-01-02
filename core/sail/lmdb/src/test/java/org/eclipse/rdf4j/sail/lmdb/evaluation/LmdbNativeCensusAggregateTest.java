@@ -781,13 +781,10 @@ class LmdbNativeCensusAggregateTest {
 			for (String strategy : new String[] { LmdbNativeCensusAggregate.PATH, null }) {
 				var plan = telemetry(query, strategy);
 				assertThat(plan).contains("nativeExecutionPath=adjacencyCensus", "decoded=root:0,neighbor:0,context:0");
-				if (query.equals(subjects)) {
-					assertThat(plan).contains("nativeAdjacencyShardsReducedActual=3")
-							.doesNotContain("nativeAdjacencyPagesVisitedActual=");
-				} else {
-					assertThat(plan).contains("nativeAdjacencyShardsReducedActual=2",
-							"nativeAdjacencyPagesVisitedActual=4");
-				}
+				// Even the mixed predicate has uniform IRI subjects, so each object weight
+				// determines an exact pair of kinds. No cross-product of marginals is needed.
+				assertThat(plan).contains("nativeAdjacencyShardsReducedActual=3")
+						.doesNotContain("nativeAdjacencyPagesVisitedActual=");
 			}
 		}
 	}

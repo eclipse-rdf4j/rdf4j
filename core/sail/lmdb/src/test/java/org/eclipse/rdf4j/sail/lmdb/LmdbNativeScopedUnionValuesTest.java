@@ -109,6 +109,8 @@ class LmdbNativeScopedUnionValuesTest {
 				assertQuery(nativeConnection, genericConnection, adjacency, "matching incoming focus",
 						Map.of("focus", FOCUS), expectedRows(true));
 				assertQuery(nativeConnection, genericConnection, adjacency,
+						"matching statement cannot satisfy incompatible VALUES", Map.of("focus", OTHER_ONE), List.of());
+				assertQuery(nativeConnection, genericConnection, adjacency,
 						"no VALUES row matches the incoming focus", Map.of("focus", OTHER_FOCUS), List.of());
 			}
 		} finally {

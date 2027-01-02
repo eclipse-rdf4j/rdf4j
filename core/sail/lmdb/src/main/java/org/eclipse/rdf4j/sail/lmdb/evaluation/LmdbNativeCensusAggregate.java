@@ -74,6 +74,7 @@ import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.PlaneKindWeights;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NodePredicates;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.WildcardAdjacency;
@@ -108,6 +109,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 	private final String[] groupNames;
 	private final int[] groupPositionMasks;
 	private final int[] groupFields;
+	private final IntegerExpression objectGroup;
 	private final Channel[] channels;
 	private final boolean[] acceptedKinds;
 	private final int kindMask;
@@ -135,6 +137,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 		groupNames = original.groupNames;
 		groupPositionMasks = original.groupPositionMasks;
 		groupFields = original.groupFields;
+		objectGroup = original.objectGroup;
 		channels = original.channels;
 		acceptedKinds = original.acceptedKinds;
 		kindMask = original.kindMask;
@@ -236,6 +239,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 			}
 		}
 		int domainIds = requiredIds & ~distinctNodeIds;
+		var kinds = planeKinds(requiredIds);
 		double planes = wildcard.predicateCount();
 		double headers = 0D, totalQuads = 0D, excludedQuads = 0D, planeKeys = 0D;
 		double decodedPayload = 0D, updatesPayload = 0D, decodedDomain = 0D, updatesDomain = 0D;
@@ -258,13 +262,32 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 			if (view == null) {
 				return RecipeCount.unavailable("adjacency view unavailable");
 			}
+			var plane = kinds == null ? null : kinds.read(view);
+			if (kinds != null) {
+				headers += kinds.reads;
+			}
+			if (plane != null) {
+				long quads = plane.iris() + plane.literals() + plane.blanks();
+				totalQuads += quads;
+				if (!acceptsContext(plane.context())) {
+					allRowsSelected = false;
+					excludedQuads += quads;
+					continue;
+				}
+				updatesPayload += plane.contributions();
+				updatesDomain += plane.contributions();
+				reducedIfPayload = true;
+				reducedIfDomain = true;
+				continue;
+			}
 			try (AdjacencyPageCursor pages = view.openPageCursor()) {
 				if (pages == null) {
 					return RecipeCount.unavailable("page cursor unavailable");
 				}
 				boolean reduceShards = canReduceGraphShard(requiredIds);
 				while (true) {
-					boolean shard = reduceShards && advanceShard(pages);
+					int contributions = reduceShards ? advanceKindShard(pages, null) : 0;
+					boolean shard = reduceShards && (contributions > 0 || advanceShard(pages));
 					if (!shard && !pages.advance()) {
 						break;
 					}
@@ -281,8 +304,8 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 					}
 					allRowsSelected &= common;
 					if (shard) {
-						updatesPayload++;
-						updatesDomain++;
+						updatesPayload += Math.max(1, contributions);
+						updatesDomain += Math.max(1, contributions);
 						reducedIfPayload = true;
 						reducedIfDomain = true;
 						continue;
@@ -348,8 +371,92 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 		return (requiredIds & ((1 << S) | (1 << O))) == 0;
 	}
 
+	private PlaneKinds planeKinds(int requiredIds) {
+		int columns = kindMask & ((1 << S) | (1 << O));
+		return canReduceGraphShard(requiredIds) && columns != 0 && !distinctFields[S] && !distinctFields[O]
+				? new PlaneKinds(columns)
+				: null;
+	}
+
+	/** One scratch descriptor per pass. Neither the quote nor the collector retains a plane view. */
+	private static final class PlaneKinds {
+		private final int columns;
+		private boolean roots;
+		private int other;
+		private int reads;
+
+		private PlaneKinds(int columns) {
+			this.columns = columns;
+		}
+
+		private PlaneKindWeights read(NativeAdjacency view) {
+			roots = (columns & (1 << S)) != 0;
+			other = ValueIds.TERM_KIND_UNKNOWN;
+			var first = view.planeKindWeights(roots ? TermKindColumn.ROW : TermKindColumn.NEIGHBOR);
+			reads = first == null ? 0 : 1;
+			if (first == null || columns != ((1 << S) | (1 << O))) {
+				return first;
+			}
+			var neighbors = view.planeKindWeights(TermKindColumn.NEIGHBOR);
+			if (neighbors == null) {
+				return null;
+			}
+			reads++;
+			if (first.context() != neighbors.context()
+					|| first.iris() + first.literals() + first.blanks() != neighbors.iris() + neighbors.literals()
+							+ neighbors.blanks()) {
+				return null;
+			}
+			// Only a constant kind on one side turns the opposite marginal into exact joint weights.
+			if (first.contributions() == 1) {
+				roots = false;
+				other = uniformKind(first);
+				return neighbors;
+			}
+			if (neighbors.contributions() == 1) {
+				other = uniformKind(neighbors);
+				return first;
+			}
+			return null;
+		}
+
+		private static int uniformKind(PlaneKindWeights weights) {
+			return weights.iris() > 0 ? ValueIds.TERM_KIND_IRI
+					: weights.literals() > 0 ? ValueIds.TERM_KIND_LITERAL : ValueIds.TERM_KIND_BNODE;
+		}
+	}
+
+	private int advanceKindShard(AdjacencyPageCursor pages, long[] weights) {
+		boolean rows = (kindMask & (1 << S)) != 0;
+		boolean neighbors = (kindMask & (1 << O)) != 0;
+		// With a uniform subject kind each object weight is also an exact joint weight.
+		if (neighbors) {
+			return pages.tryAdvanceTermKindShard(TermKindColumn.NEIGHBOR, rows, weights);
+		}
+		return rows ? pages.tryAdvanceTermKindShard(TermKindColumn.ROW, false, weights) : 0;
+	}
+
 	private boolean advanceShard(AdjacencyPageCursor pages) {
 		return pages.tryAdvanceCommonContextShard((kindMask & (1 << S)) != 0, (kindMask & (1 << O)) != 0);
+	}
+
+	/**
+	 * A fixed subject forces root decoding and a DISTINCT object forces neighbor decoding. Grouped results have no
+	 * domain shortcut or structured cold quote. Bound the work of the full census without walking every page just to
+	 * compare it with an indexed subject lookup. The bound is advisory and never used for allocation.
+	 */
+	private LmdbNativeWork boundSubjectSweep(NativeLmdbQuerySource snapshot, WildcardAdjacency wildcard) {
+		if (constants[S] == UNKNOWN || constants[P] != UNKNOWN || groupFields.length == 0 || !distinctFields[O]) {
+			return null;
+		}
+		var profile = snapshot.pinnedLmdbSweepProfile();
+		if (profile == null) {
+			return null;
+		}
+		// Each predicate is visited. Per quad allow two header reads (at most one page), one root, one
+		// neighbor, one context and one weighted update with the same channel cost as RecipeCount.work.
+		double planes = wildcard.predicateCount();
+		return LmdbNativeWork.between(planes, planes + profile.entries() * (8D + channels.length));
 	}
 
 	private RecipeQuote inspectRecipe() throws IOException {
@@ -357,6 +464,11 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 		try (NativeProbe probe = source.newProbe(); WildcardAdjacency wildcard = probe.wildcardAdjacency(true)) {
 			if (wildcard == null) {
 				return RecipeQuote.unavailable("wildcard adjacency unavailable");
+			}
+			cancellation.check();
+			LmdbNativeWork sweep = boundSubjectSweep(source, wildcard);
+			if (sweep != null) {
+				return new RecipeQuote(null, sweep, false, null);
 			}
 			RecipeCount count = countRecipe(probe, wildcard, cancellation);
 			if (count.unavailable() != null) {
@@ -468,6 +580,11 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 			if (wildcard == null) {
 				return LmdbNativeWork.UNKNOWN;
 			}
+			cancellation.check();
+			LmdbNativeWork sweep = boundSubjectSweep(source, wildcard);
+			if (sweep != null) {
+				return sweep;
+			}
 			RecipeCount count = countRecipe(probe, wildcard, cancellation);
 			return count.unavailable() != null ? LmdbNativeWork.UNKNOWN : count.work(channels.length);
 		}
@@ -476,7 +593,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 	private LmdbNativeCensusAggregate(NativeLmdbQuerySource source, LmdbNativeEvaluationStrategy strategy,
 			QueryEvaluationContext context, Group group, TupleExpr explainTarget, StatementPattern pattern,
 			ContextConstraint contexts, long[] constants, boolean named, String[] groupNames, int[] groupFields,
-			Channel[] channels, BooleanExpression filter) {
+			Channel[] channels, BooleanExpression filter, IntegerExpression objectGroup) {
 		this.source = source;
 		this.strategy = strategy;
 		this.valuePositions = strategy.valuePositionSnapshot();
@@ -493,13 +610,16 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 			groupPositionMasks[i] = positions.getOrDefault(groupNames[i], 0);
 		}
 		this.groupFields = groupFields;
+		this.objectGroup = objectGroup;
 		this.channels = channels;
 		this.acceptedKinds = filter.acceptedKinds();
 		this.distinctFields = new boolean[4];
-		int kinds = filter.mask;
+		int kinds = objectGroup == null ? filter.mask : filter.mask | objectGroup.mask;
 		int ids = 0;
 		for (int field : groupFields) {
-			ids |= 1 << field;
+			if (field != Collector.KIND_GROUP) {
+				ids |= 1 << field;
+			}
 		}
 		for (int field = 0; field < 4; field++) {
 			if (constants[field] != UNKNOWN) {
@@ -626,10 +746,17 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 		}
 		String[] names = group.getGroupBindingNames().toArray(String[]::new);
 		int[] groups = new int[names.length];
+		IntegerExpression objectGroup = null;
 		for (int i = 0; i < groups.length; i++) {
-			groups[i] = expressions.field(new Var(names[i]));
+			Var key = new Var(names[i]);
+			groups[i] = expressions.field(key);
 			if (groups[i] < 0) {
-				return null;
+				// Marginal kind weights suffice for an object-kind classifier.
+				objectGroup = expressions.integer(key);
+				if (groups.length != 1 || objectGroup == null || objectGroup.mask != (1 << O)) {
+					return null;
+				}
+				groups[i] = Collector.KIND_GROUP;
 			}
 		}
 		Channel[] channels = new Channel[group.getGroupElements().size()];
@@ -655,11 +782,15 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 				return null;
 			}
 		}
+		if (objectGroup != null && (channels.length != 1 || !channels[0].distinct || channels[0].field != P)) {
+			return null;
+		}
 		// Closed kind predicates need the census coefficients even when every consumer is COUNT. Other COUNT-only
 		// demands retain the existing root/domain alternatives; admission never makes this algorithm mandatory.
 		// A context-restricted count (GRAPH <g> or GRAPH rdf4j:nil) is a header census too: the root/domain
 		// alternatives refuse any context restriction, so without the census it fell to a full scan.
-		boolean needsCensus = Arrays.stream(channels).anyMatch(channel -> channel.sum || channel.field == C)
+		boolean needsCensus = objectGroup != null
+				|| Arrays.stream(channels).anyMatch(channel -> channel.sum || channel.field == C)
 				|| Arrays.stream(groups).anyMatch(field -> field == C) || filter.mask != 0
 				|| constants[C] != UNKNOWN
 				|| Arrays.stream(channels)
@@ -669,7 +800,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 		}
 		return new LmdbNativeCensusAggregate(source, strategy, context, group, explainTarget, pattern,
 				boundGraph != null ? boundGraph : contextCompiler.apply(pattern), constants, named, names, groups,
-				channels, filter);
+				channels, filter, objectGroup);
 	}
 
 	/**
@@ -990,6 +1121,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 			long[] neighbors = new long[BATCH];
 			long[] multiplicities = new long[BATCH];
 			long[] graphIds = new long[BATCH];
+			var kinds = excluded == null ? planeKinds(requiredIds) : null;
 			for (int p = 0; p < predicates; p++) {
 				NativeAdjacency view = views[p];
 				if (view == null) {
@@ -999,20 +1131,48 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 				if (telemetry != null) {
 					telemetry.planeVisited();
 				}
+				var plane = kinds == null ? null : kinds.read(view);
+				if (kinds != null && kinds.reads > 0 && telemetry != null) {
+					telemetry.planeMetadataReads(kinds.reads);
+				}
+				if (plane != null) {
+					checkCancelled(cancellation);
+					ids[C] = plane.context();
+					if (acceptsContext(ids[C])) {
+						ids[S] = ids[O] = UNKNOWN;
+						graphIds[ValueIds.TERM_KIND_IRI] = plane.iris();
+						graphIds[ValueIds.TERM_KIND_LITERAL] = plane.literals();
+						graphIds[ValueIds.TERM_KIND_BNODE] = plane.blanks();
+						collector.acceptHeaderKinds(ids, kinds.roots, kinds.other, graphIds);
+						if (telemetry != null) {
+							telemetry.kindCountHeader(plane.contributions());
+						}
+					}
+					continue;
+				}
 				try (AdjacencyPageCursor pages = view.openPageCursor()) {
 					if (pages == null) {
 						return unavailable(exact, "page cursor unavailable");
 					}
 					boolean reduceShards = excluded == null && canReduceGraphShard(requiredIds);
 					while (true) {
-						if (reduceShards && advanceShard(pages)) {
+						int contributions = reduceShards ? advanceKindShard(pages, graphIds) : 0;
+						if (reduceShards && (contributions > 0 || advanceShard(pages))) {
 							checkCancelled(cancellation);
 							ids[C] = pages.commonContext();
 							boolean selected = acceptsContext(ids[C]);
 							if (telemetry != null) {
 								telemetry.uniformShard(selected);
 							}
-							if (selected) {
+							if (selected && contributions > 0) {
+								boolean objects = (kindMask & (1 << O)) != 0;
+								ids[S] = objects && (kindMask & (1 << S)) != 0 ? pages.firstRow() : UNKNOWN;
+								ids[O] = UNKNOWN;
+								collector.acceptHeaderKinds(ids, !objects, graphIds);
+								if (telemetry != null) {
+									telemetry.kindCountHeader(contributions);
+								}
+							} else if (selected) {
 								ids[S] = (kindMask & (1 << S)) != 0 ? pages.firstRow() : UNKNOWN;
 								ids[O] = (kindMask & (1 << O)) != 0 ? pages.firstNeighbor() : UNKNOWN;
 								collector.accept(ids, pages.quadCount());
@@ -1042,15 +1202,15 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 						boolean mixedNeighbors = (kindMask & (1 << O)) != 0 && !pages.uniformNeighborTermKind();
 						boolean needRoots = (requiredIds & (1 << S)) != 0 || mixedRoots;
 						boolean needNeighbors = (requiredIds & (1 << O)) != 0 || mixedNeighbors;
-						ids[S] = pages.firstRow();
-						ids[O] = pages.firstNeighbor();
 						if (common && !needRoots && !needNeighbors) {
-							collector.accept(ids, pages.quadCount());
+							collector.accept(ids, pages.quadCount(), uniformKind(pages, S), uniformKind(pages, O));
 							if (telemetry != null) {
 								telemetry.headerBulkCountPage();
 							}
 							continue;
 						}
+						ids[S] = (kindMask & (1 << S)) != 0 ? pages.firstRow() : UNKNOWN;
+						ids[O] = (kindMask & (1 << O)) != 0 ? pages.firstNeighbor() : UNKNOWN;
 						int kindUpdates = common
 								? headerKindWeights(pages, requiredIds, mixedRoots, mixedNeighbors, graphIds)
 								: 0;
@@ -1180,6 +1340,19 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 				NativeContextClosingIteration.throwFailure(cleanup);
 			}
 		}
+	}
+
+	private int uniformKind(AdjacencyPageCursor pages, int field) {
+		if ((kindMask & (1 << field)) == 0) {
+			return ValueIds.TERM_KIND_UNKNOWN;
+		}
+		// A clipped page can retain a uniform kind even when reading its first visible ID needs the payload.
+		boolean row = field == S;
+		int mask = LmdbNativePageProof.possibleTermKinds(pages, row ? TermKindColumn.ROW : TermKindColumn.NEIGHBOR);
+		if (Integer.bitCount(mask) == 1) {
+			return Integer.numberOfTrailingZeros(mask);
+		}
+		return ValueIds.termKind(row ? pages.firstRow() : pages.firstNeighbor());
 	}
 
 	/**
@@ -1434,6 +1607,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 	/** Finite coefficient rows use the same bounded reducers and payload authority as ordinary native groups. */
 	private final class Collector implements AutoCloseable {
 		private static final int ARGUMENT = 4;
+		private static final int KIND_GROUP = ARGUMENT + 1;
 		private static final int[] NONE = new int[0];
 		private final long[] exactDistinct;
 		private final SyntheticValueSource evaluation;
@@ -1446,6 +1620,7 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 		private RowState row;
 		private long[][] expressionIds;
 		private long[] constantIds;
+		private long[] kindKeys;
 		private int[][] selected;
 		private int[] keys, aliases;
 		private NativeResultRow.Schema schema;
@@ -1460,6 +1635,9 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 				// Specs, selectors, finite-domain cache references, row slots, schema and aliases are query-owned.
 				long bytes = Math.addExact(1024L, Math.addExact(Math.multiplyExact(256L, channels.length),
 						Math.multiplyExact(24L, groupNames.length)));
+				if (objectGroup != null) {
+					bytes += 16L + KINDS * Long.BYTES;
+				}
 				if (!metadata.tryReserve(bytes)) {
 					throw new QueryEvaluationException("Census reducer metadata refused by query memory ledger");
 				}
@@ -1469,7 +1647,11 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 				}
 				List<String> names = new ArrayList<>();
 				Map<String, Integer> slots = new LinkedHashMap<>();
-				for (int slot = 0; slot <= ARGUMENT; slot++) {
+				if (objectGroup != null) {
+					kindKeys = new long[KINDS];
+					Arrays.fill(kindKeys, UNKNOWN);
+				}
+				for (int slot = 0; slot <= (objectGroup == null ? ARGUMENT : KIND_GROUP); slot++) {
 					String name = "__census" + slot;
 					while (!usedNames.add(name)) {
 						name += '_';
@@ -1549,7 +1731,10 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 		}
 
 		private void acceptHeaderKinds(long[] ids, boolean roots, long[] weights) {
-			int other = ValueIds.termKind(ids[roots ? O : S]);
+			acceptHeaderKinds(ids, roots, ValueIds.termKind(ids[roots ? O : S]), weights);
+		}
+
+		private void acceptHeaderKinds(long[] ids, boolean roots, int other, long[] weights) {
 			for (int kind = ValueIds.TERM_KIND_IRI; kind <= ValueIds.TERM_KIND_BNODE; kind++) {
 				if (weights[kind] != 0) {
 					accept(ids, weights[kind], roots ? kind : other, roots ? other : kind);
@@ -1572,7 +1757,15 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 				return;
 			}
 			sawRow = true;
-			if (keys.length != 0) {
+			if (objectGroup != null) {
+				// Intern through the evaluation authority so equal branches share a group. Distinct
+				// predicate membership is then deduplicated across kinds, pages and contexts.
+				if (kindKeys[objectKind] == UNKNOWN) {
+					kindKeys[objectKind] = evaluation.internComputedValue(objectGroup.terms[kind]);
+				}
+				row.slots[KIND_GROUP] = kindKeys[objectKind];
+				row.recomputeBoundMask();
+			} else if (keys.length != 0) {
 				for (int key : keys) {
 					row.slots[key] = ids[key] == NULL_CONTEXT_ID ? UNKNOWN : ids[key];
 				}

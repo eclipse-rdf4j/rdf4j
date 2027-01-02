@@ -31,6 +31,7 @@ from maven_workspace import (  # noqa: E402
     validate_inherited_maven_arguments,
     validate_maven_version,
     validate_project_maven_config,
+    validate_internal_profiles,
     validate_reused_workspace_trees,
     validate_threads,
     write_run_metadata,
@@ -121,6 +122,7 @@ def main() -> int:
             if version_code != 0:
                 raise MavenWorkspaceError(f"Maven version probe failed with exit code {version_code}")
             validate_maven_version(version_output)
+            validate_internal_profiles(repo_root, version_output)
             prepare_reactor_tmp_directories(repo_root, paths)
             write_run_metadata(paths, runner="mvn-agent", command=sys.argv)
             return_code, _ = run_logged(

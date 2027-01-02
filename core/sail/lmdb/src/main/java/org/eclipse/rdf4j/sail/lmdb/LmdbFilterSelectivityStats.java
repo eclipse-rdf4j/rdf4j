@@ -1217,20 +1217,17 @@ class LmdbFilterSelectivityStats
 		private long filteredCount;
 
 		private void add(long passedCount, long filteredCount) {
-			this.passedCount += Math.max(0L, passedCount);
-			this.filteredCount += Math.max(0L, filteredCount);
+			this.passedCount = LmdbLearnedFilterSelectivity.observations(this.passedCount, Math.max(0L, passedCount));
+			this.filteredCount = LmdbLearnedFilterSelectivity.observations(this.filteredCount,
+					Math.max(0L, filteredCount));
 		}
 
 		private long total() {
-			return passedCount + filteredCount;
+			return LmdbLearnedFilterSelectivity.observations(passedCount, filteredCount);
 		}
 
 		private double passRatio() {
-			long total = total();
-			if (total <= 0L) {
-				return -1.0d;
-			}
-			return (double) passedCount / total;
+			return LmdbLearnedFilterSelectivity.observedRatio(passedCount, filteredCount);
 		}
 
 		private void writeTo(DataOutputStream out) throws IOException {

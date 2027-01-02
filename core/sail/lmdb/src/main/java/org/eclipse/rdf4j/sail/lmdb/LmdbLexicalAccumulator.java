@@ -18,6 +18,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordView;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueStoreRecordVisitor;
@@ -29,12 +30,18 @@ import org.lwjgl.system.MemoryUtil;
  */
 final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDataReader<Boolean>,
 		Function<ValueStoreRecordVisitor.Record, Boolean> {
-	// 96 KiB labels, 12 KiB tags, 4 KiB histogram, 4 KiB overlay chunk and headroom for the reader and cursor.
-	static final long WORKER_BYTES = 128L << 10;
+	// 96 KiB labels, 12 KiB tags, 4 KiB histogram, 4 KiB overlay chunk, <2 KiB scalar masks,
+	// 512 B of lowercase scalars and room for the cursor. IRI lanes never allocate pagePairs.
+	static final long IRI_WORKER_BYTES = 129L << 10;
+	// 32 KiB pairs, 128 KiB trigrams and optional page-local group masks (72 words plus headers).
+	// Include the worker's bounded custom datatype cache and transient UTF-8 decoding.
+	static final long WORKER_BYTES = IRI_WORKER_BYTES + (160L << 10) + 672L + 4096L;
 	private static final int MAX_UNITS = 16 << 10;
-	private final char[] current = new char[MAX_UNITS];
-	private final char[] minimum = new char[MAX_UNITS];
-	private final char[] maximum = new char[MAX_UNITS];
+	// Short folds rarely need full page scratch. Keep the worst-case worker reservation even before growth.
+	private static final int INITIAL_UNITS = 256;
+	private char[] current = new char[INITIAL_UNITS];
+	private char[] minimum = new char[INITIAL_UNITS];
+	private char[] maximum = new char[INITIAL_UNITS];
 	private final byte[] scratch = new byte[4096];
 	private final ValueStore.WorkerDictionaryReader reader;
 	private final LmdbStoreFormat format;
@@ -42,14 +49,17 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 
 	private LmdbLexicalRuns.Builder runs;
 	private long runWeight;
-	private long dictionaryReads, inlineReads, repeats;
+	private long dictionaryReads, inlineReads, repeats, sharedIriRows;
 	private boolean unavailable, missingRecord;
 	private long lastId;
+	private LmdbLexicalAccumulator sharedLiteral;
 	private boolean iri;
 	// The leading namespaceUnits in current remain intact while reading consecutive local names.
 	private long namespaceId;
 	private int namespaceUnits;
 	private CoreDatatype datatype;
+	private long datatypeReference;
+	private int customDatatypeBit;
 	private boolean language;
 	private final byte[] tag = new byte[4096];
 	private final byte[] lowTag = new byte[tag.length];
@@ -58,6 +68,45 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 	private boolean directional;
 	private long languageMin, languageMax;
 	private long firstUnits, lastUnits;
+	private int termBands, pageBands;
+	private final int[] termBins = new int[7];
+	private final int[] pageBins = new int[7];
+	private final long[] termPrefixes = new long[LmdbPageSummaries.SCALAR_MASK_WORDS];
+	private final long[] pagePrefixes = new long[LmdbPageSummaries.SCALAR_MASK_WORDS];
+	private long touchedHashWords;
+	private long[] pagePairs;
+	private boolean collectPairs;
+	private LmdbAsciiGramBuffer asciiGrams;
+	private LmdbAdjacencyMemoryAccount.LexicalScratchCharge asciiCharge;
+	private boolean attemptedAscii;
+
+	// Only the worker owns this optional scratch. Sparse lanes keep the eager path.
+	void deferAsciiGrams(LmdbAdjacencyMemoryAccount account) {
+		if (!collectPairs || attemptedAscii) {
+			return;
+		}
+		attemptedAscii = true;
+		asciiCharge = account.tryReserveLexicalScratch(LmdbAsciiGramBuffer.WORKER_BYTES);
+		if (asciiCharge != null) {
+			asciiGrams = new LmdbAsciiGramBuffer();
+		}
+	}
+
+	void collectPairs(boolean enabled) {
+		collectPairs = enabled;
+		if (enabled && pagePairs == null) {
+			pagePairs = new long[LmdbPageSummaries.ScalarPairs.WORDS];
+		}
+	}
+
+	long[] pagePairs() {
+		if (collectPairs && asciiGrams != null) {
+			asciiGrams.flushPage(pagePairs);
+			asciiGrams.flush(pagePairs);
+		}
+		return collectPairs ? pagePairs : null;
+	}
+
 	private final int[] tagWeights = new int[26 * 26];
 	private final short[] seenTags = new short[tagWeights.length];
 	private int tagCount;
@@ -76,11 +125,102 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		reset();
 	}
 
+	private LmdbLanguageHistogram languages;
+	private LmdbCharacterSummary characters;
+	private LmdbPageSummaries.Plane corrections;
+
+	void captureCorrections(LmdbPageSummaries.Plane plane) {
+		corrections = plane;
+	}
+
+	private LmdbGroupFeatures groupScratch;
+	private LmdbGroupFeatures groupFeatures;
+	private boolean datatypeFunded;
+	private boolean incompletePage;
+	private boolean weightsOnly;
+	private boolean allowTyped;
+	private boolean allowDatatypeOnly;
+	private boolean datatypeOnlyPage;
+	private boolean candidateOnly;
+
+	void collectCharacters(LmdbCharacterSummary characters) {
+		this.characters = characters;
+	}
+
+	LmdbGroupFeatures groupFeatures() {
+		if (groupFeatures != null) {
+			return groupFeatures;
+		}
+		if (groupScratch == null) {
+			groupScratch = new LmdbGroupFeatures();
+		}
+		return groupScratch;
+	}
+
+	void collectGroupFeatures(LmdbGroupFeatures features) {
+		groupFeatures = features;
+		datatypeFunded = features != null;
+	}
+
+	void collectFundedGroupFeatures(LmdbGroupMasks masks) {
+		groupFeatures = masks == null ? null : groupFeatures();
+		datatypeFunded = masks != null && masks.hasDatatype();
+	}
+
+	private boolean needsDatatype() {
+		return datatypeFunded && (groupFeatures.unknown & (1 << LmdbGroupFeatures.DATATYPE)) == 0;
+	}
+
+	void collectLanguages(LmdbLanguageHistogram languages) {
+		this.languages = languages;
+	}
+
 	void collectRuns(LmdbLexicalRuns.Builder builder) {
 		runs = builder;
 	}
 
+	// Each absent bit certifies a whole Unicode scalar range. Bits 10 through 15 are the highest
+	// set bit of a BMP scalar. Bit 16 covers every supplementary scalar. Keep the current term
+	// across reset so a continuation contributes to every page on which it occurs.
+	int absentBands() {
+		return ~pageBands & 0x1fc00;
+	}
+
+	// The lowest populated band receives the group's byte. Other bands retain the page proof.
+	int scalarSlices() {
+		int band = Integer.numberOfTrailingZeros(pageBands & 0x1fc00);
+		if (band > 16) {
+			return 0;
+		}
+		int result = 0;
+		for (int bits = pageBins[band - 10]; bits != 0; bits &= bits - 1) {
+			result |= 1 << (Integer.numberOfTrailingZeros(bits) >>> 2);
+		}
+		return result;
+	}
+
+	int pageSlices() {
+		int active = pageBands >>> 10;
+		int present = 0;
+		for (int bands = active; bands != 0; bands &= bands - 1) {
+			int band = Integer.numberOfTrailingZeros(bands);
+			for (int bits = pageBins[band]; bits != 0; bits &= bits - 1) {
+				present |= LmdbPageSummaries.sliceBit(active, band, Integer.numberOfTrailingZeros(bits));
+			}
+		}
+		return present;
+	}
+
+	long prefixWord(int word) {
+		return pagePrefixes[word];
+	}
+
 	void reset() {
+		incompletePage = false;
+		datatypeOnlyPage = false;
+		if (groupFeatures != null) {
+			groupFeatures.reset();
+		}
 		if (runs != null) {
 			runs.reset();
 		}
@@ -88,6 +228,16 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			tagWeights[seenTags[--tagCount]] = 0;
 		}
 		firstUnits = Long.MIN_VALUE;
+		pageBands = 0;
+		Arrays.fill(pageBins, 0);
+		Arrays.fill(pagePrefixes, 0);
+		if (collectPairs) {
+			Arrays.fill(pagePairs, 0L);
+			if (asciiGrams != null) {
+				// A rejected page may have stopped before its masks were consumed.
+				asciiGrams.clear();
+			}
+		}
 		lastUnits = 0;
 		languageMin = languageMax = 0;
 		shortest = Integer.MAX_VALUE;
@@ -115,23 +265,107 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		reader.endWindow();
 	}
 
+	// Called after writing the page facts. A mixed page contributes only to candidate
+	// postings, never to the page extrema, language histogram or compressed literal runs.
+	boolean collectMixedLiteral(long id, long weight, LmdbCharacterSummary summary) throws IOException {
+		if (!prepare(id, false, summary.hasCompactPostings())) {
+			return false;
+		}
+		if (units > MAX_UNITS && summary.deferOversized(id)) {
+			return false;
+		}
+		summary.add(id, current, units, points, weight);
+		return true;
+	}
+
+	// The restored page and character statistics are still valid. Only feed the replacement posting builder.
+	int collectPostings(long id, long weight, LmdbTrigramIndex postings) throws IOException {
+		return collectPostings(id, weight, postings, false);
+	}
+
+	// STR candidates only. Never infer page facts or string compatibility from these postings.
+	// On failure the owner must include this ID as an exception or decline coverage.
+	int collectStrPostings(long id, long weight, LmdbTrigramIndex postings) throws IOException {
+		if (weight <= 0 || runs != null) {
+			return -1;
+		}
+		return collectPostings(id, weight, postings, true);
+	}
+
+	private int collectPostings(long id, long weight, LmdbTrigramIndex postings, boolean typedCandidates)
+			throws IOException {
+		if (!prepare(id, false, typedCandidates) || units > current.length) {
+			return -1;
+		}
+		postings.add(id, current, units, weight);
+		return points;
+	}
+
+	int collectAnchors(long id, LmdbTrigramIndex postings, LmdbTrigramIndex.AnchorReplay replay) throws IOException {
+		if (!prepare(id, false, false) || units > current.length) {
+			return -1;
+		}
+		postings.addAnchors(id, current, units, replay.ordinary(), replay.regions());
+		return points;
+	}
+
+	int collectCompact(long id, LmdbCompactLiteralPostings postings) throws IOException {
+		if (!prepare(id, false, true) || units > current.length || !postings.add(id, current, units)) {
+			return -1;
+		}
+		return points;
+	}
+
 	boolean acceptIri(long id) throws IOException {
 		if (id <= 0 || ValueIds.getIdType(id) != ValueIds.T_URI || !prepare(id, true) || units > MAX_UNITS) {
 			return false;
 		}
-		reduce(id, minId == 0);
+		reduce(id, minId == 0, this);
 		return true;
 	}
 
-	private boolean prepare(long id, boolean asIri) throws IOException {
+	// Equal heap heads can consume the decoded Java characters before the source advances.
+	// Keep our own current value and namespace cache intact, copying only winners.
+	boolean acceptSharedIri(long id, LmdbLexicalAccumulator source) throws IOException {
+		if (source.reader != reader || !source.iri || source.lastId != id || id <= 0
+				|| source.units > MAX_UNITS || source.unavailable) {
+			return acceptIri(id);
+		}
+		if (!beginRow()) {
+			return false;
+		}
+		if (source.units > current.length) {
+			grow();
+		}
+		sharedIriRows++;
+		reduce(id, minId == 0, source);
+		return true;
+	}
+
+	private boolean beginRow() {
 		missingRecord = false;
-		if (unavailable || ((dictionaryReads + inlineReads + repeats) & 127) == 0 && stopped()) {
+		return !unavailable && (((dictionaryReads + inlineReads + repeats + sharedIriRows) & 127) != 0 || !stopped());
+	}
+
+	private boolean prepare(long id, boolean asIri) throws IOException {
+		return prepare(id, asIri, false);
+	}
+
+	private boolean prepare(long id, boolean asIri, boolean typedCandidates) throws IOException {
+		return prepare(id, asIri, typedCandidates, false);
+	}
+
+	private boolean prepare(long id, boolean asIri, boolean typedCandidates, boolean datatypeOnly) throws IOException {
+		if (!beginRow()) {
 			return false;
 		}
 		if (id == 0) {
 			return false;
 		}
 		if (id == lastId && asIri == iri) {
+			if (candidateOnly && !typedCandidates) {
+				return false;
+			}
 			// A continuation may start with a borrowed record from the previous page.
 			if (!iri && runs != null) {
 				runs.decline();
@@ -140,21 +374,339 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		} else {
 			lastId = 0;
 			iri = asIri;
+			allowTyped = typedCandidates;
+			allowDatatypeOnly = datatypeOnly;
+			candidateOnly = false;
+			datatypeReference = 0;
+			customDatatypeBit = -1;
 			if (!iri) {
 				namespaceId = 0;
 			}
 			if (!(iri ? loadDictionary(id) : load(id))) {
 				return false;
 			}
-			lastId = id;
+			// A header-only read must never satisfy a later request for the lexical form.
+			lastId = datatypeOnly && datatypeOnlyPage ? 0 : id;
 		}
 		return true;
 	}
 
+	// Match exactly the stored bytes used by LmdbLanguageHistogram. A directional
+	// or unsupported tag cannot be interpreted as an untagged string.
+	int matchLanguage(long id, String expected) throws IOException {
+		weightsOnly = true;
+		try {
+			if (!prepare(id, false)) {
+				return -1;
+			}
+			int length = languageTagLength();
+			if (length < 0 || length > 63) {
+				return -1;
+			}
+			if (length != expected.length()) {
+				return 0;
+			}
+			for (int i = 0; i < length; i++) {
+				if (tag[i] != expected.charAt(i)) {
+					return 0;
+				}
+			}
+			return 1;
+		} finally {
+			weightsOnly = false;
+		}
+	}
+
+	boolean accumulateLexicalWeights(long id, long weight, LmdbLexicalWeightDelta delta, int predicate, int row)
+			throws IOException {
+		weightsOnly = true;
+		try {
+			return prepare(id, false) && units <= current.length
+					&& delta.add(predicate, row, current, units, points, weight);
+		} finally {
+			weightsOnly = false;
+		}
+	}
+
+	boolean reweightPredicate(long id, long delta, LmdbLanguageHistogram histogram, LmdbCharacterSummary summary)
+			throws IOException {
+		return prepare(id, false) && adjustPredicate(delta, histogram, summary);
+	}
+
+	private boolean adjustPredicate(long delta, LmdbLanguageHistogram histogram, LmdbCharacterSummary summary) {
+		if (histogram != null && !histogram.adjust(tag, languageTagLength(), delta)) {
+			return false;
+		}
+		if (summary != null) {
+			summary.reweight(current, units, points, delta);
+		}
+		return true;
+	}
+
+	// A fold may retain all unweighted facts when both pages contain the identical root sequence.
+	// Only the changed roots need dictionary access. Page degrees and code point counts fit in ints.
+	boolean reweight(long id, long delta, long[] words, LmdbLanguageHistogram histogram) throws IOException {
+		if (!prepare(id, false) || words[5] < 0) {
+			return false;
+		}
+		long change = delta * points;
+		if (words[5] < -change || change > Long.MAX_VALUE - words[5]) {
+			return false;
+		}
+		return adjustPredicate(delta, histogram, characters) && adjustPageWeights(delta, words);
+	}
+
+	// The logical update has already been applied to the predicate. Only subtract the
+	// old physical contribution from an unpublished copy of the page.
+	boolean removeBoundaryRoot(long id, long weight, long[] words) throws IOException {
+		if (weight <= 0 || !prepare(id, false) || words[5] < weight * points) {
+			return false;
+		}
+		// A mixed page might lose its only language tag. Require proof that all
+		// remaining values are tagged if the removed value was tagged.
+		if (language && words[8] == 0) {
+			return false;
+		}
+		// Prefix and length bounds and character masks still enclose the subset.
+		// Winner IDs, in contrast, must actually occur on the new page.
+		if (words[0] == id || words[1] == id) {
+			words[0] = 0;
+			words[1] = -1;
+		}
+		if (words[8] == id || words[9] == id) {
+			words[8] = words[9] = 0;
+		}
+		return adjustPageWeights(-weight, words);
+	}
+
+	private boolean adjustPageWeights(long delta, long[] words) {
+		words[5] += delta * points;
+		if (words[6] < 0 && language && tagSize == 2) {
+			int code = tagCode();
+			if (code >= 0) {
+				// The retained four need not remain the most common. A full table never proves
+				// absence, and a saturated counter remains unknown even after a deletion.
+				for (int i = 0; i < 4; i++) {
+					int word = 10 + i / 2;
+					int shift = (1 - i % 2) * 32;
+					int entry = (int) (words[word] >>> shift);
+					if (entry != 0 && (entry & 1023) == code) {
+						int limit = (1 << 22) - 1;
+						long count = entry >>> 10;
+						if (count != limit) {
+							long updated = Math.min(limit, count + delta);
+							if (updated < 0) {
+								return false;
+							}
+							if (updated == 0) {
+								return removePageTag(words, i);
+							}
+							words[word] = (words[word] & ~(0xffffffffL << shift))
+									| ((updated << 10 | code) << shift);
+						}
+						break;
+					}
+				}
+			}
+		}
+		return true;
+	}
+
+	private static boolean removePageTag(long[] words, int slot) {
+		// An empty entry proves every remaining tag is listed. A full table may omit
+		// other tags, so it cannot acquire a hole without recomputing the page.
+		if ((int) words[11] != 0) {
+			return false;
+		}
+		// The three possible entries are packed high half first across words 10 and 11.
+		long third = words[11] >>> 32;
+		if (slot == 0) {
+			words[10] = words[10] << 32 | third;
+		} else if (slot == 1) {
+			words[10] = words[10] & 0xffffffff00000000L | third;
+		}
+		words[11] = 0;
+		return true;
+	}
+
+	private int languageTagLength() {
+		return language ? (tagSize == 0 || directional ? -1 : tagSize) : 0;
+	}
+
+	private int tagCode() {
+		int a = tag[0] - 'a';
+		int b = tag[1] - 'a';
+		return a >= 0 && a < 26 && b >= 0 && b < 26 ? a * 26 + b : -1;
+	}
+
+	// Keep collecting the other literal roots, but never publish page facts across a skipped value.
+	boolean deferInlineException() {
+		if (characters != null && characters.admitMixedPage(1)) {
+			unknownGroupFeatures();
+			incompletePage = true;
+			missingRecord = false;
+			return !unavailable && !stopped();
+		}
+		return false;
+	}
+
+	boolean hasUnprovenLiterals() {
+		return incompletePage;
+	}
+
+	private void unknownGroupFeatures() {
+		if (groupFeatures != null) {
+			groupFeatures.unknown = (1 << (LmdbGroupFeatures.SUFFIX + 1)) - 1;
+		}
+	}
+
+	// The original dictionary window is still pinned here. Keep the bit with lastId for continuations.
+	void resolveGroupDatatype() throws IOException {
+		if (datatypeReference != 0) {
+			customDatatypeBit = reader.lexicalDatatypeBit(datatypeReference);
+		}
+	}
+
+	private void recordGroupFeatures() {
+		groupFeatures.language(tag, languageTagLength());
+		recordGroupDatatype();
+		groupFeatures.endpoints(current, units);
+	}
+
+	private void recordGroupDatatype() {
+		CoreDatatype type = datatype;
+		if (language) {
+			type = directional ? CoreDatatype.RDF.DIRLANGSTRING : CoreDatatype.RDF.LANGSTRING;
+		} else if (!candidateOnly) {
+			type = CoreDatatype.XSD.STRING;
+		}
+		if (type == CoreDatatype.NONE) {
+			groupFeatures.recordDatatypeBit(customDatatypeBit);
+		} else {
+			groupFeatures.datatype(type.getIri().stringValue());
+		}
+	}
+
+	// Never join the last scalar of one literal with the first of another. Both mask families
+	// cover the same page, including a continuation whose decoder result has been reused.
+	private void recordPairs() {
+		if (units > MAX_UNITS) {
+			Arrays.fill(pagePairs, -1L);
+			return;
+		}
+		if (asciiGrams != null && asciiGrams.accept(current, units)) {
+			return;
+		}
+		int olderLower = -1;
+		int lastLower = -1;
+		int previous = -1;
+		int lower = -1;
+		for (int i = 0; i < units;) {
+			int point = Character.codePointAt(current, i, units);
+			i += Character.charCount(point);
+			if (previous >= 0) {
+				int bit = NativeLexicalProbe.pairHash(previous, point);
+				pagePairs[bit >>> 6] |= 1L << bit;
+			}
+			// English and ROOT expand dotted I and select one of two contextual forms for
+			// capital sigma. Record both possible sigma edges, including adjacent capitals.
+			int next = point < 128 ? (point >= 'A' && point <= 'Z' ? point + 32 : point) : Character.toLowerCase(point);
+			if (olderLower >= 0) {
+				int bit = NativeLexicalProbe.lowerTrigramHash(olderLower, lastLower, next);
+				pagePairs[bit >>> 6] |= 1L << bit;
+			}
+			olderLower = lastLower;
+			lastLower = next;
+			recordLower(lower, next);
+			if (previous == 'Σ') {
+				recordLower('ς', next);
+			}
+			if (point == 'Σ') {
+				recordLower(lower, 'ς');
+				if (previous == 'Σ') {
+					recordLower('ς', 'ς');
+				}
+			} else if (point == 'İ') {
+				recordLower(next, 0x0307);
+				next = 0x0307;
+			}
+			previous = point;
+			lower = next;
+		}
+	}
+
+	private void recordLower(int left, int right) {
+		int scalar = NativeLexicalProbe.scalarHash(right);
+		pagePairs[NativeLexicalProbe.LOWER_SCALAR_WORD + (scalar >>> 6)] |= 1L << scalar;
+		if (left >= 0) {
+			int bit = NativeLexicalProbe.pairHash(left, right);
+			pagePairs[NativeLexicalProbe.LOWER_PAIR_WORD + (bit >>> 6)] |= 1L << bit;
+		}
+	}
+
+	// Equal sparse heads on one pinned reader may borrow decoded text. Each lane still validates
+	// its own record header and copies its run bytes inside its own reader callback.
+	boolean acceptSharedLiteral(long id, long weight, LmdbLexicalAccumulator source) throws IOException {
+		if (source.reader != reader || source.lastId != id || source.iri || source.candidateOnly
+				|| source.units > MAX_UNITS || source.unavailable || !ValueIds.isLiteralReference(id)) {
+			return accept(id, weight);
+		}
+		sharedLiteral = source;
+		try {
+			return accept(id, weight);
+		} finally {
+			sharedLiteral = null;
+		}
+	}
+
 	boolean accept(long id, long weight) throws IOException {
 		runWeight = weight;
-		if (weight < 0 || !prepare(id, false)) {
+		boolean compact = weight > 0 && characters != null && characters.hasCompactPostings();
+		if (weight < 0 || !prepare(id, false, compact, weight > 0 && !compact && needsDatatype())) {
+			unknownGroupFeatures();
 			return false;
+		}
+		if (datatypeOnlyPage) {
+			// Stop feeding ordinary statistics and postings where the string pass would have stopped.
+			// Only complete datatype evidence may survive. Abandon the walk if the cache refused it.
+			recordGroupDatatype();
+			return (groupFeatures.unknown & (1 << LmdbGroupFeatures.DATATYPE)) == 0;
+		}
+		if (corrections != null && weight > 0 && corrections.changes.contains(id)
+				&& (units > MAX_UNITS || !corrections.correctionIndex.add(id, current, units))) {
+			corrections.discardCorrectionIndex();
+			corrections = null;
+		}
+		if (groupFeatures != null) {
+			recordGroupFeatures();
+		}
+		if (units > MAX_UNITS && weight > 0 && characters != null && characters.deferOversized(id)) {
+			incompletePage = true;
+			return true;
+		}
+		// STR uses the stored lexical form even for a decimal or geometry. Its postings cannot certify
+		// string operations, extrema, language counts or runs on this page.
+		if (candidateOnly) {
+			incompletePage = true;
+			characters.add(id, current, units, points, weight);
+			return true;
+		}
+		if (collectPairs && units > 0) {
+			recordPairs();
+		}
+		pageBands |= termBands;
+		if (termBands != 0) {
+			for (int bands = termBands >>> 10; bands != 0; bands &= bands - 1) {
+				int band = Integer.numberOfTrailingZeros(bands);
+				pageBins[band] |= termBins[band];
+			}
+			for (int i = 0; i < 4; i++) {
+				pagePrefixes[i] |= termPrefixes[i];
+			}
+			for (long words = touchedHashWords; words != 0; words &= words - 1) {
+				int at = 4 + Long.numberOfTrailingZeros(words);
+				pagePrefixes[at] |= termPrefixes[at];
+			}
 		}
 		boolean first = shortest == Integer.MAX_VALUE;
 		if (units != 0) {
@@ -183,11 +735,16 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		} else {
 			languageMin = languageMax = 0;
 		}
+		if (characters != null && weight > 0) {
+			// A continuation can repeat the previous page's final root only at the start.
+			characters.add(id, current, units, points, weight, !first);
+		}
+		if (languages != null && weight > 0) {
+			languages.add(tag, languageTagLength(), weight);
+		}
 		if (language && tagSize == 2 && weight > 0) {
-			int a = tag[0] - 'a';
-			int b = tag[1] - 'a';
-			if (a >= 0 && a < 26 && b >= 0 && b < 26) {
-				int code = a * 26 + b;
+			int code = tagCode();
+			if (code >= 0) {
 				if (tagWeights[code] == 0) {
 					seenTags[tagCount++] = (short) code;
 				}
@@ -213,22 +770,22 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			}
 			return true;
 		}
-		reduce(id, first);
+		reduce(id, first, this);
 		return true;
 	}
 
-	private void reduce(long id, boolean first) {
-		if (first || id != minId && compare(minPrefix, minimum, minUnits) < 0) {
+	private void reduce(long id, boolean first, LmdbLexicalAccumulator value) {
+		if (first || id != minId && value.compare(minPrefix, minimum, minUnits) < 0) {
 			minId = id;
-			minPrefix = prefix;
-			minUnits = units;
-			System.arraycopy(current, 0, minimum, 0, units);
+			minPrefix = value.prefix;
+			minUnits = value.units;
+			System.arraycopy(value.current, 0, minimum, 0, value.units);
 		}
-		if (first || id != maxId && compare(maxPrefix, maximum, maxUnits) > 0) {
+		if (first || id != maxId && value.compare(maxPrefix, maximum, maxUnits) > 0) {
 			maxId = id;
-			maxPrefix = prefix;
-			maxUnits = units;
-			System.arraycopy(current, 0, maximum, 0, units);
+			maxPrefix = value.prefix;
+			maxUnits = value.units;
+			System.arraycopy(value.current, 0, maximum, 0, value.units);
 		}
 	}
 
@@ -240,6 +797,13 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		// Equal padded prefixes can still differ in length when one label contains a NUL.
 		int common = Math.min(4, Math.min(units, length));
 		return Arrays.compare(current, common, units, winner, common, length);
+	}
+
+	void collectPageWinners() {
+		if (languages != null) {
+			languages.page(languageMin, lowTag, lowSize, minimum, minUnits,
+					languageMax, highTag, highSize, maximum, maxUnits);
+		}
 	}
 
 	void write(long[] target, int offset) {
@@ -356,7 +920,8 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		}
 		datatype = ValueIds.coreDatatypeOfCoreLiteral(id);
 		if (ValueIds.isCoreLiteralReference(id) && (!format.usesCoreDatatypeLiteralReferences()
-				|| datatype != CoreDatatype.XSD.STRING && datatype != CoreDatatype.RDF.LANGSTRING
+				|| datatype == CoreDatatype.NONE
+				|| !allowTyped && datatype != CoreDatatype.XSD.STRING && datatype != CoreDatatype.RDF.LANGSTRING
 						&& datatype != CoreDatatype.RDF.DIRLANGSTRING)) {
 			return false;
 		}
@@ -391,7 +956,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		return record.kind() == ValueStoreRecordView.Kind.LITERAL
 				&& eligible(record.referenceId(), record.direction(), record.languageByteLength())
 				&& readTag(0, record.languageByteLength(), record)
-				&& scan(0, record.lexicalByteLength(), record, 0);
+				&& (allowDatatypeOnly && datatypeOnlyPage || scan(0, record.lexicalByteLength(), record, 0));
 	}
 
 	@Override
@@ -437,7 +1002,7 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			return false;
 		}
 		offset += tag;
-		return scan(address + offset, length - offset, null, 0);
+		return allowDatatypeOnly && datatypeOnlyPage || scan(address + offset, length - offset, null, 0);
 	}
 
 	private boolean readIri(long namespace, long address, int size, ValueStoreRecordVisitor.Record record)
@@ -489,21 +1054,93 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 			return datatype == CoreDatatype.NONE
 					|| datatype == (direction == 0 ? CoreDatatype.RDF.LANGSTRING : CoreDatatype.RDF.DIRLANGSTRING);
 		}
-		return direction == 0
-				&& (datatype == CoreDatatype.XSD.STRING || datatype == CoreDatatype.NONE && reference == 0);
+		if (direction != 0) {
+			return false;
+		}
+		if (datatype == CoreDatatype.XSD.STRING || datatype == CoreDatatype.NONE && reference == 0) {
+			return true;
+		}
+		if (allowDatatypeOnly && !datatypeOnlyPage && datatype == CoreDatatype.NONE) {
+			// The reference was validated above. Its IRI is resolved under this same dictionary lease.
+			datatypeOnlyPage = true;
+			incompletePage = true;
+			groupFeatures.unknown |= (1 << LmdbGroupFeatures.LANGUAGE) | (1 << LmdbGroupFeatures.PREFIX)
+					| (1 << LmdbGroupFeatures.SUFFIX);
+			if (runs != null) {
+				runs.decline();
+			}
+		}
+		candidateOnly = (allowTyped || allowDatatypeOnly && datatypeOnlyPage) && datatype != CoreDatatype.RDF.LANGSTRING
+				&& datatype != CoreDatatype.RDF.DIRLANGSTRING;
+		if (candidateOnly && datatype == CoreDatatype.NONE && needsDatatype()) {
+			datatypeReference = reference;
+		}
+		return candidateOnly;
 	}
 
 	/** Same scalar and overlong checks as NativeLexicalOps, with decoder state preserved across overlay chunks. */
 	private boolean scan(long address, int size, ValueStoreRecordVisitor.Record record, long packed) {
-		return scan(address, size, record, packed, 0);
+		var source = sharedLiteral;
+		if (source == null || candidateOnly) {
+			return scan(address, size, record, packed, 0);
+		}
+		if (size >= scratch.length && stopped()) {
+			return false;
+		}
+		if (runs != null) {
+			runs.append(address, size, record, packed, runWeight);
+		}
+		// Keep a private copy for continuations after the source lane advances. Copy only
+		// touched prefix words, including those which must be cleared from our previous row.
+		units = source.units;
+		points = source.points;
+		prefix = source.prefix;
+		if (units > current.length) {
+			grow();
+		}
+		System.arraycopy(source.current, 0, current, 0, units);
+		termBands = source.termBands;
+		long words = touchedHashWords | source.touchedHashWords;
+		touchedHashWords = source.touchedHashWords;
+		if (words != 0) {
+			System.arraycopy(source.termBins, 0, termBins, 0, termBins.length);
+			System.arraycopy(source.termPrefixes, 0, termPrefixes, 0, 4);
+			for (; words != 0; words &= words - 1) {
+				int at = 4 + Long.numberOfTrailingZeros(words);
+				termPrefixes[at] = source.termPrefixes[at];
+			}
+		}
+		return true;
+	}
+
+	private void grow() {
+		current = Arrays.copyOf(current, MAX_UNITS);
+		minimum = Arrays.copyOf(minimum, MAX_UNITS);
+		maximum = Arrays.copyOf(maximum, MAX_UNITS);
 	}
 
 	private boolean scan(long address, int size, ValueStoreRecordVisitor.Record record, long packed, int length) {
-		if (iri && size > (MAX_UNITS - length) * 3) {
+		// UTF-8 needs at most three bytes per UTF-16 unit. Ordinary page summaries still
+		// need the full scalar count of oversized literals, but signed weights require all units.
+		if ((iri || weightsOnly) && size > (MAX_UNITS - length) * 3) {
 			return false;
+		}
+		// Each UTF-8 byte adds at most one UTF-16 unit. Preserve the cached IRI namespace and both page winners.
+		if (current.length < MAX_UNITS && size > current.length - length) {
+			grow();
 		}
 		int count = 0;
 		int point = 0;
+		int bands = 0;
+		// A repeated key can span pages. Only a fresh decode clears its contribution.
+		if (touchedHashWords != 0) {
+			Arrays.fill(termPrefixes, 0, 4, 0L);
+			Arrays.fill(termBins, 0);
+			for (long words = touchedHashWords; words != 0; words &= words - 1) {
+				termPrefixes[4 + Long.numberOfTrailingZeros(words)] = 0;
+			}
+			touchedHashWords = 0;
+		}
 		int pending = 0;
 		int minimum = 0;
 		for (int base = 0; base < size;) {
@@ -544,6 +1181,17 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 							|| point >= Character.MIN_SURROGATE && point <= Character.MAX_SURROGATE) {
 						return false;
 					}
+					if (point >= 0x400) {
+						int band = 31 - Integer.numberOfLeadingZeros(Math.min(point, 0x10000));
+						bands |= 1 << band;
+						termBins[band - 10] |= 1 << LmdbPageSummaries.scalarBin(point, band);
+						int high = LmdbPageSummaries.scalarPrefix(point);
+						termPrefixes[high >>> 6] |= 1L << high;
+						int hash = LmdbPageSummaries.scalarHash(point);
+						int word = hash >>> 6;
+						touchedHashWords |= 1L << word;
+						termPrefixes[4 + word] |= 1L << hash;
+					}
 				} else if (b < 0x80) {
 					point = b;
 				} else if (b >= 0xc2 && b <= 0xf4) {
@@ -564,18 +1212,22 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 				count++;
 			}
 			base += chunk;
+			if (weightsOnly && size - base > (MAX_UNITS - length) * 3) {
+				return false;
+			}
 		}
 		if (pending != 0) {
 			return false;
 		}
 		if (!iri && runs != null) {
-			if (length > MAX_UNITS) {
+			if (candidateOnly || length > MAX_UNITS) {
 				runs.decline();
 			} else {
 				runs.append(address, size, record, packed, runWeight);
 			}
 		}
 		units = length;
+		termBands = bands;
 		points = count;
 		prefix = 0;
 		for (int i = 0; i < Math.min(length, 4); i++) {
@@ -609,6 +1261,18 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		return repeats;
 	}
 
+	long sharedIriRows() {
+		return sharedIriRows;
+	}
+
+	long recordReuses() {
+		return reader.lexicalRecordReuses();
+	}
+
+	void addScanWorkTo(ValueStore.LexicalScanWork total) {
+		total.add(reader.lexicalWork);
+	}
+
 	long seeks() {
 		return reader.seeks();
 	}
@@ -619,6 +1283,11 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 
 	@Override
 	public void close() {
+		if (asciiCharge != null) {
+			asciiGrams = null;
+			asciiCharge.close();
+			asciiCharge = null;
+		}
 		reader.close();
 	}
 }

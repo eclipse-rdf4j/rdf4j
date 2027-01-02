@@ -20,9 +20,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.when;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.math.BigInteger;
 import java.util.HashMap;
 import java.util.List;
@@ -37,12 +42,291 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime.AllocationDeniedException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class NativeBoundedReducerTest {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void repeatedOrderedMarkersSpillAndRefundOnDrainOrCancellation(boolean cancel) {
+		var source = source();
+		when(source.hasCanonicalIds()).thenReturn(true);
+		var context = new AggContext(source, true);
+		AggregateSpec[] specs = { AggregateSpec.slot("first", 1, false, AggKind.SAMPLE) };
+		int[] groups = { 0 };
+		var iteration = new NativeGroupIteration(source, SlotPlan.empty(), layout(), groups, specs, true,
+				EmptyBindingSet.getInstance(), null, null, false, null);
+		var prior = LmdbNativeHashJoin.queryMemoryOverride;
+		var manager = LmdbQueryMemoryManager.createForTesting(2L << 20, 2L << 20);
+		String previous = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
+		long created = NativeSpillSort.SPILL_RUNS.get(), deleted = NativeSpillSort.DELETED_RUNS.get();
+		long merged = NativeSpillSort.MERGED_RUNS.get(), reclaimed = NativeSpillSort.DELETED_MERGED_RUNS.get();
+		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "16384");
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		try {
+			RowState row = row(source);
+			try (var table = new NativeTypedGroupStore(groups, specs, context, row, null, true, true)) {
+				// Mimic reverse worker delivery. Most rows are empty updates for an existing group.
+				for (int i = 8191; i >= 0; --i) {
+					int mark = row.mark();
+					assertTrue(row.bind(0, i % 2 == 0 ? 20L : 10L));
+					if (i == 2 || i == 8190) {
+						assertTrue(row.bind(1, i));
+					}
+					table.addOrdered(row, 7L, i / 32, i % 32);
+					row.rollback(mark);
+				}
+				assertTrue(NativeSpillSort.SPILL_RUNS.get() > created);
+				if (cancel) {
+					row.cancellation.requestCancellation();
+					assertThrows(KernelQueryCancelledException.class, () -> table.cursor(iteration));
+				} else {
+					try (var cursor = table.cursor(iteration)) {
+						var first = cursor.next().toBindingSet();
+						assertEquals(20L, ((Literal) first.getValue("group")).longValue());
+						assertEquals(2L, ((Literal) first.getValue("first")).longValue());
+						var second = cursor.next().toBindingSet();
+						assertEquals(10L, ((Literal) second.getValue("group")).longValue());
+						assertFalse(second.hasBinding("first"));
+						assertNull(cursor.next());
+					}
+				}
+			}
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = prior;
+			restore(NativeCountGroupStore.MAX_BYTES_PROPERTY, previous);
+			context.close();
+			iteration.close();
+		}
+		assertTrue(manager.peakUsedBytes() > 0L && manager.peakUsedBytes() <= manager.perQueryMaxBytes());
+		assertEquals(0L, manager.usedBytes());
+		assertEquals(NativeSpillSort.SPILL_RUNS.get() - created, NativeSpillSort.DELETED_RUNS.get() - deleted);
+		assertEquals(NativeSpillSort.MERGED_RUNS.get() - merged, NativeSpillSort.DELETED_MERGED_RUNS.get() - reclaimed);
+	}
+
+	@Test
+	void weightedExtremaNeedOnlyEncounterAndOutputSorts() {
+		var source = source();
+		when(source.hasCanonicalIds()).thenReturn(true);
+		AggContext context = new AggContext(source, true);
+		AggregateSpec[] specs = {
+				AggregateSpec.slot("min", 1, false, AggKind.MIN),
+				AggregateSpec.slot("max", 1, false, AggKind.MAX),
+				AggregateSpec.slot("first", 1, false, AggKind.SAMPLE) };
+		int[] groups = { 0 };
+		var iteration = new NativeGroupIteration(source, SlotPlan.empty(), layout(), groups, specs, true,
+				EmptyBindingSet.getInstance(), null, null, false, null);
+		RowState row = row(source);
+		long before = NativeSortBuffer.SORTS.get();
+		long packed = NativeSortBuffer.PACKED_ROWS.get();
+		try (var table = new NativeTypedGroupStore(groups, specs, context, row, null, true, false)) {
+			// Later workers deliver first. The logical root/local pair determines SAMPLE and group order.
+			for (long[] event : new long[][] { { 10, 7, 2, 0 }, { 20, 5, 1, 1 }, { 20, 9, 1, 0 }, { 10, 4, 2, 1 } }) {
+				int mark = row.mark();
+				assertTrue(row.bind(0, event[0]));
+				assertTrue(row.bind(1, event[1]));
+				table.addOrdered(row, 3L, event[2], event[3]);
+				row.rollback(mark);
+			}
+			try (var cursor = table.cursor(iteration)) {
+				for (long[] expected : new long[][] { { 20, 5, 9, 9 }, { 10, 4, 7, 7 } }) {
+					var result = cursor.next().toBindingSet();
+					assertEquals(expected[0], ((Literal) result.getValue("group")).longValue());
+					assertEquals(expected[1], ((Literal) result.getValue("min")).longValue());
+					assertEquals(expected[2], ((Literal) result.getValue("max")).longValue());
+					assertEquals(expected[3], ((Literal) result.getValue("first")).longValue());
+				}
+				assertNull(cursor.next());
+			}
+			assertEquals(2L, NativeSortBuffer.SORTS.get() - before);
+			assertEquals(4L * 3 + 2, NativeSortBuffer.PACKED_ROWS.get() - packed);
+		} finally {
+			context.close();
+			iteration.close();
+		}
+	}
+
+	@Test
+	void residentExtremaCarryGroupIdentityButEmptyGroupsStillNeedMarkers() {
+		var source = source();
+		when(source.hasCanonicalIds()).thenReturn(true);
+		var context = new AggContext(source, true);
+		AggregateSpec[] specs = { AggregateSpec.slot("max", 1, false, AggKind.MAX) };
+		int[] groups = { 0 };
+		var iteration = new NativeGroupIteration(source, SlotPlan.empty(), layout(), groups, specs, true,
+				EmptyBindingSet.getInstance(), null, null, false, null);
+		RowState row = row(source);
+		long packed = NativeSortBuffer.PACKED_ROWS.get();
+		try (var table = new NativeTypedGroupStore(groups, specs, context, row, null, true, true)) {
+			for (long[] event : new long[][] { { 20, 5 }, { 10 }, { 20, 9 } }) {
+				int mark = row.mark();
+				assertTrue(row.bind(0, event[0]));
+				if (event.length > 1) {
+					assertTrue(row.bind(1, event[1]));
+				}
+				table.add(row, 7L);
+				row.rollback(mark);
+			}
+			try (var cursor = table.cursor(iteration)) {
+				var first = cursor.next().toBindingSet();
+				assertEquals(20L, ((Literal) first.getValue("group")).longValue());
+				assertEquals(9L, ((Literal) first.getValue("max")).longValue());
+				var second = cursor.next().toBindingSet();
+				assertEquals(10L, ((Literal) second.getValue("group")).longValue());
+				assertFalse(second.hasBinding("max"));
+				assertNull(cursor.next());
+			}
+			// One checkpoint, one empty marker, two outputs.
+			assertEquals(4L, NativeSortBuffer.PACKED_ROWS.get() - packed);
+		} finally {
+			context.close();
+			iteration.close();
+		}
+	}
+
+	@Test
+	void residentCheckpointRetainsFirstLanguageSpellingAcrossOrderedSpill() {
+		var source = source();
+		var factory = SimpleValueFactory.getInstance();
+		var firstKey = factory.createLiteral("label", "EN");
+		var laterKey = factory.createLiteral("label", "en");
+		assertEquals(firstKey, laterKey);
+		when(source.lazyValue(20L)).thenReturn(firstKey);
+		when(source.lazyValue(eq(20L), anyInt())).thenReturn(firstKey);
+		when(source.lazyValue(30L)).thenReturn(laterKey);
+		when(source.lazyValue(eq(30L), anyInt())).thenReturn(laterKey);
+		var context = new AggContext(source, true);
+		AggregateSpec[] specs = { AggregateSpec.slot("max", 1, false, AggKind.MAX) };
+		int[] groups = { 0 };
+		var iteration = new NativeGroupIteration(source, SlotPlan.empty(), layout(), groups, specs, true,
+				EmptyBindingSet.getInstance(), null, null, false, null);
+		var prior = LmdbNativeHashJoin.queryMemoryOverride;
+		var manager = LmdbQueryMemoryManager.createForTesting(2L << 20, 2L << 20);
+		String previous = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
+		long created = NativeSpillSort.SPILL_RUNS.get(), deleted = NativeSpillSort.DELETED_RUNS.get();
+		long merged = NativeSpillSort.MERGED_RUNS.get(), reclaimed = NativeSpillSort.DELETED_MERGED_RUNS.get();
+		long packed = NativeSortBuffer.PACKED_ROWS.get();
+		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "16384");
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		try {
+			RowState row = row(source);
+			try (var table = new NativeTypedGroupStore(groups, specs, context, row, null, true, true)) {
+				int mark = row.mark();
+				assertTrue(row.bind(0, 20L));
+				assertTrue(row.bind(1, 5L));
+				table.add(row, 7L);
+				row.rollback(mark);
+				assertEquals(packed, NativeSortBuffer.PACKED_ROWS.get(), "first update remains resident");
+				assertTrue(row.bind(0, 10L));
+				table.add(row, 3L);
+				row.rollback(mark);
+
+				// Ordered worker input seals the prefix. Only later spellings supply the winning value.
+				for (int root = 1025; root >= 2; root--) {
+					assertTrue(row.bind(0, 30L));
+					assertTrue(row.bind(1, 9L));
+					table.addOrdered(row, 2L, root, 0L);
+					row.rollback(mark);
+				}
+				assertTrue(NativeSpillSort.SPILL_RUNS.get() > created);
+				try (var cursor = table.cursor(iteration)) {
+					var first = cursor.next().toBindingSet();
+					assertEquals(firstKey, first.getValue("group"));
+					assertEquals("EN", ((Literal) first.getValue("group")).getLanguage().orElseThrow());
+					assertEquals(9L, ((Literal) first.getValue("max")).longValue());
+					var second = cursor.next().toBindingSet();
+					assertEquals(10L, ((Literal) second.getValue("group")).longValue());
+					assertFalse(second.hasBinding("max"));
+					assertNull(cursor.next());
+				}
+			}
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = prior;
+			restore(NativeCountGroupStore.MAX_BYTES_PROPERTY, previous);
+			context.close();
+			iteration.close();
+		}
+		assertEquals(0L, manager.usedBytes());
+		assertEquals(NativeSpillSort.SPILL_RUNS.get() - created, NativeSpillSort.DELETED_RUNS.get() - deleted);
+		assertEquals(NativeSpillSort.MERGED_RUNS.get() - merged, NativeSpillSort.DELETED_MERGED_RUNS.get() - reclaimed);
+	}
+
+	@Test
+	void residentReducersDoNotAllocateSpillCodecs() {
+		var manager = LmdbQueryMemoryManager.createForTesting(65536L, 65536L);
+		AggContext context = new AggContext(source(), true);
+		try (var ledger = manager.openQuery(); var codecs = mockConstruction(NativeSpillValueCodec.class)) {
+			try (var slots = new NativeBoundedReducerValues(2, context, new NativeCancellationToken(), ledger)) {
+				var value = SimpleValueFactory.getInstance().createLiteral(1987);
+				slots.set(0, value);
+				assertEquals(value, slots.get(0));
+				assertNull(slots.get(1));
+				assertTrue(ledger.usedBytes() >= 4096L, "keep spill headroom reserved");
+				assertEquals(0, codecs.constructed().size());
+			}
+			assertEquals(0L, ledger.usedBytes());
+		} finally {
+			context.close();
+		}
+	}
+
+	@Test
+	void spillCodecRoundTripsReplacementsAndRefundsOwnership() {
+		var manager = LmdbQueryMemoryManager.createForTesting(65536L, 65536L);
+		AggContext context = new AggContext(source(), true);
+		String previous = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
+		long created = NativeBoundedReducerValues.SPILL_FILES_CREATED.get();
+		long deleted = NativeBoundedReducerValues.SPILL_FILES_DELETED.get();
+		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "4096");
+		try (var ledger = manager.openQuery()) {
+			try (var slots = new NativeBoundedReducerValues(2, context, new NativeCancellationToken(), ledger)) {
+				var first = payload("first", 1);
+				var second = SimpleValueFactory.getInstance().createLiteral("x", "en");
+				slots.set(0, first);
+				assertEquals(first, slots.get(0));
+				slots.set(0, second);
+				slots.set(1, first);
+				slots.releaseDecoded();
+				assertEquals(second, slots.get(0));
+				assertEquals(first, slots.get(1));
+				assertEquals(2L, NativeBoundedReducerValues.SPILL_FILES_CREATED.get() - created);
+				slots.set(1, null);
+				assertNull(slots.get(1));
+			}
+			assertEquals(2L, NativeBoundedReducerValues.SPILL_FILES_DELETED.get() - deleted);
+			assertEquals(0L, ledger.usedBytes());
+		} finally {
+			restore(NativeCountGroupStore.MAX_BYTES_PROPERTY, previous);
+			context.close();
+		}
+	}
+
+	@Test
+	void failedFirstSpillWriteClosesReducerAndRefundsFile() {
+		var manager = LmdbQueryMemoryManager.createForTesting(65536L, 65536L);
+		AggContext context = new AggContext(source(), true);
+		String previous = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
+		long deleted = NativeBoundedReducerValues.SPILL_FILES_DELETED.get();
+		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "4096");
+		try (var ledger = manager.openQuery();
+				var codecs = mockConstruction(NativeSpillValueCodec.class,
+						(codec, creation) -> doThrow(new IOException("write failed")).when(codec).write(any(), any()));
+				var slots = new NativeBoundedReducerValues(1, context, new NativeCancellationToken(), ledger)) {
+			var failure = assertThrows(UncheckedIOException.class, () -> slots.set(0, payload("first", 1)));
+			assertEquals("write failed", failure.getCause().getMessage());
+			assertEquals(1, codecs.constructed().size());
+			assertThrows(UncheckedIOException.class, () -> slots.get(0));
+			assertEquals(1L, NativeBoundedReducerValues.SPILL_FILES_DELETED.get() - deleted);
+			assertEquals(0L, ledger.usedBytes());
+		} finally {
+			restore(NativeCountGroupStore.MAX_BYTES_PROPERTY, previous);
+			context.close();
+		}
+	}
+
 	@Test
 	void firstCountArenaRefusalRespectsAggregateSpillScope() {
 		var manager = LmdbQueryMemoryManager.createForTesting(1L, 1L);

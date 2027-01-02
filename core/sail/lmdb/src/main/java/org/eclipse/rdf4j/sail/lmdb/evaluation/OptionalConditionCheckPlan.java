@@ -61,17 +61,7 @@ final class OptionalConditionCheckPlan implements SlotPlan {
 				RowCursor previousProducer = row.expressionProducer;
 				row.demand = NativeRowDemand.FIRST;
 				try {
-					if (right instanceof PatternPlan pattern) {
-						row.expressionProducer = null;
-						checkPattern(pattern, mark);
-					} else {
-						try (RowCursor witness = right.open(row)) {
-							if (row.advance(witness)) {
-								row.expressionProducer = witness;
-								checkConditions();
-							}
-						}
-					}
+					checkWitness(mark);
 				} finally {
 					row.expressionProducer = previousProducer;
 					row.demand = previousDemand;
@@ -80,22 +70,46 @@ final class OptionalConditionCheckPlan implements SlotPlan {
 				return !row.cancellation.isCancellationRequested();
 			}
 
-			private void checkPattern(PatternPlan pattern, int mark) throws IOException {
-				if (probe == null) {
-					probe = row.source.newProbe(row.cursorCancellation());
-					patternCursor = new PatternCursor();
-				}
-				try (PatternCursor cursor = pattern.openRaw(row, probe, patternCursor)) {
-					int probePollTick = 0;
-					long[] quad;
-					while ((quad = cursor.next()) != null && !row.cancellation.isCancellationRequested()) {
-						LmdbNativeProbeDeadline.poll(++probePollTick);
-						if (pattern.bind(quad, row)) {
-							checkConditions();
-							return;
+			private void checkWitness(int mark) throws IOException {
+				AutoCloseable owned = null;
+				Throwable primary = null;
+				try {
+					if (right instanceof PatternPlan pattern) {
+						row.expressionProducer = null;
+						if (probe == null) {
+							probe = row.source.newProbe(row.cursorCancellation());
+							patternCursor = new PatternCursor();
 						}
-						row.rollback(mark);
+						PatternCursor cursor = pattern.openRaw(row, probe, patternCursor);
+						owned = cursor;
+						checkPattern(pattern, cursor, mark);
+					} else {
+						RowCursor witness = right.open(row);
+						owned = witness;
+						if (row.advance(witness)) {
+							row.expressionProducer = witness;
+							checkConditions();
+						}
 					}
+				} catch (IOException | RuntimeException | Error failure) {
+					primary = failure;
+					throw failure;
+				} finally {
+					// A suppression-disabled probe timeout cannot carry a real witness cleanup failure.
+					KernelRuntime.closeCursor(owned, primary);
+				}
+			}
+
+			private void checkPattern(PatternPlan pattern, PatternCursor cursor, int mark) throws IOException {
+				int probePollTick = 0;
+				long[] quad;
+				while ((quad = cursor.next()) != null && !row.cancellation.isCancellationRequested()) {
+					LmdbNativeProbeDeadline.poll(++probePollTick);
+					if (pattern.bind(quad, row)) {
+						checkConditions();
+						return;
+					}
+					row.rollback(mark);
 				}
 			}
 

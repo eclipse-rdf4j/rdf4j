@@ -110,13 +110,15 @@ PY
 fi
 
 benchmark_source="${repo_root}/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/CanonicalIriStorageBenchmark.java"
-java_args=(-Xms512m -Xmx1g -XX:ActiveProcessorCount=2 -XX:+UseG1GC --enable-native-access=ALL-UNNAMED -ea
+vector_option=$("$repo_root/scripts/java-vector-option.sh" java)
+java_args=(${vector_option:+"$vector_option"} -Xms512m -Xmx1g -XX:ActiveProcessorCount=2 -XX:+UseG1GC --enable-native-access=ALL-UNNAMED -ea
     "-Dlogback.configurationFile=${repo_root}/core/sail/lmdb/src/test/resources/logback-test.xml")
 
 # Snapshot each LMDB jar before compilation and measurement. A benchmark class compiled against one CURRENT_VERSION
 # is never reused for the other runtime; the benchmark also validates the selected persisted format at runtime.
 python3 - "${run_root}" "${output_directory}" "${current_classpath_file}" "${format_six_classpath_file}" \
-    "${source_verification}" "${size}" "${warmups}" "${repetitions}" "${benchmark_source}" "${current_format}" <<'PY'
+    "${source_verification}" "${size}" "${warmups}" "${repetitions}" "${benchmark_source}" "${current_format}" \
+    "${java_args[@]}" <<'PY'
 import hashlib
 import json
 import os
@@ -129,7 +131,7 @@ from pathlib import Path
 from zipfile import ZipFile
 
 run, output, current, old = map(Path, sys.argv[1:5])
-verification, size, warmups, repetitions, source, current_format = sys.argv[5:]
+verification, size, warmups, repetitions, source, current_format, *java_args = sys.argv[5:]
 current_format = int(current_format)
 class_name = "org/eclipse/rdf4j/sail/lmdb/ValueStore.class"
 producers = {}
@@ -180,8 +182,7 @@ metadata = {
     "memory_limit_bytes": cgroup("memory.max"), "cpu_quota": cgroup("cpu.max"),
     "java": subprocess.run(["java", "-version"], text=True, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, check=True).stdout.strip(),
-    "jvm_args": ["-Xms512m", "-Xmx1g", "-XX:ActiveProcessorCount=2", "-XX:+UseG1GC",
-                 "--enable-native-access=ALL-UNNAMED", "-ea"],
+    "jvm_args": java_args,
     "values_per_invocation": int(size), "warmup_rounds": int(warmups), "measurement_rounds": int(repetitions),
     "case_order_seed": "0x43414e4f4e + iteration",
     "force_sync": False, "inline_literals": False, "value_overlay": False,

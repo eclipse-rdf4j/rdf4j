@@ -92,6 +92,11 @@ final class LmdbDirectWildcardAdjacency implements NativeLmdbQuerySource.Wildcar
 	}
 
 	@Override
+	public NativeLmdbQuerySource.NativeAdjacency lexicalPlane() {
+		return bound();
+	}
+
+	@Override
 	public long keyCount() {
 		return bound().keyCount();
 	}
@@ -131,6 +136,11 @@ final class LmdbDirectWildcardAdjacency implements NativeLmdbQuerySource.Wildcar
 	@Override
 	public NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor openPageCursor() {
 		return bound().openPageCursor();
+	}
+
+	@Override
+	public boolean hasDeferredCounts() {
+		return bound().hasDeferredCounts();
 	}
 
 	@Override

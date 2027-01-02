@@ -19,6 +19,7 @@ import java.lang.invoke.MethodHandle;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbDictionaryReadTelemetry.Event;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.system.Platform;
 
@@ -67,8 +68,16 @@ final class DictionaryReadAhead {
 			this.advice = advice;
 		}
 
-		private boolean request(long generation, long transaction, long bound, long start, long end) {
-			if (Thread.currentThread().isInterrupted() || busy.get() || !busy.compareAndSet(false, true)) {
+		private boolean request(long generation, long transaction, long bound, long start, long end,
+				LmdbDictionaryReadTelemetry.Reader trace) {
+			if (trace != null) {
+				trace.attempted(end - start);
+			}
+			boolean interrupted = Thread.currentThread().isInterrupted();
+			if (interrupted || busy.get() || !busy.compareAndSet(false, true)) {
+				if (trace != null) {
+					trace.count(interrupted ? Event.AdviceInterrupted : Event.AdviceBusy);
+				}
 				return true;
 			}
 			try {
@@ -94,12 +103,29 @@ final class DictionaryReadAhead {
 				int slot = next;
 				next = (slot + 2) % recent.length;
 				if (from >= to) {
+					if (trace != null) {
+						trace.rejected(Event.AdviceSuppressed, end - start);
+					}
 					recent[slot] = 0;
 					recent[slot + 1] = 0;
 					return true;
 				}
-				if (!advice.request(bound + from, bound + to)) {
+				if (trace != null && end - start != to - from) {
+					trace.clipped(end - start - (to - from));
+				}
+				boolean accepted = false;
+				try {
+					accepted = advice.request(bound + from, bound + to);
+				} finally {
+					if (trace != null && !accepted) {
+						trace.rejected(Event.AdviceFailed, to - from);
+					}
+				}
+				if (!accepted) {
 					return false;
+				}
+				if (trace != null) {
+					trace.issued(bound + from, bound + to);
 				}
 				recent[slot] = from;
 				recent[slot + 1] = to;
@@ -175,13 +201,20 @@ final class DictionaryReadAhead {
 	}
 
 	void advise(Coordinator coordinator) {
+		advise(coordinator, null);
+	}
+
+	void advise(Coordinator coordinator, LmdbDictionaryReadTelemetry.Reader trace) {
 		long start = start();
 		long end = end();
 		if (start >= end) {
+			if (trace != null) {
+				trace.count(Event.AdviceNoRange);
+			}
 			return;
 		}
 		through = end;
-		if (!coordinator.request(generation, transaction, bound, start, end)) {
+		if (!coordinator.request(generation, transaction, bound, start, end, trace)) {
 			// An unavailable OS hint is not a storage failure. Stop hinting for this lease.
 			bound = -1L;
 		}

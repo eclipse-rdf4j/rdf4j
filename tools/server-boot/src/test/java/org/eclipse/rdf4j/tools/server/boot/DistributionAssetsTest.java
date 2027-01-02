@@ -17,15 +17,115 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class DistributionAssetsTest {
 
 	private static final Path SCRIPT = Path.of("src", "main", "dist", "bin", "rdf4j-server.sh");
 	private static final Path LOGBACK = Path.of("src", "main", "dist", "config", "logback-spring.xml");
 	private static final Path APP_PROPS = Path.of("src", "main", "dist", "config", "application.properties");
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	@DisabledOnOs(OS.WINDOWS)
+	void launcherUsesVectorModuleWhenAvailable(boolean available, @TempDir Path temp) throws Exception {
+		var args = launch(temp, available, Map.of());
+		String module = "--add-modules=jdk.incubator.vector";
+		if (available) {
+			assertThat(args).containsOnlyOnce(module).containsSubsequence(module, "-jar");
+		} else {
+			assertThat(args).doesNotContain(module);
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({
+			"RDF4J_JAVA_OPTS, --limit-modules=java.base",
+			"RDF4J_JAVA_OPTS, --limit-modules java.base",
+			"JAVA_OPTS, --limit-modules=java.base",
+			"JAVA_OPTS, --limit-modules java.base"
+	})
+	@DisabledOnOs(OS.WINDOWS)
+	void launcherRespectsExplicitModuleLimits(String variable, String limit, @TempDir Path temp) throws Exception {
+		var args = launch(temp, true, Map.of(variable, limit));
+		assertThat(args.subList(0, args.indexOf("-jar"))).containsSequence(limit.split(" "))
+				.doesNotContain("--add-modules=jdk.incubator.vector");
+	}
+
+	@Test
+	@DisabledOnOs(OS.WINDOWS)
+	void launcherPreservesCallerModuleSelection(@TempDir Path temp) throws Exception {
+		String module = "--add-modules=jdk.incubator.vector";
+		var args = launch(temp, true, Map.of("JAVA_OPTS", module));
+		assertThat(args).containsOnlyOnce(module).containsSubsequence(module, "-jar");
+	}
+
+	@Test
+	@DisabledOnOs(OS.WINDOWS)
+	void launcherRespectsInheritedModuleLimit(@TempDir Path temp) throws Exception {
+		var args = launch(temp, true, Map.of("JDK_JAVA_OPTIONS", "--limit-modules=java.base"));
+		assertThat(args).doesNotContain("--add-modules=jdk.incubator.vector");
+	}
+
+	@Test
+	@DisabledOnOs(OS.WINDOWS)
+	void launcherOnlyPassesAgentsToServer(@TempDir Path temp) throws Exception {
+		var args = launch(temp, true, Map.of("JAVA_TOOL_OPTIONS", "-javaagent:example.jar"));
+		assertThat(args).containsOnlyOnce("--add-modules=jdk.incubator.vector");
+	}
+
+	private static List<String> launch(Path temp, boolean available, Map<String, String> options) throws Exception {
+		Path root = Files.createDirectory(temp.resolve("server with spaces"));
+		Path launcher = Files.copy(SCRIPT, Files.createDirectory(root.resolve("bin")).resolve("rdf4j-server.sh"));
+		Path jar = Files.createFile(Files.createDirectory(root.resolve("lib")).resolve("rdf4j-server-boot-test.jar"));
+		Path java = Files.writeString(root.resolve("test java"), """
+				#!/usr/bin/env bash
+				if [[ "$1" == --describe-module && "$2" == jdk.incubator.vector ]]; then
+				  [[ -z "$JAVA_TOOL_OPTIONS" ]] || exit 1
+				  exit "$MODULE_STATUS"
+				fi
+				[[ "$JAVA_TOOL_OPTIONS" == "$EXPECTED_TOOL_OPTIONS" ]] || exit 1
+				[[ "$JDK_JAVA_OPTIONS" == "$EXPECTED_OPTIONS" ]] || exit 1
+				printf '%s\\n' "$@" > "$ARGUMENTS"
+				""");
+		assertThat(java.toFile().setExecutable(true)).isTrue();
+		Path arguments = root.resolve("arguments");
+		var command = new ProcessBuilder("bash", launcher.toString(), "--server.address=localhost", "two words");
+		var env = command.environment();
+		env.remove("JDK_JAVA_OPTIONS");
+		env.remove("JAVA_TOOL_OPTIONS");
+		env.put("EXPECTED_TOOL_OPTIONS", options.getOrDefault("JAVA_TOOL_OPTIONS", ""));
+		env.put("EXPECTED_OPTIONS", options.getOrDefault("JDK_JAVA_OPTIONS", ""));
+		env.remove("_JAVA_OPTIONS");
+		env.put("JAVA_CMD", java.toString());
+		env.put("MODULE_STATUS", available ? "0" : "1");
+		env.put("ARGUMENTS", arguments.toString());
+		env.put("RDF4J_JAVA_OPTS", "-Dlocal=true -Dextra=true");
+		env.put("JAVA_OPTS", "-Dglobal=true");
+		options.forEach((key, value) -> env.merge(key, value, (current, extra) -> current + " " + extra));
+		env.put("RDF4J_DATA_DIR", root.resolve("custom data").toString());
+		env.put("RDF4J_LOG_DIR", root.resolve("logs").toString());
+		env.put("RDF4J_SPRING_CONFIG", root.resolve("custom config").toString());
+		Path output = root.resolve("output");
+		int exit = command.redirectErrorStream(true).redirectOutput(output.toFile()).start().waitFor();
+		assertThat(exit).as("launcher output %s", Files.readString(output)).isZero();
+		var args = Files.readAllLines(arguments);
+		assertThat(args).containsSubsequence("-Dorg.eclipse.rdf4j.appdata.basedir=" + root.resolve("custom data"),
+				"-Dlocal=true", "-Dextra=true", "-Dglobal=true", "-jar", jar.toString(),
+				"--spring.config.additional-location=" + root.resolve("custom config"), "--server.address=localhost",
+				"two words");
+		return args;
+	}
 
 	@Test
 	@DisplayName("run script must define sensible defaults")

@@ -16,6 +16,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -30,6 +31,7 @@ import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
@@ -81,6 +83,153 @@ class LmdbNativeKeyedAccessPricingTest {
 		var pattern = new StatementPattern(subject, Var.of("p", PREDICATE, true), object, graph);
 		pattern.setResultSizeEstimate(401D);
 		return planner.compileStatementPattern(pattern);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void sameRunJoinCompilesWithOnePinnedDegreeLookup(boolean forward) {
+		var source = source();
+		var metadata = mock(AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new SnapshotScope());
+		var planner = new LmdbNativeAggregatePlanner(new QueryEvaluationContext.Minimal((Dataset) null),
+				mock(LmdbNativeEvaluationStrategy.class), source);
+		var join = new Join(runPattern("left", forward), runPattern("right", forward));
+		var plan = planner.compileTuple(join, false);
+		assertThat(plan).isNotNull();
+		verify(source).exactDegree(P, K, forward);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void boundOptimizerConstantReusesItsPinnedDegree(boolean forward) {
+		var source = source();
+		var metadata = mock(AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new SnapshotScope(42L, true));
+		Var key = Var.of("key", KEY, false);
+		var pattern = compile(source, forward ? key : Var.of("value"), forward ? Var.of("value") : key, null);
+		var driver = forward ? pattern.s : pattern.o;
+		assertThat(driver.bindConstant).isTrue();
+		var row = LmdbNativeFactorizedQuoteTest.row(source);
+		try {
+			assertThat(row.bind(driver.slot, K)).isTrue();
+			double expected = forward ? 3D : 17D;
+			assertThat(pattern.estimate(row)).isEqualTo(expected);
+			assertThat(pattern.estimate(row)).isEqualTo(expected);
+			verify(source).exactDegree(P, K, forward);
+
+			when(metadata.scope()).thenReturn(new SnapshotScope(42L, true));
+			when(source.exactDegree(P, K, forward)).thenReturn(OptionalLong.of(91L));
+			assertThat(pattern.estimate(row)).isEqualTo(91D);
+			verify(source, times(2)).exactDegree(P, K, forward);
+			when(metadata.scope()).thenReturn(null);
+			when(source.exactDegree(P, K, forward)).thenReturn(OptionalLong.empty());
+			assertThat(pattern.estimate(row)).isEqualTo(forward ? 2D : 5D);
+			verify(source, times(3)).exactDegree(P, K, forward);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void runtimeFrameUsesOnlyTheMatchingEndpoint() {
+		var source = source();
+		var metadata = mock(AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		var scope = new SnapshotScope();
+		when(metadata.scope()).thenReturn(scope);
+		when(source.exactDegree(P, 31L, true)).thenReturn(OptionalLong.of(55L));
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(P), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, null, "", null, 401D, source.indexAccessProfile(),
+				new PatternPlan.Population(401L, 3L, -1L, new PatternPlan.RunDegree(scope, P, K, true, 3L)));
+		var row = LmdbNativeFactorizedQuoteTest.row(source);
+		try {
+			assertThat(pattern.estimate(row)).isEqualTo(401D);
+			assertThat(row.bind(1, K)).isTrue();
+			assertThat(pattern.estimate(row)).isEqualTo(17D);
+			verify(source).exactDegree(P, K, false);
+			Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+			row.recomputeBoundMask();
+			assertThat(row.bind(0, 31L)).isTrue();
+			assertThat(pattern.estimate(row)).isEqualTo(55D);
+			verify(source).exactDegree(P, 31L, true);
+			verify(source, never()).exactDegree(P, K, true);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void interleavedPositiveRunsAreReadOncePerPinnedReader() {
+		var source = source();
+		var metadata = mock(AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new SnapshotScope(42L, true));
+		var planner = new LmdbNativeAggregatePlanner(new QueryEvaluationContext.Minimal((Dataset) null),
+				mock(LmdbNativeEvaluationStrategy.class), source);
+		for (int i = 0; i < 3; i++) {
+			assertThat(planner.compileStatementPattern(runPattern("a" + i, true)).staticEstimate).isEqualTo(3D);
+			assertThat(planner.compileStatementPattern(runPattern("b" + i, false)).staticEstimate).isEqualTo(17D);
+		}
+		verify(source).exactDegree(P, K, true);
+		verify(source).exactDegree(P, K, false);
+
+		when(metadata.scope()).thenReturn(new SnapshotScope(42L, true));
+		when(source.exactDegree(P, K, true)).thenReturn(OptionalLong.of(9L));
+		assertThat(planner.compileStatementPattern(runPattern("c", true)).staticEstimate).isEqualTo(9D);
+		verify(source, times(2)).exactDegree(P, K, true);
+	}
+
+	@Test
+	void pinnedDegreeReuseRequiresTheSameDirectionAndReaderIdentity() {
+		var source = source();
+		var metadata = mock(AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new SnapshotScope(42L, true));
+		var planner = new LmdbNativeAggregatePlanner(new QueryEvaluationContext.Minimal((Dataset) null),
+				mock(LmdbNativeEvaluationStrategy.class), source);
+		assertThat(planner.compileStatementPattern(runPattern("a", true)).staticEstimate).isEqualTo(3D);
+		assertThat(planner.compileStatementPattern(runPattern("b", false)).staticEstimate).isEqualTo(17D);
+		assertThat(planner.compileStatementPattern(runPattern("c", false)).staticEstimate).isEqualTo(17D);
+		verify(source).exactDegree(P, K, false);
+
+		when(metadata.scope()).thenReturn(new SnapshotScope(42L, true));
+		when(source.exactDegree(P, K, false)).thenReturn(OptionalLong.of(9L));
+		assertThat(planner.compileStatementPattern(runPattern("d", false)).staticEstimate).isEqualTo(9D);
+		when(metadata.scope()).thenReturn(null);
+		assertThat(planner.compileStatementPattern(runPattern("e", false)).staticEstimate).isEqualTo(9D);
+		verify(source, times(3)).exactDegree(P, K, false);
+	}
+
+	@Test
+	void distinctRunsAndEmptyProofsStillRequireTheirOwnLookups() {
+		var source = source();
+		var metadata = mock(AccessMetadata.class);
+		when(source.accessMetadata()).thenReturn(metadata);
+		when(metadata.scope()).thenReturn(new SnapshotScope());
+		var planner = new LmdbNativeAggregatePlanner(new QueryEvaluationContext.Minimal((Dataset) null),
+				mock(LmdbNativeEvaluationStrategy.class), source);
+		assertThat(planner.compileStatementPattern(runPattern("a", true)).staticEstimate).isEqualTo(3D);
+
+		var other = SimpleValueFactory.getInstance().createIRI("urn:keyed:other");
+		when(source.idOf(eq(other), anyInt())).thenReturn(31L);
+		when(source.exactDegree(P, 31L, true)).thenReturn(OptionalLong.of(0L));
+		when(source.exactPredicateCount(31L)).thenReturn(OptionalLong.of(19L));
+		when(source.exactDegree(31L, K, true)).thenReturn(OptionalLong.of(5L));
+		var empty = new StatementPattern(Var.of("k", other, true), Var.of("p", PREDICATE, true), Var.of("b"));
+		assertThat(planner.compileStatementPattern(empty)).isNull();
+		assertThat(planner.compileStatementPattern(empty)).isNull();
+		verify(source, times(2)).exactDegree(P, 31L, true);
+		var different = new StatementPattern(Var.of("k", KEY, true), Var.of("p", other, true), Var.of("c"));
+		assertThat(planner.compileStatementPattern(different).staticEstimate).isEqualTo(5D);
+		verify(source).exactDegree(31L, K, true);
+	}
+
+	private static StatementPattern runPattern(String name, boolean forward) {
+		Var key = Var.of("key", KEY, true);
+		return new StatementPattern(forward ? key : Var.of(name), Var.of("p", PREDICATE, true),
+				forward ? Var.of(name) : key);
 	}
 
 	@ParameterizedTest

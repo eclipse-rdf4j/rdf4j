@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.util.Arrays;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
@@ -148,8 +149,16 @@ final class LmdbNativeKernelScanner implements KernelScanner, Closeable {
 		if (scanOrders[scanId] != null) {
 			throw new IllegalArgumentException("an ordered scan site cannot be range-partitioned: " + scanId);
 		}
-		if (scanSites[scanId].range() != null) {
-			throw new IllegalArgumentException("an already ranged scan site cannot be range-partitioned: " + scanId);
+		var filter = scanSites[scanId].range();
+		if (filter != null) {
+			var bounds = partition.range();
+			if (!filter.indexFieldSeq().equals(bounds.indexFieldSeq())
+					|| filter.firstVaryingField() != bounds.firstVaryingField()
+					|| filter.lowKey() != null && Arrays.compareUnsigned(bounds.lowKey(), filter.lowKey()) < 0
+					|| filter.highKeyExclusive() != null && (bounds.highKeyExclusive() == null
+							|| Arrays.compareUnsigned(bounds.highKeyExclusive(), filter.highKeyExclusive()) > 0)) {
+				throw new IllegalArgumentException("partition exceeds scan bounds: " + scanId);
+			}
 		}
 		this.rootScanId = scanId;
 		this.rootPartition = partition;
@@ -172,6 +181,9 @@ final class LmdbNativeKernelScanner implements KernelScanner, Closeable {
 				cursors[scanId] = cursor;
 			}
 			if (scanId == rootScanId && rootPartition != null) {
+				if (scanSites[scanId].range() != null) {
+					verifyRange(rootPartition.range(), subj, pred, obj, context);
+				}
 				// The partition owns the key bounds; the iterator is retained in the ordered slot so close() releases
 				// it on the same path as every other retained iterator.
 				RecordIterator previous = orderedIterators[scanId];

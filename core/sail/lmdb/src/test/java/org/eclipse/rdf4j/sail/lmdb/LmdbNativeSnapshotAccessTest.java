@@ -14,7 +14,9 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
@@ -41,6 +43,76 @@ class LmdbNativeSnapshotAccessTest {
 
 	@TempDir
 	File dataDir;
+
+	@Test
+	void objectRangeStatisticsStayOnThePinnedPlane() throws Exception {
+		var store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var p = vf.createIRI("urn:score");
+			var s = vf.createIRI("urn:subject");
+			var g = vf.createIRI("urn:graph");
+			connection.begin();
+			connection.add(s, p, vf.createLiteral(1));
+			connection.add(s, p, vf.createLiteral(2));
+			connection.add(s, p, vf.createLiteral(2), g);
+			connection.add(s, p, vf.createLiteral(3));
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			var source = store.getBackingStore().getExplicitSailSource();
+			try (var pinned = source.dataset(IsolationLevels.SNAPSHOT)) {
+				var owner = (NativeLmdbQuerySource) pinned;
+				long id = owner.idOf(p);
+				var metadata = owner.accessMetadata();
+				var range = new LmdbKeyRange(objectPrefix(id, 2), objectPrefix(id, 3), "posc", TripleIndex.OBJ_IDX);
+				var request = new StorageRequest(-1, id, -1, -1, false, GraphScope.QUADS, null, range);
+				var stats = metadata.statistics(request);
+				assertThat(stats.rows()).hasValue(2);
+				assertThat(stats.distinctKeys()).hasValue(1);
+				assertThat(stats.evidence()).isEqualTo(NativeLmdbQuerySource.AccessEvidence.SNAPSHOT_EXACT);
+				assertThat(stats.conditionalMean()).hasValue(2D);
+				assertThat(stats.estimatedEdgeFanout()).isEmpty();
+				assertThat(metadata.statistics(new StorageRequest(-1, id, -1, -1, true, GraphScope.QUADS,
+						null, range)).rows()).isEmpty();
+				assertThat(metadata.statistics(new StorageRequest(-1, id, -1, -1, false, GraphScope.NAMED,
+						null, range)).rows()).isEmpty();
+				assertThat(metadata.statistics(new StorageRequest(owner.idOf(s), id, -1, -1, false, GraphScope.QUADS,
+						null, range)).rows()).isEmpty();
+				var empty = new LmdbKeyRange(objectPrefix(id, 4), null, "posc", TripleIndex.OBJ_IDX);
+				var zero = metadata
+						.statistics(new StorageRequest(-1, id, -1, -1, false, GraphScope.QUADS, null, empty));
+				assertThat(zero.rows()).hasValue(0);
+				assertThat(zero.distinctKeys()).hasValue(0);
+				assertThat(zero.conditionalMean()).isEmpty();
+				connection.add(g, p, vf.createLiteral(2));
+				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+				assertThat(metadata.statistics(request)).isEqualTo(stats);
+				try (var fresh = source.dataset(IsolationLevels.SNAPSHOT)) {
+					var latest = ((NativeLmdbQuerySource) fresh).accessMetadata();
+					var adjusted = latest.statistics(request);
+					assertThat(adjusted.rows()).hasValue(3);
+					assertThat(adjusted.distinctKeys()).hasValue(1);
+					assertThat(adjusted.conditionalMean()).hasValue(3D);
+					assertThat(adjusted.evidence()).isEqualTo(NativeLmdbQuerySource.AccessEvidence.SNAPSHOT_EXACT);
+					assertThat(metadata.statistics(request)).isEqualTo(stats);
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static byte[] objectPrefix(long predicate, long value) {
+		var buffer = ByteBuffer.allocate(18);
+		Varint.writeUnsigned(buffer, predicate);
+		Varint.writeUnsigned(buffer, (ValueIds.ORDERED_BIAS + value) << 7);
+		return Arrays.copyOf(buffer.array(), buffer.position());
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { true, false })

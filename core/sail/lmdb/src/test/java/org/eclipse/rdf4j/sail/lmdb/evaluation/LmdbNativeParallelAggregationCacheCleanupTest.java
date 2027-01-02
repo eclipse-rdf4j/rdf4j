@@ -24,6 +24,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
@@ -45,7 +46,17 @@ class LmdbNativeParallelAggregationCacheCleanupTest {
 		checkWorkerCache(true, cancelled);
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "success", "failure", "cancel" })
+	void filteredWorkerOwnsDictionaryReader(String exit) throws Exception {
+		checkWorkerCache(!exit.equals("success"), exit.equals("cancel"), true);
+	}
+
 	private void checkWorkerCache(boolean stop, boolean cancelled) throws Exception {
+		checkWorkerCache(stop, cancelled, false);
+	}
+
+	private void checkWorkerCache(boolean stop, boolean cancelled, boolean filtered) throws Exception {
 		LmdbQueryMemoryManager previousManager = LmdbNativeHashJoin.queryMemoryOverride;
 		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(1L << 20, 1L << 20);
 		LmdbNativeHashJoin.queryMemoryOverride = manager;
@@ -59,7 +70,13 @@ class LmdbNativeParallelAggregationCacheCleanupTest {
 			layout.freeze(List.of("value"));
 			PatternPlan root = new PatternPlan(Term.constant(1L), Term.constant(7L), Term.slot(0), Term.unbound(),
 					ContextConstraint.UNRESTRICTED, false, 3D);
-			MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[] { root }, new MaskedFilter[0]);
+			NativeBooleanFilter filter = candidate -> {
+				assertThat(backing.readerOpen).as("worker dictionary reader during filter").isTrue();
+				backing.calls++;
+				return true;
+			};
+			MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[] { root },
+					filtered ? new MaskedFilter[] { new MaskedFilter(filter, 1L) } : new MaskedFilter[0]);
 			AggregateSpec[] aggregates = {
 					AggregateSpec.slot("minimum", 0, false, AggKind.MIN),
 					AggregateSpec.slot("distinctSum", 0, true, AggKind.SUM),
@@ -100,12 +117,17 @@ class LmdbNativeParallelAggregationCacheCleanupTest {
 										assertThat(problem).isSameAs(failure);
 									}
 								});
+				assertThat(backing.readerOpen).isFalse();
+				assertThat(backing.closedReaders).isEqualTo(filtered ? 1 : 0);
 				assertThat(ledger.usedBytes()).isZero();
 				assertThat(source.executionContext().isClosed()).isFalse();
 				return;
 			}
 			NativeGroupTable table = LmdbNativeParallelAggregation.runWorker(iteration, plan, derived, root, source,
 					queue, new AtomicReference<>(), LmdbNativeAttemptMetrics.direct());
+			assertThat(backing.readerOpen).isFalse();
+			assertThat(backing.closedReaders).isEqualTo(filtered ? 1 : 0);
+			assertThat(backing.calls).isEqualTo(filtered ? 3 : 0);
 			assertThat(ledger.usedBytes())
 					.as("a completed worker must release decoded-value cache claims before merge or rendering")
 					.isZero();
@@ -137,6 +159,21 @@ class LmdbNativeParallelAggregationCacheCleanupTest {
 		private final Object idSpace = new Object();
 		private Runnable beforeRead = () -> {
 		};
+
+		private boolean readerOpen;
+		private int closedReaders;
+		private int calls;
+
+		@Override
+		public SailClosable openWorkerDictionaryReader() {
+			assertThat(readerOpen).isFalse();
+			readerOpen = true;
+			return () -> {
+				assertThat(readerOpen).isTrue();
+				readerOpen = false;
+				closedReaders++;
+			};
+		}
 
 		private DictionarySource(Map<Long, Value> values) {
 			this.values = values;

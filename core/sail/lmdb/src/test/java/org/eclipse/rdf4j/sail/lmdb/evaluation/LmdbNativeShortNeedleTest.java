@@ -82,7 +82,11 @@ final class LmdbNativeShortNeedleTest {
 				assertMatch(plain, bytes(".".repeat(boundary - 1) + "😀com"), Decision.TRUE);
 				assertMatch(plain, bytes(".".repeat(boundary - 1) + "😀co"), Decision.FALSE);
 				assertMatch(plain, bytes(".".repeat(boundary - 1) + "co😀m"), Decision.FALSE);
-				assertMatch(lower, bytes(prefix + "ß"), Decision.DECLINE);
+				boolean supported = Locale.ROOT.equals(Locale.getDefault())
+						|| "en".equals(Locale.getDefault().getLanguage());
+				assertMatch(lower, bytes(prefix + "ß"), supported ? Decision.TRUE : Decision.DECLINE);
+				assertMatch(lower, bytes(prefix + "İ"), Decision.DECLINE);
+				assertMatch(lower, bytes(prefix + "Σ"), Decision.DECLINE);
 				assertMatch(upper, bytes(prefix + "ß"), Decision.DECLINE);
 				for (byte[] malformed : List.of(new byte[] { (byte) 0x80 }, new byte[] { (byte) 0xc2 },
 						new byte[] { (byte) 0xe0, (byte) 0x9f, (byte) 0xbf },
@@ -93,6 +97,7 @@ final class LmdbNativeShortNeedleTest {
 					System.arraycopy(bytes(prefix), 0, input, 0, prefix.length());
 					System.arraycopy(malformed, 0, input, prefix.length(), malformed.length);
 					assertMatch(plain, input, Decision.DECLINE);
+					assertMatch(lower, input, Decision.DECLINE);
 				}
 			}
 		}

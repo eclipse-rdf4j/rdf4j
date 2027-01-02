@@ -18,6 +18,10 @@ package org.eclipse.rdf4j.sail.lmdb;
  */
 interface AdjacencySourceFamily extends AutoCloseable {
 
+	default LmdbRangeBacking.Build construction() {
+		return null;
+	}
+
 	AdjacencySourceScanner primary();
 
 	AdjacencySourceScanner scanner(int plane);
@@ -33,6 +37,11 @@ interface AdjacencySourceFamily extends AutoCloseable {
 			throw new IllegalArgumentException("worker out of range: " + worker);
 		}
 		return scanner(worker);
+	}
+
+	/** Exact number of statements in this pinned plane, or -1 when only estimates are available. */
+	default long planeStatementCount(int plane) {
+		return -1;
 	}
 
 	/** Whether a logical plane contains source rows at this pinned snapshot. */

@@ -32,6 +32,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -103,6 +104,24 @@ class LmdbNativeParallelAggregateTermIdentityTest {
 			}
 		}
 		previousProperties.clear();
+	}
+
+	@Test
+	void duplicateMarkersRetainFirstLanguageSpellingAndDistinctNumericTerms() {
+		var factory = SimpleValueFactory.getInstance();
+		var upper = factory.createLiteral("label", "EN");
+		var lower = factory.createLiteral("label", "en");
+		var one = factory.createLiteral("1", CoreDatatype.XSD.INTEGER);
+		var padded = factory.createLiteral("01", CoreDatatype.XSD.INTEGER);
+		assertThat(upper).isEqualTo(lower);
+		assertThat(one).isNotEqualTo(padded);
+		List<BindingSet> rows = parallelRowReducers(new int[] { 0 },
+				new AggregateSpec[] { AggregateSpec.groupConcat("text", 0, false, "|") }, null, OutputMods.none(),
+				new Value[] { upper, one, padded, upper, lower, padded, one, lower });
+		assertThat(rows).extracting(row -> row.getValue("input")).containsExactly(upper, one, padded);
+		assertThat(((Literal) rows.getFirst().getValue("input")).getLanguage()).contains("EN");
+		assertThat(rows).extracting(row -> row.getValue("text").stringValue())
+				.containsExactly("label|label|label|label", "1|1", "01|01");
 	}
 
 	@Test

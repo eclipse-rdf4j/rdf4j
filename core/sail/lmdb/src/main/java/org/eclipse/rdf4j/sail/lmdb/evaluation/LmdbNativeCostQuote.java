@@ -201,17 +201,14 @@ record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector st
 				double fraction = entries / bufferedConsumer.population;
 				double demandedRoots = rootCount == bufferedConsumer.population ? entries : fraction * rootCount;
 				LmdbNativeCostVector expected = ownForDemand(fraction, demandedRoots);
-				if (bufferedConsumer.run > 0D) {
-					// An observed prefix can be cheaper as well as dearer than uniform placement. Keep the
-					// complete producer ceiling in either case, independently of any subsequent phase.
-					return independent == null ? expected : expected.plus(independent.forSlice(sliceRows, outputRows));
-				}
+				// Observations can lower or raise expected demand, but even an observed full scan
+				// cannot prove that every consumer must build every chunk.
+				boolean observed = bufferedConsumer.run > 0D;
 				LmdbNativeCostVector.Builder adjusted = LmdbNativeCostVector.builder();
 				for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
-					// Uniform page occupancy is an expectation, not a new bound on worker tails or scheduling.
+					double floor = observed ? first.low(feature) : first.expected(feature);
 					adjusted.add(feature, first.low(feature),
-							Math.max(first.expected(feature),
-									Math.min(first.high(feature), expected.expected(feature))),
+							Math.max(floor, Math.min(first.high(feature), expected.expected(feature))),
 							first.high(feature));
 				}
 				first = adjusted.build();

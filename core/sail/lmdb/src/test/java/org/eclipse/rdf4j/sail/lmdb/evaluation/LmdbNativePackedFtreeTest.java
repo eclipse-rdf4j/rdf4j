@@ -374,6 +374,48 @@ class LmdbNativePackedFtreeTest {
 	}
 
 	@Test
+	void exhaustedDistinctRunSkipsCursorSeek() throws Exception {
+		for (boolean buffered : new boolean[] { false, true }) {
+			TestGraph graph = new TestGraph();
+			graph.add(P1, 1L, 10L, 7L);
+			graph.add(P1, 2L, 11L, 7L);
+			graph.add(P1, 2L, 11L, 8L);
+			for (long value = 1; value <= 300; value++) {
+				graph.add(P1, 3L, value, 7L);
+			}
+			try (NativeLmdbQuerySource.NativeProbe probe = graph.source().newProbe()) {
+				var edge = new LmdbNativePackedFtree.EdgeRuntime(probe.adjacency(P1, true),
+						new LmdbNativePackedFtree.EdgePlan(pattern(0, P1, 1), 0, 1, true));
+				var run = new LmdbNativePackedFtree.DistinctRun(
+						buffered ? new long[LmdbNativePackedFtree.DistinctRun.WINDOW] : null, 0, null);
+				run.bind(edge, 0);
+				for (long subject = 1; subject <= 2; subject++) {
+					run.reset(edge.bind(subject));
+					assertTrue(run.advance());
+					assertTrue(run.seekAtLeast(subject + 9));
+					assertFalse(run.seekAtLeast(Long.MIN_VALUE));
+					assertFalse(run.seekAtLeast(0L));
+				}
+				assertEquals(0, graph.lowerBoundCalls);
+				run.reset(edge.bind(3L));
+				assertTrue(run.advance());
+				assertTrue(run.seekAtLeast(299L));
+				assertEquals(299L, run.value);
+				assertEquals(1, graph.lowerBoundCalls);
+				assertEquals(buffered ? LmdbNativePackedFtree.DistinctRun.WINDOW : 1L, graph.lowerBoundFrom,
+						"the cursor must not decode the already rejected buffered prefix again");
+				run.reset(edge.bind(3L));
+				assertTrue(run.advance());
+				assertTrue(run.seekAtLeast(256L));
+				assertEquals(256L, run.value);
+				assertTrue(run.seekAtLeast(257L));
+				assertEquals(257L, run.value);
+				assertFalse(run.seekAtLeast(-1L));
+			}
+		}
+	}
+
+	@Test
 	void contextRestrictedDistinctSeekUsesLogarithmicAcceptedSpanReads() throws Exception {
 		String property = "rdf4j.lmdb.packedFtree.bulkRuns.enabled";
 		String previous = System.getProperty(property);
@@ -590,6 +632,23 @@ class LmdbNativePackedFtreeTest {
 		assertFalse(out.sharedWithParent);
 		assertEquals(0, out.size);
 		assertEquals(1L, out.weight(1), "recycled vectors must not retain multiplicity from the previous chunk");
+	}
+
+	@Test
+	void selectorResetReplacesDirtyPrefixesAndTails() {
+		var state = new LmdbNativePackedFtree.PackedState(1);
+		for (int size : new int[] { 0, 1, 63, 64, 65, 16384, 0, 129, 64, 7, 16385, 16383 }) {
+			Arrays.fill(state.selector, 0x5555555555555555L);
+			state.reset(size);
+			assertEquals(size, state.cardinality(0, size));
+			for (int word = 0; word < state.selector.length; word++) {
+				int live = Math.clamp(size - word * 64, 0, 64);
+				assertEquals(live == 0 ? 0L : -1L >>> (64 - live), state.selector[word]);
+			}
+			if (size > 0) {
+				assertTrue(state.clear(size - 1));
+			}
+		}
 	}
 
 	@Test
@@ -938,6 +997,8 @@ class LmdbNativePackedFtreeTest {
 		long forbiddenContext = -1L;
 		int contextPayloadReads;
 		long neighborPayloadReads;
+		int lowerBoundCalls;
+		long lowerBoundFrom;
 		int disjointPayloadReads;
 		long failExportKey = -1L;
 		private final Map<AdjacencyKey, Integer> adjacencyOpens = new HashMap<>();
@@ -1145,6 +1206,8 @@ class LmdbNativePackedFtreeTest {
 
 		@Override
 		public long lowerBound(long runHandle, long fromOffset, long neighbor, long context) {
+			owner.lowerBoundCalls++;
+			owner.lowerBoundFrom = fromOffset;
 			long[] ns = neighbors[index(runHandle)];
 			long[] cs = contexts[index(runHandle)];
 			int low = Math.toIntExact(fromOffset);

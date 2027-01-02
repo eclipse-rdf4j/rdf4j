@@ -13,35 +13,447 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.util.Arrays;
 
+import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.LiteralDomain;
+import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 class LmdbIntegerSumsTest {
+	private final LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1L << 20);
+	private final Charge metadata = account.tryCharge(MemoryKind.JAVA_METADATA, 0);
+
+	@AfterEach
+	void release() {
+		metadata.close();
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void derivedOrderedFacetsRestoreCoverageAfterInvalidRemoval() {
+		for (long[] sample : new long[][] {
+				{ ValueIds.T_ORD_BYTE, -128, -129 }, { ValueIds.T_ORD_BYTE, 127, 128 },
+				{ ValueIds.T_ORD_SHORT, -32768, -32769 }, { ValueIds.T_ORD_SHORT, 32767, 32768 },
+				{ ValueIds.T_ORD_POSITIVE_INTEGER, 1, 0 }, { ValueIds.T_ORD_NEGATIVE_INTEGER, -1, 0 },
+				{ ValueIds.T_ORD_NON_POSITIVE_INTEGER, 0, 1 }, { ValueIds.T_ORD_NON_NEGATIVE_INTEGER, 0, -1 },
+				{ ValueIds.T_ORD_INT, Integer.MAX_VALUE, 1L << 31 } }) {
+			long[] row = new long[LmdbIntegerSums.WORDS];
+			long valid = ValueIds.createId((int) sample[0], ValueIds.ORDERED_BIAS + sample[1]);
+			long invalid = ValueIds.createId((int) sample[0], ValueIds.ORDERED_BIAS + sample[2]);
+			LmdbIntegerSums.accumulate(row, 0, valid, 3, 1);
+			LmdbIntegerSums.accumulate(row, 0, invalid, 2, 1);
+			assertThat(LmdbIntegerSums.read(row, 0, false)).isNull();
+			LmdbIntegerSums.accumulate(row, 0, invalid, -1, 0);
+			assertThat(LmdbIntegerSums.read(row, 0, true)).isNull();
+			LmdbIntegerSums.accumulate(row, 0, invalid, -1, -1);
+			assertThat(LmdbIntegerSums.read(row, 0, false)).as("type %d", sample[0])
+					.isEqualTo(BigInteger.valueOf(3 * sample[1]));
+			assertThat(LmdbIntegerSums.read(row, 0, true)).isEqualTo(BigInteger.valueOf(sample[1]));
+			LmdbIntegerSums.accumulate(row, 0, ValueIds.createId(ValueIds.T_SHORT, 2), 1, 1);
+			assertThat(LmdbIntegerSums.read(row, 0, true)).isNull();
+		}
+	}
+
+	@Test
+	void timezoneVarianceDetectsBalancedOffsetsAtMaximumWeight() {
+		long utc = ValueIds.createId(ValueIds.T_DATE, (64L << 49) | (1023L << 39) | (1L << 17) | (2L << 13) | 2024);
+		long before = utc - (1L << 56);
+		long after = utc + (1L << 56);
+		long n = Long.MAX_VALUE;
+		var row = new long[LmdbIntegerSums.WORDS];
+		LmdbIntegerSums.accumulate(row, 0, utc, n - 2, 1);
+		LmdbIntegerSums.accumulate(row, 0, before, 1, 1);
+		LmdbIntegerSums.accumulate(row, 0, after, 1, 1);
+		var total = new long[LmdbIntegerSums.WORDS];
+		LmdbIntegerSums.mergeRow(total, 0, LmdbIntegerSums.compact(row), 0);
+		assertThat(LmdbIntegerSums.calendarBounds(total, n)).isNull();
+		var delta = new long[LmdbIntegerSums.WORDS];
+		LmdbIntegerSums.accumulate(delta, 0, before, -1, -1);
+		LmdbIntegerSums.accumulate(delta, 0, after, -1, -1);
+		LmdbIntegerSums.accumulate(delta, 0, utc, 2, 0);
+		LmdbIntegerSums.mergeRow(total, 0, LmdbIntegerSums.compact(delta), 0);
+		var restored = LmdbIntegerSums.calendarBounds(total, n);
+		assertThat(restored.zone()).isEqualTo(64);
+		assertThat(restored.type()).isEqualTo(ValueIds.T_DATE);
+		assertThat(restored.lower()).isEqualTo(restored.upper());
+	}
+
+	@Test
+	void calendarFieldsCarryWithoutMixingAdjacentDecimalAndCalendarColumns() {
+		long valid = ValueIds.createId(ValueIds.T_DATE, (64L << 49) | (1023L << 39) | (29L << 17) | (2L << 13) | 2024);
+		long invalid = valid - (1L << 7);
+		long decimal = Values.packCompactExact(1234, 2, true);
+		var words = new long[LmdbIntegerSums.WORDS];
+		long n = Long.MAX_VALUE - 2;
+		LmdbIntegerSums.accumulate(words, 0, valid, n, 1);
+		LmdbIntegerSums.accumulate(words, 0, invalid, 1, 1);
+		LmdbIntegerSums.accumulate(words, 0, decimal, 1, 1);
+		var row = new long[LmdbIntegerSums.WORDS];
+		LmdbIntegerSums.mergeRow(row, 0, LmdbIntegerSums.compact(words), 0);
+		assertThat(row).containsExactly(words);
+		assertThat(LmdbIntegerSums.calendarTotals(row, n + 2)).isNull();
+		LmdbIntegerSums.accumulate(row, 0, decimal, -1, -1);
+		assertThat(LmdbIntegerSums.calendarTotals(row, n + 1)).isNull();
+		LmdbIntegerSums.accumulate(row, 0, invalid, -1, -1);
+		var totals = LmdbIntegerSums.calendarTotals(row, n);
+		assertThat(totals.years()).isEqualTo(BigInteger.valueOf(n).multiply(BigInteger.valueOf(2024)));
+		assertThat(totals.months()).isEqualTo(BigInteger.valueOf(n).multiply(BigInteger.TWO));
+		assertThat(totals.days()).isEqualTo(BigInteger.valueOf(n).multiply(BigInteger.valueOf(29)));
+		assertThat(totals.withTimezone()).isEqualTo(n);
+	}
+
+	@Test
+	void decimalProductsRetainWideSignedCarriesAndZeroScaleEvidence() {
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig());
+		long n = -(1L << 47);
+		long value = Values.packCompactExact(n, 0, true);
+		long zero = Values.packCompactExact(0, 4, true);
+		assertThat(value).isNotZero();
+		assertThat(zero).isNotZero();
+		var row = new long[LmdbIntegerSums.WORDS];
+		LmdbIntegerSums.accumulate(row, 0, value, Long.MAX_VALUE - 1, 1);
+		LmdbIntegerSums.accumulate(row, 0, zero, 1, 1);
+		var merged = new long[LmdbIntegerSums.WORDS];
+		LmdbIntegerSums.mergeRow(merged, 0, LmdbIntegerSums.compact(row), 0);
+		assertThat(LmdbIntegerSums.literalHistogram(LmdbIntegerSums.compact(merged), format).packedDecimalScales())
+				.isEqualTo(17);
+		var expected = BigDecimal.valueOf(n).multiply(BigDecimal.valueOf(Long.MAX_VALUE - 1));
+		assertThat(LmdbIntegerSums.decimalSum(merged, false).toPlainString()).isEqualTo(expected + ".0000");
+		assertThat(LmdbIntegerSums.decimalSum(merged, true).toPlainString()).isEqualTo(n + ".0000");
+		var delta = new long[LmdbIntegerSums.WORDS];
+		LmdbIntegerSums.accumulate(delta, 0, zero, -1, -1);
+		LmdbIntegerSums.mergeRow(merged, 0, LmdbIntegerSums.compact(delta), 0);
+		assertThat(LmdbIntegerSums.literalHistogram(LmdbIntegerSums.compact(merged), format).packedDecimalScales())
+				.isEqualTo(1);
+		assertThat(LmdbIntegerSums.decimalSum(merged, false).toPlainString()).isEqualTo(expected.toPlainString());
+		LmdbIntegerSums.accumulate(merged, 0, ValueIds.createId(ValueIds.T_DECIMAL, 5), 1, 1);
+		assertThat(LmdbIntegerSums.literalHistogram(LmdbIntegerSums.compact(merged), format).packedDecimalScales())
+				.isEqualTo(0);
+		assertThat(LmdbIntegerSums.decimalSum(merged, false)).isNull();
+	}
+
+	@Test
+	void numericOverflowPreservesIndependentDictionaryProof() {
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig());
+		var row = new long[LmdbIntegerSums.WORDS];
+		LmdbIntegerSums.accumulate(row, 0, ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS + 5), 10, 1);
+		for (int i = 1; i <= 8; i++) {
+			LmdbIntegerSums.accumulate(row, 0, ValueIds.createId(ValueIds.T_LITERAL, i), i, 1);
+			LmdbIntegerSums.accumulate(row, 0, Values.packCompactExact(i, 2, true), i, 1);
+		}
+		var merged = new long[LmdbIntegerSums.WORDS];
+		LmdbIntegerSums.mergeRow(merged, 0, LmdbIntegerSums.compact(row), 0);
+		assertThat(merged).containsExactly(row);
+		assertThat(LmdbIntegerSums.integerExceptions(merged.clone(), format)).hasSize(32);
+		var unordered = LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setOrderedNumericIds(false));
+		assertThat(LmdbIntegerSums.integerExceptions(merged.clone(), unordered)).isNull();
+		LmdbIntegerSums.accumulate(row, 0, Values.packCompactExact(9, 2, true), 9, 1);
+		Arrays.fill(merged, 0);
+		LmdbIntegerSums.mergeRow(merged, 0, LmdbIntegerSums.compact(row), 0);
+		assertThat(merged).containsExactly(row);
+		assertThat(LmdbIntegerSums.integerExceptions(merged.clone(), format)).isNull();
+		assertThat(LmdbIntegerSums.isolateReferences(merged, format).pairs()).hasSize(16);
+	}
+
+	@Test
+	void denseTaggedFragmentsPreserveOnlyUntaggedExceptionsInEitherMergeOrder() {
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig());
+		var dense = new long[LmdbIntegerSums.WORDS];
+		var sparse = new long[LmdbIntegerSums.WORDS];
+		long a = ValueIds.createId(ValueIds.T_LITERAL, 101);
+		long b = ValueIds.createId(ValueIds.T_LITERAL, 102);
+		LmdbIntegerSums.accumulate(dense, 0, a, 2, 1);
+		for (int i = 1; i <= 12; i++) {
+			LmdbIntegerSums.accumulate(dense, 0, ValueIds.createCoreLiteralReferenceId(i, CoreDatatype.XSD.STRING),
+					i, 1);
+		}
+		LmdbIntegerSums.accumulate(sparse, 0, a, 3, 0);
+		LmdbIntegerSums.accumulate(sparse, 0, b, 1, 1);
+		LmdbIntegerSums.accumulate(sparse, 0, ValueIds.createCoreLiteralReferenceId(13, CoreDatatype.XSD.INT), 2, 1);
+		for (boolean reverse : new boolean[] { false, true }) {
+			long[] row = (reverse ? sparse : dense).clone();
+			LmdbIntegerSums.mergeRow(row, 0, LmdbIntegerSums.compact(reverse ? dense : sparse), 0);
+			long[] copy = new long[LmdbIntegerSums.WORDS];
+			LmdbIntegerSums.mergeRow(copy, 0, LmdbIntegerSums.compact(row), 0);
+			assertThat(copy).containsExactly(row);
+			var proof = LmdbIntegerSums.isolateReferences(row.clone(), format);
+			assertThat(proof.pairs()).containsExactly(a, 5, b, 1);
+			assertThat(proof.remaining().validatedInline()).isFalse();
+			assertThat(proof.remaining().count(-1L, false)).isEqualTo(80);
+			assertThat(proof.remaining().count(-1L, true)).isEqualTo(13);
+			assertThat(proof.orderedIntegerRemainder()).isFalse();
+			assertThat(LmdbIntegerSums.integerExceptions(row.clone(), format)).isNull();
+			for (int i = 3; i <= 9; i++) {
+				LmdbIntegerSums.accumulate(row, 0, ValueIds.createId(ValueIds.T_LITERAL, 100 + i), 1, 1);
+			}
+			assertThat(LmdbIntegerSums.isolateReferences(row, format)).isNull();
+		}
+	}
+
+	@Test
+	void referenceSetOverflowDiscardsPairsButNotSingletonRecovery() {
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig());
+		var row = new long[LmdbIntegerSums.WORDS];
+		for (int i = 1; i <= 8; i++) {
+			LmdbIntegerSums.accumulate(row, 0, ValueIds.createId(ValueIds.T_LITERAL, i), i, 1);
+		}
+		assertThat(LmdbIntegerSums.isolateReferences(row.clone(), format).pairs()).hasSize(16);
+		long ninth = ValueIds.createId(ValueIds.T_LITERAL, 9);
+		LmdbIntegerSums.accumulate(row, 0, ninth, 9, 1);
+		var merged = new long[LmdbIntegerSums.WORDS];
+		LmdbIntegerSums.mergeRow(merged, 0, LmdbIntegerSums.compact(row), 0);
+		assertThat(LmdbIntegerSums.isolateReferences(merged.clone(), format)).isNull();
+		for (int i = 1; i <= 8; i++) {
+			LmdbIntegerSums.accumulate(merged, 0, ValueIds.createId(ValueIds.T_LITERAL, i), -i, -1);
+		}
+		assertThat(LmdbIntegerSums.isolateReferences(merged, format).pairs()).containsExactly(ninth, 9);
+	}
+
+	@Test
+	void dictionaryXorRequiresOneDistinctRootAndSurvivesSplitAndReplacement() {
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig());
+		long a = ValueIds.createId(ValueIds.T_LITERAL, 1);
+		long b = ValueIds.createId(ValueIds.T_LITERAL, 2);
+		long c = ValueIds.createId(ValueIds.T_LITERAL, 4);
+		long numeric = ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS + 5);
+		var base = new LmdbIntegerSums.Base(1, metadata);
+		var first = new LmdbIntegerSums(base);
+		var second = new LmdbIntegerSums(base);
+		first.add(0, a, 2, 1);
+		second.add(0, a, 5, 0);
+		second.add(0, numeric, 4, 1);
+		second.flush();
+		first.flush();
+		var row = unpack(base);
+		var exception = LmdbIntegerSums.isolateReferences(row.clone(), format);
+		assertThat(exception.pairs()).containsExactly(a, 7);
+		assertThat(exception.remaining().count(-1L, false)).isEqualTo(4);
+		LmdbIntegerSums.accumulate(row, 0, b, 1, 1);
+		LmdbIntegerSums.accumulate(row, 0, c, 1, 1);
+		// Three reference IDs XOR to another well-formed reference.
+		assertThat(a ^ b ^ c).isEqualTo(ValueIds.createId(ValueIds.T_LITERAL, 7));
+		assertThat(LmdbIntegerSums.isolateReferences(row.clone(), format).pairs()).containsExactly(a, 7, b, 1, c, 1);
+		LmdbIntegerSums.accumulate(row, 0, b, -1, -1);
+		LmdbIntegerSums.accumulate(row, 0, c, -1, -1);
+		var replacement = new long[LmdbIntegerSums.WORDS];
+		LmdbIntegerSums.accumulate(replacement, 0, a, -7, -1);
+		LmdbIntegerSums.accumulate(replacement, 0, b, 7, 1);
+		LmdbIntegerSums.mergeRow(row, 0, LmdbIntegerSums.compact(replacement), 0);
+		assertThat(LmdbIntegerSums.isolateReferences(row, format).pairs()).containsExactly(b, 7);
+	}
+
+	@Test
+	void refusedGrowthDropsPartialRowsAndKeepsUnrelatedCharges() {
+		assertThat(metadata.adjustTo(31)).isTrue();
+		var base = new LmdbIntegerSums.Base(1, metadata);
+		var sums = new LmdbIntegerSums(base);
+		sums.add(0, ValueIds.createId(ValueIds.T_URI, 17), 1, 1);
+		sums.flush();
+		assertThat(metadata.bytes()).isEqualTo(31 + 176);
+		account.refuseKindForTest(MemoryKind.JAVA_METADATA);
+		sums.add(0, ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS), 1, 1);
+		sums.flush();
+		account.refuseKindForTest(null);
+		sums.add(0, ValueIds.createId(ValueIds.T_URI, 18), 1, 1);
+		sums.flush();
+		assertThat(base.finish()).isNull();
+		assertThat(metadata.bytes()).isEqualTo(31);
+	}
+
+	private static long[] unpack(LmdbIntegerSums.Base base) {
+		var rows = base.finish();
+		var words = new long[rows.length * LmdbIntegerSums.WORDS];
+		for (int i = 0; i < rows.length; i++) {
+			LmdbIntegerSums.mergeRow(words, i * LmdbIntegerSums.WORDS, rows[i], 0);
+		}
+		return words;
+	}
+
+	private static long[] packed(long[] words, int index) {
+		return LmdbIntegerSums
+				.compact(Arrays.copyOfRange(words, index * LmdbIntegerSums.WORDS, (index + 1) * LmdbIntegerSums.WORDS));
+	}
+
+	private static LiteralDomain literalDomain(long[] words, int index, LmdbStoreFormat format) {
+		return LiteralDomain.uniform(LmdbIntegerSums.literalHistogram(packed(words, index), format));
+	}
+
+	@Test
+	void packedDeltasRoundTripSignedWeightsAndPresenceAfterDirectoryCompaction() {
+		var packed = new LmdbIntegerSums.Deltas(5);
+		var first = new long[LmdbIntegerSums.WORDS];
+		var second = new long[LmdbIntegerSums.WORDS];
+		var third = new long[LmdbIntegerSums.WORDS];
+		long key = ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS - 12);
+		long label = ValueIds.createCoreLiteralReferenceId(17, CoreDatatype.RDF.LANGSTRING);
+		LmdbIntegerSums.accumulate(first, 0, key, -(1L << 44), 0);
+		LmdbIntegerSums.accumulate(first, 0, label, 0, -1);
+		LmdbIntegerSums.accumulate(second, 0, key, 1L << 44, 0);
+		LmdbIntegerSums.accumulate(second, 0, label, 0, 1);
+		for (var type : CoreDatatype.XSD.values()) {
+			if (ValueIds.coreDatatypeTag(type) != 0) {
+				long id = ValueIds.createCoreLiteralReferenceId(type.ordinal() + 1, type);
+				LmdbIntegerSums.accumulate(third, 0, id, 9, 1);
+			}
+		}
+		packed.append(first);
+		packed.append(null);
+		packed.append(second);
+		packed.append(third);
+		var column = packed.finish();
+		var result = new long[2 * LmdbIntegerSums.WORDS];
+		LmdbIntegerSums.Deltas.mergeInto(result, 0, column, 1);
+		assertThat(result).containsOnly(0L);
+		LmdbIntegerSums.Deltas.mergeInto(result, 0, column, 0);
+		assertThat(result).startsWith(first);
+		LmdbIntegerSums.Deltas.mergeInto(result, 0, column, 2);
+		assertThat(result).containsOnly(0L);
+		LmdbIntegerSums.Deltas.mergeInto(result, 1, column, 3);
+		assertThat(result).endsWith(third);
+	}
+
+	@Test
+	void splitWeightsAndSignedPresenceAreIndependentAcrossTags() {
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig());
+		long label = ValueIds.createCoreLiteralReferenceId(17, CoreDatatype.RDF.LANGSTRING);
+		long key = ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS + 22);
+		long labels = 1L << ValueIds.coreDatatypeTag(CoreDatatype.RDF.LANGSTRING);
+		long numbers = 1L << ValueIds.coreDatatypeTag(CoreDatatype.XSD.INT);
+		long weight = 1L << 35;
+		var base = new LmdbIntegerSums.Base(2, metadata);
+		var head = new LmdbIntegerSums(base);
+		var tail = new LmdbIntegerSums(base);
+		head.add(1, key, 4, 1);
+		tail.add(1, key, weight, 0);
+		tail.add(1, label, 2, 1);
+		tail.flush();
+		head.flush();
+		var words = unpack(base);
+		LmdbIntegerSums.accumulate(words, 1, label, -1, 0);
+		var h = LmdbIntegerSums.literalHistogram(packed(words, 1), format);
+		assertThat(h.tags()).isEqualTo(numbers | labels);
+		assertThat(h.count(numbers, false)).isEqualTo(weight + 4);
+		assertThat(h.count(labels, false)).isOne();
+		assertThat(h.count(~numbers, true)).isOne();
+		assertThat(h.count(-1L, true)).isEqualTo(2);
+		assertThat(h.validatedInline()).isFalse();
+		LmdbIntegerSums.accumulate(words, 1, label, -1, -1);
+		assertThat(literalDomain(words, 1, format).validatedInline()).isTrue();
+	}
+
+	@Test
+	void datatypeProofTracksPresenceAcrossEncodingsAndPartialRanges() {
+		var format = LmdbStoreFormat.forNewStore(new LmdbStoreConfig());
+		var unordered = LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setOrderedNumericIds(false));
+		var references = LmdbStoreFormat.forNewStore(new LmdbStoreConfig().setInlineLiterals(false));
+		long key = ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS + 22);
+		long tagged = ValueIds.createCoreLiteralReferenceId(17, CoreDatatype.XSD.INT);
+		long untagged = ValueIds.createId(ValueIds.T_LITERAL, 32);
+		var base = new LmdbIntegerSums.Base(2, metadata);
+		var head = new LmdbIntegerSums(base);
+		var tail = new LmdbIntegerSums(base);
+		head.add(1, key, 4, 1);
+		tail.add(1, key, 2, 0);
+		tail.flush();
+		head.flush();
+		var words = unpack(base);
+		assertThat(literalDomain(words, 0, format)).isNull();
+		assertThat(literalDomain(words, 1, null)).isNull();
+		assertThat(literalDomain(words, 1, unordered)).isNull();
+		assertThat(literalDomain(words, 1, references)).isNull();
+		var inline = literalDomain(words, 1, format);
+		assertThat(inline.validatedInline()).isTrue();
+		assertThat(inline.tag()).isEqualTo(ValueIds.coreDatatypeTag(CoreDatatype.XSD.INT));
+
+		LmdbIntegerSums.accumulate(words, 1, tagged, 3, 1);
+		LmdbIntegerSums.accumulate(words, 1, tagged, -2, 0);
+		var mixed = literalDomain(words, 1, format);
+		assertThat(mixed.tag()).isEqualTo(inline.tag());
+		assertThat(mixed.validatedInline()).isFalse();
+		LmdbIntegerSums.accumulate(words, 1, untagged, 1, 1);
+		assertThat(literalDomain(words, 1, format)).isNull();
+		LmdbIntegerSums.accumulate(words, 1, untagged, -1, -1);
+		assertThat(literalDomain(words, 1, format)).isEqualTo(mixed);
+		LmdbIntegerSums.accumulate(words, 1, key, -6, -1);
+		assertThat(literalDomain(words, 1, references)).isEqualTo(mixed);
+		LmdbIntegerSums.accumulate(words, 1, tagged, -1, -1);
+		assertThat(literalDomain(words, 1, format)).isNull();
+	}
+
+	@Test
+	void unclassifiedObjectsBlockAbsenceProofUntilRemoved() {
+		var words = new long[LmdbIntegerSums.WORDS];
+		int mask = (1 << ValueIds.TERM_KIND_IRI) | (1 << ValueIds.TERM_KIND_BNODE);
+		LmdbIntegerSums.accumulate(words, 0, ValueIds.createId(ValueIds.T_URI, 17), 3, 1);
+		LmdbIntegerSums.accumulate(words, 0, ValueIds.createId(ValueIds.T_BNODE, 4), 2, 1);
+		LmdbIntegerSums.accumulate(words, 0, ValueIds.createId(ValueIds.T_TRIPLE, 3), 7, 1);
+		LmdbIntegerSums.accumulate(words, 0, -1L, 2, 1);
+		assertThat(LmdbIntegerSums.kindCount(words, 0, 1 << ValueIds.TERM_KIND_LITERAL, false, 14)).isNegative();
+		assertThat(LmdbIntegerSums.kindCount(words, 0, mask, true, 4)).isNegative();
+		LmdbIntegerSums.accumulate(words, 0, -1L, -2, -1);
+		assertThat(LmdbIntegerSums.kindCount(words, 0, mask, false, 12)).isEqualTo(5);
+		assertThat(LmdbIntegerSums.kindCount(words, 0, mask, true, 3)).isEqualTo(2);
+		assertThat(LmdbIntegerSums.kindCount(words, 0, 1 << ValueIds.TERM_KIND_TRIPLE, false, 12)).isEqualTo(7);
+	}
+
+	@Test
+	void removingLastUnsupportedOccurrenceRestoresSignedSubtotal() {
+		var base = new LmdbIntegerSums.Base(1, metadata);
+		var sums = new LmdbIntegerSums(base);
+		long unsupported = ValueIds.createId(ValueIds.T_LITERAL, 1);
+		long positive = ValueIds.createId(ValueIds.T_ORD_LONG, ValueIds.ORDERED_BIAS + 7);
+		long negative = ValueIds.createId(ValueIds.T_ORD_INT, ValueIds.ORDERED_BIAS - 3);
+		sums.add(0, positive, 5, 1);
+		sums.add(0, unsupported, 3, 1);
+		sums.add(0, negative, 4, 1);
+		sums.flush();
+		var words = unpack(base);
+		assertThat(LmdbIntegerSums.read(words, 0, false)).isNull();
+		LmdbIntegerSums.accumulate(words, 0, unsupported, -2, 0);
+		LmdbIntegerSums.accumulate(words, 0, positive, -1, 0);
+		assertThat(LmdbIntegerSums.read(words, 0, false)).isNull();
+		LmdbIntegerSums.accumulate(words, 0, unsupported, -1, -1);
+		assertThat(LmdbIntegerSums.read(words, 0, false)).isEqualTo(BigInteger.valueOf(16));
+		assertThat(LmdbIntegerSums.read(words, 0, true)).isEqualTo(BigInteger.valueOf(4));
+	}
+
 	@Test
 	void splitObjectContributesByFragmentWeightAndMissingCoveragePoisonsOnlyItsPredicate() {
-		var words = new long[8];
-		var first = new LmdbIntegerSums(words);
-		var second = new LmdbIntegerSums(words);
+		var base = new LmdbIntegerSums.Base(4, metadata);
+		var first = new LmdbIntegerSums(base);
+		var second = new LmdbIntegerSums(base);
 		long n = ValueIds.ORDERED_BIAS - 1;
 		long positive = ValueIds.createId(ValueIds.T_ORD_INTEGER, n + ValueIds.ORDERED_BIAS);
 		long negative = ValueIds.createId(ValueIds.T_ORD_INTEGER, 0L);
 		long half = Long.MAX_VALUE / 2;
-		first.add(0, positive, half);
-		first.add(1, negative, half);
-		first.add(2, positive, half);
-		first.add(3, ValueIds.createId(ValueIds.T_LITERAL, 1), 1);
-		second.add(0, positive, half + 1);
-		second.add(1, negative, half + 1);
-		second.add(2, negative, half);
-		second.add(3, positive, 1);
+		first.add(0, positive, half, 1);
+		first.add(1, negative, half, 1);
+		first.add(2, positive, half, 1);
+		first.add(3, ValueIds.createId(ValueIds.T_LITERAL, 1), 1, 1);
+		second.add(0, positive, half + 1, 0);
+		second.add(1, negative, half + 1, 0);
+		second.add(2, negative, half, 1);
+		second.add(3, positive, 1, 1);
 		second.flush();
 		first.flush();
-		assertThat(LmdbIntegerSums.read(words, 0))
+		var words = unpack(base);
+		int literals = 1 << ValueIds.TERM_KIND_LITERAL;
+		assertThat(LmdbIntegerSums.kindCount(words, 0, literals, false, Long.MAX_VALUE)).isEqualTo(Long.MAX_VALUE);
+		assertThat(LmdbIntegerSums.kindCount(words, 0, literals, true, 1)).isOne();
+		assertThat(LmdbIntegerSums.read(words, 0, false))
 				.isEqualTo(BigInteger.valueOf(n).multiply(BigInteger.valueOf(Long.MAX_VALUE)));
-		assertThat(LmdbIntegerSums.read(words, 1))
+		assertThat(LmdbIntegerSums.read(words, 1, false))
 				.isEqualTo(BigInteger.valueOf(-n - 1).multiply(BigInteger.valueOf(Long.MAX_VALUE)));
-		assertThat(LmdbIntegerSums.read(words, 2)).isEqualTo(BigInteger.valueOf(-half));
-		assertThat(LmdbIntegerSums.read(words, 3)).isNull();
+		assertThat(LmdbIntegerSums.read(words, 2, false)).isEqualTo(BigInteger.valueOf(-half));
+		assertThat(LmdbIntegerSums.read(words, 0, true)).isEqualTo(BigInteger.valueOf(n));
+		assertThat(LmdbIntegerSums.read(words, 2, true)).isEqualTo(BigInteger.valueOf(-1));
+		assertThat(LmdbIntegerSums.read(words, 3, false)).isNull();
 	}
 }

@@ -25,16 +25,22 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
  * demand. A continued root can span pages and each page contributes only its own fiber weights. Neither disjoint pages
  * nor a lexical ordering of the root IDs is assumed.
  */
-final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
+final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor, LmdbNativeChunkPipeline.BatchStage {
 	private final RowState row;
 	private final PatternPlan pattern;
 	private final boolean bySubject;
 	private final NativeBooleanFilter filter;
 	private final LmdbQueryMemoryManager.Reservation memory;
 	private LmdbNativePageProgram program;
+	private boolean dictionaryFills;
 	private NativeProbe probe;
 	private NativeAdjacency view;
+	private NativeAdjacency subjectCheck;
+	private long requiredObject;
 	private AdjacencyPageCursor pages;
+	private LmdbNativeLexicalCandidates candidates;
+	private NativeExpressionDomain.Membership subjects;
+	private long[] subjectKey;
 	private long ordinal;
 	private int rows;
 	private int nextRow;
@@ -45,9 +51,13 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 	private long remaining;
 	private int mark = -1;
 	private long[] batchEntrySlots;
+	private long[] matches;
+	private long matchedWeight;
 	private boolean all;
 	private boolean closed;
 	private int tick;
+	private LmdbNativePageFilterCursor secondPlane;
+	private boolean onSecondPlane;
 
 	private LmdbNativePageFilterCursor(RowState row, PatternPlan pattern, NativeBooleanFilter filter, boolean bySubject,
 			LmdbQueryMemoryManager.Reservation memory) {
@@ -60,21 +70,197 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 
 	static LmdbNativePageFilterCursor tryOpen(SlotPlan input, NativeBooleanFilter filter, long mask, RowState row)
 			throws IOException {
-		if (!(input instanceof PatternPlan pattern) || !pattern.s.hasSlot() || pattern.statementOrder != null
-				|| !LmdbNativeValueRunExtrema.unrestricted(pattern)
-				|| (mask != (1L << pattern.o.slot) && mask != (1L << pattern.s.slot))
-				|| row.encounterOrderRequired || row.preserveScanDirection || row.directLmdbSweep
-				|| row.pageProgram != null
-				|| !filter.capabilities().replaySafe()
-				|| !LmdbNativeStructuralPlan.cleanInput(row) || !LmdbAdjacencyAggregatePlan.enabled()) {
+		NativeLmdbQuerySource backing = row.source;
+		while (backing instanceof SyntheticValueSource synthetic) {
+			if (input instanceof PatternPlan candidate && candidate.p.isConstant()
+					&& synthetic.synthetic(candidate.p.constant)) {
+				return null;
+			}
+			backing = synthetic.delegate;
+		}
+		if (backing instanceof CompositeNativeLmdbQuerySource composite && composite.activeSources().size() == 2
+				&& input instanceof PatternPlan pattern && pattern.o.hasSlot() && mask == 1L << pattern.o.slot) {
+			var folded = LmdbNativeLexicalCandidates.foldedPageRecipe(filter, pattern.o.slot);
+			// Both planes must open before output. A missing view on either side requires the ordinary scan.
+			var first = open(input, filter, mask, row, null, folded, null, composite.activeSources().get(0), false);
+			if (first == null) {
+				return null;
+			}
+			// Scalar evaluation consults exactly one active page program on the shared row.
+			// Park the first while preparing the second, then switch only after exhausting the first.
+			Throwable primary = null;
+			row.pageProgram = null;
+			try {
+				first.secondPlane = open(input, filter, mask, row, null, folded, null,
+						composite.activeSources().get(1), true);
+				return first.secondPlane == null ? null : first;
+			} catch (IOException | RuntimeException | Error failure) {
+				primary = failure;
+				throw failure;
+			} finally {
+				row.pageProgram = first.program;
+				if (first.secondPlane == null) {
+					KernelRuntime.rethrowCloseFailureIfNotPrimary(first.release(primary), primary);
+				}
+			}
+		}
+		return open(input, filter, mask, row, null, null, null);
+	}
+
+	/** Only the selected incoming scan can use its bounded mask without repricing the traversal. */
+	static LmdbNativePageFilterCursor tryOpenIncoming(PatternPlan pattern, MaskedFilter root, RowState row)
+			throws IOException {
+		var recipe = pattern.p.isConstant() && row.remainingDemand().bounded() && root.mask == 1L << pattern.o.slot
+				? LmdbNativeLexicalCandidates.foldedPageRecipe(root.filter, pattern.o.slot)
+				: null;
+		// A larger LIMIT can still be priced to drain a complete small posting.
+		if (recipe != null && LmdbNativeLexicalCandidates.Start.fixedIncoming(root.filter, pattern.o.slot, row,
+				pattern.p.constant) != null) {
+			recipe = null;
+		}
+		return open(pattern, root.filter, root.mask, row, null, recipe, null);
+	}
+
+	static LmdbNativePageFilterCursor open(LmdbNativeLexicalCandidates.Start start, RowState row) throws IOException {
+		return open(start.labels(), start.filter(), start.mask(), row, start, null, null);
+	}
+
+	static LmdbNativePageFilterCursor foldedDriver(PatternPlan root, MaskedFilter condition, RowState row)
+			throws IOException {
+		if (!eligibleDriver(root, condition, row)) {
+			return null;
+		}
+		var recipe = LmdbNativeFilteredScan.incomingFoldedDriver(root, condition, row);
+		if (recipe != null) {
+			return open(root, condition.filter, condition.mask, row, null, recipe, null);
+		}
+		if (row.pricedLexicalPattern == root) {
+			return null;
+		}
+		var union = LmdbNativeLexicalCandidates.Union.forPrefix(condition.filter, root.o.slot, row, root.p.constant);
+		return union == null ? null : open(root, condition.filter, condition.mask, row, null, null, union);
+	}
+
+	static LmdbNativeStringMatcher.Recipe foldedDriverRecipe(PatternPlan root, MaskedFilter condition, RowState row) {
+		return eligibleDriver(root, condition, row)
+				? LmdbNativeFilteredScan.incomingFoldedDriver(root, condition, row)
+				: null;
+	}
+
+	private static boolean eligibleDriver(PatternPlan root, MaskedFilter condition, RowState row) {
+		return root.plainPredicate() && root.o.hasSlot() && condition.mask == 1L << root.o.slot
+				&& !root.contexts.isEmpty() && !row.remainingDemand().bounded()
+				&& eligible(root, condition.filter, condition.mask, row);
+	}
+
+	static boolean eligible(PatternPlan pattern, NativeBooleanFilter filter, long mask, RowState row) {
+		return eligible(pattern, filter, mask, row, false);
+	}
+
+	// Only the posting expander reads individual contexts. Page reductions and
+	// subject sets cannot use a predicate-wide weight for GRAPH ?g.
+	static boolean eligible(LmdbNativeLexicalCandidates.Start start, RowState row) {
+		return eligible(start.labels(), start.filter(), start.mask(), row,
+				start.probe() == LmdbNativeLexicalCandidates.Probe.NONE);
+	}
+
+	private static boolean eligible(PatternPlan pattern, NativeBooleanFilter filter, long mask, RowState row,
+			boolean allowNamed) {
+		boolean named = allowNamed && pattern.namedContextScope && pattern.c.hasSlot() && !pattern.c.isConstant()
+				&& !pattern.contexts.isFixed() && pattern.p.isConstant() && !pattern.hasRepeatedSlot()
+				&& pattern.statementOrder == null && pattern.range == null && mask == (1L << pattern.o.slot);
+		return (named || pattern.fixedPredicateScan()) && pattern.p.constant > 0
+				&& pattern.s.hasSlot() && !pattern.s.isConstant() && pattern.o.hasSlot() && !pattern.o.isConstant()
+				&& (mask == (1L << pattern.o.slot) || mask == (1L << pattern.s.slot))
+				&& !row.encounterOrderRequired && !row.preserveScanDirection && !row.directLmdbSweep
+				&& row.pageProgram == null && filter.capabilities().replaySafe()
+				&& LmdbNativeStructuralPlan.cleanInput(row) && LmdbAdjacencyAggregatePlan.enabled();
+	}
+
+	// Price a complete learned tree before opening an implicit posting driver. This is only a cost hint.
+	// matchingRows still checks every leaf on the pinned page and falls back to the original filter on a miss.
+	private static boolean preferMasks(LmdbNativeStructuralFilter.MaskTree tree, RowState row, long predicate,
+			LmdbNativeStringMatcher.Recipe recipe, LmdbNativeLexicalCandidates.Union union) {
+		if (row.remainingDemand().bounded() || recipe == null && union == null) {
+			return false;
+		}
+		var metadata = union == null ? row.source.accessMetadata() : null;
+		var posting = union != null ? union.profile()
+				: metadata == null || metadata.scope() == null ? null
+						: metadata.lexicalPostings(predicate, recipe.needle(),
+								recipe.mode() == LmdbNativeStringMatcher.CaseMode.LOWER);
+		if (posting == null) {
+			return false;
+		}
+		long keys = row.source.adjacencyKeyDomainCardinality(predicate, false).orElse(0);
+		// One word per leaf plus one per combine. Ignore the additional expense of verifying candidates.
+		double words = Math.ceilDiv(keys, Long.SIZE) * (2D * tree.leaves() - 1);
+		return keys > 0 && words < posting.minimumReads() + (double) posting.smallListEntries()
+				&& fullySampled(tree, row.source, predicate);
+	}
+
+	private static boolean fullySampled(LmdbNativeStructuralFilter.MaskTree tree, NativeLmdbQuerySource source,
+			long predicate) {
+		return tree.left() == null
+				? tree.key() != 0 && source.estimatedTrigramWork(predicate, tree.key()).covered() == 1
+				: fullySampled(tree.left(), source, predicate) && fullySampled(tree.right(), source, predicate);
+	}
+
+	private static LmdbNativePageFilterCursor open(SlotPlan input, NativeBooleanFilter filter, long mask, RowState row,
+			LmdbNativeLexicalCandidates.Start start, LmdbNativeStringMatcher.Recipe folded,
+			LmdbNativeLexicalCandidates.Union prefix) throws IOException {
+		return open(input, filter, mask, row, start, folded, prefix, row.source, true);
+	}
+
+	private static LmdbNativePageFilterCursor open(SlotPlan input, NativeBooleanFilter filter, long mask, RowState row,
+			LmdbNativeLexicalCandidates.Start start, LmdbNativeStringMatcher.Recipe folded,
+			LmdbNativeLexicalCandidates.Union prefix, NativeLmdbQuerySource source, boolean lastPlane)
+			throws IOException {
+		boolean postingsOnly = start != null || prefix != null;
+		if (!(input instanceof PatternPlan pattern)
+				|| !(start == null ? eligible(pattern, filter, mask, row) : eligible(start, row))) {
 			return null;
 		}
 		boolean bySubject = mask == (1L << pattern.s.slot);
-		var predicate = LmdbNativePagePredicate.compile(filter, bySubject ? pattern.s.slot : pattern.o.slot);
-		if (predicate == null || bySubject && predicate.iriPrefix() == null) {
+		var predicate = postingsOnly ? null
+				: LmdbNativePagePredicate.compile(filter, bySubject ? pattern.s.slot : pattern.o.slot);
+		var incoming = bySubject || postingsOnly ? null
+				: LmdbNativeStructuralFilter.incomingFilter(pattern, filter, row);
+		var learned = incoming != null && incoming.hasMembership(row.source, pattern.p.constant) ? incoming : null;
+		var evidence = incoming == null ? null : incoming.evidenceMask();
+		// A short slice can test necessary masks on demand. Do not open an unpriced posting
+		// or evaluate the whole surviving page before returning its first matching row.
+		boolean evidenceOnly = folded != null && (source != row.source || row.remainingDemand().bounded());
+		boolean tryPostings = source == row.source && !evidenceOnly && !bySubject && prefix == null
+				&& (postingsOnly || row.pricedLexicalPattern != pattern);
+		var recipe = !tryPostings ? null
+				: folded != null ? folded
+						: LmdbNativeLexicalCandidates.recipe(filter, pattern.o.slot, row, pattern.p.constant,
+								postingsOnly);
+		var choice = start == null || recipe == null || prefix != null ? null : start.unionChoice(row, recipe);
+		var union = prefix != null ? prefix
+				: tryPostings && recipe == null
+						? LmdbNativeLexicalCandidates.union(filter, pattern.o.slot, row, pattern.p.constant)
+						: choice == null ? null : choice.preferred();
+		if (learned != null && learned.tree() != null && folded == null
+				&& preferMasks(learned.tree(), row, pattern.p.constant, recipe, union)) {
+			recipe = null;
+			union = null;
+		}
+		boolean canScanPages = evidenceOnly || folded != null && recipe != null
+				|| (bySubject ? predicate != null && predicate.iriPrefix() != null
+						: predicate != null || learned != null || evidence != null);
+		if (recipe == null && union == null && !canScanPages) {
 			return null;
 		}
-		var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(65536L + 4096L);
+		if (start != null && (start.preferBoundLabels(row) || union != null && union.streaming()
+				&& start.preferBoundTraversal(row, union.profile().minimumReads()))) {
+			return null;
+		}
+		boolean lookup = recipe != null && recipe.needle().length() >= 2;
+		long bytes = 65536L + 4096L + (union != null ? union.bytes()
+				: lookup ? LmdbNativeLexicalCandidates.WORKSPACE_BYTES : 0);
+		var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes);
 		if (memory == null) {
 			return null;
 		}
@@ -82,29 +268,110 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 		boolean opened = false;
 		Throwable primary = null;
 		try {
-			cursor.probe = row.source.newProbe(row.cursorCancellation());
+			cursor.probe = source.newProbe(row.cursorCancellation());
 			cursor.view = cursor.probe.adjacency(pattern.p.constant, bySubject);
-			if (!LmdbNativeDistinctRootCount.eligible(cursor.view)
-					|| predicate.requiresLexicalBounds() && predicate.iriPrefix() == null
-							&& !LmdbNativePagePredicate.hasBounds(cursor.view)) {
-				return null;
+			var language = cursor.view == null || recipe == null && union == null
+					? LmdbNativeLexicalCandidates.LanguageGuard.NONE
+					: LmdbNativeLexicalCandidates.languageGuard(cursor.view, filter, pattern.o.slot, row);
+			if (language.absent()) {
+				cursor.candidates = LmdbNativeLexicalCandidates.empty();
+			} else if (union != null && cursor.view != null) {
+				cursor.candidates = union.resolve(cursor.view, row);
+			} else if (lookup && cursor.view != null) {
+				if (start == null) {
+					choice = LmdbNativeLexicalCandidates.UnionChoice.implicit(filter, row);
+				}
+				cursor.candidates = LmdbNativeLexicalCandidates.resolvePage(cursor.view, recipe, row, start, memory,
+						choice);
 			}
-			cursor.pages = cursor.view.openPageCursor();
-			if (cursor.pages == null) {
-				return null;
+			if (cursor.candidates != null) {
+				cursor.candidates.useLanguageMembership(pattern, language, row);
+			} else {
+				// After a posting miss, an unbounded projection can still reuse the incoming
+				// folded runs. Keep explicit posting offers and existing page proofs separate.
+				var driver = recipe == null ? null : folded;
+				if (!canScanPages) {
+					driver = postingsOnly || recipe == null ? null
+							: foldedDriverRecipe(pattern, new MaskedFilter(filter, mask), row);
+					if (driver == null) {
+						return null;
+					}
+				}
+				if (!LmdbNativeDistinctRootCount.eligible(cursor.view)
+						|| predicate != null && predicate.requiresLexicalBounds() && predicate.iriPrefix() == null
+								&& !LmdbNativePagePredicate.hasBounds(cursor.view)) {
+					return null;
+				}
+				cursor.pages = cursor.view.openPageCursor();
+				if (cursor.pages == null) {
+					return null;
+				}
+				cursor.program = LmdbNativePageProgram.create(cursor.view, row, predicate);
+				if (cursor.program == null) {
+					return null;
+				}
+				if (incoming != null && incoming.pageOperation() != null) {
+					cursor.program.requireEndpoint(incoming.pageOperation());
+				}
+				// A cold necessary condition can eliminate whole spans before learning any row masks.
+				if (driver == null && evidence != null) {
+					if (evidence.left() == null) {
+						cursor.program.requireLiteralProbe(evidence.probe());
+					} else {
+						cursor.program.requireCompositeEvidence(evidence);
+					}
+				}
+				if (evidenceOnly) {
+					if (!cursor.program.foldedEvidence(folded, memory)) {
+						return null;
+					}
+				} else if (driver != null) {
+					if (!cursor.program.foldedDriver(driver, filter, memory)) {
+						return null;
+					}
+					cursor.program.dictionaryPredicate = pattern.p.constant;
+					cursor.dictionaryFills = true;
+				} else if (predicate != null && predicate.test() instanceof LmdbNativePagePredicate.Language lang) {
+					long key = LmdbNativePagePredicate.Language.membershipKey(lang.tag(), row);
+					if (key != 0) {
+						cursor.program.rowMembership(key, new long[16]);
+					}
+				} else if (learned != null) {
+					if (learned.tree() != null) {
+						cursor.program.membership(learned.tree(), new long[learned.tree().leaves()][16], filter);
+					} else {
+						cursor.program.membership(learned.singleKey(), new long[16]);
+					}
+				}
 			}
-			cursor.program = LmdbNativePageProgram.create(cursor.view, row, predicate);
-			if (cursor.program == null) {
-				return null;
+			if (start != null && start.probe() == LmdbNativeLexicalCandidates.Probe.JOIN) {
+				cursor.openSubjectCheck(start);
+				LmdbNativeExplain.addObservedMetric(row.telemetryTarget, "lexicalSubjectChecksOpenedActual",
+						cursor.subjectCheck == null ? 0 : 1);
 			}
-			if (row.runtimePlan != null) {
+			if (start != null && start.probe() == LmdbNativeLexicalCandidates.Probe.EXISTS) {
+				try {
+					cursor.subjects = new NativeExpressionDomain.Membership(1,
+							row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()), row.cancellation);
+				} catch (KernelRuntime.AllocationDeniedException denied) {
+					return null;
+				}
+				cursor.subjectKey = new long[1];
+			}
+			// A composite access is selected only after its last plane has opened.
+			if (row.runtimePlan != null && lastPlane) {
 				row.runtimePlan.adjacencyAccessAt(LmdbNativeExplain.describe(pattern, row.layout))
 						.selected(true,
-								bySubject ? "PAGE_FILTER[direction=subject-to-object]"
-										: "PAGE_FILTER[direction=object-to-subject]",
+								cursor.candidates != null ? "LEXICAL_CANDIDATES[direction=object-to-subject]"
+										: bySubject ? "PAGE_FILTER[direction=subject-to-object]"
+												: "PAGE_FILTER[direction=object-to-subject]",
 								null,
 								LmdbNativeAggregateCompiler.UNKNOWN, pattern.p.constant,
 								LmdbNativeAggregateCompiler.UNKNOWN, LmdbNativeAggregateCompiler.UNKNOWN);
+			}
+			if (cursor.candidates != null && row.telemetryTarget != null
+					&& row.telemetryTarget.isRuntimeTelemetryEnabled()) {
+				cursor.candidates.observeProbes();
 			}
 			opened = true;
 			return cursor;
@@ -119,28 +386,91 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 		}
 	}
 
+	private void openSubjectCheck(LmdbNativeLexicalCandidates.Start start) throws IOException {
+		var check = start.check();
+		if (check.p.constant <= 0 || check.o.constant <= 0 || check.o.hasSlot()
+				|| !start.preferSubjectCheck(row, candidates)) {
+			return;
+		}
+		subjectCheck = probe.adjacency(check.p.constant, true);
+		requiredObject = check.o.constant;
+	}
+
 	@Override
 	public boolean next() {
 		restore();
 		if (closed) {
 			return false;
 		}
+		if (onSecondPlane) {
+			return secondPlane.next();
+		}
 		if ((tick++ & (NativeCancellationToken.POLL_INTERVAL - 1)) == 0) {
 			row.cursorCancellation().checkpointNow();
 		}
-		while (remaining == 0) {
-			if (nextFiber == fibers && !advanceObject()) {
-				return false;
+		long graph = LmdbNativeAggregateCompiler.NULL_CONTEXT_ID;
+		if (candidates != null) {
+			while (true) {
+				if (remaining == 0) {
+					if (!candidates.advance(view, row, pattern.o.slot, filter, subjectCheck, requiredObject)) {
+						return false;
+					}
+					root = candidates.id();
+					remaining = candidates.weight();
+				}
+				long handle = candidates.handle();
+				long offset = candidates.weight() - remaining;
+				if (subjects == null) {
+					remaining--;
+					if (pattern.namedContextScope) {
+						graph = view.contextAt(handle, offset);
+						if (graph == LmdbNativeAggregateCompiler.NULL_CONTEXT_ID) {
+							if ((tick++ & (NativeCancellationToken.POLL_INTERVAL - 1)) == 0) {
+								row.cursorCancellation().checkpointNow();
+							}
+							continue;
+						}
+					}
+					neighbor = view.neighborAt(handle, offset);
+					break;
+				}
+				// EXISTS needs one witness per subject. Avoid materializing a whole run for the first
+				// result. Only on resumption can equal ordered endpoints rule out every other subject.
+				if (offset == 1 && remaining > 1 && view.runsNeighborOrdered()
+						&& view.neighborInContextSpan(handle, candidates.weight() - 1) == neighbor) {
+					remaining = 0;
+					continue;
+				}
+				neighbor = offset == 0 && remaining > 1 ? view.neighborInContextSpan(handle, 0)
+						: view.neighborAt(handle, offset);
+				remaining--;
+				subjectKey[0] = neighbor;
+				if (subjects.add(subjectKey, neighbor)) {
+					break;
+				}
 			}
-			neighbor = pages.neighborAt(nextRow - 1, nextFiber);
-			remaining = pages.fiberContextCount(nextRow - 1, nextFiber++);
+		} else {
+			while (remaining == 0) {
+				if (nextFiber == fibers && !advanceObject()) {
+					if (secondPlane == null) {
+						return false;
+					}
+					onSecondPlane = true;
+					row.pageProgram = secondPlane.program;
+					return secondPlane.next();
+				}
+				neighbor = pages.neighborAt(nextRow - 1, nextFiber);
+				remaining = pages.fiberContextCount(nextRow - 1, nextFiber++);
+			}
+			remaining--;
 		}
 		mark = row.mark();
-		if (!row.bind(pattern.o.slot, bySubject ? neighbor : root)
+		if ((pattern.p.bindConstant && !row.bind(pattern.p.slot, pattern.p.constant))
+				|| (pattern.namedContextScope && !row.bind(pattern.c.slot, graph))
+				|| (subjects == null && !row.bind(pattern.o.slot, bySubject ? neighbor : root))
 				|| !row.bind(pattern.s.slot, bySubject ? root : neighbor)) {
 			throw new IllegalStateException("Unexpected bound slot on an unrestricted adjacency scan");
 		}
-		remaining--;
 		return true;
 	}
 
@@ -148,8 +478,18 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 		while (true) {
 			while (nextRow == rows) {
 				row.cursorCancellation().checkpointNow();
+				if (matches != null) {
+					if (matchedWeight > 0) {
+						filter.recordPageOutcome(true, matchedWeight);
+					}
+					if (matchedWeight < pages.quadCount()) {
+						filter.recordPageOutcome(false, pages.quadCount() - matchedWeight);
+					}
+					matches = null;
+					matchedWeight = 0;
+				}
 				program.finishPage();
-				int consumed = program.tryAdvanceShard(pages, false);
+				int consumed = program.tryAdvanceShard(pages, false, ordinal);
 				if (consumed < 0) {
 					ordinal -= consumed;
 					filter.recordPageOutcome(false, pages.quadCount());
@@ -167,9 +507,19 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 				}
 				all = decision > 0;
 				rows = pages.rowCount();
+				matches = all ? null : program.matchingRows(ordinal - 1, rows);
 				nextRow = 0;
 			}
 			row.cancellation.poll(tick++);
+			if (matches != null) {
+				long bits = matches[nextRow >>> 6] & (-1L << nextRow);
+				if (bits == 0) {
+					nextRow = Math.min(rows, (nextRow | 63) + 1);
+					continue;
+				}
+				nextRow = (nextRow & ~63) + Long.numberOfTrailingZeros(bits);
+				matchedWeight += pages.rowQuadCount(nextRow);
+			}
 			int index = nextRow++;
 			root = pages.rowAt(index);
 			if (program.onlyIris()) {
@@ -178,11 +528,12 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 				if (!accepted) {
 					continue;
 				}
-			} else if (!all) {
+			} else if (!all && matches == null) {
 				int saved = row.mark();
 				try {
 					boolean accepted = row.bind(bySubject ? pattern.s.slot : pattern.o.slot, root)
 							&& filter.acceptRun(row, pages.rowQuadCount(index));
+					program.observeRootFilter(index, accepted);
 					program.observeFilter(root, accepted);
 					if (!accepted) {
 						continue;
@@ -204,7 +555,8 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 		batch.clear();
 		int count = 0;
 		int limit = batch.nextFillRows();
-		try {
+		// The reader belongs to this thread and snapshot only for the duration of the fill.
+		try (var reader = dictionaryFills && !closed ? row.source.openWorkerDictionaryReader() : null) {
 			while (count < limit && next()) {
 				batch.copyFromRow(row.slots, count++);
 			}
@@ -220,6 +572,9 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 	}
 
 	private void restore() {
+		if (onSecondPlane) {
+			secondPlane.restore();
+		}
 		if (mark >= 0) {
 			row.rollback(mark);
 			mark = -1;
@@ -231,8 +586,14 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 	}
 
 	private Throwable release(Throwable failure) {
+		if (secondPlane != null) {
+			// The filter and row are shared. Only the outer cursor closes the filter.
+			failure = secondPlane.release(failure);
+		}
+		failure = KernelRuntime.closeResource(subjects, failure);
 		failure = KernelRuntime.closeResource(program, failure);
 		failure = KernelRuntime.closeResource(pages, failure);
+		failure = KernelRuntime.closeResource(subjectCheck, failure);
 		failure = KernelRuntime.closeResource(view, failure);
 		failure = KernelRuntime.closeResource(probe, failure);
 		return KernelRuntime.closeResource(memory, failure);
@@ -246,6 +607,9 @@ final class LmdbNativePageFilterCursor implements RowCursor, BatchCursor {
 			batchEntrySlots = null;
 			Throwable failure = release(null);
 			KernelRuntime.rethrowCloseFailure(KernelRuntime.closeResource(filter::close, failure));
+			if (candidates != null) {
+				candidates.reportProbes(row);
+			}
 		}
 	}
 }

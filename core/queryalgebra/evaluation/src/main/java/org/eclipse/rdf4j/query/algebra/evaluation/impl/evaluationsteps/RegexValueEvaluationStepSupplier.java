@@ -142,7 +142,7 @@ public class RegexValueEvaluationStepSupplier {
 	}
 
 	private static Pattern compilePattern(Literal pattern, Value flags) {
-		return RegexCache.compile(pattern.getLabel(), flags == null ? null : ((Literal) flags).getLabel());
+		return RegexCache.compileSparqlRegex(pattern.getLabel(), flags == null ? null : ((Literal) flags).getLabel());
 	}
 
 	private static BooleanLiteral match(Literal text, Pattern pattern) {

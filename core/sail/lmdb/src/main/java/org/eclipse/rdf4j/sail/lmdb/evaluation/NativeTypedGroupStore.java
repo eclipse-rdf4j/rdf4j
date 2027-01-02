@@ -173,8 +173,16 @@ final class NativeTypedGroupStore implements AutoCloseable {
 				this.scratch = new long[width];
 				this.read = new long[width];
 				this.previous = new long[width];
-				membership = sorter(width, this::compareMembership, runBytes);
-				encounter = sorter(width, this::compareEncounter, runBytes);
+				// A group marker carries no update. Without DISTINCT, repeated markers are harmless
+				// and the earliest encounter still supplies the group spelling and output ordinal.
+				boolean deduplicate = Arrays.stream(specs)
+						.anyMatch(spec -> spec.reducer.membership != NativeReducerCapabilities.Membership.NONE);
+				if (deduplicate) {
+					membership = sorter(width, this::compareMembership, runBytes);
+					encounter = sorter(width, this::compareEncounter, runBytes);
+				} else {
+					membership = sorter(width, this::compareEncounter, runBytes);
+				}
 			}
 			if (partialWidth > 0) {
 				initializeCompact(row, partialWidth, localBytes);
@@ -418,9 +426,10 @@ final class NativeTypedGroupStore implements AutoCloseable {
 			}
 			scratch[ordinalOffset] = rootOrdinal;
 			scratch[ordinalOffset + 1] = localOrdinal;
-			if (compact == null) {
-				// Retains empty/error-only groups and their first spelling. The compact store supplies this
-				// marker once per group when both encodings are in use.
+			// Ordered events already carry this encounter's key, spelling and ordinal. Only DISTINCT
+			// can discard such an event before rendering. The compact store supplies its own markers.
+			boolean needsMarker = compact == null && encounter == null;
+			if (compact == null && encounter != null) {
 				addMembership(scratch, rootOrdinal, directInput);
 			}
 			AggState residentState = null;
@@ -446,6 +455,7 @@ final class NativeTypedGroupStore implements AutoCloseable {
 					if (residentState != null) {
 						try {
 							residentState.addExternal(index, spec.value(row), weight);
+							needsMarker = false;
 							lastResidentOrdinal = rootOrdinal;
 							continue;
 						} catch (AggState.PrefixValueRefused pressure) {
@@ -469,7 +479,13 @@ final class NativeTypedGroupStore implements AutoCloseable {
 					addMembership(scratch, rootOrdinal, directInput);
 				} else {
 					membership.add(scratch, rootOrdinal);
+					needsMarker = false;
 				}
+			}
+			if (needsMarker) {
+				// Empty or error-only input may have emitted no event.
+				scratch[tagOffset] = 0L;
+				addMembership(scratch, rootOrdinal, directInput);
 			}
 		} catch (IOException failure) {
 			fail(new UncheckedIOException(failure));
@@ -561,6 +577,7 @@ final class NativeTypedGroupStore implements AutoCloseable {
 			ResidentGroup prefix = resident.states[group];
 			long[] record = prefix.record();
 			AggState state = prefix.state();
+			boolean needsMarker = compact == null && encounter == null;
 			for (int index = 0; index < specs.length; index++) {
 				poll();
 				AggregateSpec spec = specs[index];
@@ -579,6 +596,12 @@ final class NativeTypedGroupStore implements AutoCloseable {
 				record[tagOffset] = -(specs.length + index + 1L);
 				record[valueOffset] = value;
 				record[weightOffset] = error ? -1L : numeric ? state.avgCounts[index] : 0L;
+				membership.add(record, record[ordinalOffset]);
+				needsMarker = false;
+			}
+			if (needsMarker) {
+				// A resident group without a checkpoint still owns its first encounter.
+				record[tagOffset] = 0L;
 				membership.add(record, record[ordinalOffset]);
 			}
 		}
@@ -824,35 +847,8 @@ final class NativeTypedGroupStore implements AutoCloseable {
 		return true;
 	}
 
-	/**
-	 * Three eager sort preparations alternate with two actual record-reduction passes. Lazy run merges own their cursor
-	 * lifetimes separately. Render spans include interleaved reducer work after the first emission.
-	 */
-	private void finish(NativeGroupIteration renderer) throws IOException {
-		if (finished) {
-			return;
-		}
-		check();
-		sealResidentPrefix();
-		if (recentMembership != null) {
-			recentMembership = null;
-			membershipKeyColumns = null;
-			memory.release(recentMembershipBytes);
-			recentMembershipBytes = 0L;
-		}
-		if (compact != null) {
-			if (compactOnly) {
-				context.releaseValueCache();
-			}
-			compact.finish();
-			if (compactOnly) {
-				finished = true;
-				return;
-			}
-			appendCompactGroups();
-			compact.close();
-			compact = null;
-		}
+	/** Reduce equivalent terms before replaying each surviving update in encounter order. */
+	private void reduceMembership() throws IOException {
 		input = sorted(membership);
 		try (NativeExecutionPhaseEvent.Span merge = NativeExecutionPhaseEvent.start("merge", cancellation);
 				NativeExecutionPhaseEvent.Coalesced distinct = NativeExecutionPhaseEvent.coalesced("distinct",
@@ -879,6 +875,38 @@ final class NativeTypedGroupStore implements AutoCloseable {
 		input.close();
 		input = null;
 		membership.close();
+	}
+
+	private void finish(NativeGroupIteration renderer) throws IOException {
+		if (finished) {
+			return;
+		}
+		check();
+		sealResidentPrefix();
+		if (recentMembership != null) {
+			recentMembership = null;
+			membershipKeyColumns = null;
+			memory.release(recentMembershipBytes);
+			recentMembershipBytes = 0L;
+		}
+		if (compact != null) {
+			if (compactOnly) {
+				context.releaseValueCache();
+			}
+			compact.finish();
+			if (compactOnly) {
+				finished = true;
+				return;
+			}
+			appendCompactGroups();
+			compact.close();
+			compact = null;
+		}
+		if (encounter == null) {
+			encounter = membership;
+		} else {
+			reduceMembership();
+		}
 		membership = null;
 		input = sorted(encounter);
 		AggState state = null;

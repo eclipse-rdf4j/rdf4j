@@ -57,6 +57,7 @@ import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ExternalValuePreparation;
@@ -425,7 +426,10 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 	@Override
 	protected TupleExpr getTupleExprForExplanation(TupleExpr tupleExpr) {
 		ExplainTupleExprCapture capture = explainTupleExprCapture.get();
-		return capture == null || capture.tupleExpr == null ? tupleExpr : capture.tupleExpr;
+		if (capture == null || capture.tupleExpr == null) {
+			return tupleExpr;
+		}
+		return capture.report();
 	}
 
 	@Override
@@ -1174,7 +1178,8 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		TupleExpr expression = (TupleExpr) tupleExpr.clone();
 		boolean repeatable = hasRepeatableQueryInputs(expression);
 		LmdbQueryResultCache.Key cacheKey = cacheOwner != null && repeatable
-				? LmdbQueryResultCache.Key.prepare(expression, dataset, bindings, includeInferred)
+				? LmdbQueryResultCache.Key.prepare(expression, dataset, bindings, includeInferred,
+						lmdbStore.getQueryExecutionPolicy())
 				: null;
 		long cacheRevision = 0L;
 		if (cacheKey != null) {
@@ -1202,7 +1207,9 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		// containers of its own, as every attempt used to.
 		AtomicBoolean firstAttempt = new AtomicBoolean(true);
 		// A reopened attempt belongs to this evaluation even when another query is active on the calling thread.
-		LmdbRuntimeProperties properties = new LmdbRuntimeProperties();
+		LmdbRuntimeProperties properties = explanationCapture != null && expression.isRuntimeTelemetryEnabled()
+				? new LmdbRuntimeProperties(explanationCapture::digitPostingOpened, explanationCapture.postings)
+				: new LmdbRuntimeProperties();
 		ReplayFactory<BindingSet> factory = valueScope -> {
 			// Replays can start during consumption, after the repository restored the caller's context.
 			SlowQueryContextHolder.SlowQueryContext previous = SlowQueryContextHolder.get();
@@ -1416,6 +1423,10 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				utf8 = null;
 				scratch.close();
 				super.handleClose();
+			} finally {
+				if (properties.vectorDecisions != null) {
+					properties.vectorDecisions.log();
+				}
 			}
 		}
 	}
@@ -4132,6 +4143,34 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 
 	private static final class ExplainTupleExprCapture {
 		private volatile TupleExpr tupleExpr;
+		private final LmdbPostingTelemetry postings = new LmdbPostingTelemetry();
+		private long digitOpens;
+		private long digitIds;
+		private long digitEmpty;
+
+		// Workers share this evaluation's settings. Record the physical base list before any
+		// corrections or visibility checks. An empty list need not imply an empty query result.
+		private synchronized void digitPostingOpened(int ids) {
+			digitOpens++;
+			digitIds += ids;
+			if (ids == 0) {
+				digitEmpty++;
+			}
+		}
+
+		private synchronized TupleExpr report() {
+			TupleExpr expression = tupleExpr;
+			if (expression.isRuntimeTelemetryEnabled()) {
+				TupleExpr target = expression instanceof QueryRoot root ? root.getArg() : expression;
+				postings.report(target);
+				if (digitOpens > 0) {
+					target.setLongMetricActual("lexicalDigitPostingOpensActual", digitOpens);
+					target.setLongMetricActual("lexicalDigitPostingIdsActual", digitIds);
+					target.setLongMetricActual("lexicalDigitPostingEmptyActual", digitEmpty);
+				}
+			}
+			return expression;
+		}
 	}
 
 	private record ReplayPlan<T>(ReplayFactory<T> factory, long generation,
@@ -4294,6 +4333,11 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		private volatile ObservedScanBuffer<T> observedScanBuffer;
 		/** The number of observed read activations of this iteration that are currently open on the calling thread. */
 		private int openObservedReads;
+		// Capture the iteration only. Replay can replace its delegate between calls. A repository pull,
+		// when present, belongs to one call and must never be retained by the iteration.
+		private final ReadOperation<Boolean> checkAvailable = availabilityOperation(true);
+		private final ReadOperation<Boolean> checkRepositoryAvailable = availabilityOperation(false);
+		private final ReadOperation<T> takeNext = nextOperation(null);
 		/** The activation that {@link #pullRepositoryRow()} opens for each row; only its pull thread touches it. */
 		private ObservedRead repositoryRead;
 		/** The activation reused by calls that have this result to themselves; see {@link #exclusiveObservedRead()}. */
@@ -4353,16 +4397,8 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 					return true;
 				}
 				SourcePull pull = repositorySourcePull();
-				boolean hasNext = trackedCall(() -> {
-					if (rowPrefetched) {
-						return true;
-					}
-					boolean available = currentDelegate().hasNext();
-					if (available && pull == null && openObservedReads > 0) {
-						prefetchRow();
-					}
-					return available;
-				}, pull == null ? null : pull.claimAvailability(), null);
+				boolean hasNext = pull == null ? trackedCall(checkAvailable, null, null)
+						: trackedCall(checkRepositoryAvailable, pull.claimAvailability(), null);
 				if (!hasNext) {
 					close();
 				}
@@ -4404,8 +4440,8 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 					protectRawRow(row);
 					return row;
 				}
-				return trackedCall(() -> rowPrefetched ? takePrefetchedRow() : pullAndProtectRow(pull), null,
-						pull == null ? null : pull.takeRead());
+				return pull == null ? trackedCall(takeNext, null, null)
+						: trackedCall(nextOperation(pull), null, pull.takeRead());
 			} catch (NoSuchElementException failure) {
 				close();
 				throw failure;
@@ -4414,6 +4450,23 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				throw queryResult ? new QueryEvaluationException("Unable to read from an LMDB iteration", failure)
 						: failure;
 			}
+		}
+
+		private ReadOperation<Boolean> availabilityOperation(boolean allowPrefetch) {
+			return () -> {
+				if (rowPrefetched) {
+					return true;
+				}
+				boolean available = currentDelegate().hasNext();
+				if (available && allowPrefetch && openObservedReads > 0) {
+					prefetchRow();
+				}
+				return available;
+			};
+		}
+
+		private ReadOperation<T> nextOperation(SourcePull pull) {
+			return () -> rowPrefetched ? takePrefetchedRow() : pullAndProtectRow(pull);
 		}
 
 		private ReadThreadRegistration directPullThread(QueryValueCaptureIteration capture) {
@@ -4640,6 +4693,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 						if (buffered.failure != null && mustStopBufferedRead(buffered.failure)) {
 							throw buffered.failure;
 						}
+						LmdbIoTrace.projectionAhead(packed, null, accepted, capture.scratch);
 						return;
 					}
 				}
@@ -4705,6 +4759,9 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				}
 				// The rows were copied before; this covers the dictionary reads that captured them.
 				read.validatePull();
+				if (capture.utf8 == null) {
+					LmdbIoTrace.projectionAhead(null, rows, buffered.ready, capture.scratch);
+				}
 			}
 		}
 

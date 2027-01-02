@@ -20,6 +20,7 @@ import java.util.TreeSet;
 import java.util.function.BiFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessEvidence;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessMetadata;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.DegreeSynopsis;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.GraphScope;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.KeyDegree;
@@ -28,6 +29,41 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageReque
 /** Same-key products over a coordinated, compatible sample of complete logical key domains. */
 final class LmdbNativeAdjacencyOverlap {
 	private static final double MAX_CONSECUTIVE_INTEGER = 0x1p53;
+
+	// Every positive degree d contributes a nonnegative (d-q)(d-q-1) for integer q.
+	// At q = floor(mean) their sum is the excess over the most balanced distribution.
+	// No individual degree can spend more than that excess. Use only for pricing.
+	static long degreeCeiling(long rows, long keys, long squares) {
+		long ceiling = rows - keys + 1;
+		long q = rows / keys;
+		if (squares < rows || squares / rows < q) {
+			return ceiling;
+		}
+		long excess = squares - q * rows - (q + 1) * (rows % keys);
+		if (excess < 0) {
+			return ceiling;
+		}
+		// With an integral mean, sum(d-q) is zero, so sum((d-q)(d-q+1)) is the same
+		// excess. Its individual terms are also nonnegative and bound the maximum more tightly.
+		double adjustment = rows % keys == 0 ? -0.5D : 0.5D;
+		return Math.min(ceiling, q + (long) (adjustment + Math.sqrt(excess + 0.25D)));
+	}
+
+	static long subjectDegreeCeiling(RowState row, long predicate, long rows, long subjects) {
+		if (rows == subjects) {
+			return 1;
+		}
+		return degreeCeiling(row.source.accessMetadata(), predicate, true, rows, subjects);
+	}
+
+	static long degreeCeiling(AccessMetadata metadata, long predicate, boolean bySubject, long rows, long keys) {
+		if (metadata == null || metadata.scope() == null) {
+			return rows - keys + 1;
+		}
+		var request = new StorageRequest(UNKNOWN_ID, predicate, UNKNOWN_ID, UNKNOWN_ID, bySubject, GraphScope.QUADS,
+				null, null);
+		return degreeCeiling(rows, keys, metadata.exactDegreeSquareSum(request).orElse(-1L));
+	}
 
 	record Estimate(double lowerRows, OptionalDouble expectedRows, double upperRows, OptionalDouble variance,
 			int sampledMatches, boolean exact) {

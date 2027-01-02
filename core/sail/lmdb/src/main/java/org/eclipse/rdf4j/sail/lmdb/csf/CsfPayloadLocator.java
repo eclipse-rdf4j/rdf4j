@@ -46,7 +46,7 @@ final class CsfPayloadLocator {
 
 	long publish(long staged, int capacity) {
 		if (staged != reserve(capacity)
-				|| UnsafeAccess.getIntLE(staged + CompactCsfPageFormat.CAPACITY_AT) != capacity) {
+				|| UnsafeAccess.headerIntLE(staged + CompactCsfPageFormat.CAPACITY_AT) != capacity) {
 			throw new IllegalStateException("CSF page changed after reservation");
 		}
 		int prefix = prefixBytes(staged);
@@ -70,12 +70,12 @@ final class CsfPayloadLocator {
 	// Version and magic then hold the aligned omitted size and the first rank in that immutable domain.
 	static int removedBytes(long header) {
 		return CompactCsfPageFormat.vectorOffset(header, CompactCsfPageFormat.ROW_IDS_OFFSET_AT) == 0
-				? UnsafeAccess.getUnsignedShortLE(header + CompactCsfPageFormat.VERSION_AT)
+				? UnsafeAccess.headerUnsignedShortLE(header + CompactCsfPageFormat.VERSION_AT)
 				: 0;
 	}
 
 	static int firstRank(long header) {
-		return UnsafeAccess.getIntLE(header + CompactCsfPageFormat.MAGIC_AT);
+		return UnsafeAccess.headerIntLE(header + CompactCsfPageFormat.MAGIC_AT);
 	}
 
 	static void copyKeys(CsfRootDomain domain, long header, int from, int length, long[] target, int offset) {

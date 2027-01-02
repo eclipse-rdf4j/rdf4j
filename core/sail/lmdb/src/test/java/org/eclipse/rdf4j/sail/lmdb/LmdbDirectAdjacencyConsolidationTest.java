@@ -13,9 +13,11 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.io.File;
 import java.io.IOException;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -25,6 +27,8 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMetrics.FallbackReason;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeCancellationTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -552,6 +556,167 @@ class LmdbDirectAdjacencyConsolidationTest {
 	}
 
 	@Test
+	void exactRangesBoundTheWholeOverlayAndRespectRevisionCutoffs() throws Exception {
+		store.eagerFoldingForTest(false);
+		commitAdd(S1, P1, O_BASE);
+		assertThat(store.buildNowForTest()).isTrue();
+		// 255 incoming changes plus one outgoing row.
+		commitAdds(S1, P1, 10000, 255);
+		store.pauseApplierForTest(false);
+		long prefix = tripleStore.getDataRevision();
+		var all = new LmdbKeyRange(null, null, "posc", TripleIndex.OBJ_IDX);
+		try (var pinned = store.acquire(prefix);
+				var old = store.bindRetainedAdjacency(pinned, P1, false, true)) {
+			assertThat(pinned.state().overlays().latestRowCount()).isEqualTo(256);
+			assertThrows(KernelQueryCancelledException.class,
+					() -> NativeCancellationTestAccess.withCancelledNativeToken(() -> old.objectRangeCounts(all)));
+			assertThat(old.objectRangeCounts(all).roots()).isEqualTo(256);
+			assertThat(old.objectRangeCounts(all).quads()).isEqualTo(256);
+			commitRemove(S1, P1, O_BASE, 0, true);
+			store.pauseApplierForTest(false);
+			try (var current = store.acquire(tripleStore.getDataRevision());
+					var now = store.bindRetainedAdjacency(current, P1, false, true)) {
+				assertThat(current.state().overlays().latestRowCount()).isEqualTo(257);
+				assertThat(now.objectRangeCounts(all)).isNull();
+			}
+			store.consolidatePrefixNowForTest(1);
+			try (var current = store.acquire(tripleStore.getDataRevision());
+					var now = store.bindRetainedAdjacency(current, P1, false, true)) {
+				assertThat(now.objectRangeCounts(all).roots()).isEqualTo(255);
+				assertThat(now.objectRangeCounts(all).quads()).isEqualTo(255);
+			}
+			assertThat(old.objectRangeCounts(all).quads()).isEqualTo(256);
+		}
+	}
+
+	@Test
+	void orderedOverlayCanHideANonIntegerBaseKey() throws Exception {
+		store.eagerFoldingForTest(false);
+		long negative = ValueIds.createId(ValueIds.T_ORD_BYTE, ValueIds.ORDERED_BIAS - 12);
+		long positive = ValueIds.createId(ValueIds.T_ORD_POSITIVE_INTEGER, ValueIds.ORDERED_BIAS + 12);
+		commitAdd(S1, P1, negative);
+		commitAdd(S1, P1, O_BASE);
+		assertThat(store.buildNowForTest()).isTrue();
+		try (var pin = store.acquire(tripleStore.getDataRevision());
+				var old = store.bindRetainedAdjacency(pin, P1, false, true)) {
+			assertThat(old.hasOrderedIntegerDomain()).isFalse();
+			commitRemove(S1, P1, O_BASE, 0, true);
+			store.pauseApplierForTest(false);
+			commitAdd(S1, P1, positive);
+			store.pauseApplierForTest(false);
+			try (var latest = store.acquire(tripleStore.getDataRevision());
+					var current = store.bindRetainedAdjacency(latest, P1, false, true)) {
+				assertThat(current.hasOrderedIntegerDomain()).isTrue();
+				assertThat(current.hasOrderedIntegerBase()).isFalse();
+				assertThat(current.integerSum(false)).isEqualTo(BigInteger.ZERO);
+			}
+			store.consolidateNowForTest();
+			try (var latest = store.acquire(tripleStore.getDataRevision());
+					var folded = store.bindRetainedAdjacency(latest, P1, false, true)) {
+				assertThat(folded.hasOrderedIntegerDomain()).isTrue();
+				assertThat(folded.hasOrderedIntegerBase()).isTrue();
+				assertThat(old.hasOrderedIntegerDomain()).isFalse();
+			}
+		}
+	}
+
+	@Test
+	void foldedPrefixCannotExposeSuffixIntegerTotalsToHistoricalReads() throws Exception {
+		store.eagerFoldingForTest(false);
+		long seven = ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS + 7);
+		long three = ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS + 3);
+		commitAdd(S1, P1, seven);
+		assertThat(store.buildNowForTest()).isTrue();
+		commitAdd(uri(2), P1, seven);
+		store.pauseApplierForTest(false);
+		long prefix = tripleStore.getDataRevision();
+		try (var pinned = store.acquire(prefix)) {
+			commitAdd(S1, P1, three);
+			store.pauseApplierForTest(false);
+			var all = new LmdbKeyRange(null, null, "posc", TripleIndex.OBJ_IDX);
+			try (var historical = store.acquire(prefix);
+					var past = store.bindRetainedAdjacency(historical, P1, false, true)) {
+				assertThat(past.objectRangeCounts(all)).isNull();
+			}
+			store.consolidatePrefixNowForTest(1);
+			assertThat(store.publishedStateForTest().baseRevision()).isEqualTo(prefix);
+			try (var old = store.bindRetainedAdjacency(pinned, P1, false, true);
+					var historical = store.acquire(prefix);
+					var past = store.bindRetainedAdjacency(historical, P1, false, true);
+					var latest = store.acquire(tripleStore.getDataRevision());
+					var current = store.bindRetainedAdjacency(latest, P1, false, true)) {
+				int literals = 1 << ValueIds.TERM_KIND_LITERAL;
+				assertThat(old.objectKindCount(literals, false)).isEqualTo(2);
+				assertThat(old.objectKindCount(literals, true)).isOne();
+				assertThat(past.literalDomain()).isNull();
+				assertThat(past.literalHistogram()).isNull();
+				assertThat(past.objectKindCount(literals, false)).isNegative();
+				assertThat(past.objectKindCount(literals, true)).isNegative();
+				assertThat(current.objectKindCount(literals, false)).isEqualTo(3);
+				assertThat(current.objectKindCount(literals, true)).isEqualTo(2);
+				assertThat(old.integerSum(false)).isEqualTo(BigInteger.valueOf(14));
+				assertThat(old.integerSum(true)).isEqualTo(BigInteger.valueOf(7));
+				assertThat(historical.isExact()).isTrue();
+				assertThat(old.hasOrderedIntegerDomain()).isTrue();
+				assertThat(current.hasOrderedIntegerDomain()).isTrue();
+				assertThat(past.hasOrderedIntegerDomain()).isFalse();
+				assertThat(past.integerSum(false)).isNull();
+				assertThat(past.integerSum()).isNull();
+				assertThat(past.integerSummaryCount(true)).isNegative();
+				assertThat(probe(historical, S1, P1)).hasSize(1);
+				assertThat(current.integerSum(false)).isEqualTo(BigInteger.valueOf(17));
+				assertThat(current.integerSum(true)).isEqualTo(BigInteger.TEN);
+				assertThat(current.integerSummaryCount(false)).isEqualTo(3);
+				assertThat(current.integerSummaryCount(true)).isEqualTo(2);
+			}
+		}
+		commitRemove(S1, P1, seven, 0, true);
+		store.pauseApplierForTest(false);
+		store.consolidateNowForTest();
+		var stats = store.publishedStateForTest().planeStatistics();
+		assertThat(stats.integerSum(P1, false)).isEqualTo(BigInteger.TEN);
+		assertThat(stats.integerSum(P1, true)).isEqualTo(BigInteger.TEN);
+	}
+
+	@Test
+	void refusingIntegerDeltasKeepsDegreesAndPinnedSubtotals() throws Exception {
+		store.eagerFoldingForTest(false);
+		long value = ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS + 7);
+		commitAdd(S1, P1, value);
+		assertThat(store.buildNowForTest()).isTrue();
+		var account = store.memoryAccount();
+		try (var pinned = store.acquire(tripleStore.getDataRevision())) {
+			assertThat(account.chargedBytes(MemoryKind.INTEGER_SUMS)).isEqualTo(192);
+			account.refuseKindForTest(MemoryKind.INTEGER_SUMS);
+			try {
+				commitAdd(uri(2), P1, value);
+				store.pauseApplierForTest(false);
+			} finally {
+				account.clearRefusalForTest();
+			}
+			commitAdd(uri(3), P1, value);
+			store.pauseApplierForTest(false);
+			try (var current = store.acquire(tripleStore.getDataRevision())) {
+				assertThat(
+						current.state().planeStatistics().objectKindCount(P1, 1 << ValueIds.TERM_KIND_LITERAL, false))
+								.isNegative();
+				assertThat(current.state().planeStatistics().hasOrderedIntegerDomain(P1)).isFalse();
+				assertThat(current.state().planeStatistics().integerSum(P1, false)).isNull();
+				assertThat(store.exactDegreeSquareSum(current, P1, false, true)).hasValue(9);
+			}
+			store.consolidateNowForTest();
+			assertThat(pinned.state().planeStatistics().integerSum(P1, false)).isEqualTo(BigInteger.valueOf(7));
+			assertThat(store.publishedStateForTest().planeStatistics().integerSum(P1, false)).isNull();
+		}
+		assertThat(account.chargedBytes(MemoryKind.INTEGER_SUMS)).isZero();
+		assertThat(store.rebuildNowForTest()).isTrue();
+		var rebuilt = store.publishedStateForTest().planeStatistics();
+		assertThat(rebuilt.objectKindCount(P1, 1 << ValueIds.TERM_KIND_LITERAL, false)).isEqualTo(3);
+		assertThat(rebuilt.integerSum(P1, false)).isEqualTo(BigInteger.valueOf(21));
+		assertThat(rebuilt.integerSum(P1, true)).isEqualTo(BigInteger.valueOf(7));
+	}
+
+	@Test
 	void refusedMomentsKeepExactCountsAcrossLaterUpdates() throws Exception {
 		store.eagerFoldingForTest(false);
 		commitAdds(S1, P1, 10_000, 3000);
@@ -627,7 +792,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 				}
 			} finally {
 				account.clearRefusalForTest();
-				leaf.releaseSquares();
+				leaf.releaseColumns();
 			}
 			assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(2 * 48);
 		}
@@ -707,6 +872,34 @@ class LmdbDirectAdjacencyConsolidationTest {
 	}
 
 	@Test
+	void baseSummariesChargeOnlyPresentTagsThroughFolding() throws Exception {
+		store.eagerFoldingForTest(false);
+		long integer = ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS + 7);
+		long wide = ValueIds.createId(ValueIds.T_ORD_LONG, ValueIds.ORDERED_BIAS + 7);
+		commitAdd(S1, P1, integer);
+		commitAdd(S1, P1, wide);
+		commitAdd(S1, P2, O_BASE);
+		assertThat(store.buildNowForTest()).isTrue();
+		var account = store.memoryAccount();
+		// Directory, two row owners and two populated (quad, distinct) pairs.
+		long initial = 16 + 2 * 160 + 2 * 16;
+		assertThat(account.chargedBytes(MemoryKind.INTEGER_SUMS)).isEqualTo(initial);
+		try (var pinned = store.acquire(tripleStore.getDataRevision())) {
+			commitRemove(S1, P1, wide, 0, true);
+			store.pauseApplierForTest(false);
+			store.consolidateNowForTest();
+			assertThat(account.chargedBytes(MemoryKind.INTEGER_SUMS)).isEqualTo(initial + initial - 16);
+			assertThat(pinned.state().planeStatistics().integerSum(P1, true)).isEqualTo(BigInteger.valueOf(14));
+			assertThat(store.publishedStateForTest().planeStatistics().integerSum(P1, true))
+					.isEqualTo(BigInteger.valueOf(7));
+		}
+		assertThat(account.chargedBytes(MemoryKind.INTEGER_SUMS)).isEqualTo(initial - 16);
+		store.close();
+		store = null;
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void mergedMomentLevelsRefundOnlyAfterTheirLastReader() throws Exception {
 		store.eagerFoldingForTest(false);
 		commitAdds(S1, P1, 10_000, 3000);
@@ -723,8 +916,10 @@ class LmdbDirectAdjacencyConsolidationTest {
 			assertThat(store.planningStatistics(pinned, uri(1000), true, true).estimatedEdgeFanout()).hasValue(1D);
 			pinnedBytes = account.totalChargedBytes();
 			assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(baseBytes + 528 + 1040);
+			assertThat(account.chargedBytes(MemoryKind.INTEGER_SUMS)).isEqualTo(176 + 2320 + 4624);
 		}
-		assertThat(pinnedBytes - account.totalChargedBytes()).isEqualTo(16 + 16 * 4 * Long.BYTES);
+		assertThat(pinnedBytes - account.totalChargedBytes()).isEqualTo(528 + 2320);
+		assertThat(account.chargedBytes(MemoryKind.INTEGER_SUMS)).isEqualTo(176 + 4624);
 		assertThat(account.chargedBytes(MemoryKind.EDGE_FANOUT)).isEqualTo(baseBytes + 1040);
 		try (var merge = store.mergeForTest(0, 1)) {
 			assertThat(merge.replacedOverlays.generationCount()).isOne();
@@ -855,6 +1050,46 @@ class LmdbDirectAdjacencyConsolidationTest {
 		assertThat(retried.overlays()).isNotNull();
 		assertThat(retried.overlays().generationCount()).isEqualTo(1);
 		assertThat(store.snapshotMetrics().deltaMerges).isEqualTo(1);
+	}
+
+	@Test
+	void foldedNamedContextMetadataIsChargedOnlyOnce() throws Exception {
+		store.eagerFoldingForTest(false);
+		commitAdd(S1, P1, O_BASE);
+		assertThat(store.buildNowForTest()).isTrue();
+
+		long defaultGraphOverhead = 0;
+		for (long graph : new long[] { 0, G1 }) {
+			commitAdd(S1, P1, graph == 0 ? O_KEEP : uri(1002), graph, true);
+			store.pauseApplierForTest(false);
+			var before = store.publishedStateForTest();
+			assertThat(before.overlays().generationCount()).isOne();
+			long summaryReservation = before.planeStatistics().summaryBytes();
+			store.consolidateNowForTest();
+			var folded = store.publishedStateForTest();
+			assertThat(folded.overlays()).isNull();
+			var base = folded.base();
+			assertThat(base.predicateCatalog().size()).isOne();
+			assertThat(base.planeStatistics().summaryBytes()).isLessThanOrEqualTo(summaryReservation);
+			var contexts = base.contextCatalog();
+			assertThat(contexts.ordinalForRaw(graph)).isEqualTo(graph == 0 ? 0L : 1L);
+			long nativeContexts = graph == 0 ? 0 : base.arenaCatalog().arena(1).capacityBytes();
+			assertThat(contexts.ownedBytes()).isEqualTo(graph == 0 ? 0 : nativeContexts + contexts.modeledJavaBytes());
+
+			// These folds share the dictionary, predicate and partition layout. Remove each varying structure
+			// once, including the catalog whose metadata moves from the base to the extension on the second fold.
+			var primary = base.csfBase();
+			var projection = base.nodePredicateIndex();
+			long overhead = base.retainedBytes() - primary.nativeBytes() - primary.modeledJavaBytes()
+					- projection.nativeBytes() - projection.modeledJavaBytes() - base.planeStatistics().summaryBytes()
+					- nativeContexts - contexts.modeledJavaBytes();
+			if (graph == 0) {
+				defaultGraphOverhead = overhead;
+			} else {
+				assertThat(overhead).as("fixed base overhead after accounting for the context catalog once")
+						.isEqualTo(defaultGraphOverhead);
+			}
+		}
 	}
 
 	@Test
@@ -1526,13 +1761,21 @@ class LmdbDirectAdjacencyConsolidationTest {
 		long buildsBefore = store.snapshotMetrics().buildsStarted;
 		try (LmdbAdjacencyReadView held = store.acquire(tripleStore.getDataRevision())) {
 			assertThat(held.isExact()).isTrue();
-			// a burst of requests while one rebuild runs collapses into at most one more rebuild
-			for (int i = 0; i < 21; i++) {
+			// A reader keeps its base alive but does not delay publication of the replacement.
+			// Hold the first build in flight until all twenty follow-up requests are queued.
+			store.pauseApplierForTest(true);
+			try {
 				store.scheduleQuiescentRebuild();
+				ApplierStepping.stepUntil(store, store::buildInFlightForTest, "the first rebuild was submitted");
+				for (int i = 0; i < 20; i++) {
+					store.scheduleQuiescentRebuild();
+				}
+			} finally {
+				store.pauseApplierForTest(false);
 			}
 		}
 
-		store.awaitCompactionForTest();
-		assertThat(store.snapshotMetrics().buildsStarted - buildsBefore).isLessThanOrEqualTo(2);
+		assertThat(store.awaitApplierIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+		assertThat(store.snapshotMetrics().buildsStarted - buildsBefore).isEqualTo(2);
 	}
 }

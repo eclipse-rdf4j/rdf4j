@@ -37,6 +37,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.impl.SimpleIRI;
 import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.model.vocabulary.SESAME;
 import org.eclipse.rdf4j.query.Binding;
@@ -931,7 +932,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 				for (BindingSet bindings : node.getBindingSets()) {
 					for (Binding binding : bindings) {
 						Value value = binding.getValue();
-						long id = idOf(value, layout.positionMask(binding.getName()));
+						long id = valuesId(value, layout.positionMask(binding.getName()));
 						boolean unknown = id == UNKNOWN;
 						boolean unsafeEligible = !unknown && !termProbeSafeId(id, value)
 								&& !patternOrCopyVars.contains(binding.getName());
@@ -1996,6 +1997,43 @@ abstract class LmdbNativeAggregatePlannerBase {
 	int existingSlot(String name) {
 		Integer existing = slots.get(name);
 		return existing == null ? -1 : existing;
+	}
+
+	private static final int MAX_VALUES_IRIS = 4096;
+
+	private record ValuesIri(String spelling, int localNameLength, int positionMask) {
+	}
+
+	private Object valuesScope;
+	private HashMap<ValuesIri, Long> valuesIds;
+
+	/** Share dictionary answers between synthetic constant collection and row compilation in this planner only. */
+	final long valuesId(Value value, int positionMask) {
+		// Restrict reuse to SimpleIRI itself. Subclasses can override lexical accessors.
+		// Leave native identity, arbitrary caller getters and term guards on their existing paths.
+		if (value == null || value.getClass() != SimpleIRI.class) {
+			return idOf(value, positionMask);
+		}
+		Object scope = source.valueLookupScope();
+		if (scope == null) {
+			return idOf(value, positionMask);
+		}
+		if (scope != valuesScope) {
+			valuesIds = new HashMap<>();
+			valuesScope = scope;
+		}
+		// A noncanonical dictionary can contain two exact records for the same spelling with
+		// different namespace boundaries. The spelling and local length identify both segments.
+		ValuesIri key = new ValuesIri(value.stringValue(), ((SimpleIRI) value).getLocalName().length(), positionMask);
+		Long cached = valuesIds.get(key);
+		if (cached != null) {
+			return source.valueLookupScope() == scope ? cached : idOf(value, positionMask);
+		}
+		long id = idOf(value, positionMask);
+		if (valuesIds.size() < MAX_VALUES_IRIS && valuesScope == scope && source.valueLookupScope() == scope) {
+			valuesIds.put(key, id);
+		}
+		return id;
 	}
 
 	long idOf(Value value) {

@@ -43,7 +43,8 @@ record KernelFilterTree(FragmentIR ir, List<Site> sites) {
 	private record Site(int argument, int matcher, KernelTermKindProof proof) {
 	}
 
-	static BoundTree compile(NativeScalarPlan plan) {
+	static BoundTree compile(LmdbNativeCompiledBoolean filter) {
+		NativeScalarPlan plan = filter.scalarPlan();
 		if (!LmdbNativeKernelHooks.fragmentsEnabled() || Long.bitCount(plan.dependencyMask()) > 3) {
 			return null;
 		}
@@ -53,7 +54,7 @@ record KernelFilterTree(FragmentIR ir, List<Site> sites) {
 			return null;
 		}
 		Builder builder = new Builder(plan.dependencyMask());
-		return finish(builder, builder.parse(expression, plan));
+		return finish(builder, builder.parseFilter(filter));
 	}
 
 	/**
@@ -136,6 +137,11 @@ record KernelFilterTree(FragmentIR ir, List<Site> sites) {
 						: new FragmentNode.BooleanOr(left, right);
 			}
 			if (exact(filter) instanceof LmdbNativeCompiledBoolean scalar) {
+				// A split string site would read the label before checking its tag, then reread the
+				// record when a term-kind proof cannot settle the language comparison.
+				if (scalar.sharesStoredRecord()) {
+					return null;
+				}
 				var plan = scalar.scalarPlan();
 				if (plan != null && plan.effect() == EffectClass.PURE && plan.dependencyMask() == scalar.requiredMask()
 						&& scalar.requiredMask() == filter.batchReadMask()) {

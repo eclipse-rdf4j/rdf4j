@@ -14,9 +14,11 @@ package org.eclipse.rdf4j.tools.serverboot;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
+import org.eclipse.rdf4j.sail.helpers.SailShutdownProgress;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.SpringApplication;
@@ -29,6 +31,11 @@ import sun.misc.SignalHandler;
 final class SignalShutdownHandler implements AutoCloseable {
 
 	private static final Logger logger = LoggerFactory.getLogger(SignalShutdownHandler.class);
+
+	private static final long IDLE_NANOS = TimeUnit.SECONDS.toNanos(10);
+	// Large mapped stores can spend over two minutes releasing posting arenas. Only completed
+	// work refreshes the idle deadline. Bound the whole shutdown even under continuous progress.
+	private static final long MAX_NANOS = TimeUnit.MINUTES.toNanos(5);
 
 	private final AtomicBoolean triggered = new AtomicBoolean(false);
 	private final AtomicReference<ConfigurableApplicationContext> contextRef = new AtomicReference<>();
@@ -69,17 +76,21 @@ final class SignalShutdownHandler implements AutoCloseable {
 			return;
 		}
 
-		startDelayedSystemExitThread(signalName);
+		SailShutdownProgress progress = new SailShutdownProgress();
+		Thread watchdog = startWatchdog(signalName, progress);
 
 		logger.info("SIG{} received; initiating graceful shutdown.", signalName);
 		ConfigurableApplicationContext context = contextRef.get();
 		int exitCode = 0;
 		try {
 			if (context != null) {
-				exitCode = SpringApplication.exit(context, () -> 0);
-				if (context.isActive()) {
-					context.close();
-				}
+				exitCode = progress.bind().call(() -> {
+					int code = SpringApplication.exit(context, () -> 0);
+					if (context.isActive()) {
+						context.close();
+					}
+					return code;
+				});
 				logger.info("Application context closed after SIG{}, exit status {}", signalName, exitCode);
 			} else {
 				logger.warn("SIG{} received before application context became available; shutting down immediately.",
@@ -88,6 +99,7 @@ final class SignalShutdownHandler implements AutoCloseable {
 		} catch (Throwable e) {
 			logger.warn("Error while shutting down after SIG{}", signalName, e);
 		} finally {
+			watchdog.interrupt();
 			try {
 				System.exit(exitCode);
 			} catch (SecurityException e) {
@@ -96,26 +108,29 @@ final class SignalShutdownHandler implements AutoCloseable {
 		}
 	}
 
-	private static void startDelayedSystemExitThread(String signalName) {
-		// Start a thread that will forcibly exit the JVM after a delay, in case spring-boot hangs during shutdown
-		Thread thread = new Thread(() -> {
+	private static Thread startWatchdog(String signalName, SailShutdownProgress progress) {
+		long started = progress.lastNanos();
+		return Thread.ofPlatform().daemon().name("SignalShutdownHandler-Exit").start(() -> {
 			try {
-				// Give logging a moment to flush
-				Thread.sleep(10_000); // Forcibly exit after 10 seconds
-				try {
-					logger.error("Spring application did not exit cleanly after SIG" + signalName
-							+ "; forcing JVM shutdown.");
-					System.exit(1);
-				} catch (SecurityException e) {
-					logger.error("System.exit({}) blocked by security manager after SIG{}", 1, signalName, e);
+				while (!Thread.currentThread().isInterrupted()) {
+					long now = System.nanoTime();
+					long remaining = remainingNanos(started, progress.lastNanos(), now);
+					if (remaining <= 0) {
+						logger.error("Spring application did not exit cleanly after SIG{}; forcing JVM shutdown.",
+								signalName);
+						System.exit(1);
+						return;
+					}
+					TimeUnit.NANOSECONDS.sleep(remaining);
 				}
-			} catch (InterruptedException e) {
-				// ignore
+			} catch (InterruptedException finished) {
+				Thread.currentThread().interrupt();
 			}
-			logger.info("Exiting JVM after SIG{}", signalName);
-		}, "SignalShutdownHandler-Exit");
-		thread.setDaemon(true);
-		thread.start();
+		});
+	}
+
+	static long remainingNanos(long started, long lastProgress, long now) {
+		return Math.min(IDLE_NANOS - (now - lastProgress), MAX_NANOS - (now - started));
 	}
 
 	@Override

@@ -21,13 +21,18 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.MembershipFilter;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 /**
  * Factorized execution of the trailing join positions of a non-aggregate SELECT (steps 5–6 of the native-engine
@@ -127,6 +132,11 @@ final class LmdbNativeFactorizedRows {
 	int mergeStages;
 	boolean engagementRecorded;
 	boolean prefixOnlyTailFiltersClosed;
+	private PatternPlan delayedProducer;
+	private MembershipFilter delayedMembership;
+	private int delayedRows;
+	private boolean delayedAttempted;
+	LmdbNativeJoinPrefix prefixObservation;
 
 	private LmdbNativeFactorizedRows(MultiJoinPlan plan, MultiJoinPlan.OrderedPlan derived, int flatCount,
 			PrefixDepth[] prefixDepths, TailBranch[] branches, NativeBooleanFilter[] prefixOnlyTailFilters) {
@@ -348,6 +358,13 @@ final class LmdbNativeFactorizedRows {
 			return null;
 		}
 		MaskedFilter[] filters = plan.filters;
+		PatternPlan delayed = delayedProducer(plan, derived, row, seedMask, flatCount, fresh);
+		if (delayed != null && derived.filterDepth[0] == flatCount - 1) {
+			// The terminal prefix check and the prefix-only tail gate run at the same binding
+			// boundary. Let the gate own it once, before opening the peer on the bound object.
+			derived = new MultiJoinPlan.OrderedPlan(order, new int[] { flatCount },
+					new FilterPlacementEnvelope[1], derived.sunkCount);
+		}
 		int[] filterDepth = derived.filterDepth;
 		long outputMask = outputMask(sourceSlots);
 		TailBranch[] branches = new TailBranch[n - flatCount];
@@ -384,6 +401,23 @@ final class LmdbNativeFactorizedRows {
 			branches[d - flatCount] = new TailBranch(pattern, role, keySlots, freshSlots, freshQuadPos, valueSlots,
 					valueQuadPos, branchFilters.toArray(new NativeBooleanFilter[0]),
 					pattern != null && pattern.rejectsNullContextAtBind());
+			if (n == 2 && flatCount == 1 && minimumFlatCount == 0 && seedMask == 0 && filters.length == 1
+					&& branchFilters.size() == 1 && order[0] instanceof PatternPlan driver
+					&& driver.o.isConstant() && driver.p.isConstant() && driver.s.hasSlot()
+					&& pattern != null && pattern.s.slot == driver.s.slot) {
+				branches[0].driverRows = driver.population.objectDegree();
+			}
+			if (role == ROLE_ENUM && minimumFlatCount == 0 && seedMask == 0 && filters.length == 1
+					&& branchFilters.size() == 1 && order[0] instanceof ValuesPlan values
+					&& pattern != null && pattern.s.hasSlot()
+					&& !values.exactFilterRewrite && values.bindsAllSlotsEveryRow
+					&& values.producedMask() == (1L << pattern.s.slot)) {
+				branches[d - flatCount].valueRows = values.rows.length;
+			}
+			if (role == ROLE_ENUM && flatCount == 2 && n == 3 && seedMask == 0L
+					&& filters.length == 1 && order[0] instanceof ValuesPlan graphs) {
+				branches[0].prepareGraphReplay(graphs, order[1], row);
+			}
 			if (lexical != null) {
 				branches[d - flatCount].lexical = lexical;
 				branches[d - flatCount].lexicalMemory = KernelRuntime.AggregateMemory.forLedger(
@@ -414,6 +448,7 @@ final class LmdbNativeFactorizedRows {
 		}
 		LmdbNativeFactorizedRows result = new LmdbNativeFactorizedRows(plan, derived, flatCount, prefixDepths, branches,
 				prefixOnly.toArray(new NativeBooleanFilter[0]), metrics);
+		result.delayedProducer = delayed;
 		if (prefixDepths != null) {
 			for (PrefixDepth prefixDepth : prefixDepths) {
 				prefixDepth.memoBudget = result.memoBudget;
@@ -423,10 +458,43 @@ final class LmdbNativeFactorizedRows {
 			branch.memoBudget = result.memoBudget;
 		}
 		if (distinct && row.properties().factorizedRowsKeysOnlyRootEnabled()) {
-			result.keysOnlyRoot = detectKeysOnlyRoot(order, split, flatCount, outputMask, requiredPrefixMask, filters,
-					filterDepth);
+			result.keysOnlyRoot = detectKeysOnlyRoot(order, split, flatCount, outputMask, requiredPrefixMask);
 		}
 		return result;
+	}
+
+	private static PatternPlan delayedProducer(MultiJoinPlan plan, MultiJoinPlan.OrderedPlan derived, RowState row,
+			long seedMask, int flatCount, long[] fresh) {
+		if (plan.filters.length != 1 || flatCount == 0 || seedMask != 0 || row.hashedExpressionDomains
+				|| row.encounterOrderRequired || row.directLmdbSweep) {
+			return null;
+		}
+		var gate = plan.filters[0];
+		if (Long.bitCount(gate.mask) != 1 || derived.filterDepth[0] < flatCount - 1) {
+			return null;
+		}
+		if (derived.filterDepth[0] == flatCount - 1 && (flatCount == 1
+				|| !(derived.order[flatCount] instanceof PatternPlan peer) || !peer.o.hasSlot()
+				|| gate.mask != (1L << peer.o.slot))) {
+			return null;
+		}
+		var capabilities = gate.filter.capabilities();
+		if (capabilities.effects() != EffectClass.PURE || capabilities.correlationReads() != gate.mask
+				|| capabilities.requiresCompleteReads() || capabilities.fixedPlacement()
+				|| !capabilities.replaySafe() || !LmdbNativeStructuralPlan.cleanInput(row)) {
+			return null;
+		}
+		PatternPlan producer = null;
+		for (int d = 0; d < flatCount; d++) {
+			if (!(derived.order[d] instanceof PatternPlan pattern)) {
+				return null;
+			}
+			if ((fresh[d] & gate.mask) != 0 && LmdbNativeValueRunExtrema.unrestricted(pattern)
+					&& gate.mask == (1L << pattern.o.slot)) {
+				producer = pattern;
+			}
+		}
+		return producer;
 	}
 
 	/**
@@ -437,7 +505,7 @@ final class LmdbNativeFactorizedRows {
 	 * the open-time gate in {@link KeysOnlyRoot#open}.
 	 */
 	private static KeysOnlyRoot detectKeysOnlyRoot(SlotPlan[] order, Split split, int flatCount, long outputMask,
-			long requiredPrefixMask, MaskedFilter[] filters, int[] filterDepth) {
+			long requiredPrefixMask) {
 		if (flatCount < 1 || !(order[0] instanceof PatternPlan)) {
 			return null;
 		}
@@ -466,15 +534,9 @@ final class LmdbNativeFactorizedRows {
 			// Both dead (a pure existence root, no join to drive) or both live: keep the flat enumeration.
 			return null;
 		}
-		ArrayList<NativeBooleanFilter> rootFilters = new ArrayList<>();
-		for (int f = 0; f < filters.length; f++) {
-			if (filterDepth[f] == 0) {
-				rootFilters.add(filters[f].filter);
-			}
-		}
 		boolean bySubject = objectDead;
 		int liveSlot = objectDead ? root.s.slot : root.o.slot;
-		return new KeysOnlyRoot(root, bySubject, liveSlot, rootFilters.toArray(new NativeBooleanFilter[0]));
+		return new KeysOnlyRoot(root, bySubject, liveSlot);
 	}
 
 	/** The detected keys-only root: which adjacency side to enumerate and which slot its keys bind. */
@@ -482,13 +544,11 @@ final class LmdbNativeFactorizedRows {
 		final PatternPlan pattern;
 		final boolean bySubject;
 		final int liveSlot;
-		final NativeBooleanFilter[] depth0Filters;
 
-		KeysOnlyRoot(PatternPlan pattern, boolean bySubject, int liveSlot, NativeBooleanFilter[] depth0Filters) {
+		KeysOnlyRoot(PatternPlan pattern, boolean bySubject, int liveSlot) {
 			this.pattern = pattern;
 			this.bySubject = bySubject;
 			this.liveSlot = liveSlot;
-			this.depth0Filters = depth0Filters;
 		}
 
 		/**
@@ -536,7 +596,7 @@ final class LmdbNativeFactorizedRows {
 					return null;
 				}
 				transferred = true;
-				return new KeysOnlyRootCursor(row, pattern.p, liveSlot, depth0Filters, probe, view, keys);
+				return new KeysOnlyRootCursor(row, pattern.p, liveSlot, probe, view, keys);
 			} finally {
 				if (!transferred) {
 					probe.close();
@@ -554,7 +614,6 @@ final class LmdbNativeFactorizedRows {
 		private final long previousLive;
 		/** The fixed predicate binding this cursor owns, or -1 if absent or already supplied by its caller. */
 		private final int predicateSlot;
-		private final NativeBooleanFilter[] filters;
 		private final NativeLmdbQuerySource.NativeProbe probe;
 		private final NativeLmdbQuerySource.NativeAdjacency view;
 		private final NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor keys;
@@ -563,12 +622,11 @@ final class LmdbNativeFactorizedRows {
 		private int index;
 		private boolean closed;
 
-		KeysOnlyRootCursor(RowState row, Term predicate, int liveSlot, NativeBooleanFilter[] filters,
+		KeysOnlyRootCursor(RowState row, Term predicate, int liveSlot,
 				NativeLmdbQuerySource.NativeProbe probe, NativeLmdbQuerySource.NativeAdjacency view,
 				NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor keys) {
 			this.row = row;
 			this.liveSlot = liveSlot;
-			this.filters = filters;
 			this.probe = probe;
 			this.view = view;
 			this.keys = keys;
@@ -582,18 +640,9 @@ final class LmdbNativeFactorizedRows {
 		@Override
 		public boolean next() throws IOException {
 			while (!closed) {
-				while (index < filled) {
+				if (index < filled) {
 					row.replaceSlot(liveSlot, buffer[index++]);
-					boolean accepted = true;
-					for (NativeBooleanFilter filter : filters) {
-						if (!filter.accept(row)) {
-							accepted = false;
-							break;
-						}
-					}
-					if (accepted) {
-						return true;
-					}
+					return true;
 				}
 				filled = keys.fillKeys(buffer, 0, KEY_CHUNK);
 				index = 0;
@@ -783,14 +832,14 @@ final class LmdbNativeFactorizedRows {
 	LmdbNativeCostVectors.FactorizedRowsProfile physicalProfile(RowState row) {
 		return LmdbNativeCostVectors.factorizedRowsProfile(derived.order, flatCount, branchRoles(),
 				keysOnlyRoot == null ? Double.NaN : keysOnlyRoot.distinctKeyEstimate(row), row, row.boundMask(),
-				derived.firstEdgeUnfiltered());
+				derived.firstEdgeUnfiltered(), this);
 	}
 
 	/** The ordered consumer's quote: the access, a packed and sorted prefix row each, the emitted rows expanded. */
 	LmdbNativeCostVector orderedCostVector(RowState row, long emitCap, double outputRows) {
 		return LmdbNativeCostVectors.orderedFactorized(derived.order, flatCount, branchRoles(),
 				keysOnlyRoot == null ? Double.NaN : keysOnlyRoot.distinctKeyEstimate(row), row, row.boundMask(),
-				emitCap, outputRows, derived.firstEdgeUnfiltered());
+				emitCap, outputRows, derived.firstEdgeUnfiltered(), this);
 	}
 
 	private LmdbNativeCostVectors.BranchRole[] branchRoles() {
@@ -819,7 +868,7 @@ final class LmdbNativeFactorizedRows {
 	}
 
 	FactorizedRowCursor open(RowState row) throws IOException {
-		return new Cursor(this, row, openPrefix(row));
+		return new Cursor(this, row, openPrefix(row), true);
 	}
 
 	/**
@@ -841,7 +890,8 @@ final class LmdbNativeFactorizedRows {
 				RowCursor keysRoot = keysOnlyRoot.open(row);
 				if (keysRoot != null) {
 					prefixStrategy = "keysOnlyRoot";
-					return flatCount == 1 ? keysRoot : plan.openChainFrom(derived, keysRoot, flatCount, row);
+					// The chain owns depth-zero filters even when this key is the entire prefix.
+					return plan.openChainFrom(derived, keysRoot, flatCount, row);
 				}
 				// No key-enumerable non-empty-run view for this predicate side: the ordinary ladder stays exact.
 			}
@@ -909,7 +959,7 @@ final class LmdbNativeFactorizedRows {
 			prefixStrategy = "chain";
 			prefix = plan.openChainFrom(derived, leftmost, flatCount, row);
 		}
-		return new Cursor(this, row, prefix);
+		return new Cursor(this, row, prefix, false);
 	}
 
 	private static final class Cursor implements FactorizedRowCursor {
@@ -924,17 +974,154 @@ final class LmdbNativeFactorizedRows {
 		boolean sawRefusal;
 		boolean sawOptimizedPrefix;
 		boolean adaptiveSuffixAttempted;
+		private MultiJoinPlan.OrderedPlan gatedSuffix;
 		boolean adaptiveSuffixFailed;
 		boolean closed;
 
-		Cursor(LmdbNativeFactorizedRows owner, RowState row, RowCursor prefix) {
+		private static final int UNPRODUCTIVE_PREFIX_ROWS = 512;
+		private boolean checkSubjects;
+		private int subjectSlot;
+		private int subjectsChecked;
+		private long subjectsRejected;
+		private long[] subjects;
+		private LmdbQueryMemoryManager.Reservation subjectMemory;
+
+		Cursor(LmdbNativeFactorizedRows owner, RowState row, RowCursor prefix, boolean checkSubjects) {
+			this.checkSubjects = checkSubjects;
 			this.owner = owner;
 			this.row = row;
 			this.prefix = prefix;
 		}
 
+		private boolean mayScreenSubjects() {
+			// Price at most three branches, with at least two independent lexical filters.
+			return owner.flatCount == 1 && owner.branches.length >= 2 && owner.branches.length <= 3
+					&& owner.plan.filters.length >= 2 && owner.plan.filters.length <= owner.branches.length
+					&& owner.derived.order[0] instanceof PatternPlan driver
+					&& driver.s.hasSlot() && !driver.s.isConstant() && driver.p.isConstant() && driver.o.isConstant()
+					&& LmdbNativeLexicalCandidates.Start.reorderable(row) && !row.hashedExpressionDomains
+					&& LmdbAdjacencyAggregatePlan.enabled() && LmdbNativeStructuralPlan.cleanInput(row);
+		}
+
+		// A mandatory label must exist whether it is projected or only contributes to
+		// multiplicity. Surviving subjects still enumerate or count every matching label.
+		private void screenSubjects(int consumed) throws IOException {
+			int remainingFilters = owner.plan.filters.length;
+			var driver = (PatternPlan) owner.derived.order[0];
+			long rows = driver.population.objectDegree();
+			if (rows <= 4096L + consumed) {
+				return;
+			}
+			rows -= consumed;
+			var metadata = row.source.accessMetadata();
+			if (metadata == null || metadata.scope() == null) {
+				return;
+			}
+			int limit = LmdbNativeLexicalCandidates.SubjectTrial.subjectLimit(rows);
+			LmdbNativeLexicalCandidates.SubjectTrial best = null;
+			long predicate = 0;
+			for (var branch : owner.branches) {
+				var pattern = branch.pattern;
+				if ((branch.role != ROLE_ENUM && branch.role != ROLE_COUNT)
+						|| pattern == null || !LmdbNativeValueRunExtrema.unrestricted(pattern)
+						|| pattern.s.slot != driver.s.slot || branch.freshSlots.length != 1
+						|| branch.freshSlots[0] != pattern.o.slot) {
+					return;
+				}
+				// A plain sibling neither supplies a screen nor consumes another branch's object.
+				if (branch.filters.length == 0) {
+					continue;
+				}
+				if (branch.filters.length != 1) {
+					return;
+				}
+				remainingFilters--;
+				var filter = branch.filters[0];
+				var proof = filter.capabilities();
+				if (!proof.replaySafe() || proof.fixedPlacement() || proof.requiresCompleteReads()
+						|| proof.effects() != EffectClass.PURE
+						|| proof.correlationReads() != (1L << pattern.o.slot)) {
+					return;
+				}
+				var choices = LmdbNativeLexicalCandidates.anchors(filter, pattern.o.slot);
+				if (choices == null) {
+					return;
+				}
+				var posting = choices.subjectTrial(metadata, pattern.p.constant, filter, limit, consumed == 0);
+				if (posting != null
+						&& (best == null || posting.subjectPrice(limit) < best.subjectPrice(limit))) {
+					best = posting;
+					predicate = pattern.p.constant;
+				}
+			}
+			// Prefix and cross-branch filters were not certified by the checks above.
+			if (best == null || remainingFilters != 0 || !worthScreening(best, rows, limit)) {
+				return;
+			}
+			long workspace = best.subjectWorkspace(limit);
+			subjectMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(workspace);
+			if (subjectMemory != null) {
+				try {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalSubjectTrialsActual", 1);
+					if (best.estimate() != null) {
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalSegmentSubjectTrialsActual", 1);
+					}
+					subjects = best.matchingSubjects(row, predicate, limit, subjectMemory);
+				} finally {
+					if (subjects == null) {
+						subjectMemory.close();
+						subjectMemory = null;
+					}
+				}
+				if (subjects != null) {
+					subjectMemory.release(LmdbNativeLexicalCandidates.WORKSPACE_BYTES);
+					subjectSlot = driver.s.slot;
+					Arrays.sort(subjects);
+				}
+			}
+		}
+
+		// Credit only the first branch. Subsequent tails may never open. Price the full
+		// posting walk, but only a bounded set of handles can reach subject expansion.
+		private boolean worthScreening(LmdbNativeLexicalCandidates.SubjectTrial posting, long rows, int limit) {
+			var prior = LmdbNativeStaticPrior.DEFAULT;
+			long ids = posting.expectedIds(limit);
+			int depth = ids <= 1 ? 0 : Long.SIZE - Long.numberOfLeadingZeros(ids - 1);
+			double setup = prior.coefficient(Feature.OPEN) + posting.subjectPrice(limit)
+					+ ids * depth * prior.coefficient(Feature.SORT_N_LOG2_N)
+					+ rows * prior.coefficient(Feature.MEMBERSHIP_TEST);
+			var first = owner.branches[0];
+			double probe = prior.coefficient(Feature.BRANCH_OPEN) + prior.coefficient(Feature.ADJACENCY_PROBE);
+			double residual = first.filters.length == 0 ? 0D
+					: prior.coefficient(Feature.INTERPRETED_ROW)
+							+ prior.expected(NativeScalarCosts.additionalFilter(first.filters[0]));
+			if (setup < (rows - ids) * (probe + residual)) {
+				return true;
+			}
+			if (residual == 0) {
+				return false;
+			}
+			// Use cached statistics only. Mean degree is a cost hint, never a fanout proof.
+			long keys = row.source.adjacencyKeyDomainCardinality(first.pattern.p.constant, true).orElse(0);
+			long quads = first.pattern.population.predicateRows();
+			return keys > 0 && quads > keys && setup < (rows - ids) * (probe + residual * quads / keys);
+		}
+
 		@Override
 		public boolean next() throws IOException {
+			int delay = 0;
+			if (!closed && checkSubjects) {
+				checkSubjects = false;
+				if (mayScreenSubjects()) {
+					// Keep the trial local to the first next() call. A productive prefix
+					// returns immediately and never pays to open an extra posting.
+					if (row.remainingDemand().bounded()) {
+						delay = UNPRODUCTIVE_PREFIX_ROWS + 1;
+					} else {
+						screenSubjects(0);
+					}
+				}
+			}
 			nextLoop: while (!closed) {
 				if (ordinarySuffix != null) {
 					try {
@@ -965,11 +1152,20 @@ final class LmdbNativeFactorizedRows {
 					}
 					return false;
 				}
-				for (NativeBooleanFilter filter : owner.prefixOnlyTailFilters) {
-					if (!filter.accept(row)) {
+				if (delay != 0 && --delay == 0 && !sawRefusal) {
+					screenSubjects(UNPRODUCTIVE_PREFIX_ROWS);
+				}
+				if (subjects != null) {
+					row.cancellation.poll(++subjectsChecked);
+					if (Arrays.binarySearch(subjects, row.slots[subjectSlot]) < 0) {
+						subjectsRejected++;
 						sawOptimizedPrefix = true;
-						continue nextLoop;
+						continue;
 					}
+				}
+				if (!owner.acceptPrefix(row)) {
+					sawOptimizedPrefix = true;
+					continue nextLoop;
 				}
 				multiplicity = 1L;
 				enumCount = 0;
@@ -986,6 +1182,9 @@ final class LmdbNativeFactorizedRows {
 							throw failure;
 						}
 						continue nextLoop;
+					}
+					if (owner.prefixObservation != null && !sawRefusal) {
+						owner.prefixObservation.counted(result.count);
 					}
 					if (result.count == 0L) {
 						clearEnumSlots();
@@ -1025,6 +1224,14 @@ final class LmdbNativeFactorizedRows {
 		}
 
 		private RowCursor openOrdinarySuffix() throws IOException {
+			if (owner.delayedProducer != null) {
+				// The sole pure filter has already accepted this prefix. Keep it there on refusal:
+				// a suffix filter would replay it for every edge and close the prefix's live filter.
+				if (gatedSuffix == null) {
+					gatedSuffix = new MultiJoinPlan.OrderedPlan(owner.derived.order, new int[] { owner.flatCount - 1 });
+				}
+				return owner.plan.openSuffix(gatedSuffix, owner.flatCount, row);
+			}
 			if (!adaptiveSuffixAttempted) {
 				adaptiveSuffixAttempted = true;
 				adaptiveSuffixSession = LmdbNativeAdaptiveFilterPlacement.tryCreateSuffixSession(
@@ -1117,6 +1324,12 @@ final class LmdbNativeFactorizedRows {
 					failure = addCloseFailure(failure, problem);
 				}
 			}
+			failure = KernelRuntime.closeResource(subjectMemory, failure);
+			subjects = null;
+			if (subjectsRejected > 0) {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalSubjectRejectsActual",
+						subjectsRejected);
+			}
 			failure = owner.closePrefixOnlyTailFilters(failure);
 			if (failure == null && suffixSession != null && !adaptiveSuffixFailed) {
 				try {
@@ -1129,11 +1342,50 @@ final class LmdbNativeFactorizedRows {
 		}
 	}
 
+	// Evaluate at the original gate so a rejected prefix is still observed even after a suffix refusal.
+	// Only a single unary filter with an object produced in this prefix can have a membership screen.
+	private boolean acceptPrefix(RowState row) throws IOException {
+		if (delayedProducer != null) {
+			row.cancellation.poll(++delayedRows);
+			NativeBooleanFilter filter = prefixOnlyTailFilters[0];
+			if (!delayedAttempted && MembershipFilter.ready(row, delayedRows)) {
+				delayedMembership = MembershipFilter.openJoined(delayedProducer, filter, row, delayedRows);
+				if (delayedMembership != null) {
+					delayedMembership.enableSequentialAccess();
+				}
+				delayedAttempted = true;
+			}
+			if (delayedMembership != null) {
+				int decision = delayedMembership.decision(row);
+				if (delayedMembership.unproductive()
+						&& !delayedMembership.tryPrefixDirectory(row, delayedProducer.p.constant, filter,
+								delayedRows)) {
+					var retired = delayedMembership;
+					delayedMembership = null;
+					retired.close();
+				}
+				if (decision != 0) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipRowsActual", 1);
+					filter.recordPageOutcome(decision > 0, 1);
+					return decision > 0;
+				}
+			}
+		}
+		for (NativeBooleanFilter filter : prefixOnlyTailFilters) {
+			if (!filter.accept(row)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	private Throwable closePrefixOnlyTailFilters(Throwable failure) {
 		if (prefixOnlyTailFiltersClosed) {
 			return failure;
 		}
 		prefixOnlyTailFiltersClosed = true;
+		failure = KernelRuntime.closeResource(delayedMembership, failure);
+		delayedMembership = null;
 		return closeFilters(prefixOnlyTailFilters, failure);
 	}
 
@@ -1198,10 +1450,8 @@ final class LmdbNativeFactorizedRows {
 				return false;
 			}
 			prefixLoop: while (prefix.next()) {
-				for (NativeBooleanFilter filter : owner.prefixOnlyTailFilters) {
-					if (!filter.accept(row)) {
-						continue prefixLoop;
-					}
+				if (!owner.acceptPrefix(row)) {
+					continue prefixLoop;
 				}
 				multiplicity = 1L;
 				enumCount = 0;
@@ -1314,11 +1564,45 @@ final class LmdbNativeFactorizedRows {
 		final int[] valueQuadPos;
 		final NativeBooleanFilter[] filters;
 		final boolean rejectNullContext;
+		private boolean checkedMembership;
+		private boolean checkedWideProbe;
+		private int needleSlot = -1;
+		private long needleId;
+		private long priorNeedleId;
+		private LmdbNativeLexicalCandidates.PostingFilter priorNeedleFilter;
+		private NativeLmdbQuerySource.SnapshotScope needleScope;
+		private Locale needleLocale;
+		private long driverRows = -1;
+		private int valueRows;
+		private int probesBeforeFilter;
+		private int joinedRows;
+		private LmdbNativeLexicalCandidates.PostingFilter postingFilter;
+		private MembershipFilter coldMembership;
+		private LmdbNativeLexicalCandidates.PostingFilter graphPosting;
+		private NativeLmdbQuerySource graphSource;
+		private Locale graphLocale;
+		private MembershipFilter.Scatter scatter;
+		private LmdbNativeStructuralFilter.MaskTree membership;
+		private NativeLmdbQuerySource.NativeAdjacency incoming;
+		private LmdbQueryMemoryManager.Reservation membershipMemory;
+		private long pairMask;
+		private int sampledPairs;
+		private long pairSketch;
+		private NativeLmdbQuerySource.SnapshotScope adjacentScope;
+		private Locale adjacentLocale;
+		private long adjacentId;
+		private boolean adjacentResult;
+		private long[] pairAnswers;
+		private LmdbQueryMemoryManager.Reservation pairMemory;
 		final HashMap<GroupKey, TailResult> memo = new HashMap<>();
 		final GroupKey probeKey;
 		FactorizedTail.MemoBudget memoBudget;
 		NativeLmdbQuerySource.NativeProbe probe;
+		private PatternCursor probeCursor;
 		long[] enumScratch;
+		private TailResult previousFilteredResult;
+		private NativeLmdbQuerySource.SnapshotScope replayScope;
+		private Locale replayLocale;
 		long enumScratchReservedValues;
 		LongHashSet enumRefusedKeyHashes;
 		long[] enumRefusedClock;
@@ -1340,14 +1624,316 @@ final class LmdbNativeFactorizedRows {
 			this.filters = filters;
 			this.rejectNullContext = rejectNullContext;
 			this.probeKey = new GroupKey(new long[keySlots.length]);
+			if (pattern != null && filters.length == 1 && pattern.o.hasSlot()
+					&& Arrays.binarySearch(freshSlots, pattern.o.slot) >= 0
+					&& LmdbNativeStructuralPlan.inspect(filters[0]) instanceof LmdbNativeCompiledBoolean scalar) {
+				long reads = scalar.lexicalPairMask();
+				long prefix = reads & ~(1L << pattern.o.slot);
+				if (Long.bitCount(prefix) == 1
+						&& Arrays.binarySearch(keySlots, Long.numberOfTrailingZeros(prefix)) >= 0
+						&& filters[0].batchReadMask() == reads) {
+					pairMask = reads;
+				} else if (scalar.reusableTextSlot(pattern.o.slot)
+						&& filters[0].batchReadMask() == scalar.requiredMask()) {
+					// Different subjects can share an object. Only the final FILTER decision is reusable.
+					pairMask = scalar.requiredMask();
+				}
+			}
+		}
+
+		private boolean freshObjectFilter() {
+			return filters.length == 1 && pattern.o.hasSlot() && !pattern.o.isConstant()
+					&& Arrays.binarySearch(freshSlots, pattern.o.slot) >= 0;
+		}
+
+		// Both a fully bound VALUES column and a mandatory request pattern supply exact needle IDs.
+		// The request subject remains in the prefix. It cannot be a third dependency of the enumeration.
+		private void prepareGraphReplay(ValuesPlan graphs, SlotPlan producer, RowState row) {
+			long needle;
+			if (producer instanceof ValuesPlan values && values.bindsAllSlotsEveryRow && !values.exactFilterRewrite
+					&& values.rows.length >= 2 && Long.bitCount(values.producedMask) == 1) {
+				needle = values.producedMask;
+			} else if (producer instanceof PatternPlan request && request.p.isConstant() && !request.p.hasSlot()
+					&& request.o.hasSlot() && !request.o.isConstant() && !request.hasRepeatedSlot()) {
+				needle = 1L << request.o.slot;
+			} else {
+				return;
+			}
+			if (pattern == null || !freshObjectFilter() || !pattern.c.hasSlot() || pattern.c.isConstant()
+					|| !pattern.p.isConstant() || pattern.p.hasSlot() || !pattern.s.hasSlot() || pattern.s.isConstant()
+					|| !graphs.bindsAllSlotsEveryRow || graphs.exactFilterRewrite
+					|| graphs.producedMask != (1L << pattern.c.slot) || needle == graphs.producedMask
+					|| keySlots.length != 2 || pairMask != (needle | (1L << pattern.o.slot))
+					|| row.remainingDemand().bounded() || row.hashedExpressionDomains
+					|| !filters[0].capabilities().replaySafe()) {
+				return;
+			}
+			replayScope = scope(row);
+			replayLocale = Locale.getDefault();
+		}
+
+		private int postingDelay() {
+			return driverRows < 0 ? 256 : driverRows >= 512 ? 64 : 0;
+		}
+
+		// Only the complete two-pattern prefix has a known driver population. A learned mask
+		// takes precedence over posting admission. Don't assume any hits in the adaptive pair memo.
+		LmdbNativeLexicalCandidates.PostingFilter.Estimate postingEstimate(RowState row, double opens) {
+			int delay = postingDelay();
+			if (driverRows < 0 || delay == 0 || !Double.isFinite(opens) || opens <= delay || !freshObjectFilter()
+					|| LmdbNativeStructuralFilter.learnedMask(pattern, filters[0], row) != null) {
+				return null;
+			}
+			return LmdbNativeLexicalCandidates.PostingFilter.estimate(pattern, filters[0], row, 1D - delay / opens);
+		}
+
+		boolean mayReuseFilter(RowState row) {
+			// A fresh predicate has no single posting owner. The optional object memo depends on
+			// sampled repetition and is disabled for bounded demand. Price the residual until then.
+			if (role == ROLE_ENUM && freshObjectFilter() && pattern.p.hasSlot() && !pattern.p.isConstant()
+					&& filters[0].batchReadMask() == 1L << pattern.o.slot
+					&& Arrays.binarySearch(freshSlots, pattern.p.slot) >= 0) {
+				return false;
+			}
+			return pairMask != 0 || freshObjectFilter() && filters[0].capabilities().replaySafe()
+					&& (LmdbNativeLexicalCandidates.anchors(filters[0], pattern.o.slot) != null
+							|| LmdbNativeStructuralFilter.learnedMask(pattern, filters[0], row) != null);
+		}
+
+		private static NativeLmdbQuerySource.SnapshotScope scope(RowState row) {
+			var metadata = row.source.accessMetadata();
+			return metadata == null ? null : metadata.scope();
+		}
+
+		private static boolean spareNeedleBudget(RowState row) {
+			// Leave room for an ordinary open and scratch. Actual admission still goes
+			// through openFactorized, with both filters charged until their own close.
+			var manager = LmdbNativeHashJoin.queryMemory();
+			long spare = 2 * LmdbNativeLexicalCandidates.Union.BYTES;
+			return manager.maxBytes() - manager.usedBytes() >= spare
+					&& row.memoryScope.ledger(manager).regularRemainingBytes() >= spare;
+		}
+
+		private void dropPriorNeedle() {
+			if (priorNeedleFilter != null) {
+				priorNeedleFilter.close();
+				priorNeedleFilter = null;
+			}
+		}
+
+		private void openProbe(RowState row) throws IOException {
+			if (needleSlot >= 0) {
+				row.cancellation.check();
+				// This branch fixes the predicate and expression. A complete incoming posting
+				// screens any subject in the same snapshot, but never replaces its residual.
+				long previous = 0;
+				if (postingFilter != null && (row.boundMask() & (1L << needleSlot)) != 0
+						&& row.summaryCell(needleSlot) == null && !row.hashedExpressionDomains
+						&& needleLocale == Locale.getDefault() && needleScope != null && needleScope == scope(row)) {
+					long requested = row.slots[needleSlot];
+					if (requested == needleId) {
+						return;
+					}
+					// Remember only the ID until A, B, A proves reuse. On that first return
+					// park B while A is rebuilt, still only on a full observed batch.
+					if (requested > 0 && requested == priorNeedleId
+							&& (priorNeedleFilter != null || spareNeedleBudget(row))) {
+						var active = postingFilter;
+						postingFilter = priorNeedleFilter;
+						priorNeedleFilter = active;
+						priorNeedleId = needleId;
+						needleId = requested;
+						checkedWideProbe = postingFilter != null;
+						return;
+					}
+					previous = needleId;
+				}
+				dropPriorNeedle();
+				priorNeedleId = previous;
+				if (postingFilter != null) {
+					postingFilter.close();
+					postingFilter = null;
+				}
+				needleScope = null;
+				needleLocale = null;
+				needleSlot = -1;
+				checkedWideProbe = false;
+			}
+			if (probe == null) {
+				probe = row.source.newProbe(row.cursorCancellation());
+				// Sequential tail scans close each iterator before the next probe resets this wrapper.
+				probeCursor = new PatternCursor();
+			}
+			if (checkedMembership) {
+				if (probesBeforeFilter > 0 && --probesBeforeFilter == 0) {
+					// Empty probes do not count as sustained demand. Never advance a branch to sample it.
+					if (!MembershipFilter.ready(row, joinedRows)) {
+						probesBeforeFilter = 1;
+						return;
+					}
+					postingFilter = LmdbNativeLexicalCandidates.PostingFilter.open(pattern, filters[0], row);
+					if (postingFilter != null) {
+						postingOpened(row);
+					} else {
+						// Leave the learned and posting routes first choice. Only a sustained
+						// run of actual probes can justify a second, independent incoming cursor.
+						coldMembership = MembershipFilter.openJoined(pattern, filters[0], row, joinedRows);
+						if (coldMembership == null) {
+							openGraphPosting(row);
+						} else if (row.remainingDemand().bounded()) {
+							scatter = new MembershipFilter.Scatter();
+						} else {
+							coldMembership.enableSequentialAccess();
+						}
+					}
+				}
+				return;
+			}
+			checkedMembership = true;
+			if (!freshObjectFilter()) {
+				return;
+			}
+			membership = LmdbNativeStructuralFilter.learnedMask(pattern, filters[0], row);
+			if (membership == null) {
+				// A known small prefix can be nearly exhausted by the time a posting opens.
+				// For larger drivers still require real probes, since the memo may serve repeated keys.
+				// Unknown or partitioned inputs retain the conservative delay.
+				probesBeforeFilter = postingDelay();
+				if (valueRows > 0 && priceValuesDirectory(row)) {
+					openDirectory(row);
+				}
+			} else {
+				membershipMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
+						.reserveIfAvailable(65536L + membership.learnedGroupBytes());
+				if (membershipMemory != null) {
+					incoming = probe.adjacency(pattern.p.constant, false);
+				}
+			}
+		}
+
+		private void openGraphPosting(RowState row) throws IOException {
+			var snapshot = scope(row);
+			if (snapshot == null) {
+				return;
+			}
+			var locale = Locale.getDefault();
+			var filter = LmdbNativeLexicalCandidates.PostingFilter.openGraphTail(pattern, filters[0], row, joinedRows);
+			if (filter == null) {
+				return;
+			}
+			try {
+				if (snapshot != scope(row) || locale != Locale.getDefault()) {
+					return;
+				}
+				// Private to this pinned execution. Never reuse a filtered tail result.
+				graphSource = row.source;
+				graphLocale = locale;
+				graphPosting = filter;
+			} finally {
+				if (graphPosting != filter) {
+					filter.close();
+				}
+			}
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
+		}
+
+		// A single subject may already supply a full batch of objects. Price only those observed
+		// rows, without waiting for another subject or advancing the cursor to sample demand.
+		private void checkWideProbe(RowState row, int rows) throws IOException {
+			if (rows != BATCH_ROWS || checkedWideProbe) {
+				return;
+			}
+			checkedWideProbe = true;
+			// Learned membership still needs a reverse lookup per object. Let a selective posting
+			// reject misses before that lookup, leaving membership and the residual for survivors.
+			if (coldMembership != null || postingFilter != null || graphPosting != null || !freshObjectFilter()) {
+				return;
+			}
+			long reads = filters[0].batchReadMask();
+			var search = Long.bitCount(reads) == 2
+					? LmdbNativeLexicalCandidates.NeedleValues.searchPlan(filters[0], reads)
+					: null;
+			// Remember even a declined dynamic probe so the next prefix may retry it.
+			needleSlot = search == null ? -1 : search.slot();
+			postingFilter = LmdbNativeLexicalCandidates.PostingFilter.openFactorized(pattern, filters[0], row, rows,
+					search);
+			if (priorNeedleFilter != null && (postingFilter == null || needleScope != scope(row)
+					|| needleLocale != Locale.getDefault())) {
+				dropPriorNeedle();
+			}
+			if (postingFilter != null) {
+				if (needleSlot >= 0 && priorNeedleFilter == null) {
+					needleId = row.slots[needleSlot];
+					needleScope = scope(row);
+					needleLocale = Locale.getDefault();
+				}
+				probesBeforeFilter = 0;
+				postingOpened(row);
+			} else if (membership == null && reads == (1L << pattern.o.slot) && MembershipFilter.dualAccessEnabled()
+					&& LmdbNativeValueRunExtrema.unrestrictedObjects(pattern)
+					&& LmdbNativeLexicalCandidates.anchors(filters[0], pattern.o.slot) != null) {
+				openDirectory(row);
+			}
+		}
+
+		// Only credit work before the usual delayed probe. A VALUES row is an estimate of one
+		// object, not a guarantee that the subject will survive the prefix or supply any labels.
+		private boolean priceValuesDirectory(RowState row) {
+			if (row.remainingDemand().bounded() || !MembershipFilter.dualAccessEnabled()
+					|| filters[0].batchReadMask() != (1L << pattern.o.slot)
+					|| !LmdbNativeValueRunExtrema.unrestricted(pattern)) {
+				return false;
+			}
+			int probes = Math.min(valueRows, probesBeforeFilter);
+			return MembershipFilter.priceValuesDirectory(row, pattern.p.constant, filters[0], pattern.o.slot, probes,
+					true);
+		}
+
+		private void openDirectory(RowState row) throws IOException {
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalFactorizedDirectoryAttemptsActual", 1);
+			var screen = MembershipFilter.openBoundDirectory(pattern.p.constant, pattern.o.slot, filters[0], row);
+			if (screen != null) {
+				coldMembership = screen;
+				probesBeforeFilter = 0;
+			}
+		}
+
+		private void postingOpened(RowState row) throws IOException {
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingFiltersActual", 1);
+			// A gram hit can be an infix. Probe the endpoint only for survivors, using the
+			// original single-slot filter. Leave learned membership and bounded demand alone.
+			if (membership != null || row.remainingDemand().bounded()) {
+				return;
+			}
+			var filter = LmdbNativeStructuralFilter.incomingFilter(pattern, filters[0], row);
+			var op = filter == null ? null : filter.pageOperation();
+			if (op != null && (op.startsNeedle() != null || op.rawSuffix() != null)) {
+				coldMembership = MembershipFilter.openExclusions(pattern.p.constant, pattern.o.slot, filters[0], row);
+			}
 		}
 
 		TailResult result(RowState row, LmdbNativeFactorizedRows owner) throws IOException {
+			TailResult previous = previousFilteredResult;
+			previousFilteredResult = null;
 			if (pattern != null && !Term.boundConstantsAgree(pattern, row)) {
 				// The prefix bound a slot this pattern probes through a bound-entry constant; the probe cannot
 				// observe that disagreement, so the row-at-a-time bind() rejection is reproduced here.
 				return TailResult.EMPTY;
 			}
+			// The preceding enumeration has drained before this branch is probed again. Its verified
+			// values are still in our scratch until we collect a different key. Compare the complete
+			// dependency key before refilling it, without retaining another copy of the adjacency.
+			if (previous != null && row.slots[keySlots[0]] == probeKey.ids[0]
+					&& (keySlots.length == 1 || row.slots[keySlots[1]] == probeKey.ids[1]
+							&& replayScope != null && replayScope == scope(row)
+							&& replayLocale == Locale.getDefault())) {
+				row.cancellation.check();
+				previousFilteredResult = previous;
+				return previous;
+			}
+			boolean preserve = previous != null && replayScope != null;
+			long first = preserve ? probeKey.ids[0] : 0;
+			long second = preserve ? probeKey.ids[1] : 0;
 			probeKey.refill(row.slots, keySlots);
 			long enumKeyHash = role == ROLE_ENUM ? enumKeyHash() : 0L;
 			if (role == ROLE_ENUM && enumRefusedKeyHashes != null && enumRefusedKeyHashes.contains(enumKeyHash)) {
@@ -1361,6 +1947,19 @@ final class LmdbNativeFactorizedRows {
 				TailResult result = collectEnum(row, owner.quadBuffer, memoized == TailResult.SEEN_ONCE);
 				if (result == TailResult.REFUSED) {
 					rememberEnumRefusal(enumKeyHash);
+				} else if (preserve && result == TailResult.EMPTY && previous.values == enumScratch) {
+					// No accepted row wrote to scratch. Keep the previous complete key with its rows.
+					probeKey.ids[0] = first;
+					probeKey.ids[1] = second;
+					probeKey.rehash();
+					previousFilteredResult = previous;
+				} else if (replayScope != null && enumScratch != null && result.values == enumScratch
+						&& replayScope == scope(row) && replayLocale == Locale.getDefault()) {
+					previousFilteredResult = result;
+				} else if (keySlots.length == 1 && result.values == enumScratch
+						&& (postingFilter != null || coldMembership != null && coldMembership.hasBoundDirectory()
+								|| incoming != null && filters[0].capabilities().replaySafe())) {
+					previousFilteredResult = result;
 				}
 				return result;
 			}
@@ -1418,6 +2017,100 @@ final class LmdbNativeFactorizedRows {
 			enumRefusedClockHand = (enumRefusedClockHand + 1) & (MAX_ENUM_REFUSED_KEYS - 1);
 		}
 
+		// A few VALUES rows can name a single very large subject. Check its real degree only
+		// after observing a full batch, before applying any filter or accepting any output.
+		private TailResult seekSubject(RowState row) throws IOException {
+			if (valueRows == 0 || valueRows > Long.SIZE || keySlots.length != 1 || keySlots[0] != pattern.s.slot
+					|| freshSlots.length != 1
+					|| valueSlots.length != 1 || !freshObjectFilter()
+					|| !LmdbNativeValueRunExtrema.unrestricted(pattern)
+					|| !MembershipFilter.dualAccessEnabled() || row.remainingDemand().bounded()
+					|| row.hashedExpressionDomains || row.encounterOrderRequired || row.preserveScanDirection
+					|| row.directLmdbSweep || !LmdbAdjacencyAggregatePlan.enabled()
+					|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
+				return null;
+			}
+			var proof = filters[0].capabilities();
+			if (!proof.replaySafe() || proof.effects() != EffectClass.PURE || proof.requiresCompleteReads()
+					|| proof.fixedPlacement() || filters[0].batchReadMask() != (1L << pattern.o.slot)) {
+				return null;
+			}
+			long predicate = pattern.p.constant;
+			try (var lookup = row.source.newProbe(row.cursorCancellation());
+					var view = lookup.adjacency(predicate, true)) {
+				if (view == null || !view.runsNeighborOrdered()) {
+					return null;
+				}
+				long handle = view.find(row.slots[pattern.s.slot]);
+				if (handle == NativeLmdbQuerySource.NativeAdjacency.NOT_FOUND) {
+					return null;
+				}
+				long degree = view.size(handle);
+				if (degree < 16L * BATCH_ROWS) {
+					return null;
+				}
+				try (var memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
+						.reserveIfAvailable(LmdbNativeLexicalCandidates.PageCandidates.UNION_BYTES)) {
+					if (memory == null) {
+						return null;
+					}
+					var ids = LmdbNativeLexicalCandidates.PostingFilter.mandatoryRows(predicate, filters[0],
+							pattern.o.slot, row, (int) Math.min(Integer.MAX_VALUE, degree));
+					if (ids == null || ids.length * 128L > degree
+							|| !memory.tryGrowIfAvailable(32L + ids.length * Long.BYTES)) {
+						return null;
+					}
+					// Posting IDs are sorted, but collisions can repeat them. Two unsigned bounds
+					// count every context without decoding the intervening neighbors. Complete all
+					// seeks before evaluating any residual so an unsupported view can still decline.
+					long[] copies = new long[ids.length];
+					int seeks = 0;
+					for (int i = 0; i < ids.length; i++) {
+						row.cancellation.check();
+						long id = ids[i];
+						if (i > 0 && id == ids[i - 1]) {
+							continue;
+						}
+						long first = view.lowerBound(handle, 0, id, 0);
+						if (first < 0 || id == -1L) {
+							return null;
+						}
+						long end = view.lowerBound(handle, first, id + 1, 0);
+						if (end < first || end > degree) {
+							return null;
+						}
+						seeks += 2;
+						copies[i] = end - first;
+					}
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalSubjectRunSeeksActual", seeks);
+					int count = 0;
+					for (int i = 0; i < ids.length; i++) {
+						if (copies[i] == 0) {
+							continue;
+						}
+						int mark = row.mark();
+						try {
+							if (!row.bind(pattern.o.slot, ids[i]) || !filters[0].accept(row)) {
+								continue;
+							}
+							long required = Math.addExact(count, copies[i]);
+							if (required > FactorizedTail.MAX_COLLECTED_VALUES
+									|| required > enumScratch.length && !growEnumScratch((int) required)) {
+								return TailResult.REFUSED;
+							}
+							while (count < required) {
+								row.cancellation.check();
+								enumScratch[count++] = ids[i];
+							}
+						} finally {
+							row.rollback(mark);
+						}
+					}
+					return count == 0 ? TailResult.EMPTY : new TailResult(count, enumScratch);
+				}
+			}
+		}
+
 		private TailResult collectEnum(RowState row, long[] buffer, boolean repeatedKey) throws IOException {
 			if (lexical != null) {
 				TailResult result = collectLexical(row);
@@ -1434,16 +2127,26 @@ final class LmdbNativeFactorizedRows {
 			if (!ensureEnumScratch(initialCapacity)) {
 				return TailResult.REFUSED;
 			}
-			if (probe == null) {
-				probe = row.source.newProbe(row.cursorCancellation());
-			}
+			openProbe(row);
 			long count = 0L;
-			try (PatternCursor cursor = pattern.openRaw(row, probe)) {
+			try (PatternCursor cursor = pattern.openRaw(row, probe, probeCursor)) {
+				boolean firstBatch = true;
 				while (true) {
 					int rows = cursor.fill(buffer, BATCH_ROWS);
 					if (rows == 0) {
 						break;
 					}
+					if (firstBatch && rows == BATCH_ROWS && valueRows > 0) {
+						TailResult sought = seekSubject(row);
+						if (sought != null) {
+							if (sought != TailResult.REFUSED) {
+								previousFilteredResult = sought;
+							}
+							return sought;
+						}
+					}
+					firstBatch = false;
+					checkWideProbe(row, rows);
 					for (int i = 0; i < rows; i++) {
 						int base = i * 4;
 						if (rejectNullContext && buffer[base + TripleIndex.CONTEXT_IDX] == NULL_CONTEXT_ID) {
@@ -1662,10 +2365,10 @@ final class LmdbNativeFactorizedRows {
 			if (lexical != null) {
 				return collectLexical(row);
 			}
-			if (probe == null) {
-				probe = row.source.newProbe(row.cursorCancellation());
-			}
-			try (PatternCursor cursor = pattern.openRaw(row, probe)) {
+			openProbe(row);
+			PatternCursor cursor = pattern.openRaw(row, probe, probeCursor);
+			Throwable failure = null;
+			try {
 				boolean existsOnly = role == ROLE_EXISTS;
 				// without per-quad checks an existence probe needs exactly one record
 				int batchRows = existsOnly && filters.length == 0 && !rejectNullContext ? 1 : BATCH_ROWS;
@@ -1674,6 +2377,9 @@ final class LmdbNativeFactorizedRows {
 					int rows = cursor.fill(buffer, batchRows);
 					if (rows == 0) {
 						break;
+					}
+					if (!existsOnly) {
+						checkWideProbe(row, rows);
 					}
 					for (int i = 0; i < rows; i++) {
 						int base = i * 4;
@@ -1684,6 +2390,7 @@ final class LmdbNativeFactorizedRows {
 							continue;
 						}
 						if (existsOnly) {
+							cursor.finishFillRun();
 							return TailResult.ONE;
 						}
 						count++;
@@ -1693,6 +2400,15 @@ final class LmdbNativeFactorizedRows {
 					return TailResult.EMPTY;
 				}
 				return count == 1L ? TailResult.ONE : new TailResult(count, null);
+			} catch (IOException | RuntimeException | Error problem) {
+				failure = problem;
+				throw problem;
+			} finally {
+				// A shared deadline cannot retain a real iterator failure through try-with-resources.
+				Throwable retained = KernelRuntime.closeResource(cursor, failure);
+				if (retained != failure) {
+					NativeContextClosingIteration.throwFailure(retained);
+				}
 			}
 		}
 
@@ -1707,6 +2423,42 @@ final class LmdbNativeFactorizedRows {
 				for (int j = 0; j < freshSlots.length && ok; j++) {
 					ok = row.bind(freshSlots[j], buffer[base + freshQuadPos[j]]);
 				}
+				if (ok && probesBeforeFilter > 0 && joinedRows < Integer.MAX_VALUE) {
+					joinedRows++;
+				}
+				if (ok && (postingFilter != null && postingFilter.rejects(row.slots[pattern.o.slot])
+						|| graphPosting != null && graphSource == row.source
+								&& graphLocale == Locale.getDefault()
+								&& graphPosting.rejects(row.slots[pattern.o.slot]))) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingRejectsActual", 1);
+					filters[0].recordPageOutcome(false, 1);
+					return false;
+				}
+				if (ok && incoming != null) {
+					int decision = membership.probe(incoming, row.slots[pattern.o.slot]);
+					if (decision != 0) {
+						LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipProbesActual", 1);
+						filters[0].recordPageOutcome(decision > 0, 1);
+						return decision > 0;
+					}
+				}
+				if (ok && coldMembership != null) {
+					int decision = coldMembership.decision(row);
+					if (scatter == null ? coldMembership.retireDirectory(row)
+							: scatter.retire(row.slots[pattern.o.slot], decision != 0)
+									|| coldMembership.sparseRejections()) {
+						var retired = coldMembership;
+						coldMembership = null;
+						retired.close();
+					}
+					if (decision != 0) {
+						filters[0].recordPageOutcome(decision > 0, 1);
+						return decision > 0;
+					}
+				}
+				if (ok && pairMask != 0) {
+					return acceptPair(row);
+				}
 				for (int f = 0; f < filters.length && ok; f++) {
 					ok = filters[f].accept(row);
 				}
@@ -1716,7 +2468,72 @@ final class LmdbNativeFactorizedRows {
 			}
 		}
 
+		private boolean acceptPair(RowState row) {
+			var filter = filters[0];
+			int left = Long.numberOfTrailingZeros(pairMask);
+			// A unary label occupies both coordinates of the same bounded, branch-local table.
+			int right = Long.SIZE - 1 - Long.numberOfLeadingZeros(pairMask);
+			if (row.encounterOrderRequired || row.remainingDemand().bounded() || row.hashedExpressionDomains
+					|| row.summaryCell(left) != null || row.summaryCell(right) != null
+					|| (row.boundMask() & pairMask) != pairMask) {
+				pairMask = 0;
+				return filter.accept(row);
+			}
+			long x = row.slots[left];
+			long y = row.slots[right];
+			if (adjacentScope != null) {
+				if (adjacentScope != scope(row) || adjacentLocale != Locale.getDefault()) {
+					pairMask = 0;
+					return filter.accept(row);
+				}
+				if (x == adjacentId) {
+					NativeExpressionDomain.checkReader(row);
+					filter.recordPageOutcome(adjacentResult, 1);
+					return adjacentResult;
+				}
+				return rememberAdjacent(row, x);
+			}
+			int bucket = LmdbNativeCompiledBoolean.pairBucket(x, y);
+			if (pairAnswers == null) {
+				if (sampledPairs++ < LmdbNativeCompiledBoolean.PAIR_SAMPLE) {
+					pairSketch |= 1L << bucket;
+					if (!LmdbNativeCompiledBoolean.worthGroupingPairs(pairSketch)) {
+						// A distinct prefix rules out the larger table, but later subjects may
+						// share labels in runs. Only the proven unary filter can key on x alone.
+						// Require a known multi-row driver. One wide subject can exhaust
+						// the entire sample without any cross-subject reuse opportunity.
+						if (left == right && role == ROLE_ENUM && driverRows >= LmdbNativeCompiledBoolean.PAIR_SAMPLE) {
+							adjacentScope = scope(row);
+							if (adjacentScope != null) {
+								adjacentLocale = Locale.getDefault();
+								return rememberAdjacent(row, x);
+							}
+						}
+						pairMask = 0;
+					}
+					return filter.accept(row);
+				}
+				pairMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
+						.reserveIfAvailable(NativeLexicalPairMemo.BYTES);
+				if (pairMemory == null) {
+					pairMask = 0;
+					return filter.accept(row);
+				}
+				pairAnswers = new long[NativeLexicalPairMemo.WORDS];
+			}
+			int at = NativeLexicalPairMemo.locate(pairAnswers, bucket, x, y);
+			return at >= 0 ? NativeLexicalPairMemo.replay(pairAnswers, at, row, filter)
+					: NativeLexicalPairMemo.store(pairAnswers, at, x, y, filter.accept(row));
+		}
+
+		private boolean rememberAdjacent(RowState row, long object) {
+			adjacentResult = filters[0].accept(row);
+			adjacentId = object;
+			return adjacentResult;
+		}
+
 		private void dropEnumScratch() {
+			previousFilteredResult = null;
 			long reserved = enumScratchReservedValues;
 			enumScratch = null;
 			enumScratchReservedValues = 0L;
@@ -1737,6 +2554,7 @@ final class LmdbNativeFactorizedRows {
 			Throwable failure = null;
 			NativeLmdbQuerySource.NativeProbe ownedProbe = probe;
 			probe = null;
+			probeCursor = null;
 			if (ownedProbe != null) {
 				try {
 					ownedProbe.close();
@@ -1744,6 +2562,22 @@ final class LmdbNativeFactorizedRows {
 					failure = addCloseFailure(failure, problem);
 				}
 			}
+			incoming = null;
+			failure = KernelRuntime.closeResource(priorNeedleFilter, failure);
+			priorNeedleFilter = null;
+			failure = KernelRuntime.closeResource(postingFilter, failure);
+			postingFilter = null;
+			needleScope = null;
+			needleLocale = null;
+			failure = KernelRuntime.closeResource(coldMembership, failure);
+			coldMembership = null;
+			failure = KernelRuntime.closeResource(graphPosting, failure);
+			graphPosting = null;
+			graphSource = null;
+			graphLocale = null;
+			failure = KernelRuntime.closeResource(membershipMemory, failure);
+			pairAnswers = null;
+			failure = KernelRuntime.closeResource(pairMemory, failure);
 			failure = closeFilters(filters, failure);
 			int ownedReservedEntries = reservedEntries;
 			long ownedReservedValues = reservedValues;

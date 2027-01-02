@@ -33,6 +33,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
@@ -55,6 +56,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
@@ -68,7 +70,12 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 import jdk.jfr.Recording;
 import jdk.jfr.consumer.RecordedEvent;
@@ -1093,6 +1100,352 @@ class LmdbNativeIrAggregateParallelTest {
 				.as("duplicate VALUES domain occurrences must retain their bag multiplicity")
 				.isEqualTo(single * 2L);
 		assertAllExecutionRungs(DUPLICATE_DOMAIN_QUERY);
+	}
+
+	@RestoreSystemProperties
+	@ParameterizedTest
+	@ValueSource(strings = { "irKernelParallel", "irKernelParallelInterpreted", "irAggregateParallel",
+			"irAggregateParallelInterpreted" })
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void learnedPairRestrictsParallelDomain(String strategy) {
+		// Use a structural count to populate the complete learned pair mask before the join.
+		System.setProperty("rdf4j.lmdb.packedFtree.enabled", "true");
+		System.setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
+		System.setProperty(LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, "true");
+		System.setProperty("rdf4j.lmdb.parallel.maxTasks", "4");
+		try (var conn = repository.getConnection()) {
+			var vf = conn.getValueFactory();
+			var type = vf.createIRI("urn:type");
+			var company = vf.createIRI("urn:company");
+			var label = vf.createIRI("urn:label");
+			conn.begin();
+			for (int i = 0; i < 12288; i++) {
+				var subject = vf.createIRI("urn:i" + i);
+				if (i < 8192) {
+					conn.add(subject, type, company);
+				}
+				boolean hit = i < 8192 && i % 128 == 127;
+				conn.add(subject, label, vf.createLiteral((hit ? "가붷" : "other") + i, "ko"));
+			}
+			conn.commit();
+		}
+		prepareAdmissionIndex();
+		String body = "?s <urn:label> ?o FILTER(CONTAINS(STR(?o),'가붷'))";
+		boolean count = strategy.startsWith("irAggregate");
+		String query = (count ? "SELECT (COUNT(*) AS ?n)" : "SELECT ?s ?o")
+				+ " WHERE { ?s <urn:type> <urn:company> . " + body + " }";
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		var expected = rows(query);
+		assertThat(expected).hasSize(count ? 1 : 64);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		try (var conn = repository.getConnection()) {
+			var seed = (SailTupleQuery) conn.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { " + body + " }");
+			seed.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+			try (var result = seed.evaluate()) {
+				assertThat(result.next().getValue("n").stringValue()).isEqualTo("64");
+				assertThat(result.hasNext()).isFalse();
+			}
+			assertThat(seed.explain(Explanation.Level.Telemetry).toString()).contains("lexicalMembershipPagesActual=");
+		}
+		// Retain enough candidates to partition even after the one shared reduction.
+		var runs = count ? LmdbNativeParallelKernelAggregate.PARALLEL_RUNS
+				: LmdbNativeParallelKernelRows.PARALLEL_RUNS;
+		long before = runs.get();
+		assertThat(rowBag(rows(query, strategy))).containsExactlyInAnyOrderEntriesOf(rowBag(expected));
+		assertThat(runs.get()).isGreaterThan(before);
+		String plan = explainPlan(query, strategy).toString();
+		if (count) {
+			assertThat(plan).contains("nativeExecutionPath=" + strategy + ",")
+					.containsPattern("nativeIrParallelWorkersStartedActual=[2-4]\\b");
+		} else {
+			assertThat(plan).contains("strategy: " + strategy + "\n");
+		}
+		String backend = strategy.endsWith("Interpreted") ? "Interpreted" : "Generated";
+		String evaluations = count ? "nativeIrParallelValueFilterEvaluationsActual"
+				: "nativeIrValueFilterEvaluationsActual";
+		assertThat(plan).as(strategy)
+				.containsPattern("nativeIrParallelWorkersWithNonZeroWorkActual=[1-4]\\b")
+				.containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]")
+				.containsPattern("lexicalPairMaskPagesActual=[1-9]")
+				.containsPattern("lexicalCandidateScansActual=1\\b")
+				.containsPattern("lexicalCandidateIdsActual=64\\b")
+				.containsPattern(evaluations + "=64\\b");
+
+		// Duplicate only the first matching driver in a second graph. The label mask still has 64 IDs.
+		try (var conn = repository.getConnection()) {
+			var vf = conn.getValueFactory();
+			conn.add(vf.createIRI("urn:i127"), vf.createIRI("urn:type"), vf.createIRI("urn:company"),
+					vf.createIRI("urn:otherGraph"));
+		}
+		prepareAdmissionIndex();
+		// Rebuild may discard learned masks. Seed the new revision independently of the join.
+		assertThat(count("SELECT (COUNT(*) AS ?c) WHERE { " + body + " }", LmdbNativeStructuralCount.SERIAL))
+				.isEqualTo(64L);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		var weighted = rows(query);
+		if (count) {
+			assertThat(count(query.replace("AS ?n", "AS ?c"), null)).isEqualTo(65L);
+		} else {
+			assertThat(weighted).hasSize(65);
+			assertThat(rowBag(weighted)).hasSize(64).containsValue(2);
+		}
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		long weightedBefore = runs.get();
+		assertThat(rowBag(rows(query, strategy))).containsExactlyInAnyOrderEntriesOf(rowBag(weighted));
+		assertThat(runs.get()).isGreaterThan(weightedBefore);
+		assertThat(explainPlan(query, strategy).toString()).as(strategy)
+				.containsPattern("nativeIrParallelWorkersWithNonZeroWorkActual=[1-4]\\b")
+				.containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]")
+				.containsPattern("lexicalPairMaskPagesActual=[1-9]")
+				.containsPattern("lexicalCandidateScansActual=1\\b")
+				.containsPattern("lexicalCandidateIdsActual=64\\b")
+				.containsPattern(evaluations + "=6[45]\\b");
+		if (count) {
+			assertThat(rowBag(rows(query))).isEqualTo(rowBag(weighted));
+			assertThat(explainPlan(query, null).toString())
+					.containsPattern("lexicalCandidateIdsActual=64\\b")
+					.containsPattern("lexicalPairMaskPagesActual=[1-9]")
+					.containsPattern("joinedPostingCountsActual=1\\b");
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void learnedPairKeepsLiteralAndStrDomainsSeparate(TestReporter reporter) {
+		System.setProperty("rdf4j.lmdb.packedFtree.enabled", "true");
+		System.setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
+		System.setProperty(LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, "true");
+		System.setProperty("rdf4j.lmdb.parallel.maxTasks", "4");
+		try (var conn = repository.getConnection()) {
+			var vf = conn.getValueFactory();
+			var type = vf.createIRI("urn:type");
+			var company = vf.createIRI("urn:company");
+			var label = vf.createIRI("urn:label");
+			conn.begin();
+			for (int i = 0; i < 12288; i++) {
+				var subject = vf.createIRI("urn:i" + i);
+				if (i < 8192) {
+					conn.add(subject, type, company);
+				}
+				if (i == 1) {
+					conn.add(subject, label, vf.createIRI("urn:가붷"));
+				} else {
+					boolean hit = i < 8192 && i % 128 == 127;
+					conn.add(subject, label, vf.createLiteral((hit ? "가붷" : "other") + i, "ko"));
+				}
+			}
+			conn.commit();
+		}
+		prepareAdmissionIndex();
+		String literal = "?s <urn:label> ?o FILTER(CONTAINS(?o,'가붷'))";
+		String str = literal.replace("CONTAINS(?o,", "CONTAINS(STR(?o),");
+		String driver = " WHERE { ?s <urn:type> <urn:company> . ";
+		String seed = "SELECT (COUNT(*) AS ?c) WHERE { %s }";
+		assertThat(count(seed.formatted(literal), LmdbNativeStructuralCount.SERIAL)).isEqualTo(64L);
+		assertThat(explainPlan(seed.formatted(literal), LmdbNativeStructuralCount.SERIAL).toString())
+				.contains("lexicalMembershipPagesActual=");
+		// A complete literal-only mask excludes the IRI. It cannot reject it under STR, even before STR learns.
+		String cold = "SELECT ?s ?o" + driver + str + " }";
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		var oracle = rows(cold);
+		assertThat(oracle).hasSize(65);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		assertThat(rowBag(rows(cold, "irKernelParallelInterpreted"))).isEqualTo(rowBag(oracle));
+		assertThat(count(seed.formatted(str), LmdbNativeStructuralCount.SERIAL)).isEqualTo(65L);
+		// With both masks live, the correct final bag alone would miss a broader mask plus residual rejection.
+		for (String body : List.of(literal, str)) {
+			int hits = body.equals(literal) ? 64 : 65;
+			String select = "SELECT ?s ?o" + driver + body + " }";
+			String aggregate = "SELECT (COUNT(*) AS ?c)" + driver + body + " }";
+			System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+			var expected = rows(select);
+			assertThat(expected).hasSize(hits);
+			assertThat(count(aggregate, null)).isEqualTo(hits);
+			System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+			assertThat(rowBag(rows(select))).isEqualTo(rowBag(expected));
+			assertThat(count(aggregate, null)).isEqualTo(hits);
+			for (String automatic : List.of(select, aggregate)) {
+				String plan = explainPlan(automatic, null).toString();
+				var selected = Pattern.compile("(?:nativeExecutionPath=|strategy: )([^,\\s]+)")
+						.matcher(plan)
+						.results()
+						.map(match -> match.group(1))
+						.distinct()
+						.toList();
+				assertThat(selected).as(plan).isNotEmpty();
+				assertThat(plan).as(automatic)
+						.containsPattern("lexicalPairMaskPagesActual=[1-9]")
+						.containsPattern("lexicalCandidateIdsActual=" + hits + "\\b");
+				if (automatic.equals(aggregate)) {
+					assertThat(plan).as(automatic).containsPattern("joinedPostingCountsActual=1\\b");
+				}
+				reporter.publishEntry(automatic, selected + " pairMask="
+						+ plan.matches("(?s).*lexicalPairMaskPagesActual=[1-9].*"));
+			}
+			for (String strategy : List.of("irKernel", "irKernelInterpreted", "irKernelParallel",
+					"irKernelParallelInterpreted", "irAggregate", "irAggregateInterpreted",
+					"irAggregateParallel", "irAggregateParallelInterpreted")) {
+				boolean countOnly = strategy.startsWith("irAggregate");
+				String query = countOnly ? aggregate : select;
+				if (countOnly) {
+					assertThat(count(query, strategy)).as(strategy).isEqualTo(hits);
+				} else {
+					assertThat(rowBag(rows(query, strategy))).as(strategy).isEqualTo(rowBag(expected));
+				}
+				String plan = explainPlan(query, strategy).toString();
+				String backend = strategy.endsWith("Interpreted") ? "Interpreted" : "Generated";
+				assertThat(plan).as("%s %s", strategy, body)
+						.containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]")
+						.containsPattern("lexicalPairMaskPagesActual=[1-9]")
+						.containsPattern("lexicalCandidateScansActual=1\\b")
+						.containsPattern("lexicalCandidateIdsActual=" + hits + "\\b");
+				if (strategy.contains("Parallel")) {
+					assertThat(plan).containsPattern("nativeIrParallelWorkersWithNonZeroWorkActual=[1-4]\\b");
+				}
+			}
+		}
+		// Keep the 65 matching object IDs but replace one reverse subject by two new matches.
+		try (var conn = repository.getConnection()) {
+			var vf = conn.getValueFactory();
+			var label = vf.createIRI("urn:label");
+			var iri = vf.createIRI("urn:가붷");
+			conn.begin();
+			conn.remove(vf.createIRI("urn:i1"), label, iri);
+			conn.add(vf.createIRI("urn:i2"), label, iri);
+			conn.add(vf.createIRI("urn:i3"), label, iri);
+			conn.commit();
+		}
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		var changed = rows(cold);
+		assertThat(changed).hasSize(66);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		assertThat(rowBag(rows(cold))).isEqualTo(rowBag(changed));
+		assertThat(count("SELECT (COUNT(*) AS ?c)" + driver + str + " }", null)).isEqualTo(66L);
+	}
+
+	@RestoreSystemProperties
+	@ParameterizedTest
+	@ValueSource(strings = { "?s <urn:type> <urn:company> . ?s <urn:tag> ?tag . ",
+			"?s <urn:tag> ?tag . ?s <urn:type> <urn:company> . " })
+	@SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "2")
+	void sharedPostingSurvivesAnotherMandatoryProbe(String prefix) throws InterruptedException {
+		System.setProperty("rdf4j.lmdb.packedFtree.enabled", "true");
+		System.setProperty(LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
+		System.setProperty(LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, "true");
+		System.setProperty("rdf4j.lmdb.parallel.maxTasks", "4");
+		try (var conn = repository.getConnection()) {
+			var vf = conn.getValueFactory();
+			var type = vf.createIRI("urn:type");
+			var company = vf.createIRI("urn:company");
+			var label = vf.createIRI("urn:label");
+			var partial = vf.createIRI("urn:partial");
+			var tag = vf.createIRI("urn:tag");
+			var wide = vf.createIRI("urn:wide");
+			var graph = vf.createIRI("urn:graph");
+			conn.begin();
+			for (int i = 0; i < 32768; i++) {
+				var subject = vf.createIRI("urn:i" + i);
+				var category = vf.createIRI("urn:tag" + (i % 7));
+				conn.add(subject, wide, category);
+				if (i >= 12288) {
+					continue;
+				}
+				if (i < 8192) {
+					conn.add(subject, type, company);
+					conn.add(subject, tag, category);
+				}
+				boolean hit = i < 8192 && i % 128 == 127;
+				var text = vf.createLiteral((hit ? "가붷" : "other") + i, "ko");
+				conn.add(subject, label, text);
+				conn.add(subject, partial, text);
+				if (i == 127) {
+					conn.add(subject, type, company, graph);
+					conn.add(subject, tag, category, graph);
+					conn.add(subject, wide, category, graph);
+					conn.add(subject, label, text, graph);
+					conn.add(subject, partial, text, graph);
+					conn.add(subject, partial, vf.createBNode());
+				}
+			}
+			conn.commit();
+		}
+		prepareAdmissionIndex();
+		String filter = "FILTER(CONTAINS(STR(?o),'가붷'))";
+		String labels = "?s <urn:label> ?o ";
+		String seeded = "SELECT (COUNT(*) AS ?c) WHERE { " + labels + filter + " }";
+		assertThat(count(seeded, LmdbNativeStructuralCount.SERIAL)).isEqualTo(65L);
+		assertThat(explainPlan(seeded, LmdbNativeStructuralCount.SERIAL).toString())
+				.contains("lexicalMembershipPagesActual=");
+		assertThat(count(seeded.replace("urn:label", "urn:partial"), LmdbNativeStructuralCount.SERIAL)).isEqualTo(65L);
+		// The physical order reads the label and applies its filter before the sibling tag probe.
+		String body = " WHERE { " + prefix + labels + filter + " }";
+		String grouped = "SELECT ?tag (COUNT(?o) AS ?c)" + body + " GROUP BY ?tag";
+		String select = "SELECT ?s ?o ?tag" + body;
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		var groups = rowBag(rows(grouped));
+		var bag = rowBag(rows(select));
+		assertThat(groups).hasSize(7);
+		assertThat(bag).hasSize(64).containsValue(8);
+		assertThat(bag.values().stream().mapToInt(Integer::intValue).sum()).isEqualTo(71);
+		assertThat(rowBag(rows(grouped.replace("urn:label", "urn:partial")))).isEqualTo(groups);
+		assertThat(rowBag(rows(select.replace("urn:label", "urn:partial")))).isEqualTo(bag);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try {
+			var funded = LmdbQueryMemoryManager.createForTesting(64L << 20, 64L << 20);
+			long bytes = LmdbNativeLexicalCandidates.WORKSPACE_BYTES - 1;
+			var limited = LmdbQueryMemoryManager.createForTesting(bytes, bytes);
+			for (String backend : List.of("Interpreted", "Generated")) {
+				String suffix = backend.equals("Interpreted") ? backend : "";
+				String aggregate = "irAggregateParallel" + suffix;
+				String projection = "irKernelParallel" + suffix;
+				LmdbNativeHashJoin.queryMemoryOverride = funded;
+				for (String route : List.of(aggregate, projection)) {
+					boolean count = route.equals(aggregate);
+					String query = count ? grouped : select;
+					assertThat(rowBag(rows(query, route))).as(route).isEqualTo(count ? groups : bag);
+					assertThat(explainPlan(query, route).toString()).as(route)
+							.contains("nativeExecutionPath=" + route + ",")
+							.containsPattern("nativeIrParallelWorkersWithNonZeroWorkActual=[1-4]\\b")
+							.containsPattern("nativeIr" + backend + "FillEntriesActual=[1-9]")
+							.containsPattern("lexicalCandidateScansActual=1\\b")
+							.containsPattern("lexicalCandidateIdsActual=64\\b")
+							.containsPattern("nativeIr(Parallel)?ValueFilterEvaluationsActual=6[4-7]\\b");
+					// A blank node on the second predicate leaves a hole. A partial mask cannot reject subjects.
+					String partial = query.replace("urn:label", "urn:partial");
+					assertThat(rowBag(rows(partial, route))).isEqualTo(count ? groups : bag);
+					assertThat(explainPlan(partial, route).toString()).doesNotContain("lexicalCandidateScansActual=");
+					assertThat(funded.usedBytes()).isZero();
+				}
+				try (var conn = repository.getConnection()) {
+					var early = (SailTupleQuery) conn.prepareTupleQuery(select);
+					early.setForcedLmdbExecutionStrategy(projection);
+					var first = LmdbNativeLearnedDomainLifetimeTest.firstAfterRefund(early);
+					assertThat(first.getValue("o").stringValue()).startsWith("가붷");
+					assertThat(funded.usedBytes()).isZero();
+					// A refused optional mask leaves the original parallel domain and residual intact.
+					LmdbNativeHashJoin.queryMemoryOverride = limited;
+					assertThat(rowBag(rows(grouped, aggregate))).isEqualTo(groups);
+					var residual = (SailTupleQuery) conn.prepareTupleQuery(grouped);
+					residual.setForcedLmdbExecutionStrategy(aggregate);
+					var work = residual.explain(Explanation.Level.Telemetry);
+					assertThat(work.toString()).contains("nativeExecutionPath=" + aggregate + ",")
+							.doesNotContain("lexicalCandidateScansActual=");
+					assertThat(work.toJson())
+							.containsPattern("\"nativeIrParallelValueFilterEvaluationsActual\"\\s*:\\s*8[0-9]{3}\\b");
+					assertThat(limited.usedBytes()).isZero();
+				}
+			}
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+		// Changing the third predicate can instead select a root outside this partitioning proof.
+		String fallback = "SELECT ?tag (COUNT(?o) AS ?c) WHERE { ?s <urn:type> <urn:company> . "
+				+ labels + ". ?s <urn:wide> ?tag " + filter + " } GROUP BY ?tag";
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "false");
+		var reference = rows(fallback);
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		assertThat(rowBag(rows(fallback))).isEqualTo(rowBag(reference));
 	}
 
 	@Test

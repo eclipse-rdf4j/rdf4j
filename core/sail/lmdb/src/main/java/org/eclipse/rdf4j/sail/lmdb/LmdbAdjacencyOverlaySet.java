@@ -210,6 +210,29 @@ final class LmdbAdjacencyOverlaySet {
 		return false;
 	}
 
+	boolean preservesRowWeights(long snapshotRevision, int plane, long predicate) {
+		return preservesRows(snapshotRevision, plane, predicate, true);
+	}
+
+	boolean preservesRowKeys(long snapshotRevision, int plane, long predicate) {
+		return preservesRows(snapshotRevision, plane, predicate, false);
+	}
+
+	private boolean preservesRows(long snapshotRevision, int plane, long predicate, boolean weights) {
+		for (int index = 0; index < generationCount(); index++) {
+			var generation = generation(index);
+			if (generation.revision() > snapshotRevision) {
+				break;
+			}
+			boolean preserved = weights ? generation.preservesRowWeights(plane, predicate)
+					: generation.preservesRowKeys(plane, predicate);
+			if (!preserved) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	LmdbAdjacencyDeltaGeneration[] generationsSnapshot() {
 		LmdbAdjacencyDeltaGeneration[] snapshot = new LmdbAdjacencyDeltaGeneration[generations.size];
 		generations.copyTo(snapshot);
@@ -416,6 +439,11 @@ final class LmdbAdjacencyOverlaySet {
 	 * generation newer than the snapshot can.
 	 */
 	boolean splitsSnapshot(long snapshotRevision) {
+		int count = visibleGenerations(snapshotRevision);
+		return count < generationCount() && generation(count).firstRevision() <= snapshotRevision;
+	}
+
+	int visibleGenerations(long snapshotRevision) {
 		int low = 0;
 		int high = generationCount();
 		while (low < high) {
@@ -426,7 +454,30 @@ final class LmdbAdjacencyOverlaySet {
 				high = middle;
 			}
 		}
-		return low < generationCount() && generation(low).firstRevision() <= snapshotRevision;
+		return low;
+	}
+
+	// The high word names a generation in this immutable set, the low word its row.
+	// A tombstone is a location too. Only a negative result permits consulting the base.
+	long visibleRow(long key, int plane, long predicate, int visible) {
+		if (visible == 0) {
+			return -1;
+		}
+		var newest = findLatest(key, plane, predicate);
+		if (newest == null) {
+			return -1;
+		}
+		if (newest.generationIndex < visible) {
+			return ((long) newest.generationIndex << 32) | newest.rowIndex;
+		}
+		// Only this key's newest replacement lies beyond the pinned cutoff.
+		for (int i = visible - 1; i >= 0; i--) {
+			int row = generation(i).rowIndex(key, plane, predicate);
+			if (row >= 0) {
+				return ((long) i << 32) | row;
+			}
+		}
+		return -1;
 	}
 
 	boolean findLatest(long rawKey, int plane, long rawPredicateId, LatestRowLookup result) {
@@ -451,6 +502,42 @@ final class LmdbAdjacencyOverlaySet {
 
 	int latestRowCount() {
 		return blocks != null ? blocks.size : latestRows == null ? 0 : latestRows.size;
+	}
+
+	// The caller pins the overlay through the last read, just as for findLatest. Pricing needs no path array.
+	boolean supportsLatestCursor() {
+		return latestRowCount() != 0;
+	}
+
+	LatestRowCursor latestCursor() {
+		return blocks == null ? new TreeCursor(latestRows) : blocks.cursor();
+	}
+
+	abstract static class LatestRowCursor {
+		// Called exactly latestRowCount() times for a full drain.
+		abstract LatestRowNode next();
+	}
+
+	private static final class TreeCursor extends LatestRowCursor {
+		private final LatestRowNode[] path;
+		private LatestRowNode subtree;
+		private int depth;
+
+		private TreeCursor(LatestRowNode root) {
+			path = new LatestRowNode[root.height];
+			subtree = root;
+		}
+
+		@Override
+		LatestRowNode next() {
+			while (subtree != null) {
+				path[depth++] = subtree;
+				subtree = subtree.left;
+			}
+			var row = path[--depth];
+			subtree = row.right;
+			return row;
+		}
 	}
 
 	void forEachLatestRow(LatestRowConsumer consumer) {
@@ -661,10 +748,36 @@ final class LmdbAdjacencyOverlaySet {
 
 	private static LatestRowNode with(LatestRowNode root, LmdbAdjacencyDeltaGeneration generation,
 			int generationIndex) {
-		for (int row = 0; row < generation.rowCount(); row++) {
+		int rows = Math.toIntExact(generation.rowCount());
+		if (root == null && rows > 1 && strictlyOrdered(generation, rows)) {
+			// No older keys to retain. Build one immutable node per row without copying insertion paths.
+			return balancedRows(generation, generationIndex, 0, rows);
+		}
+		for (int row = 0; row < rows; row++) {
 			root = put(root, generation, generationIndex, row);
 		}
 		return root;
+	}
+
+	private static boolean strictlyOrdered(LmdbAdjacencyDeltaGeneration generation, int rows) {
+		for (int i = 1; i < rows; i++) {
+			if (compare(generation.rowKeyAt(i), generation.rowPlaneAt(i), generation.rowPredicateAt(i),
+					generation, i - 1) <= 0) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private static LatestRowNode balancedRows(LmdbAdjacencyDeltaGeneration generation, int generationIndex,
+			int from, int to) {
+		if (from == to) {
+			return null;
+		}
+		int middle = (from + to) >>> 1;
+		return new LatestRowNode(generation, generationIndex, middle,
+				balancedRows(generation, generationIndex, from, middle),
+				balancedRows(generation, generationIndex, middle + 1, to));
 	}
 
 	private static LatestRowNode put(LatestRowNode node, LmdbAdjacencyDeltaGeneration generation,

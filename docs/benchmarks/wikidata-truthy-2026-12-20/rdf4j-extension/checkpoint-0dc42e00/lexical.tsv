@@ -1,0 +1,2 @@
+prefix_rows	stable_samples	worker_threads	publishers	duration_s	all_workers_advanced_intervals	intervals	min_thread_cpu_s	max_thread_cpu_s	total_worker_cpu_s	mean_worker_cores
+370	72	7	1	142.88787275	71	71	92.889256	95.107804	657.330155	4.6003

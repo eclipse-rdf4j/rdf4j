@@ -368,6 +368,70 @@ class LmdbNativeHashJoinBatchTest {
 	}
 
 	@Test
+	void partiallyDefinedValuesStillAssureTheSharedHashKey() throws IOException {
+		NativeSlotLayout layout = new NativeSlotLayout(Map.of("s", 0, "key", 1, "payload", 2), null);
+		layout.freeze(List.of("s", "key", "payload"));
+		CountingJoinSource source = new CountingJoinSource(128);
+		RowState row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		assertThat(LmdbNativeAggregateCompiler.initializeRow(row, EmptyBindingSet.getInstance(), source, layout))
+				.isTrue();
+		PatternPlan probe = new PatternPlan(Term.slot(0), Term.constant(7L), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 128);
+		List<ValuesRow> bindings = new ArrayList<>();
+		List<String> expected = new ArrayList<>();
+		for (int i = 0; i < 32; i++) {
+			bindings.add(new ValuesRow(new int[] { 2, 1 }, new long[] { 101L + i, 11L + i }));
+			bindings.add(new ValuesRow(new int[] { 1 }, new long[] { 11L + i }));
+			bindings.add(new ValuesRow(new int[] { 1 }, new long[] { 11L + i }));
+			expected.add(Arrays.toString(new long[] { 1L + i, 11L + i, 101L + i }));
+			String missing = Arrays.toString(new long[] { 1L + i, 11L + i, NativeLmdbQuerySource.UNKNOWN_ID });
+			expected.add(missing);
+			expected.add(missing);
+		}
+		ValuesPlan values = new ValuesPlan(bindings.toArray(ValuesRow[]::new));
+		assertThat(values.bindsAllSlotsEveryRow).isFalse();
+		assertThat(values.producedMask()).isEqualTo(6L);
+		assertThat(SlotPlan.assuredMask(values)).isEqualTo(2L);
+		resetCounters();
+		try (BatchCursor cursor = LmdbNativeHashJoin.tryOpenBushy(new JoinPlan(probe, values), row, 4)) {
+			assertThat(cursor).isNotNull();
+			assertThat(directRows(cursor, row.slots.length)).containsExactlyInAnyOrderElementsOf(expected);
+		}
+		assertThat(LmdbNativeHashJoin.BUSHY_BUILDS.get()).isOne();
+		assertThat(LmdbNativeHashJoin.BUSHY_ABORTS.get()).isZero();
+	}
+
+	@Test
+	void valuesAssuranceIntersectsEachRowAndUnionArm() {
+		ValuesRow key = new ValuesRow(new int[] { 0 }, new long[] { 1L });
+		ValuesRow both = new ValuesRow(new int[] { 1, 0 }, new long[] { 2L, 1L });
+		ValuesRow missing = new ValuesRow(new int[0], new long[0]);
+		ValuesPlan partial = new ValuesPlan(new ValuesRow[] { key, both, key });
+		ValuesPlan complete = new ValuesPlan(new ValuesRow[] { both, both });
+		ValuesPlan nullable = new ValuesPlan(new ValuesRow[] { both, missing });
+		assertThat(SlotPlan.assuredMask(new ValuesPlan(new ValuesRow[0]))).isZero();
+		assertThat(SlotPlan.assuredMask(nullable)).isZero();
+		assertThat(SlotPlan.assuredMask(complete)).isEqualTo(3L);
+		assertThat(SlotPlan.assuredMask(new UnionPlan(partial, complete))).isEqualTo(1L);
+		assertThat(SlotPlan.assuredMask(new UnionPlan(partial, nullable))).isZero();
+		assertThat(SlotPlan.canFlatten(partial)).isFalse();
+	}
+
+	@Test
+	void partialValuesJoinMatchesGenericWithSyntheticAndNullableTerms() {
+		String prefix = "PREFIX ex: <" + EX + "> SELECT ?left ?key ?payload WHERE { ?left ex:key ?key . ";
+		String keys = prefix + "VALUES (?key ?payload) { (ex:key1 ex:onlyInValues) (ex:key1 UNDEF) "
+				+ "(ex:key1 UNDEF) (ex:absent ex:missing) } }";
+		String nullable = prefix + "VALUES (?key ?payload) { (ex:key1 UNDEF) (UNDEF ex:any) } }";
+		List<String> expected = genericRows(keys);
+		assertThat(rows(keys)).isEqualTo(expected).hasSize(30);
+		expected = genericRows(nullable);
+		resetCounters();
+		assertThat(rows(nullable)).isEqualTo(expected).hasSize(210);
+		assertThat(LmdbNativeHashJoin.BUSHY_BUILDS.get()).isZero();
+	}
+
+	@Test
 	void bushyAdmissionRejectsNullableUnionKeyBeforeCosting() {
 		// Keep the admission contract independent from optimizer distribution: the UNION's first arm binds ?key,
 		// but its second arm does not, so the UNION as a whole cannot assure the key on every emitted row.

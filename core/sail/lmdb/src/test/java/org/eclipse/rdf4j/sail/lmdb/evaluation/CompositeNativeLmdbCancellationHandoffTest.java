@@ -96,6 +96,24 @@ class CompositeNativeLmdbCancellationHandoffTest {
 	}
 
 	@Test
+	void rejectsDifferentReplacementDictionary() {
+		Object dictionary = new Object();
+		var pinned = mock(NativeLmdbQuerySource.AppliedSnapshotSource.class);
+		var other = mock(NativeLmdbQuerySource.class);
+		var replacement = mock(NativeLmdbQuerySource.class);
+		when(pinned.idSpace()).thenReturn(dictionary);
+		when(other.idSpace()).thenReturn(dictionary);
+		when(replacement.idSpace()).thenReturn(new Object());
+		when(pinned.forEvaluation()).thenReturn(replacement);
+		assertNull(CompositeNativeLmdbQuerySource.combine(List.of(pinned)));
+		assertNull(CompositeNativeLmdbQuerySource.combine(List.of(other, pinned)));
+		when(pinned.forEvaluation()).thenReturn(null);
+		assertNull(CompositeNativeLmdbQuerySource.combine(List.of(pinned, other)));
+		when(pinned.forEvaluation()).thenReturn(other);
+		assertSame(other, CompositeNativeLmdbQuerySource.combine(List.of(pinned)));
+	}
+
+	@Test
 	void delayedForwardingLeavesReopenedParentAndChildUsable() throws Exception {
 		var child = new Child(1);
 		var source = combine(child, new Child(2));

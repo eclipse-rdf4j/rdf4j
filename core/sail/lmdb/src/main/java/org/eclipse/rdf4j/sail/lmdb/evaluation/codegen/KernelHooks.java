@@ -15,6 +15,8 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation.codegen;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 
@@ -29,7 +31,23 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 @InternalUseOnly
 public interface KernelHooks {
 
-	/** Bound to one fixed incoming plane. A partial traversal must close without publishing its unfinished page. */
+	/** Generated per Boolean shape. All operands cover the same complete page, with the result in operand zero. */
+	@InternalUseOnly
+	interface MaskReducer {
+		void reduce(long[][] inputs, int words);
+
+		/** A negative result asks the worker to evaluate its bound tree instead. */
+		default int gap(NativeAdjacency view, long page, int limit) {
+			return -1;
+		}
+	}
+
+	/** Worker-local pruning on the currently bound plane. Never replaces the original filter. */
+	default PageProgram wildcardProgram(NativeLmdbQuerySource.WildcardAdjacency view, int filter) {
+		return null;
+	}
+
+	/** A partial traversal must close without publishing its unfinished page. */
 	@InternalUseOnly
 	interface PageProgram extends AutoCloseable {
 		/** Negative rejects the page, zero retains ordinary execution, positive proves every key matches. */
@@ -41,6 +59,52 @@ public interface KernelHooks {
 		 */
 		default int tryAdvanceShard(AdjacencyPageCursor pages, boolean reduce) {
 			return 0;
+		}
+
+		/** Page ordinals are relative to the bound worker window, including after a clipped skip. */
+		default int tryAdvanceShard(AdjacencyPageCursor pages, boolean reduce, long pageOrdinal) {
+			return tryAdvanceShard(pages, reduce);
+		}
+
+		/** The bound operation must validate all words before using a generated literal probe. */
+		default void specializeLiteral(int[] probe, NativeLexicalProbe.WordTest compiled) {
+		}
+
+		/** Generated folded spelling alternatives require an independent recipe and locale check. */
+		@InternalUseOnly
+		default void specializeFolded(int[] words) {
+		}
+
+		/** Keep the interpreter unless the worker confirms the generated expression's shape. */
+		default void specializeMask(String shape, MaskReducer reducer) {
+		}
+
+		/** The optional gap method requires separate agreement on every literal probe. */
+		default void specializeMask(String shape, MaskReducer reducer, int[][] probes) {
+			specializeMask(shape, reducer);
+		}
+
+		/** Observe the sole pure root test, before any neighbor or context expansion. */
+		default void observeRootFilter(int offset, boolean accepted) {
+		}
+
+		/** Borrow exact first-filter bits until the next page, or null for ordinary evaluation. */
+		default long[] matchingRows(long ordinal, int rows) {
+			return null;
+		}
+
+		/** Optional necessary condition only. Every set bit still requires the original root test. */
+		default long[] candidateRows(AdjacencyPageCursor page, int rows) {
+			return null;
+		}
+
+		/**
+		 * Exact matching quad count across this entire pinned input, or -1 for ordinary traversal. Only the sole root
+		 * filter feeding an unrestricted non-distinct count can consume this proof.
+		 */
+		@InternalUseOnly
+		default long exactFilterWeight() {
+			return -1;
 		}
 
 		/** A single-channel aggregate may also collapse a mixed page into one weighted witness. */
@@ -137,6 +201,12 @@ public interface KernelHooks {
 	/** Exact outcome of an eligible stored-literal test. Unknown requests the original scalar evaluator. */
 	@InternalUseOnly
 	default int matchStoredString(int filterId, int site, long id) {
+		return KernelTermKindProof.ALL_OUTCOMES;
+	}
+
+	/** Final unary FILTER decision for repeated IDs. Unknown leaves evaluation and accounting to the caller. */
+	@InternalUseOnly
+	default int tryUnaryFilter(int filterId, long id, KernelWorkCounters work) {
 		return KernelTermKindProof.ALL_OUTCOMES;
 	}
 

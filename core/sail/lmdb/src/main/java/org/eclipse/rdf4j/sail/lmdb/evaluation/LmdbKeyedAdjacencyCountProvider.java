@@ -43,10 +43,10 @@ import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
- * Keyed provider for the subquery shape {@code SELECT ?c (COUNT(DISTINCT ?n) AS ?cnt) WHERE { ?n P ?c } GROUP BY ?c}
- * (or the reverse pattern direction) over an unrestricted store: instead of materializing every group, it answers each
- * probed key with one metadata seek into the adjacency planes ({@link LmdbAdjacencyRootCounter}), so only the keys the
- * probe actually produces are ever counted.
+ * Keyed provider for the subquery shape {@code SELECT ?c (COUNT(DISTINCT ?n) AS ?cnt) WHERE { ?n P ?c } GROUP BY ?c} or
+ * its COUNT(*) and COUNT(?n) variants in either direction over an unrestricted store. It answers each probed key with
+ * one metadata seek into the adjacency planes ({@link LmdbAdjacencyRootCounter}), so only the keys the probe actually
+ * produces are ever counted.
  *
  * <p>
  * A key that is not a store id is decided without any seek: a plan or runtime id proves store absence (no group), a
@@ -62,16 +62,23 @@ final class LmdbKeyedAdjacencyCountProvider implements NativeKeyedSubqueryProvid
 	static final String ADJACENCY_ENABLED_PROPERTY = "rdf4j.lmdb.keyedSubqueryJoin.adjacency.enabled";
 	private static final int MAX_CACHED_KEYS = 1 << 16;
 
-	/** The recognized subquery: the pattern's constant predicate, which endpoint is the key, and the count's name. */
-	record Shape(StatementPattern pattern, IRI predicate, boolean keyIsSubject, String countName) {
+	/** The recognized subquery: the pattern's constant predicate, which endpoint is the key, and the count mode. */
+	record Shape(StatementPattern pattern, IRI predicate, boolean keyIsSubject, boolean distinct) {
 	}
 
 	private final long predicate;
 	private final boolean keyIsSubject;
+	private final boolean distinct;
 	private final NativeKeyedSubqueryProvider generic;
 
 	LmdbKeyedAdjacencyCountProvider(long predicate, boolean keyIsSubject,
 			NativeKeyedSubqueryProvider generic) {
+		this(predicate, keyIsSubject, true, generic);
+	}
+
+	LmdbKeyedAdjacencyCountProvider(long predicate, boolean keyIsSubject, boolean distinct,
+			NativeKeyedSubqueryProvider generic) {
+		this.distinct = distinct;
 		this.predicate = predicate;
 		this.keyIsSubject = keyIsSubject;
 		this.generic = generic;
@@ -82,7 +89,8 @@ final class LmdbKeyedAdjacencyCountProvider implements NativeKeyedSubqueryProvid
 	}
 
 	/**
-	 * Recognizes {@code Projection{key, cnt} -> (aggregate-only Extension)? -> Group({key}, COUNT(DISTINCT ?n)) ->
+	 * Recognizes
+	 * {@code Projection{key, cnt} -> (aggregate-only Extension)? -> Group({key}, COUNT(*) | COUNT([DISTINCT] ?n)) ->
 	 * StatementPattern(?n, P, ?key) | StatementPattern(?key, P, ?n)} with a constant IRI predicate, no context variable
 	 * and the default scope. Returns null for anything else; the caller still has to check that the dataset does not
 	 * restrict the pattern's contexts.
@@ -117,8 +125,14 @@ final class LmdbKeyedAdjacencyCountProvider implements NativeKeyedSubqueryProvid
 			return null;
 		}
 		GroupElem aggregate = group.getGroupElements().get(0);
-		if (!(aggregate.getOperator() instanceof Count count) || !count.isDistinct()
-				|| !(count.getArg() instanceof Var neighbor) || neighbor.hasValue() || neighbor.getName().equals(key)) {
+		if (!(aggregate.getOperator() instanceof Count count)) {
+			return null;
+		}
+		String neighbor = null;
+		if (count.getArg() instanceof Var variable && !variable.hasValue()) {
+			neighbor = variable.getName();
+		} else if (count.getArg() != null || count.isDistinct()) {
+			// Only COUNT(*) needs no argument. DISTINCT * counts solutions, not statement rows.
 			return null;
 		}
 		for (Map.Entry<String, ValueExpr> entry : extended.entrySet()) {
@@ -146,28 +160,28 @@ final class LmdbKeyedAdjacencyCountProvider implements NativeKeyedSubqueryProvid
 				|| s.getName().equals(o.getName())) {
 			return null;
 		}
-		if (s.getName().equals(key) && o.getName().equals(neighbor.getName())) {
-			return new Shape(pattern, predicate, true, countName);
+		if (s.getName().equals(key) && (neighbor == null || o.getName().equals(neighbor))) {
+			return new Shape(pattern, predicate, true, count.isDistinct());
 		}
-		if (o.getName().equals(key) && s.getName().equals(neighbor.getName())) {
-			return new Shape(pattern, predicate, false, countName);
+		if (o.getName().equals(key) && (neighbor == null || s.getName().equals(neighbor))) {
+			return new Shape(pattern, predicate, false, count.isDistinct());
 		}
 		return null;
 	}
 
 	@Override
 	public String tag() {
-		return TAG;
+		return distinct ? TAG : "adjacencyRowCount";
 	}
 
 	@Override
 	public String executionTag(RowState row) {
-		return servesFromAdjacency(row) ? TAG : generic.tag();
+		return servesFromAdjacency(row) ? tag() : generic.tag();
 	}
 
 	@Override
 	public NativeKeyedSubqueryProvider forWorker(NativeSubqueryPlan workerSub) {
-		return new LmdbKeyedAdjacencyCountProvider(predicate, keyIsSubject, generic.forWorker(workerSub));
+		return new LmdbKeyedAdjacencyCountProvider(predicate, keyIsSubject, distinct, generic.forWorker(workerSub));
 	}
 
 	long predicate() {
@@ -260,7 +274,7 @@ final class LmdbKeyedAdjacencyCountProvider implements NativeKeyedSubqueryProvid
 			} else {
 				try {
 					NativeKeyedSubqueryJoinPlan.ADJACENCY_KEY_PROBES.incrementAndGet();
-					count = counter.distinctNeighbors(keyId);
+					count = distinct ? counter.distinctNeighbors(keyId) : counter.rows(keyId);
 				} catch (IOException e) {
 					throw new QueryEvaluationException(e);
 				}

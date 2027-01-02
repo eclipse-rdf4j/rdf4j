@@ -139,7 +139,7 @@ final class LmdbNativeFactorAlgebra {
 			}
 			LmdbNativeFactorCursor input = open(filter.arg, row);
 			try {
-				return LmdbNativeFactorRows.restrict(input, filter.filter, row, reads);
+				return LmdbNativeFactorRows.restrict(input, filter, row, reads);
 			} catch (RuntimeException | Error failure) {
 				closeSuppressing(input, failure);
 				throw failure;
@@ -436,6 +436,7 @@ final class LmdbNativeFactorAlgebra {
 		final LmdbNativeFactorCursor input;
 		final CopyBinding[] copies;
 		final RowState row;
+		private ExtensionCursor.OrderKeys orderKeys;
 		int mark = -1;
 		int tick;
 		boolean closed;
@@ -463,7 +464,10 @@ final class LmdbNativeFactorAlgebra {
 					RowCursor previous = row.expressionProducer;
 					row.expressionProducer = LmdbNativeFactorRows.expressionProducer(input);
 					try {
-						if (ExtensionCursor.bindCopies(copies, row)) {
+						if (tick == ExtensionCursor.OrderKeys.START && orderKeys == null && copies.length == 1) {
+							orderKeys = ExtensionCursor.OrderKeys.tryOpen(copies[0], row);
+						}
+						if (ExtensionCursor.bindCopies(copies, row, orderKeys)) {
 							return true;
 						}
 					} finally {
@@ -501,6 +505,9 @@ final class LmdbNativeFactorAlgebra {
 			if (!closed) {
 				closed = true;
 				try {
+					if (orderKeys != null) {
+						orderKeys.close();
+					}
 					release();
 				} finally {
 					input.close();
@@ -1025,6 +1032,7 @@ final class LmdbNativeFactorAlgebra {
 		final SlotPlan rightPlan;
 		final RowState row;
 		final boolean optional;
+		final LmdbNativeFactorRows.OptionalLabels labels;
 		final FactorEnvironment result;
 		LmdbNativeFactorCursor right;
 		BoundPatterns boundRight;
@@ -1041,6 +1049,7 @@ final class LmdbNativeFactorAlgebra {
 			this.rightPlan = rightPlan;
 			this.row = row;
 			this.optional = optional;
+			labels = optional ? LmdbNativeFactorRows.OptionalLabels.prepare(rightPlan, row) : null;
 			result = new FactorEnvironment(row.slots.length);
 		}
 
@@ -1098,7 +1107,11 @@ final class LmdbNativeFactorAlgebra {
 				preparedMask = mask;
 				boundRight = BoundPatterns.prepare(rightPlan, row, mask);
 			}
-			return boundRight != null && boundRight.bind(row) ? boundRight : open(rightPlan, row);
+			var opened = boundRight != null && boundRight.bind(row) ? boundRight : open(rightPlan, row);
+			if (labels != null) {
+				labels.attach(opened, mask);
+			}
+			return opened;
 		}
 
 		private void closeBoundRight() {
@@ -1139,22 +1152,16 @@ final class LmdbNativeFactorAlgebra {
 				return;
 			closed = true;
 			result.clear();
+			Throwable failure = null;
 			try {
 				closeRight();
-			} catch (RuntimeException | Error failure) {
-				if (boundRight != null) {
-					closeSuppressing(boundRight, failure);
-				}
-				closeSuppressing(left, failure);
-				throw failure;
+			} catch (RuntimeException | Error error) {
+				failure = error;
 			}
-			try {
-				closeBoundRight();
-			} catch (RuntimeException | Error failure) {
-				closeSuppressing(left, failure);
-				throw failure;
-			}
-			left.close();
+			failure = KernelRuntime.closeResource(boundRight, failure);
+			boundRight = null;
+			failure = KernelRuntime.closeResource(labels, failure);
+			KernelRuntime.rethrowCloseFailureIfNotPrimary(KernelRuntime.closeResource(left, failure), null);
 		}
 	}
 }

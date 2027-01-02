@@ -16,10 +16,15 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
 
+import org.eclipse.rdf4j.model.vocabulary.DTF;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 import org.eclipse.rdf4j.sail.lmdb.factor.FactorProjectionLayout;
 
 /** The ordinary native aggregate state, fed by demand-projected packed bag algebra. */
@@ -98,6 +103,76 @@ final class LmdbNativePackedAlgebraAggregate {
 		return results;
 	}
 
+	private static SlotPlan orderedInput(SlotPlan input, RowState row) {
+		if (!(input instanceof FilterPlan outer) || !(outer.arg instanceof ExtensionPlan extension)
+				|| !(extension.arg instanceof MultiJoinPlan join) || join.filters.length != 1) {
+			return input;
+		}
+		var prior = join.filters[0];
+		if (Long.bitCount(prior.mask) != 1) {
+			return input;
+		}
+		int slot = Long.numberOfTrailingZeros(prior.mask);
+		for (SlotPlan child : join.children) {
+			if (!(child instanceof PatternPlan pattern)
+					|| ((child.producedMask() & prior.mask) != 0 && pattern.o.slot != slot)) {
+				return input;
+			}
+		}
+		var test = LmdbNativePredicateProof.dateTimeFilter(prior.filter, slot, row);
+		if (test == null) {
+			return input;
+		}
+		var filter = new MaskedFilter(test, prior.mask, prior.adaptive, prior.plannedDepth);
+		var child = new MultiJoinPlan(join.children, new MaskedFilter[] { filter });
+		var copies = quarterKeys(extension.copies, slot, row);
+		return new FilterPlan(new ExtensionPlan(child, copies), outer.filter, outer.filterMask,
+				outer.termKindFilter, outer.snapshotPassFraction);
+	}
+
+	// Reuse the four store-specific result IDs instead of constructing and packing an integer per survivor.
+	private static CopyBinding[] quarterKeys(CopyBinding[] copies, int slot, RowState row) {
+		if (copies.length != 1 || copies[0].computed == null || copies[0].setNullOnError
+				|| !LmdbNativeFunctionLibrary.inlineFastPathEnabled()) {
+			return copies;
+		}
+		var copy = copies[0];
+		var plan = copy.computed.scalarPlan();
+		if (plan == null || !(plan.expression() instanceof FunctionCall call)
+				|| !DTF.quarter.stringValue().equals(call.getURI()) || call.getArgs().size() != 1
+				|| !(call.getArgs().getFirst() instanceof Var var) || var.hasValue()
+				|| plan.slotMapping().getOrDefault(var.getName(), -1) != slot
+				|| LmdbNativeFunctionLibrary.entry(call) == null) {
+			return copies;
+		}
+		var codec = row.source.nativeValueCodec();
+		var store = codec == null ? null : codec.storeForSource(row.source);
+		if (store == null || !store.inlinesLiterals() || store.getFormat().isLegacy()
+				|| !(row.termAuthority() instanceof LmdbNativeTermAuthority authority)
+				|| !authority.ownsStoreIds(store)) {
+			return copies;
+		}
+		var format = store.getFormat();
+		long[] quarters = new long[4];
+		for (int i = 0; i < quarters.length; i++) {
+			quarters[i] = format.tryInline(AggContext.integerLiteral(i + 1));
+			if (quarters[i] == NativeLmdbQuerySource.UNKNOWN_ID) {
+				return copies;
+			}
+		}
+		var key = new LmdbNativeCompiledInlineId(1L << slot, true, current -> {
+			long id = current.id(slot);
+			if (ValueIds.getIdType(id) != ValueIds.T_DATETIME || current.termAuthority() != authority
+					|| authority.kind(id) != NativeIdKind.STORE || !KernelTermKindProof.validatedInline(id, format)
+					|| !LmdbNativePackedCalendar.valid(ValueIds.T_DATETIME, ValueIds.getValue(id))) {
+				return copy.computed.id(current);
+			}
+			LmdbNativeExplain.addRuntimeMetric(current.expressionTelemetryTarget(), "packedQuarterKeysActual", 1);
+			return quarters[(int) KernelScalar.CalendarField.QUARTER.extract(id) - 1];
+		});
+		return new CopyBinding[] { copy.withComputed(key) };
+	}
+
 	private static List<BindingSet> collect(SlotPlan plan, RowState row, int[] groupSlots,
 			AggregateSpec[] aggregates, NativeGroupIteration owner, boolean ordered) throws IOException {
 		AggregateSpec[] effective = ordered ? aggregates
@@ -122,7 +197,7 @@ final class LmdbNativePackedAlgebraAggregate {
 				AggregateDistinctChannels.allHash(effective), true, false)) {
 			long matched = 0L;
 			try (RowCursor input = ordered
-					? LmdbNativePackedMorsels.openOrderedScalar(plan, row)
+					? LmdbNativePackedMorsels.openOrderedScalar(orderedInput(plan, row), row)
 					: LmdbNativeFactorProjections.openRows(plan, row,
 							LmdbNativeAggregateCompiler.slotsOf(demanded), true)) {
 				while (row.advance(input)) {

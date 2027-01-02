@@ -12,9 +12,24 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -25,8 +40,13 @@ import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.SetSystemProperty;
+import org.mockito.ArgumentCaptor;
 
 final class LmdbNativePageFilterIntegrationTest {
 	private static final String LABELS = "?s <urn:labels> ?o FILTER STRSTARTS(?o, 'sha')";
@@ -96,5 +116,281 @@ final class LmdbNativePageFilterIntegrationTest {
 		var prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
 		prepared.setForcedLmdbExecutionStrategy(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP);
 		return prepared;
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.nativeQueryEngine.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.DUMP_DIR_PROPERTY, value = "")
+	void wildcardUsesBoundGeneratedWords(@TempDir File directory, @TempDir Path dump) throws Exception {
+		System.setProperty(LmdbNativeJaninoCodegen.DUMP_DIR_PROPERTY, dump.toString());
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		try {
+			try (var connection = repository.getConnection()) {
+				connection.prepareUpdate("""
+						INSERT DATA {
+							<urn:one> <urn:labels> "Bergen"@en .
+							<urn:two> <urn:titles> "Tromsø"@no .
+						}
+						""").execute();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			try (var connection = repository.getConnection()) {
+				for (String needle : List.of("Bergen", "Tromsø", "Bergen")) {
+					var query = (SailTupleQuery) connection.prepareTupleQuery(
+							"SELECT ?s ?p ?o WHERE { ?s ?p ?o FILTER(CONTAINS(STR(?o), '" + needle + "')) }");
+					query.setLmdbResultCacheRequested(false);
+					query.setForcedLmdbExecutionStrategy("irKernelWildcard");
+					try (var result = query.evaluate()) {
+						assertThat(result.stream().map(row -> row.getValue("o").stringValue()).toList())
+								.containsExactly(needle);
+					}
+				}
+			}
+			var declarations = new HashSet<String>();
+			try (var files = Files.list(dump)) {
+				for (var file : files.toList()) {
+					String code = Files.readString(file);
+					if (code.contains("KernelProjectionCursor.wildcard(")) {
+						assertThat(code).contains("boolean excludesShard(", "boolean excludesGroup(")
+								.doesNotContain("trigramHash(", "pairHash(", "scalarHash(", "Bergen", "Tromsø");
+						code.lines()
+								.filter(line -> line.contains("private static final int[] LITERAL_"))
+								.forEach(declarations::add);
+					}
+				}
+			}
+			for (String needle : List.of("Tromsø", "Bergen")) {
+				String words = Arrays.toString(NativeLexicalOps.contains(needle).probe())
+						.replace('[', '{')
+						.replace(']', '}');
+				assertThat(declarations).anyMatch(line -> line.endsWith("new int[] " + words + ";"));
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.nativeQueryEngine.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.DUMP_DIR_PROPERTY, value = "")
+	void literalProbeIsBoundedAndCacheSafe(@TempDir File directory, @TempDir Path dump) throws Exception {
+		System.setProperty(LmdbNativeJaninoCodegen.DUMP_DIR_PROPERTY, dump.toString());
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		try {
+			try (var connection = repository.getConnection()) {
+				connection.prepareUpdate("""
+						INSERT DATA {
+							<urn:first> <urn:labels> "ЖQabc1284" .
+							<urn:second> <urn:labels> "ЖQabc1295" .
+						}
+						""").execute();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String boundary = "АБВГДЕЖЗИЙКabc";
+			assertThat(NativeLexicalProbe.compile(NativeLexicalOps.contains(boundary))).hasSize(64);
+			try (var connection = repository.getConnection()) {
+				for (String needle : List.of("ЖQabc128", "ЖQabc129", "ЖQabc128", "ЖQabc1295", boundary,
+						boundary + "x")) {
+					for (String backend : List.of("irKernelInterpreted", "irKernel")) {
+						var query = (SailTupleQuery) connection.prepareTupleQuery(
+								"SELECT ?s ?o WHERE { ?s <urn:labels> ?o FILTER(CONTAINS(STR(?o), '" + needle
+										+ "')) }");
+						query.setLmdbResultCacheRequested(false);
+						query.setForcedLmdbExecutionStrategy(backend);
+						try (var rows = query.evaluate()) {
+							if (needle.startsWith(boundary)) {
+								assertThat(rows.hasNext()).isFalse();
+							} else {
+								assertThat(QueryResults.asList(rows)).extracting(row -> row.getValue("s").stringValue())
+										.containsExactly(needle.endsWith("8") ? "urn:first" : "urn:second");
+							}
+						}
+						String trace = query.explain(Explanation.Level.Telemetry).toString();
+						assertThat(trace).containsPattern(backend.equals("irKernel")
+								? "nativeIrGeneratedFillEntriesActual=[1-9]"
+								: "nativeIrInterpretedFillEntriesActual=[1-9]");
+					}
+				}
+			}
+			try (var files = Files.list(dump)) {
+				var declarations = new HashSet<String>();
+				for (var file : files.toList()) {
+					String code = Files.readString(file);
+					assertThat(code).doesNotContain("ЖQabc", "urn:labels", "urn:first", "urn:second");
+					if (code.contains("private static final int[] LITERAL_")) {
+						assertThat(code).contains("boolean excludesShard(", "boolean excludesGroup(")
+								.doesNotContain("scalarHash(", "pairHash(", "trigramHash(");
+					}
+					code.lines()
+							.filter(line -> line.contains("private static final int[] LITERAL_"))
+							.forEach(declarations::add);
+				}
+				assertThat(declarations).hasSize(4);
+				for (String needle : List.of("ЖQabc128", "ЖQabc129", "ЖQabc1295", boundary)) {
+					int[] probe = NativeLexicalProbe.compile(NativeLexicalOps.contains(needle));
+					String words = Arrays.toString(probe).replace('[', '{').replace(']', '}');
+					assertThat(declarations).anyMatch(line -> line.endsWith("new int[] " + words + ";"));
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.nativeQueryEngine.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, value = "true")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, value = "0")
+	@SetSystemProperty(key = LmdbNativeJaninoCodegen.DUMP_DIR_PROPERTY, value = "")
+	void compositeProbesFollowTheBoundLeafOrder(@TempDir File directory, @TempDir Path dump) throws Exception {
+		System.setProperty(LmdbNativeJaninoCodegen.DUMP_DIR_PROPERTY, dump.toString());
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		try {
+			try (var connection = repository.getConnection()) {
+				connection.prepareUpdate("""
+						INSERT DATA {
+							<urn:first> <urn:labels> "ЖQabc1284" .
+							<urn:second> <urn:labels> "ЖZabc1295" .
+						}
+						""").execute();
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			try (var connection = repository.getConnection()) {
+				for (String needle : List.of("ЖQ", "ЖZ", "ЖQ")) {
+					for (String backend : List.of("irKernelInterpreted", "irKernel")) {
+						var query = (SailTupleQuery) connection.prepareTupleQuery(
+								"SELECT ?s ?o WHERE { ?s <urn:labels> ?o FILTER((CONTAINS(STR(?o), '" + needle
+										+ "') && CONTAINS(STR(?o), 'abc')) || CONTAINS(STR(?o), '漢文')) }");
+						query.setLmdbResultCacheRequested(false);
+						query.setForcedLmdbExecutionStrategy(backend);
+						try (var rows = query.evaluate()) {
+							assertThat(QueryResults.asList(rows)).extracting(row -> row.getValue("s").stringValue())
+									.containsExactly(needle.equals("ЖQ") ? "urn:first" : "urn:second");
+						}
+						String trace = query.explain(Explanation.Level.Telemetry).toString();
+						assertThat(trace).containsPattern(backend.equals("irKernel")
+								? "nativeIrGeneratedFillEntriesActual=[1-9]"
+								: "nativeIrInterpretedFillEntriesActual=[1-9]");
+					}
+				}
+			}
+			try (var files = Files.list(dump)) {
+				var declarations = new HashSet<String>();
+				for (var file : files.toList()) {
+					String code = Files.readString(file);
+					assertThat(code).doesNotContain("ЖQ", "ЖZ", "漢文", "urn:labels");
+					if (code.contains("new KernelHooks.MaskReducer()")) {
+						assertThat(code).contains("void reduce(long[][]", "int gap(", ".lexicalMaskGap(",
+								"boolean excludesShard(", "boolean excludesGroup(");
+						checkCompositeGap(file, code);
+						code.lines()
+								.filter(line -> line.contains("private static final int[][] PROBES_"))
+								.forEach(declarations::add);
+					}
+				}
+				assertThat(declarations).hasSize(2);
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	// Deliberately non-zero offsets catch confusion between shard, group and pair word coordinates.
+	private static void checkWordTest(int[] words, NativeLexicalProbe.WordTest test) {
+		long[] shard = new long[68 + 3];
+		long[] pairs = new long[NativeLexicalProbe.TRIGRAM_WORD + NativeLexicalProbe.TRIGRAM_WORDS + 5];
+		long[] group = new long[2 * NativeLexicalProbe.LOWER_GROUP_WORD + 7];
+		for (int i = 1; i <= NativeLexicalProbe.scalarCount(words); i++) {
+			int prefix = words[i] & 255;
+			int hash = words[i] >>> 8 & 4095;
+			shard[3 + (prefix >>> 6)] |= 1L << prefix;
+			shard[7 + (hash >>> 6)] |= 1L << hash;
+			group[7 + (hash >>> 7)] |= 1L << (hash >>> 1);
+		}
+		for (int i = NativeLexicalProbe.scalarCount(words) + 1; i < words.length; i++) {
+			pairs[5 + (words[i] >>> 6)] |= 1L << words[i];
+			int hash = words[i] - NativeLexicalProbe.LOWER_SCALAR_WORD * Long.SIZE;
+			if (hash >= 0 && hash < 4096) {
+				group[7 + NativeLexicalProbe.LOWER_GROUP_WORD + (hash >>> 7)] |= 1L << (hash >>> 1);
+			}
+		}
+		assertThat(test.excludesShard(shard, 3, pairs, 5)).isFalse();
+		assertThat(test.excludesShard(shard, 3, null, 0)).isFalse();
+		assertThat(test.excludesGroup(group, 7)).isFalse();
+		for (var data : List.of(shard, pairs, group)) {
+			for (int i = 0; i < data.length; i++) {
+				for (long remaining = data[i]; remaining != 0; remaining &= remaining - 1) {
+					long bit = Long.lowestOneBit(remaining);
+					data[i] ^= bit;
+					assertThat(data == group ? test.excludesGroup(group, 7)
+							: test.excludesShard(shard, 3, pairs, 5)).isTrue();
+					data[i] ^= bit;
+				}
+			}
+		}
+	}
+
+	// Rebind the generated class to a different view and stop at the public worker attachment.
+	private static void checkCompositeGap(Path file, String code) throws Exception {
+		var view = mock(NativeAdjacency.class);
+		var hooks = mock(KernelHooks.class);
+		var worker = mock(KernelHooks.PageProgram.class);
+		when(hooks.pageProgram(view, 0, 0, -1)).thenReturn(worker);
+		var reducer = ArgumentCaptor.forClass(KernelHooks.MaskReducer.class);
+		var probes = ArgumentCaptor.forClass(int[][].class);
+		var stop = new CancellationException();
+		doThrow(stop).when(worker).specializeMask(eq("((x&x)|x)"), any(), any());
+		String name = "org.eclipse.rdf4j.sail.lmdb.gen." + file.getFileName().toString().replace(".java", "");
+		var kernel = KernelCompilationTestSupport.compile(name, code);
+		try {
+			kernel.bind(
+					new KernelContext(new NativeAdjacency[] { view }, new long[0], new long[0], new long[0][], hooks));
+			assertThatThrownBy(() -> kernel.fill(new long[2], 1)).isSameAs(stop);
+		} finally {
+			kernel.close();
+		}
+		verify(worker).specializeMask(eq("((x&x)|x)"), reducer.capture(), probes.capture());
+		int[][] words = probes.getValue();
+		assertThat(words.length).isEqualTo(3);
+		assertThat(words[1]).containsExactly(NativeLexicalProbe.compile(NativeLexicalOps.contains("abc")));
+		assertThat(words[2]).containsExactly(NativeLexicalProbe.compile(NativeLexicalOps.contains("漢文")));
+		when(view.lexicalMaskGap(anyLong(), any(), anyInt(), any())).thenCallRealMethod();
+		when(view.lexicalMaskGap(5L, words[0], 7)).thenReturn(2);
+		when(view.lexicalMaskGap(5L, words[1], 7)).thenReturn(4);
+		when(view.lexicalMaskGap(5L, words[2], 4)).thenReturn(3);
+		assertThat(reducer.getValue().gap(view, 5L, 7)).isEqualTo(3);
+		for (int i = 0; i < words.length; i++) {
+			var test = ArgumentCaptor.forClass(NativeLexicalProbe.WordTest.class);
+			verify(view).lexicalMaskGap(eq(5L), eq(words[i]), anyInt(), test.capture());
+			checkWordTest(words[i], test.getValue());
+		}
+		when(view.lexicalMaskGap(6L, words[0], 7)).thenReturn(7);
+		when(view.lexicalMaskGap(6L, words[2], 7)).thenReturn(6);
+		assertThat(reducer.getValue().gap(view, 6L, 7)).isEqualTo(6);
+		verify(view, never()).lexicalMaskGap(6L, words[1], 7);
+		assertThat(reducer.getValue().gap(view, 7L, 7)).isZero();
+		verify(view, never()).lexicalMaskGap(eq(7L), eq(words[2]), anyInt());
 	}
 }

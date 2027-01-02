@@ -65,12 +65,12 @@ final class LmdbNativeGroupedLengthFold {
 			row.cancellation.check();
 			try (var probe = source.newProbe(row.cursorCancellation());
 					var incoming = probe.adjacency(predicate, false)) {
-				if (incoming != null && incoming.pageCount() > 0 && incoming.quadCount() == quads) {
+				if (incoming != null && incoming.quadCount() == quads) {
 					long sum = incoming.lexicalLengthSum(-1L);
 					if (sum >= 0) {
 						return new Metadata(new Summary(groups, quads, BigInteger.valueOf(sum)));
 					}
-					pageLengths = incoming.pageCount() > 1 && incoming.lexicalPageCount() > 0;
+					pageLengths = incoming.pageCount() > 1 && incoming.estimatedLengthPages() > 0;
 				}
 			}
 		}
@@ -254,15 +254,24 @@ final class LmdbNativeGroupedLengthFold {
 						if (pages == null) {
 							return null;
 						}
-						for (long page = 0; page < count; page++) {
+						var prefix = new LmdbNativePageProgram.LengthPrefix(incoming);
+						for (long page = 0; page < count;) {
 							cancellation.check();
-							LmdbNativeProbeDeadline.poll((int) page);
+							// Prefixes jump by variable distances and can miss every masked ordinal.
+							LmdbNativeProbeDeadline.poll(0);
+							int consumed = prefix.consume(pages, page);
+							if (consumed > 0) {
+								rows = Math.addExact(rows, pages.quadCount());
+								sum.add(prefix.sum());
+								page += consumed;
+								continue;
+							}
 							if (!pages.advance()) {
 								return null;
 							}
 							long quads = pages.quadCount();
 							rows = Math.addExact(rows, quads);
-							long contribution = incoming.lexicalLengthSum(page);
+							long contribution = incoming.lexicalLengthSum(page++);
 							if (contribution >= 0L) {
 								sum.add(contribution);
 								continue;
@@ -281,6 +290,10 @@ final class LmdbNativeGroupedLengthFold {
 						}
 						if (rows != scan.rows || pages.advance()) {
 							return null;
+						}
+						if (prefix.covered() > 0) {
+							LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
+									"lexicalLengthPrefixPagesActual", prefix.covered());
 						}
 						phase.complete();
 						return new Summary(0L, rows, sum.integer());

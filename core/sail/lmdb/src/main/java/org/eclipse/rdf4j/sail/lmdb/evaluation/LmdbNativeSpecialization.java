@@ -117,6 +117,13 @@ final class LmdbNativeSpecialization {
 	static int applyFilter(NativeBatch batch, RowState row, NativeBooleanFilter filter, long observedRows,
 			long readMask, Long threshold) {
 		int candidates = batch.selectedCount;
+		if (threshold != null && observedRows >= threshold && candidates >= 64
+				&& LmdbNativeStructuralPlan.inspect(filter) instanceof LmdbNativeCompiledBoolean scalar
+				&& scalar.groupLabels(batch, batch.selection, candidates, row)) {
+			// Preserve the vector operation through recording and lease wrappers after warmup.
+			INTERPRETER_ROWS.addAndGet(candidates);
+			return interpretFilter(batch, row, filter);
+		}
 		long normalizedMask = normalizeReadMask(batch.slotCount, readMask);
 		NativeBatchFilterKernel kernel = normalizedMask < 0L ? null
 				: filterKernel(batch.slotCount, normalizedMask, observedRows, threshold);

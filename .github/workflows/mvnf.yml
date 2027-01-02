@@ -1,0 +1,31 @@
+name: mvnf runner tests
+
+on:
+  pull_request:
+    paths:
+      - '.codex/skills/mvnf/**'
+      - '.agent/skills/mvnf/**'
+      - '.claude/skills/mvnf/**'
+      - 'scripts/mvn-agent.py'
+      - '.github/workflows/mvnf.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  mvnf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test mvnf with isolated Maven fixtures
+        run: python3 -B -m unittest discover -s .codex/skills/mvnf/scripts -p 'test_mvnf*.py' -v

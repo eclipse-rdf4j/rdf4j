@@ -17,8 +17,10 @@ import jdk.jfr.Description;
 import jdk.jfr.Enabled;
 import jdk.jfr.Event;
 import jdk.jfr.EventType;
+import jdk.jfr.FlightRecorder;
 import jdk.jfr.Label;
 import jdk.jfr.Name;
+import jdk.jfr.Registered;
 import jdk.jfr.StackTrace;
 
 /**
@@ -31,9 +33,19 @@ import jdk.jfr.StackTrace;
 @Category({ "RDF4J", "LMDB" })
 @StackTrace(false)
 @Enabled(false)
+@Registered(false)
 final class NativeStrategyDecisionEvent extends Event {
 
-	private static final EventType TYPE = EventType.getEventType(NativeStrategyDecisionEvent.class);
+	// As in NativeExecutionPhaseEvent, let class initialization finish before registration
+	// so a concurrent recording settings update cannot race the event type lookup.
+	private static final class Registration {
+		private static final EventType TYPE;
+
+		static {
+			FlightRecorder.register(NativeStrategyDecisionEvent.class);
+			TYPE = EventType.getEventType(NativeStrategyDecisionEvent.class);
+		}
+	}
 
 	public long decisionId;
 	public int rankingRound;
@@ -54,7 +66,7 @@ final class NativeStrategyDecisionEvent extends Event {
 	public String accessSource;
 
 	static boolean enabled() {
-		return TYPE.isEnabled();
+		return Registration.TYPE.isEnabled();
 	}
 
 	static void recordKernelFallback(long id, String selected, String serving, String reason) {

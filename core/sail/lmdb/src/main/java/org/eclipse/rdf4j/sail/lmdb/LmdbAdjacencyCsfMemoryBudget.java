@@ -37,26 +37,34 @@ final class LmdbAdjacencyCsfMemoryBudget implements ImmutablePagedQuadCsfIndex.M
 	static ImmutablePagedQuadCsfIndex.MemoryBudget incremental(LmdbAdjacencyMemoryAccount account,
 			MemoryKind nativeKind, MemoryKind metadataKind) {
 		Objects.requireNonNull(account, "account");
-		return (nativeBytes, modeledJavaBytes) -> {
-			Charge nativeCharge = account.tryCharge(nativeKind, nativeBytes);
-			if (nativeCharge == null) {
-				throw new LmdbAdjacencyMemoryRefusedException(
-						"paged CSF native reservation of " + nativeBytes + " bytes refused");
+		return new ImmutablePagedQuadCsfIndex.MemoryBudget() {
+			@Override
+			public long mappedPageCharge(long pageableBytes) {
+				return account.mappedPageCharge(pageableBytes);
 			}
-			Charge metadataCharge = null;
-			try {
-				metadataCharge = account.tryCharge(metadataKind, modeledJavaBytes);
-				if (metadataCharge == null) {
+
+			@Override
+			public ImmutablePagedQuadCsfIndex.MemoryReservation reserve(long nativeBytes, long modeledJavaBytes) {
+				Charge nativeCharge = account.tryCharge(nativeKind, nativeBytes);
+				if (nativeCharge == null) {
 					throw new LmdbAdjacencyMemoryRefusedException(
-							"paged CSF metadata reservation of " + modeledJavaBytes + " bytes refused");
+							"paged CSF native reservation of " + nativeBytes + " bytes refused");
 				}
-				return new Reservation(nativeCharge, metadataCharge);
-			} catch (RuntimeException | Error failure) {
-				if (metadataCharge != null) {
-					metadataCharge.close();
+				Charge metadataCharge = null;
+				try {
+					metadataCharge = account.tryCharge(metadataKind, modeledJavaBytes);
+					if (metadataCharge == null) {
+						throw new LmdbAdjacencyMemoryRefusedException(
+								"paged CSF metadata reservation of " + modeledJavaBytes + " bytes refused");
+					}
+					return new Reservation(nativeCharge, metadataCharge);
+				} catch (RuntimeException | Error failure) {
+					if (metadataCharge != null) {
+						metadataCharge.close();
+					}
+					nativeCharge.close();
+					throw failure;
 				}
-				nativeCharge.close();
-				throw failure;
 			}
 		};
 	}

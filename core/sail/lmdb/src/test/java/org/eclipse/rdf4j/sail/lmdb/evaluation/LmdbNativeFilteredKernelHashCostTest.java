@@ -13,6 +13,8 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,6 +28,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFanOutFactsTest.StatsSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -64,6 +67,61 @@ class LmdbNativeFilteredKernelHashCostTest {
 				System.setProperty(key, value);
 			}
 		});
+	}
+
+	@Test
+	void peerPricingChecksBudgetScheduleAndJoinIdentity() throws IOException {
+		var join = plan(new MaskedFilter(pureFilter(2), 4L));
+		var offers = new LmdbNativeOffers<Void>(LmdbNativeDecisionPoint.ROW);
+		offers.offer("compare", () -> {
+			var serial = LmdbNativeKernelLowering.preferredRowHashPlan(join, row);
+			assertThat(serial).isNotNull();
+			var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+			try (var held = ledger.reserveIfAvailable(ledger.regularRemainingBytes())) {
+				assertThat(held).isNotNull();
+				assertThat(LmdbNativeKernelLowering.preferredRowHashPlan(join, row)).isNull();
+			}
+			var restored = LmdbNativeKernelLowering.preferredRowHashPlan(join, row);
+			assertThat(restored).isNotNull();
+			var parallel = LmdbNativeKernelLowering.preferredRowHashPlan(join, row,
+					new LmdbNativeHashJoin.KernelSchedule(2, false));
+			assertThat(parallel).isNotNull().isNotSameAs(restored);
+			var other = plan(new MaskedFilter(pureFilter(2), 4L));
+			var different = LmdbNativeKernelLowering.preferredRowHashPlan(other, row,
+					new LmdbNativeHashJoin.KernelSchedule(2, false));
+			assertThat(different).isNotNull().isNotSameAs(parallel);
+			assertThat(different.build).isSameAs(other.children[0]);
+			return null;
+		});
+		new LmdbNativeDispatchLoop<>(LmdbNativeDecisionPoint.ROW, offers.strategies(), null)
+				.sharedRow(row)
+				.quotedChoice(null);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void peerOffersShareOnlyOneAdmissionRound(boolean parallel) throws IOException {
+		parallel(parallel);
+		var schedule = parallel ? new LmdbNativeHashJoin.KernelSchedule(2, false)
+				: LmdbNativeHashJoin.KernelSchedule.SERIAL;
+		var join = plan(new MaskedFilter(pureFilter(2), 4L));
+		var seen = new ArrayList<LmdbNativeHashJoin.KernelHashPlan>();
+		var offers = new LmdbNativeOffers<Void>(LmdbNativeDecisionPoint.ROW);
+		for (String tier : List.of("compiled", "interpreted")) {
+			offers.offer(tier, () -> {
+				seen.add(LmdbNativeKernelLowering.preferredRowHashPlan(join, row, schedule));
+				return null;
+			});
+		}
+		var loop = new LmdbNativeDispatchLoop<>(LmdbNativeDecisionPoint.ROW, offers.strategies(), null)
+				.sharedRow(row);
+		loop.quotedChoice(null);
+		loop.quotedChoice(null);
+		assertThat(seen).hasSize(4).doesNotContainNull();
+		assertThat(seen.get(1)).as("peer proposals reuse one orientation decision").isSameAs(seen.get(0));
+		assertThat(seen.get(2)).isNotSameAs(seen.get(0));
+		assertThat(seen.get(3)).isSameAs(seen.get(2));
+		assertThat(LmdbNativeKernelLowering.preferredRowHashPlan(join, row, schedule)).isNotSameAs(seen.get(3));
 	}
 
 	@ParameterizedTest

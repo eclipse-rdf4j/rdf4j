@@ -19,6 +19,7 @@ import java.io.IOException;
 import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.IntPredicate;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -27,6 +28,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Binary;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Expr;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStructuralPlan.Input;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountKernel.GroupConsumer;
@@ -37,9 +39,15 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.StructuralCountKernel.Grou
  * ordinary bounded reducers one weighted input per edge, independently of the subtree's fanout.
  */
 record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStructuralCount producer,
-		Bridge bridge, double work, LmdbNativeCostQuote quote) {
+		Bridge bridge, LmdbNativeIntegerPairCount pairs, double work, LmdbNativeCostQuote quote) {
 
-	private record Bridge(long predicate, boolean outgoing) {
+	private static final int SUBJECT_LIMIT = LmdbVerifiedPostingSubjects.LIMIT;
+
+	private record SubjectPosting(long predicate, int slot, int trialLimit, IntPredicate skipTrial,
+			LmdbNativeLexicalCandidates.Posting posting) {
+	}
+
+	private record Bridge(long predicate, boolean outgoing, FilterPlan labels, SubjectPosting subjects) {
 	}
 
 	static LmdbNativeWeightedTopK.Result tryWeightedTopK(NativeGroupIteration owner, RowState row) throws IOException {
@@ -64,7 +72,7 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 			}
 			}
 		}
-		if (!count || !extrema) {
+		if (!count || !extrema && owner.aggregates.length != 1) {
 			return null;
 		}
 		var groups = prepare(owner.arg, owner.groupSlots, owner.aggregates, row);
@@ -77,7 +85,7 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 		if (!witness.bySubject() || witness.diagonal() || witness.graph() != null || witness.filter() != null) {
 			return null;
 		}
-		return LmdbNativeWeightedTopK.execute(owner, row, groups.bridge.predicate, witness.predicate());
+		return LmdbNativeWeightedTopK.execute(owner, row, groups.bridge.predicate, witness.predicate(), !extrema);
 	}
 
 	static LmdbNativeStructuralGroups prepare(SlotPlan arg, int[] groupSlots, AggregateSpec[] aggregates,
@@ -105,6 +113,12 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 				return null;
 			}
 		}
+		if (requiredRoot < 0) {
+			var pairs = LmdbNativeIntegerPairCount.prepare(arg, aggregates, row, group);
+			if (pairs != null) {
+				return new LmdbNativeStructuralGroups(null, null, null, pairs, pairs.work(), pairs.quote(true));
+			}
+		}
 		if (requiredRoot < 0 && Arrays.stream(aggregates)
 				.allMatch(a -> a.kind == AggKind.COUNT && (!a.distinct || a.slot == group))) {
 			var roots = LmdbNativeStructuralPlan.tryCreateRoot(arg, group, row);
@@ -121,7 +135,7 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 					|| tree.leaves().get(tree.partition()).filter() != null)) {
 				var quote = new LmdbNativeCostQuote(tree.quote(1).startup(), LmdbNativeCostVector.zero(),
 						Double.NaN, false, true);
-				return new LmdbNativeStructuralGroups(null, tree, null, tree.work(), quote);
+				return new LmdbNativeStructuralGroups(null, tree, null, null, tree.work(), quote);
 			}
 		}
 		if (arg instanceof MergeOrderedJoinPlan merge) {
@@ -170,8 +184,19 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 				return null;
 			}
 			var roots = LmdbNativeStructuralPlan.tryCreateRoot(subtree, root, row);
-			return roots == null ? null
-					: prepare(roots, new Bridge(edge.p.constant, edge.s.slot == root), row, aggregates);
+			if (roots == null) {
+				return null;
+			}
+			FilterPlan labels = null;
+			if (requiredRoot < 0 && edge.s.slot == root && rest.length == 1 && aggregates.length == 1
+					&& aggregates[0].isWildcardCount() && !aggregates[0].distinct) {
+				if (filters.length == 1 && rest[0] instanceof PatternPlan pattern) {
+					labels = new FilterPlan(pattern, filters[0].filter, filters[0].mask);
+				} else if (filters.length == 0 && rest[0] instanceof FilterPlan filter) {
+					labels = filter;
+				}
+			}
+			return prepare(roots, new Bridge(edge.p.constant, edge.s.slot == root, labels, null), row, aggregates);
 		}
 		return null;
 	}
@@ -205,13 +230,14 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 			}
 			work += keys + rows;
 		}
-		return new LmdbNativeStructuralGroups(roots, producer, edge, work,
+		return new LmdbNativeStructuralGroups(roots, producer, edge, null, work,
 				new LmdbNativeCostQuote(cost, LmdbNativeCostVector.zero(), Double.NaN, false, true));
 	}
 
 	int workers(RowState row) {
 		// A bridge merges different roots into one group in key order. Only complete groups are independent.
-		return bridge == null && LmdbNativePackedFtree.parallelGroupsEnabled() ? producer.workers(row) : 1;
+		return pairs == null && bridge == null && LmdbNativePackedFtree.parallelGroupsEnabled() ? producer.workers(row)
+				: 1;
 	}
 
 	LmdbNativeCostQuote parallelQuote(int workers, int lanes) {
@@ -227,7 +253,9 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 		List<BindingSet> result;
 		if (bridge == null) {
 			try (var output = owner.collectResults()) {
-				boolean complete = producer.executeGroups(row, workers, new CountOutput(owner, output));
+				var counts = new CountOutput(owner, output);
+				boolean complete = pairs != null ? pairs.execute(row, counts::acceptPair) != null
+						: producer.executeGroups(row, workers, counts);
 				result = complete ? output.finish() : null;
 			}
 		} else {
@@ -285,6 +313,14 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 			return distinct;
 		}
 
+		private void acceptPair(long key, long weight, BigInteger sum) {
+			if (sum == null) {
+				accept(key, weight, null);
+			} else if (guard == null || guard.accepts(owner.aggregates[guard.outputIndex].distinct ? 1L : weight)) {
+				output.add(render(owner, key, BigInteger.valueOf(weight), sum));
+			}
+		}
+
 		@Override
 		public void accept(long key, long weight, BigInteger wide) {
 			if (guard != null && wide == null
@@ -313,13 +349,28 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 	}
 
 	private static NativeResultRow render(NativeGroupIteration owner, long group, BigInteger count) {
+		return render(owner, group, count, null);
+	}
+
+	private static NativeResultRow render(NativeGroupIteration owner, long group, BigInteger count, BigInteger sum) {
 		var cells = new NativeResultCell[1 + owner.aggregates.length];
 		cells[0] = NativeResultCell.term(owner.source.lazyValue(group, owner.layout.positionMask(owner.groupSlots[0])));
 		var factory = SimpleValueFactory.getInstance();
-		var value = NativeResultCell.term(factory.createLiteral(count));
+		var totals = sum == null ? null
+				: new LmdbNativeIntegerPairCount.Totals(count.longValueExact(), factory.createLiteral(sum));
+		NativeResultCell value = null;
 		for (int i = 0; i < owner.aggregates.length; i++) {
-			cells[i + 1] = owner.aggregates[i].distinct ? NativeResultCell.term(factory.createLiteral(BigInteger.ONE))
-					: value;
+			var spec = owner.aggregates[i];
+			if (spec.kind == AggKind.SUM || spec.kind == AggKind.AVG) {
+				cells[i + 1] = NativeResultCell.term(totals.value(spec.kind));
+			} else if (spec.distinct) {
+				cells[i + 1] = NativeResultCell.term(factory.createLiteral(BigInteger.ONE));
+			} else {
+				if (value == null) {
+					value = NativeResultCell.term(factory.createLiteral(count));
+				}
+				cells[i + 1] = value;
+			}
 		}
 		return new NativeResultRow(owner.physicalSchema(), cells);
 	}
@@ -344,14 +395,14 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 						return owner.groupSlots.length == 1 ? projectWide(owner, row, runs, edges.quadCount(), bound)
 								: null;
 					}
-					return projectBounded(owner, row, metrics, runs);
+					return projectBounded(owner, row, metrics, runs, edges);
 				}
 			}
 		}
 	}
 
 	private List<BindingSet> projectBounded(NativeGroupIteration owner, RowState row, LmdbNativeAttemptMetrics metrics,
-			KeyRunCursor runs) throws IOException {
+			KeyRunCursor runs, NativeAdjacency edges) throws IOException {
 		// COUNT of any assured slot sees every solution. The subtree no longer exposes its private slots.
 		var channels = owner.aggregates.clone();
 		for (int i = 0; i < channels.length; i++) {
@@ -360,7 +411,7 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 			}
 		}
 		try (var table = NativeGroupTable.boundedPrefix(owner.groupSlots, channels, owner.aggContext, row)) {
-			boolean complete = producer.executeGroups(row, new Projection(row, runs) {
+			var projection = new Projection(row, runs) {
 				@Override
 				void add(long root, long group, long weight, BigInteger wide) {
 					int mark = row.mark();
@@ -373,8 +424,182 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 						row.rollback(mark);
 					}
 				}
-			});
+			};
+			boolean complete = projectPostings(owner, row, projection, edges)
+					|| producer.executeGroups(row, projection);
 			return complete ? table.results(owner, metrics) : null;
+		}
+	}
+
+	static LmdbNativeStructuralGroups prepare(NativeGroupIteration owner, RowState row) {
+		var groups = prepare(owner.arg, owner.groupSlots, owner.aggregates, row);
+		return groups == null || groups.bridge == null ? groups : groups.pricePostings(owner, row);
+	}
+
+	// Quote the same snapshot-local posting that will drive projection. Never open the
+	// stream while pricing. The ordinary producer remains available on preflight refusal.
+	private LmdbNativeStructuralGroups pricePostings(NativeGroupIteration owner, RowState row) {
+		var input = bridge.labels;
+		if (input == null || owner.havingCondition != null || owner.rankedOutput != null
+				|| row.remainingDemand().bounded() || !input.filter.capabilities().replaySafe()) {
+			return this;
+		}
+		var pattern = LmdbNativeLexicalPageBounds.countPattern(input, owner.aggregates, row);
+		if (pattern == null || pattern.s.slot != plan.rootSlot() || input.filterMask != (1L << pattern.o.slot)) {
+			return this;
+		}
+		int slot = pattern.o.slot;
+		long predicate = pattern.p.constant;
+		var anchors = LmdbNativeLexicalCandidates.anchors(input.filter, slot);
+		var metadata = anchors == null ? null : row.source.accessMetadata();
+		if (metadata == null || metadata.scope() == null) {
+			return this;
+		}
+		var choice = anchors.groupedTrial(metadata, predicate);
+		var trial = choice == null ? null : choice.quote();
+		if (trial != null && (trial.expectedIds() < 0 || trial.expectedIds() > SUBJECT_LIMIT)) {
+			return this;
+		}
+		var posting = trial == null
+				? anchors.choose(metadata, predicate,
+						profile -> profile.maximumIds() >= 0 && profile.maximumIds() <= SUBJECT_LIMIT)
+				: new LmdbNativeLexicalCandidates.Posting(choice.recipe(), trial.profile());
+		if (posting == null) {
+			return this;
+		}
+		var profile = posting.profile();
+		// Only price the attempt here. collect checks the complete driver and subject weights
+		// against the fixed workspace before emitting any group or evaluating partial results.
+		long ids = trial == null ? profile.maximumIds() : trial.expectedIds();
+		double fanout = row.source.meanFanOut(predicate, false).orElse(1D);
+		double subjects = ids * fanout;
+		if (!Double.isFinite(subjects) || subjects < 0 || subjects > SUBJECT_LIMIT) {
+			return this;
+		}
+		var residual = NativeScalarCosts.additionalFilter(input.filter);
+		var costs = LmdbNativeCostVector.builder()
+				.add(Feature.OPEN, 1)
+				.add(Feature.SCANNED_ROW, profile.minimumReads() + (double) profile.smallListEntries())
+				.add(Feature.MEMBERSHIP_TEST, profile.searchSteps())
+				.add(Feature.SORT_N_LOG2_N,
+						profile.sortUnits() + subjects * Math.ceil(Math.log(Math.max(1, subjects)) / Math.log(2)))
+				.add(Feature.ADJACENCY_PROBE, ids)
+				.add(Feature.INTERPRETED_ROW, ids)
+				.add(residual.scale(ids));
+		if (profile.ordinalGaps() > 0 && residual.expected(Feature.DECODED_ROW) > 0) {
+			costs.add(Feature.LEXICAL_ORDINAL_GAP, profile.ordinalGaps());
+		}
+		var prior = LmdbNativeStaticPrior.DEFAULT;
+		if (prior.expected(costs.build()) >= prior.expected(producer.quote(1).startup())) {
+			return this;
+		}
+		// Predict subject lookups from fanout. The staged list supplies the actual width before projection.
+		long keys = row.source.adjacencyKeyDomainCardinality(bridge.predicate, true).orElse(-1);
+		if (keys < 0) {
+			return this;
+		}
+		double rows = Math.min(keys, subjects) * row.source.meanFanOut(bridge.predicate, true).orElse(1D);
+		boolean sparse = preferProbes(subjects, keys);
+		var expected = costs.add(Feature.OPEN, 1)
+				.add(sparse ? Feature.ADJACENCY_PROBE : Feature.BATCH_ROW, sparse ? subjects : keys)
+				.add(Feature.GROUP_UPDATE, rows)
+				.build();
+		// Refusal can still pay for a complete scan. No estimate is a cardinality proof.
+		var bounded = LmdbNativeCostVector.builder();
+		for (var feature : Feature.values()) {
+			if (expected.high(feature) > 0 || quote.startup().high(feature) > 0) {
+				bounded.add(feature, 0, expected.expected(feature), Double.POSITIVE_INFINITY);
+			}
+		}
+		// Apply the same fanout estimate when a dense prefix was missed at promotion.
+		int trialLimit = (int) (SUBJECT_LIMIT / Math.max(1D, fanout));
+		var selected = new Bridge(bridge.predicate, bridge.outgoing, input,
+				new SubjectPosting(predicate, slot, trialLimit, trial == null ? null : trial.skipTrial(), posting));
+		return new LmdbNativeStructuralGroups(plan, producer, selected, null,
+				(sparse ? subjects : keys) + rows + subjects + ids,
+				new LmdbNativeCostQuote(bounded.build(), LmdbNativeCostVector.zero(), Double.NaN, false, true));
+	}
+
+	private static boolean preferProbes(double subjects, long keys) {
+		var prior = LmdbNativeStaticPrior.DEFAULT;
+		return subjects * prior.coefficient(Feature.ADJACENCY_PROBE) < keys * prior.coefficient(Feature.SCANNED_ROW);
+	}
+
+	// Repeated graph bindings contribute weight but need only one bridge lookup.
+	// Avoid the distinct pass when even the upper bound wins or a single probe loses.
+	private static boolean preferProbes(long[] sorted, int size, long keys, RowState row) {
+		if (preferProbes(size, keys)) {
+			return true;
+		}
+		if (!preferProbes(1, keys)) {
+			return false;
+		}
+		int distinct = 1;
+		for (int i = 1; i < size; i++) {
+			row.cancellation.poll(i);
+			if (sorted[i] != sorted[i - 1] && !preferProbes(++distinct, keys)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	// The bridge consumes ascending unsigned roots. Stage one subject per matching quad, including
+	// repeated contexts, before advancing the bridge at all. A declined trial can still use the scan.
+	private boolean projectPostings(NativeGroupIteration owner, RowState row, Projection projection,
+			NativeAdjacency edges)
+			throws IOException {
+		var selected = bridge.subjects;
+		if (selected == null) {
+			return false;
+		}
+		try (var memory = owner.resultLedger().reserveIfAvailable(LmdbVerifiedPostingSubjects.BYTES)) {
+			if (memory == null) {
+				return false;
+			}
+			var skip = selected.skipTrial;
+			if (skip != null) {
+				row.cancellation.check();
+				if (skip.test(selected.trialLimit)) {
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "groupedPostingTrialEarlyDeclinesActual",
+							1);
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "groupedPostingTrialDeclinesActual", 1);
+					return false;
+				}
+			}
+			long[] subjects = new long[SUBJECT_LIMIT];
+			int size = LmdbVerifiedPostingSubjects.collect(row, selected.predicate, selected.slot, bridge.labels.filter,
+					selected.posting, memory, subjects);
+			if (size < 0) {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "groupedPostingTrialDeclinesActual", 1);
+				return false;
+			}
+			boolean sparse = preferProbes(subjects, size, edges.keyCount(), row);
+			int probes = 0;
+			int groups = 0;
+			for (int start = 0; start < size;) {
+				int end = start + 1;
+				while (end < size && subjects[end] == subjects[start]) {
+					row.cancellation.poll(end++);
+				}
+				long key = subjects[start] ^ Long.MIN_VALUE;
+				if (sparse) {
+					probes++;
+					// An uncovered key starts the ordered suffix at this subject. Earlier
+					// subjects have already been projected and must never be replayed.
+					sparse = projection.probe(edges, key, end - start);
+				}
+				if (!sparse) {
+					projection.accept(key, end - start, null);
+				}
+				groups++;
+				start = end;
+			}
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "groupedPostingBridgeProbesActual", probes);
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "groupedPostingBridgeAdvancesActual",
+					projection.advances);
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "groupedPostingSubjectsActual", groups);
+			return true;
 		}
 	}
 
@@ -382,6 +607,7 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 		private final RowState row;
 		private final KeyRunCursor runs;
 		private long current;
+		private long advances;
 		private int tick;
 
 		private Projection(RowState row, KeyRunCursor runs) {
@@ -389,11 +615,26 @@ record LmdbNativeStructuralGroups(LmdbNativeStructuralPlan plan, LmdbNativeStruc
 			this.runs = runs;
 		}
 
+		final boolean probe(NativeAdjacency edges, long key, long weight) {
+			poll();
+			long handle = edges.find(key);
+			if (handle <= 0) {
+				return handle == NativeAdjacency.NOT_FOUND;
+			}
+			long size = edges.size(handle);
+			for (long i = 0; i < size; i++) {
+				poll();
+				add(key, edges.neighborAt(handle, i), weight, null);
+			}
+			return true;
+		}
+
 		@Override
 		public final void accept(long key, long weight, BigInteger wide) {
 			while (Long.compareUnsigned(current, key) < 0) {
 				poll();
 				current = runs.nextKey();
+				advances++;
 			}
 			if (current == key) {
 				long size = runs.runSize();

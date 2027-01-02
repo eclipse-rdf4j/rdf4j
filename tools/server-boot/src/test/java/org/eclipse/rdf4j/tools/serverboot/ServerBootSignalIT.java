@@ -19,6 +19,10 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.ServerSocket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -112,17 +116,21 @@ class ServerBootSignalIT {
 		cleanupActions.add(appDataDir::close);
 		Instant startedAt = Instant.now();
 
-		// Find the executable JAR
-		Path targetDir = projectRoot.resolve("target");
-		Path jarPath = Files.list(targetDir)
-				.sorted(Comparator.comparing(Path::toString))
-				.filter(p -> p.toString().endsWith(".jar"))
-				.filter(p -> !p.toString().endsWith("-sources.jar"))
-				.filter(p -> !p.toString().endsWith("-javadoc.jar"))
-				.findFirst()
-				.orElseThrow(() -> new IllegalStateException("Could not find executable JAR in " + targetDir));
+		// A named Maven workspace must never launch a stale JAR from another build.
+		Path targetDir = Path.of(System.getProperty("rdf4j.test.outputDirectory", "target")).toAbsolutePath();
+		Path jarPath;
+		try (var files = Files.list(targetDir)) {
+			jarPath = files.sorted(Comparator.comparing(Path::toString))
+					.filter(p -> p.toString().endsWith(".jar"))
+					.filter(p -> !p.toString().endsWith("-sources.jar"))
+					.filter(p -> !p.toString().endsWith("-javadoc.jar"))
+					.findFirst()
+					.orElseThrow(() -> new IllegalStateException("Could not find executable JAR in " + targetDir));
+		}
 
-		ProcessBuilder processBuilder = new ProcessBuilder(javaBin, appDataDir.systemPropertyArgument(), "-jar",
+		boolean timings = "TERM".equals(signalName);
+		ProcessBuilder processBuilder = new ProcessBuilder(javaBin, appDataDir.systemPropertyArgument(),
+				"-Drdf4j.server.startupTimings=" + timings, "-jar",
 				jarPath.toString(),
 				"--server.port=" + serverPort,
 				"--management.server.port=" + managementPort);
@@ -143,7 +151,7 @@ class ServerBootSignalIT {
 		Thread.sleep(1000);
 
 		CountDownLatch started = new CountDownLatch(1);
-		startStreamGobbler(process, started, outputBuffer);
+		startStreamGobbler(process, started, outputBuffer, timings);
 
 		boolean startedInTime = started.await(90, SECONDS);
 		appendOutput(outputBuffer,
@@ -157,6 +165,23 @@ class ServerBootSignalIT {
 		String serverUrl = serverUrl(serverPort);
 		appendOutput(outputBuffer, "Using remote repository URL " + serverUrl);
 		exerciseRemoteRepository(serverUrl, outputBuffer);
+
+		String startupOutput;
+		synchronized (outputBuffer) {
+			startupOutput = outputBuffer.toString();
+		}
+		if (timings) {
+			assertThat(startupOutput).contains("Server startup phase=extract tree=rdf4j/server-webapp",
+					"Server startup phase=extract tree=rdf4j/workbench-webapp",
+					"Server startup phase=jarScan type=TLD", "Server startup phase=attached");
+			try (HttpClient client = HttpClient.newHttpClient()) {
+				assertPage(client, serverUrl + "/", "<title>RDF4J Server - Home</title>");
+				assertPage(client, "http://localhost:" + serverPort + "/rdf4j-workbench/scripts/workbench-theme.js",
+						"rdf4j-workbench-theme");
+			}
+		} else {
+			assertThat(startupOutput).doesNotContain("Server startup phase=");
+		}
 
 		long pid = process.pid();
 		sendSignal(pid, signalName, outputBuffer);
@@ -187,7 +212,15 @@ class ServerBootSignalIT {
 				.isEqualTo(0);
 	}
 
-	private void startStreamGobbler(Process process, CountDownLatch started, StringBuilder outputBuffer) {
+	private static void assertPage(HttpClient client, String url, String expected) throws Exception {
+		HttpRequest request = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(30)).build();
+		var response = client.send(request, HttpResponse.BodyHandlers.ofString());
+		assertThat(response.statusCode()).as(url).isEqualTo(200);
+		assertThat(response.body()).as(url).contains(expected);
+	}
+
+	private void startStreamGobbler(Process process, CountDownLatch started, StringBuilder outputBuffer,
+			boolean timings) {
 		AtomicBoolean signalLogged = new AtomicBoolean(false);
 		streamExecutor.submit(() -> {
 			try (BufferedReader reader = new BufferedReader(
@@ -197,8 +230,10 @@ class ServerBootSignalIT {
 					synchronized (outputBuffer) {
 						outputBuffer.append(line).append(System.lineSeparator());
 					}
-					if (!signalLogged.get() && (line.contains("Tomcat initialized with port")
-							|| line.contains("Started Rdf4jServerWorkbenchApplication"))) {
+					boolean marker = timings ? line.contains("Server startup phase=attached")
+							: line.contains("Tomcat initialized with port")
+									|| line.contains("Started Rdf4jServerWorkbenchApplication");
+					if (!signalLogged.get() && marker) {
 						started.countDown();
 						signalLogged.set(true);
 						appendOutput(outputBuffer, "Detected startup marker line: " + line);

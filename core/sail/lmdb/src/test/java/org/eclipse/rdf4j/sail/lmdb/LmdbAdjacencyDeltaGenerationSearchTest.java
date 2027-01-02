@@ -13,17 +13,384 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
 import java.util.List;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPublishedState.AdjacencyServingState;
 import org.junit.jupiter.api.Test;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 
 class LmdbAdjacencyDeltaGenerationSearchTest {
 
+	@Test
+	void mixedBoundsRespectLastByteAndSurviveRetirementUntilFinalRelease() {
+		for (int count : new int[] { 64, 65, 256, 257 }) {
+			checkMixedReservation(count, 1);
+			checkMixedReservation(count, 0);
+		}
+	}
+
+	private static void checkMixedReservation(int count, int shortfall) {
+		int predicates = count / 2;
+		long[] keys = new long[count];
+		byte[] planes = new byte[count];
+		long[] ids = new long[count];
+		for (int i = 0; i < count; i++) {
+			keys[i] = i + 1L;
+			planes[i] = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			ids[i] = 1 + i % predicates;
+		}
+		long peak = LmdbAdjacencyDeltaGeneration.modeledJavaBytes(count);
+		// The three trimmed columns store predicate IDs, plane flags and two or four int bounds.
+		long trimmed = (count - predicates) * Long.BYTES + (Math.ceilDiv(count, 8) - Math.ceilDiv(predicates, 8)) * 8L
+				+ (count - (count > Long.SIZE ? 2 : 1) * predicates) * 2L * Integer.BYTES;
+		long retained = peak - trimmed;
+		try (var base = new LmdbAdjacencyArena(REGION_BYTES);
+				var catalog = LmdbAdjacencyArenaCatalog.of(base)) {
+			var delta = new LmdbAdjacencyArena(REGION_BYTES);
+			delta.allocateRef(8, 8);
+			long capacity = delta.capacityBytes();
+			var account = new LmdbAdjacencyMemoryAccount(capacity + peak - shortfall);
+			var nativeCharge = account.tryCharge(MemoryKind.DELTA, capacity);
+			var metadata = account.tryCharge(MemoryKind.JAVA_METADATA, peak - 1);
+			var directory = catalog.appendRetained(delta);
+			if (shortfall != 0) {
+				assertThatThrownBy(() -> new LmdbAdjacencyDeltaGeneration(8, delta, directory, nativeCharge,
+						metadata, keys, planes, ids, new long[count]))
+								.isInstanceOf(LmdbAdjacencyMemoryRefusedException.class)
+								.hasMessageContaining("predicate directory");
+				assertThat(account.refusedBytes()).isOne();
+			} else {
+				var generation = new LmdbAdjacencyDeltaGeneration(8, delta, directory, nativeCharge, metadata,
+						keys, planes, ids, new long[count]);
+				try {
+					generation.activateCurrent();
+					try {
+						assertThat(account.chargedBytes(MemoryKind.JAVA_METADATA)).isEqualTo(retained);
+						generation.retain();
+					} finally {
+						generation.deactivateCurrent();
+					}
+				} finally {
+					generation.release();
+				}
+				try {
+					assertThat(account.chargedBytes(MemoryKind.RETAINED_SNAPSHOT)).isEqualTo(capacity + retained);
+					assertThat(generation.previewIncomingRows(1) != null).isEqualTo(count > Long.SIZE);
+				} finally {
+					generation.release();
+				}
+			}
+			assertThat(account.highWaterBytes()).isEqualTo(capacity + peak - shortfall);
+			assertThat(account.totalChargedBytes()).isZero();
+			assertThat(delta.ownerCount()).isZero();
+		}
+	}
+
+	@Test
+	@RestoreSystemProperties
+	void mixedPreviewKeepsOrdinaryCursorsAndMetadataCeiling() {
+		String flag = "rdf4j.lmdb.adjacency.previewCorrections";
+		for (int count : new int[] { 64, 65, 66, 256, 257 }) {
+			for (int predicates : new int[] { count / 2, count / 2 + 1 }) {
+				var rows = new ArrayList<Row>();
+				for (int i = 0; i < count; i++) {
+					rows.add(new Row(i, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, i % predicates + 1, 0));
+				}
+				System.clearProperty(flag);
+				try (var before = new GenerationFixture(rows)) {
+					System.setProperty(flag, "true");
+					try (var after = new GenerationFixture(rows)) {
+						boolean eligible = predicates <= count / 2;
+						boolean ordinary = eligible && count > 256;
+						boolean preview = eligible && count > Long.SIZE;
+						assertThat(before.generation.previewIncomingRows(1) != null).isEqualTo(preview);
+						assertThat(before.generation.incomingRows(1) != null).isEqualTo(ordinary);
+						assertThat(after.generation.incomingRows(1) != null).isEqualTo(ordinary);
+						assertThat(after.generation.previewIncomingRows(1) != null).isEqualTo(preview);
+						assertThat(after.generation.metadataBytes()).isEqualTo(before.generation.metadataBytes());
+						assertThat(after.generation.metadataBytes())
+								.isLessThanOrEqualTo(LmdbAdjacencyDeltaGeneration.modeledJavaBytes(count));
+					}
+				}
+			}
+		}
+	}
+
+	@Test
+	@RestoreSystemProperties
+	void previewReservesBoundsOnlyForEligibleDirectories() {
+		String flag = "rdf4j.lmdb.adjacency.previewCorrections";
+		for (int count : new int[] { 1, 2, 8, 9, 520, 4096, 4097 }) {
+			List<Row> rows = new ArrayList<>();
+			for (int i = 0; i < count; i++) {
+				rows.add(new Row(i, (i == count - 1 || i == 2) ? LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+						: LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT, 1, 0));
+			}
+			System.clearProperty(flag);
+			try (var before = new GenerationFixture(rows)) {
+				System.setProperty(flag, "true");
+				try (var after = new GenerationFixture(rows)) {
+					System.clearProperty(flag);
+					assertThat(after.generation.metadataBytes() - before.generation.metadataBytes())
+							.as("rows %s", count)
+							.isEqualTo(count > 8 && count <= 4096 ? 8L : 0L);
+					assertThat(before.generation.previewIncomingRows(1)).isNull();
+					assertThat(after.generation.incomingRows(1)).isNull();
+					var bounds = after.generation.previewIncomingRows(1);
+					if (count > 8 && count <= 4096) {
+						assertThat(bounds.first()).isEqualTo(2);
+						assertThat(bounds.last()).isEqualTo(count - 1);
+					} else {
+						assertThat(bounds).isNull();
+					}
+				}
+			}
+		}
+	}
+
 	private static final long REGION_BYTES = 1L << 12;
+
+	@Test
+	void coalescedRowsCannotProveStableKeysOrWeights() {
+		var transitions = new LmdbAdjacencyPlaneStatistics.UpdateBuilder(true);
+		var rows = new ArrayList<Row>();
+		for (int plane = 0; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane++) {
+			for (int p = 1; p <= 3; p++) {
+				transitions.transition(p, plane, 1L, 3 - p, 1);
+				rows.add(new Row(1L, plane, p, runRef(p)));
+			}
+		}
+		try (var fixture = new GenerationFixture(rows, transitions)) {
+			var generation = fixture.generation;
+			for (int plane = 0; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane++) {
+				assertThat(generation.preservesRowKeys(plane, 1)).isTrue();
+				assertThat(generation.preservesRowWeights(plane, 1)).isFalse();
+				assertThat(generation.preservesRowWeights(plane, 2)).isTrue();
+				assertThat(generation.preservesRowKeys(plane, 3)).isFalse();
+			}
+			// The applier records the first covered revision after constructing the generation.
+			generation.coversFrom(generation.revision() - 1);
+			for (int plane = 0; plane < LmdbAdjacencyPlane.PLANE_COUNT; plane++) {
+				for (int p = 1; p <= 3; p++) {
+					assertThat(generation.hasRows(plane, p)).isTrue();
+					assertThat(generation.preservesRowKeys(plane, p)).isFalse();
+					assertThat(generation.preservesRowWeights(plane, p)).isFalse();
+				}
+				assertThat(generation.preservesRowKeys(plane, 4)).isTrue();
+				assertThat(generation.preservesRowWeights(plane, 4)).isTrue();
+			}
+		}
+	}
+
+	@Test
+	void incomingBoundsIncludeTombstonesAndEveryInteriorReplacement() {
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var rows = new ArrayList<Row>();
+		for (int i = 0; i < 512; i++) {
+			long key = Long.MAX_VALUE - 255 + i;
+			long predicate = switch (i) {
+			case 0, 511 -> Long.MIN_VALUE;
+			case 1, 126, 256, 384, 510 -> 2;
+			case 3 -> 3;
+			case 4 -> 4;
+			default -> 5;
+			};
+			rows.add(new Row(key, i == 4 ? LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT : incoming,
+					predicate, i == 256 || i == 511 ? 1L : 0L));
+		}
+		try (var fixture = new GenerationFixture(rows)) {
+			var generation = fixture.generation;
+			var pair = generation.incomingRows(Long.MIN_VALUE);
+			assertThat(pair.visits()).isEqualTo(2);
+			assertThat(pair.rowAt(0)).isZero();
+			assertThat(pair.rowAt(1)).isEqualTo(511);
+			var span = generation.incomingRows(2);
+			assertThat(span.visits()).isEqualTo(510);
+			for (int i = 0; i < span.visits(); i++) {
+				assertThat(span.rowAt(i)).isEqualTo(i + 1);
+			}
+			assertThat(generation.incomingRows(3).visits()).isOne();
+			assertThat(generation.incomingRows(3).rowAt(0)).isEqualTo(3);
+			assertThat(generation.incomingRows(4)).isNull();
+			assertThat(generation.incomingRows(6)).isNull();
+			assertThat(generation.metadataBytes())
+					.isLessThan(LmdbAdjacencyDeltaGeneration.modeledJavaBytes(rows.size()));
+		}
+	}
+
+	@Test
+	void sparseMixedPredicatesVisitOnlyTheirOwnEdits() {
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var rows = new ArrayList<Row>();
+		for (int i = 0; i < 4096; i++) {
+			long predicate = switch (i) {
+			case 0, 2048, 4095 -> 1;
+			case 1, 1000, 2000, 4094 -> 2;
+			default -> 3;
+			};
+			rows.add(new Row(i, incoming, predicate, i == 2048 || i == 2000 ? 1 : 0));
+		}
+		try (var fixture = new GenerationFixture(rows)) {
+			var three = fixture.generation.incomingRows(1);
+			assertThat(three.visits()).isEqualTo(3);
+			assertThat(new int[] { three.rowAt(0), three.rowAt(1), three.rowAt(2) })
+					.containsExactly(0, 2048, 4095);
+			var four = fixture.generation.incomingRows(2);
+			assertThat(four.visits()).isEqualTo(4);
+			assertThat(new int[] { four.rowAt(0), four.rowAt(1), four.rowAt(2), four.rowAt(3) })
+					.containsExactly(1, 1000, 2000, 4094);
+		}
+	}
+
+	@Test
+	void largeMixedGenerationKeepsThreeSparseOffsets() {
+		int count = 65_541;
+		var rows = new ArrayList<Row>(count);
+		for (int i = 0; i < count; i++) {
+			long predicate = switch (i) {
+			case 0, 65_536, 65_540 -> 1;
+			case 1, 2_047, 65_539 -> 2;
+			case 2, 1_022, 65_538 -> 3;
+			default -> 4;
+			};
+			rows.add(new Row(i, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate, 0));
+		}
+		try (var fixture = new GenerationFixture(rows)) {
+			int[] middle = { 65_536, 2_047, 1_022 };
+			for (int predicate = 1; predicate <= middle.length; predicate++) {
+				var range = fixture.generation.incomingRows(predicate);
+				assertThat(range.visits()).isEqualTo(3);
+				assertThat(range.rowAt(0)).isEqualTo(predicate - 1);
+				assertThat(range.rowAt(1)).isEqualTo(middle[predicate - 1]);
+				assertThat(range.rowAt(2)).isEqualTo(count - predicate);
+			}
+			assertThat(fixture.generation.incomingRows(4).span()).isTrue();
+		}
+	}
+
+	@Test
+	void incomingOffsetsDoNotTruncateAtPackedLimit() {
+		for (int count : new int[] { Short.MAX_VALUE, Short.MAX_VALUE + 1 }) {
+			var rows = new ArrayList<Row>(count);
+			for (int i = 0; i < count; i++) {
+				long predicate = i >= count - 6 && i <= count - 3 ? 1 : i == count - 1 || i == 0 ? 2 : 3;
+				rows.add(new Row(i, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, predicate, 0));
+			}
+			try (var fixture = new GenerationFixture(rows)) {
+				var four = fixture.generation.incomingRows(1);
+				assertThat(four.span()).isEqualTo(count > Short.MAX_VALUE);
+				assertThat(four.visits()).isEqualTo(4);
+				for (int i = 0; i < 4; i++) {
+					assertThat(four.rowAt(i)).isEqualTo(count - 6 + i);
+				}
+				var pair = fixture.generation.incomingRows(2);
+				assertThat(pair.visits()).isEqualTo(2);
+				assertThat(pair.rowAt(1)).isEqualTo(count - 1);
+			}
+		}
+	}
+
+	@Test
+	void postingExceptionsFenceTombstonesAcrossPackedOffsetLimit() {
+		int packedLimit = (1 << 21) - 1;
+		checkPostingOffsets(packedLimit, false);
+		checkPostingOffsets(packedLimit + 1, true);
+	}
+
+	private static void checkPostingOffsets(int count, boolean span) {
+		// Keep only primitive columns. The generation also charges a distinct-count column and
+		// a transient predicate sort buffer. Construct one generation at a time.
+		var account = new LmdbAdjacencyMemoryAccount(1L << 27);
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		long[] keys = new long[count];
+		byte[] planes = new byte[count];
+		long[] predicates = new long[count];
+		long[] runs = new long[count];
+		for (int i = 0; i < count; i++) {
+			keys[i] = i + 1L;
+			planes[i] = (byte) incoming;
+			predicates[i] = 3;
+		}
+		predicates[0] = predicates[count - 2] = predicates[count - 1] = 1;
+		predicates[1] = predicates[count - 3] = 2;
+		try (var baseArena = new LmdbAdjacencyArena(REGION_BYTES);
+				var catalog = LmdbAdjacencyArenaCatalog.of(baseArena)) {
+			var delta = new LmdbAdjacencyArena(REGION_BYTES);
+			var contexts = LmdbAdjacencyContextCatalog.base(delta, new long[0]);
+			var encoder = LmdbAdjacencyRunCodec.writingEncoder(contexts, delta);
+			encoder.accept(100L, 0L);
+			// Leave the penultimate row a tombstone. It must still escape negative posting proofs.
+			runs[0] = runs[count - 1] = encoder.finish().rootRef;
+			var generation = new LmdbAdjacencyDeltaGeneration(8L, delta, catalog.appendRetained(delta),
+					account.tryCharge(MemoryKind.DELTA, delta.capacityBytes()),
+					account.tryCharge(MemoryKind.JAVA_METADATA, LmdbAdjacencyDeltaGeneration.modeledJavaBytes(count)),
+					keys, planes, predicates, runs);
+			var overlays = new LmdbAdjacencyOverlaySet(new LmdbAdjacencyDeltaGeneration[] { generation }, contexts,
+					new long[0]);
+			try {
+				var base = mock(LmdbInMemoryAdjacencyIndex.class);
+				when(base.baseRevision()).thenReturn(7L);
+				var state = new LmdbAdjacencyPublishedState(1L, base, overlays, null, 8L, Long.MAX_VALUE,
+						AdjacencyServingState.ROW_EXACT, 7L, LmdbAdjacencyPlaneStatistics.empty());
+				try (var view = LmdbAdjacencyReadView.exact(8L, state, null);
+						var adjacency = new LmdbDirectNativeAdjacency(view, 1L, -1L, incoming,
+								new LmdbAdjacencyArenaCatalog[] { catalog, generation.catalog() }, contexts,
+								Runnable::run)) {
+					var range = generation.previewIncomingRows(1L);
+					assertThat(range.span()).isEqualTo(span);
+					assertThat(range.visits()).isEqualTo(span ? count : 3);
+					assertThat(range.rowAt(0)).isZero();
+					assertThat(range.rowAt(range.visits() - 2)).isEqualTo(count - 2);
+					assertThat(range.rowAt(range.visits() - 1)).isEqualTo(count - 1);
+					if (span) {
+						assertThat(adjacency.postingExceptions(bytes -> {
+							throw new AssertionError("unbounded span requested " + bytes + " bytes");
+						})).isNull();
+					} else {
+						assertThat(adjacency.postingExceptions(bytes -> bytes == 32L + 3L * Long.BYTES))
+								.containsExactly(1L, count - 1L, count);
+					}
+					adjacency.rebind(2L, -1L);
+					assertThat(adjacency.postingExceptions(bytes -> false)).isNull();
+					assertThat(adjacency.postingExceptions(bytes -> bytes == 32L + 2L * Long.BYTES))
+							.containsExactly(2L, count - 2L);
+				}
+			} finally {
+				overlays.release();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void integerBoundsIgnoreTombstonesAndRejectInteriorExceptions() {
+		long low = ValueIds.createId(ValueIds.T_ORD_INTEGER, ValueIds.ORDERED_BIAS - 11);
+		long other = ValueIds.createId(ValueIds.T_URI, ValueIds.ORDERED_BIAS);
+		long high = ValueIds.createId(ValueIds.T_ORD_LONG, ValueIds.ORDERED_BIAS + 7);
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		List<Row> changes = List.of(new Row(low, incoming, 1, 1L),
+				new Row(low, incoming, 2, 2L),
+				new Row(other, LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT, 1, 3L),
+				new Row(other, incoming, 1, 0), new Row(other, incoming, 2, 4L),
+				new Row(other, incoming, 3, 0),
+				new Row(other, LmdbAdjacencyPlane.PLANE_INCOMING_INFERRED, 1, 5L),
+				new Row(high, incoming, 1, 6L), new Row(high, incoming, 2, 7L));
+		try (var fixture = new GenerationFixture(changes)) {
+			var domain = fixture.generation.explicitIntegerDomain(1, "posc");
+			assertThat(domain.minValue()).isEqualTo(-11);
+			assertThat(domain.maxValue()).isEqualTo(7);
+			assertThat(fixture.generation.explicitIntegerDomain(2, "posc")).isNull();
+			assertThat(fixture.generation.explicitIntegerDomain(3, "posc")).isNull();
+			assertThat(fixture.generation.explicitIntegerDomain(4, "posc")).isNull();
+		}
+	}
 
 	@Test
 	void predicateSummaryIncludesTombstonesAndSeparatesPlanesAcrossUnsignedIds() {
@@ -196,11 +563,15 @@ class LmdbAdjacencyDeltaGenerationSearchTest {
 
 	private static final class GenerationFixture implements AutoCloseable {
 
-		private final LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1L << 20);
+		private final LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(4L << 20);
 		private final LmdbAdjacencyArena baseArena = new LmdbAdjacencyArena(REGION_BYTES);
 		private final LmdbAdjacencyDeltaGeneration generation;
 
 		private GenerationFixture(List<Row> rows) {
+			this(rows, null);
+		}
+
+		private GenerationFixture(List<Row> rows, LmdbAdjacencyPlaneStatistics.UpdateBuilder transitions) {
 			LmdbAdjacencyArena deltaArena = new LmdbAdjacencyArena(REGION_BYTES);
 			LmdbAdjacencyArenaCatalog baseCatalog = LmdbAdjacencyArenaCatalog.of(baseArena);
 			LmdbAdjacencyArenaCatalog generationCatalog;
@@ -246,8 +617,8 @@ class LmdbAdjacencyDeltaGenerationSearchTest {
 				deltaArena.close();
 				throw new IllegalStateException("test generation metadata charge refused");
 			}
-			generation = new LmdbAdjacencyDeltaGeneration(8, deltaArena, generationCatalog, charge, metadataCharge,
-					keys, planes, predicates, runRefs);
+			generation = new LmdbAdjacencyDeltaGeneration(8, new LmdbAdjacencyDeltaArenaOwner(deltaArena, charge),
+					generationCatalog, metadataCharge, keys, planes, predicates, runRefs, null, transitions);
 		}
 
 		@Override

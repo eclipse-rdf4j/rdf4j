@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation.codegen;
 
 import java.math.BigInteger;
 import java.util.Arrays;
+import java.util.function.IntUnaryOperator;
 import java.util.function.LongPredicate;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -100,12 +101,31 @@ public final class StructuralCountCursor implements AutoCloseable {
 	public interface PageFilter extends LongPredicate {
 		String iriPrefix();
 
+		/** Only mandatory, exact-expression evidence on the filtered root is eligible. */
+		default boolean hasLexicalMask() {
+			return false;
+		}
+
+		/** Number of leading pages proved unable to pass, clipped to the cursor offer. */
+		default int lexicalMaskGap(NativeAdjacency view, long firstPage, int limit) {
+			return 0;
+		}
+
 		/** Classify the IRI subset only. Zero leaves the original filter in control. */
 		default int iriEndpointProof(NativeAdjacency view, long ordinal, String prefix) {
 			return 0;
 		}
 
 		boolean filterPage(NativeAdjacency view, long ordinal, long[] weights);
+
+		default boolean filterMembership(NativeAdjacency view, long page, long[] weights, int rows) {
+			long key = trigramKey();
+			return key != 0 && view.filterTrigramPage(page, key, weights, rows, false);
+		}
+
+		default long trigramKey() {
+			return 0;
+		}
 
 		/** Only whole, in-range pages. A decline must leave the caller's weights unchanged. */
 		default boolean filterDictionary(long[] keys, long[] weights, int count) {
@@ -115,10 +135,13 @@ public final class StructuralCountCursor implements AutoCloseable {
 
 	private final PageFilter pageFilter;
 	private final String iriPrefix;
+	private final IntUnaryOperator maskGap;
+	private boolean maskOffered;
 	private long pageOrdinal;
 	private int observed;
 	private long matched;
 	public long alignedBatches;
+	public long lexicalMembershipPages;
 	// Worker-private scratch for a complete logical window. Bit rank selects the compact count lane.
 	long domainWord;
 
@@ -180,6 +203,10 @@ public final class StructuralCountCursor implements AutoCloseable {
 		this.filterRoot = filterRoot;
 		this.pageFilter = filterRoot && !diagonal && filter instanceof PageFilter root ? root : null;
 		this.iriPrefix = pageFilter == null ? null : pageFilter.iriPrefix();
+		this.maskGap = pageFilter != null && pageFilter.hasLexicalMask() ? limit -> {
+			maskOffered = true;
+			return pageFilter.lexicalMaskGap(adjacency, pageOrdinal + 1, limit);
+		} : null;
 		this.acceptedKinds = acceptedKinds;
 		this.cancellation = cancellation;
 		moveToRange(lower, upper);
@@ -305,8 +332,8 @@ public final class StructuralCountCursor implements AutoCloseable {
 		return keys[lane] == key ? (unit ? 1L : counts[lane]) : 0L;
 	}
 
-	private boolean canReadPlanes() {
-		return weightedWords && pages != null && !diagonal && filter == null && graph == null
+	private boolean canReadWholePages() {
+		return pages != null && !diagonal && !complement && filter == null && graph == null
 				&& lower == 0L && upper == -1L && !exhausted && rows == 0 && limit == 0;
 	}
 
@@ -316,16 +343,27 @@ public final class StructuralCountCursor implements AutoCloseable {
 	 */
 	@InternalUseOnly
 	public static long degreePlaneProduct(StructuralCountCursor a, StructuralCountCursor b) {
-		if (!a.canReadPlanes() || !b.canReadPlanes()) {
+		if (!a.canReadWholePages() || !b.canReadWholePages()) {
 			return 0;
 		}
 		long total = 0;
-		// Each degree is at most four. Leave the rest to the ordinary wide accumulator near overflow.
+		// Reserve enough space for a low-width plane product. Shared ranks check the actual product below.
 		while (total <= Long.MAX_VALUE - 16L * CAPACITY) {
 			a.advancePage();
 			b.advancePage();
 			if (a.exhausted || b.exhausted || a.rows != b.rows || a.rows < Long.SIZE || a.rows > CAPACITY) {
 				break;
+			}
+			if (!a.weightedWords || !b.weightedWords) {
+				long product = a.pages.alignedDegreeProduct(b.pages, a.counts, b.counts);
+				if (product <= 0 || product > Long.MAX_VALUE - total) {
+					break;
+				}
+				total += product;
+				a.alignedBatches++;
+				a.row = a.rows;
+				b.row = b.rows;
+				continue;
 			}
 			int left = a.pages.copyRootDegreePlanes(a.keys, a.counts);
 			if (left < 1 || left > 2) {
@@ -379,18 +417,70 @@ public final class StructuralCountCursor implements AutoCloseable {
 			if (witness == null) {
 				return null;
 			}
+			// An independent OPTIONAL with at most one witness preserves the entire left bag.
+			// Only telemetry needs the number of distinct roots in the clipped range.
+			boolean unchanged = optional && inputs[1 - left].hasUnitDegrees();
+			if (unchanged) {
+				driver.checkCancelled();
+				long clipped = root.exactQuadCount();
+				if (clipped >= 0) {
+					var entries = inputs[0].countEntries;
+					if (entries != null) {
+						long rows = 0;
+						if (root instanceof RootWordCursor.Ranked ranked) {
+							rows = ranked.exactKeyCount();
+						} else {
+							while (root.advance()) {
+								driver.checkCancelled();
+								rows += Long.bitCount(root.membership());
+							}
+						}
+						entries.rootWordRows += rows;
+					}
+					return BigInteger.valueOf(clipped);
+				}
+			}
+			// EXISTS and anti only need the presence of a witness, regardless of its weight.
+			boolean unit = driver.hasUnitDegrees();
+			if (!optional && root instanceof RootWordCursor.Ranked r && witness instanceof RootWordCursor.Ranked w) {
+				driver.checkCancelled();
+				long size = r.exactKeyCount();
+				long start = r.contiguousStart(w);
+				long other = start < 0 ? -1 : w.contiguousStart(r);
+				long common;
+				if (other >= 0) {
+					common = overlap(start, start + size, other, other + w.exactKeyCount());
+				} else if (!unit) {
+					// A mixed weighted span needs the original degrees. Stop at the first hit plus miss.
+					int uniform = r.uniformOverlap(w);
+					common = uniform == 1 ? size : uniform;
+				} else {
+					var span = r.countAligned(w, null, false);
+					common = span == null ? -1 : span.matches();
+				}
+				// Partial overlap still needs individual degrees unless every driver key has unit weight.
+				if (common >= 0 && (unit || common == 0 || common == size)) {
+					long selected = exclude ? size - common : common;
+					long quads = unit || selected == 0 ? selected : root.exactQuadCount();
+					if (quads >= 0) {
+						if (inputs[0].countEntries != null) {
+							inputs[0].countEntries.rootWordRows += selected;
+						}
+						return BigInteger.valueOf(quads);
+					}
+				}
+			}
 			// For sparse witnesses, count one copy of the left bag first. Only overlapping
 			// lanes can add OPTIONAL copies or remove anti-join copies.
-			long leftKeys = optional || exclude ? driver.adjacency.keyCount() : -1;
+			long leftKeys = !unit && !unchanged && (optional || exclude) ? driver.adjacency.keyCount() : -1;
 			long rightKeys = leftKeys > 0 ? inputs[1 - left].adjacency.keyCount() : -1;
 			boolean sparse = rightKeys >= 0 && rightKeys <= leftKeys / 2;
-			boolean unit = sparse && driver.hasUnitDegrees();
-			long base = sparse && !unit ? root.exactQuadCount() : -1;
+			long base = sparse ? root.exactQuadCount() : -1;
 			boolean adjust = unit || base > 0;
 			long total = 0;
 			long matched = 0;
 			BigInteger high = BigInteger.ZERO;
-			boolean present = witness.advance();
+			boolean present = !unchanged && witness.advance();
 			while ((optional || exclude || present) && root.advance()) {
 				driver.checkCancelled();
 				long index = root.wordIndex();
@@ -403,7 +493,26 @@ public final class StructuralCountCursor implements AutoCloseable {
 				long mask = optional ? original : original & (exclude ? ~right : right);
 				matched += Long.bitCount(mask);
 				if (adjust) {
-					mask = unit && exclude ? 0 : original & right;
+					mask = unit && !optional ? 0 : original & right;
+				}
+				if (mask == 0) {
+					continue;
+				}
+				int weightPerRoot = unit ? 1 : root.uniformDegree();
+				if (weightPerRoot > 0) {
+					long overlap = optional ? mask & right : 0;
+					int copies = overlap == 0 ? 1 : witness.uniformDegree();
+					if (copies > 0) {
+						// Sparse adjustments already include one copy of the left bag.
+						long lanes = adjust && optional ? 0 : Long.bitCount(mask);
+						long factors = lanes + (copies - 1L) * Long.bitCount(overlap);
+						try {
+							total = Math.addExact(total, Math.multiplyExact(weightPerRoot, factors));
+							continue;
+						} catch (ArithmeticException overflow) {
+							// The scalar loop below handles wide products without advancing either cursor.
+						}
+					}
 				}
 				while (mask != 0) {
 					long bit = Long.lowestOneBit(mask);
@@ -434,6 +543,128 @@ public final class StructuralCountCursor implements AutoCloseable {
 		}
 	}
 
+	/** Three independent leaves split into a mandatory product and a witness product at the same root. */
+	public static BigInteger countWitnessWords(StructuralCountCursor[] inputs, int driver, int mandatory,
+			boolean optional, boolean exclude) {
+		int peers = mandatory & ~(1 << driver);
+		boolean pair = peers != 0;
+		int first = pair ? Integer.numberOfTrailingZeros(peers) : (driver + 1) % 3;
+		var source = inputs[driver];
+		var peer = inputs[first];
+		var witness = inputs[3 - driver - first];
+		try (var root = source.rootWords();
+				var a = root == null ? null : peer.rootWords();
+				var b = a == null ? null : witness.rootWords()) {
+			if (b == null) {
+				return null;
+			}
+			boolean unit = source.hasUnitDegrees();
+			// Every driver key can be decided together if both witnesses cover it, or either is disjoint.
+			// For a mandatory pair only a proof of rejection avoids computing the second weight.
+			if (!optional && (!pair || exclude) && root instanceof RootWordCursor.Ranked r
+					&& a instanceof RootWordCursor.Ranked x && b instanceof RootWordCursor.Ranked y) {
+				source.checkCancelled();
+				int present = r.uniformOverlap(y);
+				if (!pair && present == 1) {
+					present = r.uniformOverlap(x);
+				}
+				if (present >= 0) {
+					if ((present == 1) == exclude) {
+						return BigInteger.ZERO;
+					}
+					if (!pair) {
+						long count = unit ? r.exactKeyCount() : root.exactQuadCount();
+						if (count >= 0) {
+							if (inputs[0].countEntries != null) {
+								inputs[0].countEntries.rootWordRows += unit ? count : r.exactKeyCount();
+							}
+							return BigInteger.valueOf(count);
+						}
+					}
+				}
+			}
+			boolean unitA = !pair && !optional || peer.hasUnitDegrees();
+			boolean unitB = !optional || witness.hasUnitDegrees();
+			// A zero-or-one witness never changes an independent OPTIONAL's left multiplicity.
+			boolean skip = optional && unitB && (pair || unitA);
+			boolean left = (pair || !skip) && a.advance();
+			boolean right = !skip && b.advance();
+			var sum = new WordProduct();
+			while (root.advance()) {
+				source.checkCancelled();
+				long index = root.wordIndex();
+				while (left && a.wordIndex() < index) {
+					source.checkCancelled();
+					left = a.advance();
+				}
+				while (right && b.wordIndex() < index) {
+					source.checkCancelled();
+					right = b.advance();
+				}
+				if (pair && !left || !optional && !exclude && (!left || !right)) {
+					break;
+				}
+				long z = root.membership();
+				long x = left && a.wordIndex() == index ? a.membership() : 0;
+				long y = right && b.wordIndex() == index ? b.membership() : 0;
+				long required = pair ? z & x : z;
+				long present = pair ? y : x & y;
+				if (!exclude) {
+					sum.add(required & present, unit ? null : root, z, unitA ? null : a, x, unitB ? null : b, y);
+				}
+				if (optional || exclude) {
+					sum.add(required & ~present, unit ? null : root, z, pair && !unitA ? a : null, x, null, 0);
+				}
+			}
+			if (inputs[0].countEntries != null) {
+				inputs[0].countEntries.rootWordRows += sum.matched;
+			}
+			return sum.high.add(BigInteger.valueOf(sum.total));
+		}
+	}
+
+	// Null operands contribute one. Preserve the entire word for rank calculations on either subset.
+	private static final class WordProduct {
+		private long matched;
+		private long total;
+		private BigInteger high = BigInteger.ZERO;
+
+		void add(long mask, RootWordCursor root, long z, RootWordCursor a, long x, RootWordCursor b, long y) {
+			if (mask == 0) {
+				return;
+			}
+			int hits = Long.bitCount(mask);
+			matched += hits;
+			int w = root == null ? 1 : root.uniformDegree();
+			int u = a == null ? 1 : a.uniformDegree();
+			int v = b == null ? 1 : b.uniformDegree();
+			if (w > 0 && u > 0 && v > 0) {
+				try {
+					total = Math.addExact(total, Math.multiplyExact((long) w * hits, (long) u * v));
+					return;
+				} catch (ArithmeticException overflow) {
+					// The subtotal is unchanged. Recompute the selected lanes with wide arithmetic.
+				}
+			}
+			while (mask != 0) {
+				long bit = Long.lowestOneBit(mask);
+				mask ^= bit;
+				long driver = w > 0 ? w : degree(root, z, bit);
+				long first = u > 0 ? u : degree(a, x, bit);
+				long second = v > 0 ? v : degree(b, y, bit);
+				try {
+					total = Math.addExact(total, Math.multiplyExact(driver, Math.multiplyExact(first, second)));
+				} catch (ArithmeticException overflow) {
+					high = high.add(BigInteger.valueOf(total))
+							.add(BigInteger.valueOf(driver)
+									.multiply(BigInteger.valueOf(first))
+									.multiply(BigInteger.valueOf(second)));
+					total = 0;
+				}
+			}
+		}
+	}
+
 	/** Shared entry for the interpreter and Janino. Only independent, unrestricted three-leaf stars qualify. */
 	public static BigInteger countRootWords(StructuralCountCursor[] inputs, int common, boolean union) {
 		var driver = inputs[common];
@@ -448,6 +679,15 @@ public final class StructuralCountCursor implements AutoCloseable {
 			boolean unitRoot = driver.hasUnitDegrees();
 			boolean unitA = inputA.hasUnitDegrees();
 			boolean unitB = inputB.hasUnitDegrees();
+			boolean allUnit = unitRoot && unitA && unitB;
+			if (allUnit && root instanceof RootWordCursor.Ranked r && a instanceof RootWordCursor.Ranked x
+					&& b instanceof RootWordCursor.Ranked y) {
+				var count = countAligned(driver, inputs[0].countEntries, r, x, y, union);
+				if (count != null) {
+					return count;
+				}
+			}
+			long duplicates = 0;
 			long total = 0;
 			BigInteger high = BigInteger.ZERO;
 			boolean left = a.advance();
@@ -469,6 +709,32 @@ public final class StructuralCountCursor implements AutoCloseable {
 				long z = root.membership();
 				long mask = z & (union ? x | y : x & y);
 				matched += Long.bitCount(mask);
+				if (allUnit) {
+					// UNION contributes a second solution for each root present in both branches.
+					if (union) {
+						duplicates += Long.bitCount(mask & x & y);
+					}
+					continue;
+				}
+				if (mask == 0) {
+					continue;
+				}
+				int commonDegree = unitRoot ? 1 : root.uniformDegree();
+				if (commonDegree > 0) {
+					int first = unitA || (mask & x) == 0 ? 1 : a.uniformDegree();
+					int second = unitB || (mask & y) == 0 ? 1 : b.uniformDegree();
+					if (first > 0 && second > 0) {
+						try {
+							long factors = union
+									? (long) first * Long.bitCount(mask & x) + (long) second * Long.bitCount(mask & y)
+									: Math.multiplyExact((long) first * second, Long.bitCount(mask));
+							total = Math.addExact(total, Math.multiplyExact(commonDegree, factors));
+							continue;
+						} catch (ArithmeticException overflow) {
+							// Retain the original mask and total for the wide scalar reduction.
+						}
+					}
+				}
 				while (mask != 0) {
 					long bit = Long.lowestOneBit(mask);
 					mask ^= bit;
@@ -490,8 +756,44 @@ public final class StructuralCountCursor implements AutoCloseable {
 			if (inputs[0].countEntries != null) {
 				inputs[0].countEntries.rootWordRows += matched;
 			}
+			if (allUnit) {
+				return BigInteger.valueOf(matched).add(BigInteger.valueOf(duplicates));
+			}
 			return high.add(BigInteger.valueOf(total));
 		}
+	}
+
+	private static BigInteger countAligned(StructuralCountCursor driver, CountEntries entries,
+			RootWordCursor.Ranked root, RootWordCursor.Ranked a, RootWordCursor.Ranked b, boolean union) {
+		long start = root.contiguousStart(a);
+		long left = start < 0 ? -1 : a.contiguousStart(root);
+		long right = left < 0 ? -1 : b.contiguousStart(root);
+		if (right < 0) {
+			var span = root.countAligned(a, b, union);
+			if (span == null) {
+				return null;
+			}
+			driver.checkCancelled();
+			if (entries != null) {
+				entries.rootWordRows += span.matches();
+			}
+			return BigInteger.valueOf((long) span.matches() + span.duplicates());
+		}
+		driver.checkCancelled();
+		long end = start + root.exactKeyCount();
+		long leftEnd = left + a.exactKeyCount();
+		long rightEnd = right + b.exactKeyCount();
+		long both = overlap(start, end, Math.max(left, right), Math.min(leftEnd, rightEnd));
+		// A key in both branches contributes twice to the UNION bag, but only once to telemetry.
+		long count = union ? overlap(start, end, left, leftEnd) + overlap(start, end, right, rightEnd) : both;
+		if (entries != null) {
+			entries.rootWordRows += union ? count - both : count;
+		}
+		return BigInteger.valueOf(count);
+	}
+
+	private static long overlap(long start, long end, long other, long otherEnd) {
+		return Math.max(0L, Math.min(end, otherEnd) - Math.max(start, other));
 	}
 
 	// Only after word admission. Equal complete plane totals prove unit degrees even for a clipped range.
@@ -509,7 +811,23 @@ public final class StructuralCountCursor implements AutoCloseable {
 	}
 
 	private void advancePage() {
-		while (pages.advance()) {
+		while (true) {
+			// A finite worker range has no physical end fence. Read its first key before
+			// rejecting a page so a long run of misses cannot scan into the next worker.
+			maskOffered = false;
+			if (maskGap != null && upper == -1L) {
+				KernelRuntime.checkCancelled(cancellation);
+				int skipped = pages.trySkipShardPages(maskGap);
+				if (skipped > 0) {
+					pageOrdinal += skipped;
+					pagesVisited += skipped;
+					pagesSkipped += skipped;
+					continue;
+				}
+			}
+			if (!pages.advance()) {
+				break;
+			}
 			pagesVisited++;
 			if (pageCopies != null) {
 				pageCopies.scanHeaders++;
@@ -523,6 +841,12 @@ public final class StructuralCountCursor implements AutoCloseable {
 			long first = pages.firstRow();
 			if (Long.compareUnsigned(first, upper) >= 0) {
 				break;
+			}
+			// Providers without shard offers still know the exact page ordinal. A zero
+			// returned by the proof itself is already a decline for this leading page.
+			if (maskGap != null && !maskOffered && pageFilter.lexicalMaskGap(adjacency, pageOrdinal, 1) == 1) {
+				pagesSkipped++;
+				continue;
 			}
 			disjoint = diagonal
 					&& (pages.headerDisjointIds() || (LmdbNativePageProof.possibleTermKinds(pages, TermKindColumn.ROW)
@@ -604,6 +928,35 @@ public final class StructuralCountCursor implements AutoCloseable {
 		return low;
 	}
 
+	private boolean filterCompletePage(int n) {
+		long key = pageFilter.trigramKey();
+		if (pageFilter.filterMembership(adjacency, pageOrdinal, counts, n)) {
+			lexicalMembershipPages++;
+			return true;
+		}
+		boolean scanned = pageFilter.filterPage(adjacency, pageOrdinal, counts);
+		if (!scanned && Long.compareUnsigned(keys[0], lower) >= 0 && Long.compareUnsigned(keys[n - 1], upper) < 0) {
+			scanned = pageFilter.filterDictionary(keys, counts, n);
+			if (!scanned && key != 0) {
+				// A single IRI can make the dictionary batch decline with all weights intact.
+				// Finish the normal scalar filter before compaction or continuation carry changes
+				// the physical lanes. Only a whole page can supply reusable membership.
+				for (int i = 0; i < n; i++) {
+					if (i % KernelRuntime.SCAN_BATCH_ROWS == 0) {
+						KernelRuntime.checkCancelled(cancellation);
+					}
+					counts[i] = pageWeight(i, keys[i], counts[i]);
+				}
+				scanned = true;
+			}
+		}
+		if (scanned && key != 0) {
+			KernelRuntime.checkCancelled(cancellation);
+			adjacency.filterTrigramPage(pageOrdinal, key, counts, n, true);
+		}
+		return scanned;
+	}
+
 	private void fillPage(long seek) {
 		if (row == rows) {
 			advancePage();
@@ -641,11 +994,7 @@ public final class StructuralCountCursor implements AutoCloseable {
 			limit = n;
 		} else {
 			// Keep physical lane alignment until the normal range clipping and continuation merge.
-			boolean scanned = !unfilteredPage && pageFilter != null && n == rows
-					&& (pageFilter.filterPage(adjacency, pageOrdinal, counts)
-							|| Long.compareUnsigned(keys[0], lower) >= 0
-									&& Long.compareUnsigned(keys[n - 1], upper) < 0
-									&& pageFilter.filterDictionary(keys, counts, n));
+			boolean scanned = !unfilteredPage && pageFilter != null && n == rows && filterCompletePage(n);
 			for (int i = 0; i < n; i++) {
 				if (i != 0 && i % KernelRuntime.SCAN_BATCH_ROWS == 0) {
 					KernelRuntime.checkCancelled(cancellation);

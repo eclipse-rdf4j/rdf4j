@@ -13,7 +13,6 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -30,7 +29,6 @@ import java.util.Random;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Resource;
-import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryParseOptions;
 import org.eclipse.rdf4j.query.QueryParseOptions.GraphAlgebraMode;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -591,6 +589,86 @@ class LmdbNativeStructuralCountTest {
 		checkBoundaryReaders("Generated");
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
+	void interpretedSharedPairsKeepPinnedWorkers() {
+		checkPinnedPairs("Interpreted");
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
+	void generatedSharedPairsKeepPinnedWorkers() {
+		checkPinnedPairs("Generated");
+	}
+
+	private void checkPinnedPairs(String backend) {
+		var store = (LmdbStore) repository.getSail();
+		try (var writer = repository.getConnection(); var reader = repository.getConnection()) {
+			var vf = writer.getValueFactory();
+			var left = vf.createIRI("urn:ex:left");
+			var right = vf.createIRI("urn:ex:right");
+			var match = vf.createIRI("urn:ex:match");
+			var other = vf.createIRI("urn:ex:other");
+			// Unequal populations rule out a stored equality proof. Only even shared subjects agree on the object.
+			writer.begin();
+			// A smaller 8192/12288 split prices serial execution below two worker starts.
+			int common = 16384;
+			for (int i = 0; i < common + common / 2; i++) {
+				var subject = vf.createIRI("urn:ex:pair" + i);
+				writer.add(subject, right, (i & 1) == 0 ? match : other);
+				if (i < common) {
+					writer.add(subject, left, match);
+				}
+			}
+			writer.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			reader.begin(IsolationLevels.SNAPSHOT);
+			checkPairWorkers(reader, backend, common / 2, false);
+			writer.add(vf.createIRI("urn:ex:pair1"), right, match);
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			checkPairWorkers(reader, backend, common / 2, true);
+			checkPairWorkers(writer, backend, common / 2 + 1, false);
+			// Grow both key domains on the right without adding a matching pair to either snapshot.
+			writer.add(vf.createIRI("urn:ex:extra"), right, vf.createIRI("urn:ex:extraObject"));
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			checkPairWorkers(reader, backend, common / 2, true);
+			checkPairWorkers(writer, backend, common / 2 + 1, false);
+			reader.commit();
+		}
+	}
+
+	private static void checkPairWorkers(SailRepositoryConnection connection, String backend, int expected,
+			boolean olderSnapshot) {
+		for (String route : new String[] { null, LmdbNativeStructuralCount.PARALLEL }) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"PREFIX : <urn:ex:> SELECT (COUNT(*) AS ?c) WHERE { ?s :left ?o ; :right ?o }");
+			if (route != null) {
+				query.setForcedLmdbExecutionStrategy(route);
+			}
+			try (var rows = query.evaluate()) {
+				assertThat(((Literal) rows.next().getValue("c")).longValue()).isEqualTo(expected);
+				assertThat(rows.hasNext()).isFalse();
+			}
+			String plan = query.explain(Explanation.Level.Telemetry).toString();
+			assertThat(plan).as("route=%s olderSnapshot=%s", route, olderSnapshot)
+					.contains("strategy: " + LmdbNativeStructuralCount.PARALLEL)
+					.contains("structuralCount" + backend + "WorkersActual=2")
+					.containsPattern("structuralCountWeightedRunKeysActual=[1-9]")
+					.containsPattern("structuralCountWeightedNeighborReadsActual=[1-9]")
+					.doesNotContain("structuralCountFoldedOverlapActual", "structuralCountCorrectedRootsActual");
+			if (olderSnapshot) {
+				assertThat(plan).contains("structuralCountPinnedWorkersActual=2");
+			}
+		}
+	}
+
 	private void checkBoundaryReaders(String backend) {
 		try (var writer = repository.getConnection(); var reader = repository.getConnection()) {
 			var vf = writer.getValueFactory();
@@ -661,17 +739,6 @@ class LmdbNativeStructuralCountTest {
 				if (route != null) {
 					query.setForcedLmdbExecutionStrategy(route);
 				}
-				if (olderSnapshot && LmdbNativeStructuralCount.PARALLEL.equals(route)) {
-					// Fresh sibling transactions cannot join an older pinned reader.
-					assertThatThrownBy(() -> {
-						try (var results = query.evaluate()) {
-							results.hasNext();
-						}
-					}).isInstanceOf(QueryEvaluationException.class)
-							.hasMessageContaining("structuralCount(parallel)")
-							.hasMessageContaining("offered and declined");
-					continue;
-				}
 				try (var results = query.evaluate()) {
 					assertThat(((Literal) results.next().getValue("c")).longValue()).as("%s %s", route, pattern)
 							.isEqualTo(restricted ? scoped : scoped + 3);
@@ -679,6 +746,10 @@ class LmdbNativeStructuralCountTest {
 				}
 				String plan = query.explain(Explanation.Level.Telemetry).toString();
 				boolean parallel = plan.contains("strategy: " + LmdbNativeStructuralCount.PARALLEL);
+				if (olderSnapshot && LmdbNativeStructuralCount.PARALLEL.equals(route)) {
+					// New LMDB siblings would see the later commit. Both workers must stay on the original pin.
+					assertThat(plan).contains("structuralCountPinnedWorkersActual=2");
+				}
 				assertThat(plan).containsPattern(parallel ? "structuralCountClippedMixedTagReplaysActual=[1-9]"
 						: "structuralCountMixedTagReplaysActual=[1-9]");
 				assertThat(plan).contains("strategy: " + (route == null ? "structuralCount(" : route))
@@ -706,6 +777,7 @@ class LmdbNativeStructuralCountTest {
 			var a = vf.createIRI("urn:ex:left");
 			var b = vf.createIRI("urn:ex:right");
 			var sparse = vf.createIRI("urn:ex:sparse");
+			var unit = vf.createIRI("urn:ex:unit");
 			var g1 = vf.createIRI("urn:ex:g1");
 			var g2 = vf.createIRI("urn:ex:g2");
 			var x = vf.createIRI("urn:ex:x");
@@ -714,6 +786,9 @@ class LmdbNativeStructuralCountTest {
 				var root = vf.createIRI("urn:ex:outer" + i);
 				connection.add(root, a, x, g1);
 				connection.add(root, a, x, g2);
+				if (i < 224) {
+					connection.add(root, unit, x, g1);
+				}
 				if (i % 2 == 1) {
 					connection.add(root, sparse, x, g1);
 					connection.add(root, sparse, x, g2);
@@ -730,6 +805,7 @@ class LmdbNativeStructuralCountTest {
 			String optional = "?s :left ?a OPTIONAL { ?s :right ?b }";
 			String exists = "?s :left ?a FILTER EXISTS { ?s :right ?b }";
 			String minus = "?s :left ?a MINUS { ?s :right ?b }";
+			String unitOptional = "?s :left ?a OPTIONAL { ?s :unit ?b }";
 			int total = 192 * 6 + 65 * 2;
 			checkFallback(connection, "?s :left ?a MINUS { ?other :right ?b }", 514);
 			checkFallback(connection, "GRAPH :g1 { " + optional + " }", 257);
@@ -741,6 +817,9 @@ class LmdbNativeStructuralCountTest {
 					checkStarRoute(connection, optional, backend, total, 257, route);
 					checkStarRoute(connection, exists, backend, 384, 192, route);
 					checkStarRoute(connection, minus, backend, 130, 65, route);
+					checkStarRoute(connection, unitOptional, backend, 514, 257, route);
+					checkStarRoute(connection, "?s :unit ?a FILTER EXISTS { ?s :right ?b }", backend, 192, 192, route);
+					checkStarRoute(connection, "?s :unit ?a MINUS { ?s :right ?b }", backend, 32, 32, route);
 					checkStarRoute(connection, "?s :left ?a OPTIONAL { ?s :sparse ?b }", backend,
 							128 * 4 + 129 * 2, 257, route);
 					checkStarRoute(connection, "?s :left ?a MINUS { ?s :sparse ?b }", backend,
@@ -749,7 +828,10 @@ class LmdbNativeStructuralCountTest {
 			}
 			AdjacencyEngagementTestAccess.eagerFolding(store, false);
 			try {
+				connection.begin();
 				connection.add(vf.createIRI("urn:ex:outer256"), b, x, g2);
+				connection.add(vf.createIRI("urn:ex:outer192"), unit, x, g2);
+				connection.commit();
 				AdjacencyEngagementTestAccess.awaitAppliedHead(store);
 				assertThat(AdjacencyEngagementTestAccess.overlayGenerationCount(store)).isPositive();
 				for (boolean compiled : new boolean[] { false, true }) {
@@ -757,6 +839,7 @@ class LmdbNativeStructuralCountTest {
 					String backend = compiled ? "Generated" : "Interpreted";
 					checkStar(connection, minus, backend, 128, 0);
 					checkStar(connection, exists, backend, 386, 0);
+					checkStar(connection, unitOptional, backend, 516, 0);
 				}
 			} finally {
 				AdjacencyEngagementTestAccess.eagerFolding(store, true);
@@ -892,6 +975,79 @@ class LmdbNativeStructuralCountTest {
 					.containsPattern("structuralCountCopiedRowsActual=0\\b")
 					.containsPattern("structuralCountBatchRowsActual=0\\b")
 					.containsPattern("structuralCountPageNeighborsActual=0\\b");
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.rootDomains", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.weightedWords", value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	void sharedRanksRespectPinnedWeightsRollbackAndRebuild() {
+		try (var reader = repository.getConnection(); var writer = repository.getConnection()) {
+			var vf = writer.getValueFactory();
+			var a = vf.createIRI("urn:ex:rankA");
+			var b = vf.createIRI("urn:ex:rankB");
+			var x = vf.createIRI("urn:ex:one");
+			var y = vf.createIRI("urn:ex:two");
+			var graph = vf.createIRI("urn:ex:g2");
+			var edited = vf.createIRI("urn:ex:shared0");
+			writer.begin();
+			int expected = 0;
+			for (int i = 0; i < 4096; i++) {
+				var subject = vf.createIRI("urn:ex:shared" + i);
+				writer.add(subject, a, x);
+				writer.add(subject, b, y);
+				if (i % 2 == 0) {
+					writer.add(subject, a, y);
+				}
+				if (i % 3 == 0) {
+					writer.add(subject, b, y, graph);
+				}
+				expected += (i % 2 == 0 ? 2 : 1) * (i % 3 == 0 ? 2 : 1);
+			}
+			writer.commit();
+			var store = (LmdbStore) repository.getSail();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String body = "?s :rankA ?x ; :rankB ?y";
+			assertThat(count(body, "nestedLoop")).isEqualTo(expected);
+			reader.begin(IsolationLevels.SNAPSHOT);
+			checkSharedRanks(reader, body, expected, true);
+			writer.begin();
+			writer.remove(edited, b, y, graph);
+			writer.rollback();
+			checkSharedRanks(writer, body, expected, true);
+			writer.begin();
+			writer.remove(edited, b, y, graph);
+			writer.commit();
+			checkSharedRanks(reader, body, expected, false);
+			checkSharedRanks(writer, body, expected - 2, false);
+			reader.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			checkSharedRanks(writer, body, expected - 2, true);
+		}
+	}
+
+	private static void checkSharedRanks(SailRepositoryConnection connection, String body, int expected,
+			boolean shared) {
+		for (boolean compiled : new boolean[] { false, true }) {
+			System.setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(compiled));
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"PREFIX : <urn:ex:> SELECT (COUNT(*) AS ?c) WHERE {" + body + "}");
+			query.setForcedLmdbExecutionStrategy(LmdbNativeStructuralCount.SERIAL);
+			try (var rows = query.evaluate()) {
+				assertThat(((Literal) rows.next().getValue("c")).longValue()).isEqualTo(expected);
+				assertThat(rows.hasNext()).isFalse();
+			}
+			String plan = query.explain(Explanation.Level.Telemetry).toString();
+			assertThat(plan).contains("strategy: " + LmdbNativeStructuralCount.SERIAL)
+					.contains("structuralCount" + (compiled ? "Generated" : "Interpreted") + "EntriesActual=1");
+			if (shared) {
+				assertThat(plan).contains("structuralCountCopiedRowsActual=0")
+						.containsPattern("structuralCountAlignedBatchesActual=[1-9]");
+			}
 		}
 	}
 

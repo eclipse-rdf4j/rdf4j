@@ -24,6 +24,7 @@ import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostQuote.ChunkedWork;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
  * Symmetric leapfrog inner merge join for an already-selected two-pattern join: both patterns are re-planned as ordered
@@ -514,8 +515,23 @@ final class LmdbNativeMergeJoin {
 		}
 
 		BatchCursor open(MultiJoinPlan plan, RowState row) {
-			BatchCursor cursor = new MergeJoinBatchCursor(row, keyMask, keySeqSlots, left, right, maxRunRows);
-			return FilterBatchCursor.wrapAll(cursor, plan.filters, row);
+			var cursor = new MergeJoinBatchCursor(row, keyMask, keySeqSlots, left, right, maxRunRows);
+			if (plan.filters.length == 1 && !row.encounterOrderRequired
+					&& !row.hashedExpressionDomains && !row.remainingDemand().bounded()
+					&& LmdbNativeStructuralPlan.cleanInput(row)) {
+				var condition = plan.filters[0];
+				if ((condition.mask & keyMask) == 0 && condition.filter.batchReadMask() == condition.mask
+						&& JoinedObjectPosting.eligible(condition)) {
+					if (right.plan.o.hasSlot() && condition.mask == (1L << right.plan.o.slot)) {
+						cursor.probeFilter = condition.filter;
+						return new FilterBatchCursor(cursor, condition.filter, row, condition.mask, right.plan);
+					}
+					if (left.plan.o.hasSlot() && condition.mask == (1L << left.plan.o.slot)) {
+						return new FilterBatchCursor(cursor, condition.filter, row, condition.mask, left.plan);
+					}
+				}
+			}
+			return FilterBatchCursor.wrapSharedKey(cursor, plan.filters, row, keyMask, left.plan, right.plan);
 		}
 	}
 
@@ -557,6 +573,13 @@ final class MergeJoinBatchCursor implements BatchCursor {
 	private final LmdbNativeMergeJoin.Side left;
 	private final LmdbNativeMergeJoin.Side right;
 	private final int maxRunRows;
+	private LmdbNativeLexicalCandidates.PostingFilter posting;
+	NativeBooleanFilter probeFilter;
+	private JoinedObjectPosting probePosting;
+
+	boolean verifiedProbe(NativeBooleanFilter filter) {
+		return probePosting != null && probePosting.verifies(filter);
+	}
 
 	private long[] seed;
 	private long[] scratch;
@@ -733,6 +756,14 @@ final class MergeJoinBatchCursor implements BatchCursor {
 		return true;
 	}
 
+	// The enclosing filter owns the posting and closes this cursor before releasing it.
+	// Never interrupt a run that already supplied part of the first output batch.
+	void borrowPosting(int slot, LmdbNativeLexicalCandidates.PostingFilter filter) {
+		if (keyWidth == 1 && keySeqSlots[0] == slot) {
+			posting = filter;
+		}
+	}
+
 	/**
 	 * Buffers the right side's equal-key run (bounded) and switches to draining the cross product. When the right run
 	 * overflows the bound, the left run is buffered instead if it fits (the completed side is the cheaper build);
@@ -743,6 +774,26 @@ final class MergeJoinBatchCursor implements BatchCursor {
 			runKey[i] = right.keyAt(i);
 		}
 		bufferRightRun();
+		// Only the first equal key can transfer the filter before any rows are emitted.
+		// Price the buffered prefix, never the unknown size of a streamed tail.
+		if (probeFilter != null) {
+			probePosting = JoinedObjectPosting.open(right.plan, probeFilter, row, runCount);
+			probeFilter = null;
+		}
+		if (runOverflow && posting != null && runKey[0] > 0 && posting.rejects(runKey[0])) {
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMergeRejectedRunsActual", 1);
+			// Leave right pending on this key. The ordinary catch-up can seek over its tail
+			// once the next left key is known, or finish without touching it if left ends.
+			int skipped = 0;
+			do {
+				row.cancellation.poll(skipped++);
+				if (!fetch(left)) {
+					done = true;
+					return;
+				}
+			} while (inRun(left));
+			return;
+		}
 		if (!runOverflow) {
 			drainMode = RIGHT_BUFFERED;
 			replayIndex = 0;
@@ -856,6 +907,9 @@ final class MergeJoinBatchCursor implements BatchCursor {
 					draining = false;
 					break;
 				}
+				if (probePosting != null && !probePosting.accept(currentRightQuad[TripleIndex.OBJ_IDX])) {
+					continue;
+				}
 				currentRightValid = true;
 				leftReplayIndex = 0;
 			}
@@ -968,6 +1022,12 @@ final class MergeJoinBatchCursor implements BatchCursor {
 
 	private boolean emit(NativeBatch output, int outputRow, long[] leftQuads, int leftOffset, long[] rightQuads,
 			int rightOffset) {
+		// Subsequent keys can change buffering mode. Only LEFT_BUFFERED has already
+		// checked this right row once before replaying the left run.
+		if (probePosting != null && drainMode != LEFT_BUFFERED
+				&& !probePosting.accept(rightQuads[rightOffset + TripleIndex.OBJ_IDX])) {
+			return false;
+		}
 		System.arraycopy(seed, 0, scratch, 0, scratch.length);
 		if (HashJoinBatchCursor.bind(left.plan, leftQuads, leftOffset, scratch)
 				&& HashJoinBatchCursor.bind(right.plan, rightQuads, rightOffset, scratch)) {
@@ -1004,26 +1064,21 @@ final class MergeJoinBatchCursor implements BatchCursor {
 		if (!closed) {
 			closed = true;
 			draining = false;
-			if (rescan != null) {
-				rescan.close();
-				rescan = null;
-			}
-			if (probe != null) {
-				probe.close();
-				probe = null;
-			}
-			if (left.cursor != null) {
-				left.cursor.close();
-				left.cursor = null;
-			}
-			if (right.cursor != null) {
-				right.cursor.close();
-				right.cursor = null;
-			}
+			Throwable failure = KernelRuntime.closeResource(rescan, null);
+			failure = KernelRuntime.closeResource(probePosting, failure);
+			rescan = null;
+			failure = KernelRuntime.closeResource(probe, failure);
+			probe = null;
+			failure = KernelRuntime.closeResource(left.cursor, failure);
+			left.cursor = null;
+			failure = KernelRuntime.closeResource(right.cursor, failure);
+			right.cursor = null;
 			runQuads = null;
 			leftRunQuads = null;
 			seed = null;
 			scratch = null;
+			savedSlots = null;
+			KernelRuntime.rethrowCloseFailure(failure);
 		}
 	}
 }

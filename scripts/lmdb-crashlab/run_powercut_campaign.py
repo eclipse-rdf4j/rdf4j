@@ -297,7 +297,7 @@ def prepare_guest_inputs(root: Path, inputs: dict[str, Any], args: argparse.Name
         GUEST_DIR / "CrashPowerCutFixtures.java", GUEST_DIR / "CrashPowerCutWriterMain.java",
         GUEST_DIR / "CrashPowerCutOracleMain.java", GUEST_DIR / "powercut-writer-controller.py",
         GUEST_DIR / "boot-powercut-writer.sh", GUEST_DIR / "boot-powercut-recovery.sh",
-        GUEST_DIR / "bootstrap-user-data.yaml.in",
+        SCRIPT_DIR.parent / "java-vector-option.sh", GUEST_DIR / "bootstrap-user-data.yaml.in",
     ]
     source_hashes = {str(path): sha256_file(path) for path in sources}
     manifest = {

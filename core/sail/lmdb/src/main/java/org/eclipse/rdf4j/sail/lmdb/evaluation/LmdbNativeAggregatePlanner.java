@@ -47,6 +47,7 @@ import org.eclipse.rdf4j.query.algebra.Datatype;
 import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.EmptySet;
+import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
@@ -61,6 +62,7 @@ import org.eclipse.rdf4j.query.algebra.IsTriple;
 import org.eclipse.rdf4j.query.algebra.IsURI;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.MathExpr;
 import org.eclipse.rdf4j.query.algebra.MultiProjection;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.OrderElem;
@@ -75,6 +77,7 @@ import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.SubQueryValueOperator;
+import org.eclipse.rdf4j.query.algebra.Sum;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
@@ -121,6 +124,9 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbSubqueryKeyShapes;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.GraphScope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 @Experimental
 final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler {
@@ -582,6 +588,18 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if (arg == null) {
 			return alternatives.isEmpty() ? null : alternatives.getFirst().step();
 		}
+		ValuesObservation observation = null;
+		if ((arg instanceof MultiJoinPlan || arg instanceof JoinPlan)
+				&& havingCondition == null && aggregates.length == 1 && pendingAggregateExpressions.isEmpty()
+				&& QueryEvaluationUtility.isRepeatableWithinPreparation(group)
+				&& (aggregates[0].kind == AggKind.COUNT || aggregates[0].kind == AggKind.MAX
+						|| aggregates[0].kind == AggKind.MIN)) {
+			if (arg instanceof JoinPlan join && join.left instanceof ValuesPlan) {
+				observation = new ValuesObservation();
+			}
+			arg = selectiveValuesStart(arg,
+					aggregates[0].kind == AggKind.COUNT ? -1L : NativeSlotOrder.mask(groupSlots), observation);
+		}
 		if (havingCondition == null && inheritedFrameInputNames.isEmpty() && inheritedLateralFrameInputNames.isEmpty()
 				&& lateralFrameInputNames.isEmpty()) {
 			var groupedFold = LmdbNativeGroupedFold.tryCreate(group,
@@ -629,6 +647,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				prefixRun != null && prefixRun.distinctRuns, prefixRun == null ? null : prefixRun.runFilter,
 				prefixRun == null ? null : prefixRun.rootKindFilter,
 				prefixRun == null ? 0L : prefixRun.minRunCount, existsIntersection, havingCondition);
+		groupStep.valuesPrefix = observation == null ? null : observation.prefix;
 		groupStep.adjacencyAggregate = adjacencyAggregate;
 		groupStep.typeMatrix = typeMatrix;
 		groupStep.alternatives = List.copyOf(alternatives);
@@ -884,6 +903,10 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		for (int i = 0; i < orderElems.size(); i++) {
 			orderSlots[i] = slot(orderSourceNames[i]);
 			orderAscending[i] = orderElems.get(i).isAscending();
+		}
+		if (duplicateInsensitive && !orderElems.isEmpty() && pendingAggregateExpressions.isEmpty()
+				&& Arrays.equals(orderSlots, sourceSlots)) {
+			arg = selectiveValuesStart(arg, -1L, null);
 		}
 		if (distinct && !reduced && projection != null && orderSlots.length == 0
 				&& SlotPlan.encounterOrderReplaySafe(arg) && QueryEvaluationUtility.isRepeatableWithinPreparation(node)
@@ -1987,8 +2010,122 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		for (String name : subArg.getAssuredBindingNames()) {
 			assured |= 1L << slot(name);
 		}
-		return new NativeKeyedSubqueryJoinPlan(compiledProbe, subPlan, keyedProvider(subArg, key, subPlan), slot(key),
+		NativeKeyedSubqueryProvider provider = keyedProvider(subArg, key, subPlan);
+		SlotPlan cycle = thinGroupedCycle(join, subIsLeft ? rightArg : leftArg, subPlan, provider, key);
+		if (cycle != null) {
+			return cycle;
+		}
+		return new NativeKeyedSubqueryJoinPlan(compiledProbe, subPlan, provider, slot(key),
 				assured, join, subIsLeft);
+	}
+
+	/**
+	 * Restrict two independent grouped branches by the small, mandatory driver. The first group variable becomes a
+	 * lexical input to each branch. Both outputs retain both keys, so the second remains a join condition. The domain
+	 * sizes are cost gates only and never establish membership.
+	 */
+	private SlotPlan thinGroupedCycle(Join join, TupleExpr probe, NativeSubqueryPlan driver,
+			NativeKeyedSubqueryProvider provider, String key) {
+		if (!(provider instanceof LmdbKeyedAdjacencyCountProvider count) || !(probe instanceof Join pair)
+				|| terminalResultGroup == null || terminalResultGroup.getArg() != join
+				|| !terminalResultGroup.getGroupBindingNames().isEmpty()
+				|| terminalResultGroup.getGroupElements().size() != 1
+				|| !(terminalResultGroup.getGroupElements().get(0).getOperator() instanceof Sum sum)
+				|| !inheritedFrameInputNames.isEmpty()
+				|| !lateralFrameInputNames.isEmpty() || !inheritedLateralFrameInputNames.isEmpty()
+				|| context.getDataset() != null || source == null) {
+			return null;
+		}
+		// Keep frame setup bounded and decline if either population lacks a clear selectivity margin.
+		long keys = source.adjacencyKeyDomainCardinality(count.predicate(), count.keyIsSubject()).orElse(-1L);
+		if (keys <= 0 || keys > 64) {
+			return null;
+		}
+		Set<String> shared = new HashSet<>(pair.getLeftArg().getBindingNames());
+		shared.retainAll(pair.getRightArg().getBindingNames());
+		Set<String> counts = new HashSet<>(join.getBindingNames());
+		counts.removeAll(shared);
+		if (shared.size() != 2 || !shared.contains(key) || counts.size() != 3
+				|| !countProduct(sum.getArg(), counts) || !counts.isEmpty()
+				|| !groupedBranch(pair.getLeftArg(), shared, key, keys)
+				|| !groupedBranch(pair.getRightArg(), shared, key, keys)) {
+			return null;
+		}
+		String[] frame = { key };
+		SlotPlan first = compileNativeSubquery(pair.getLeftArg(), frame, Set.of());
+		SlotPlan second = compileNativeSubquery(pair.getRightArg(), frame, Set.of());
+		if (!(first instanceof NativeSubqueryPlan left) || !(second instanceof NativeSubqueryPlan right)
+				|| left.frameInputMask() != (1L << slot(key)) || right.frameInputMask() != left.frameInputMask()
+				|| SlotPlan.requiresPhysicalCells(left) || SlotPlan.requiresPhysicalCells(right)) {
+			return null;
+		}
+		// Both branches assure both grouping keys. Within one driver frame the second group key is unique.
+		// Keep the frame key in the indexed payload so binding still checks every shared output.
+		shared.remove(key);
+		int secondary = slot(shared.iterator().next());
+		var matches = new NativeKeyedSubqueryJoinPlan(left, right, new NativeKeyedSubqueryIndex(right), secondary,
+				left.assuredMask() | right.assuredMask(), pair, false);
+		return new JoinPlan(driver, matches);
+	}
+
+	// Reordering an exact integer sum of the three COUNT payloads cannot change encounter-sensitive results.
+	private static boolean countProduct(ValueExpr expr, Set<String> remaining) {
+		if (expr instanceof Var variable) {
+			return !variable.hasValue() && remaining.remove(variable.getName());
+		}
+		return expr instanceof MathExpr math && math.getOperator() == MathExpr.MathOp.MULTIPLY
+				&& countProduct(math.getLeftArg(), remaining) && countProduct(math.getRightArg(), remaining);
+	}
+
+	private boolean groupedBranch(TupleExpr expr, Set<String> shared, String key, long keys) {
+		if (!(expr instanceof Projection projection) || !projection.isSubquery()
+				|| projection.getProjectionContext() != null || projection.getInheritedGraphParameter() != null
+				|| projection.getProjectionElemList().getElements().size() != 3
+				|| projection.getProjectionElemList()
+						.getElements()
+						.stream()
+						.anyMatch(e -> e.getProjectionAlias().isPresent())) {
+			return false;
+		}
+		if (!(projection.getArg() instanceof Extension extension) || extension.getElements().size() != 1
+				|| !(extension.getArg() instanceof Group group) || !group.getGroupBindingNames().equals(shared)
+				|| group.getGroupElements().size() != 1
+				|| !(group.getGroupElements().get(0).getOperator() instanceof Count count)
+				|| count.isDistinct() || count.getArg() != null
+				|| !extension.getElements().get(0).getExpr().equals(count)
+				|| !extension.getElements().get(0).getName().equals(group.getGroupElements().get(0).getName())
+				|| !projection.getBindingNames().contains(group.getGroupElements().get(0).getName())) {
+			return false;
+		}
+		TupleExpr input = group.getArg();
+		if (input instanceof LeftJoin optional && optional.getCondition() == null
+				&& optional.getRightArg() instanceof StatementPattern pattern && ordinaryEdge(pattern)) {
+			input = optional.getLeftArg();
+		} else if (input instanceof Filter filter && filter.getCondition() instanceof Exists exists
+				&& exists.getSubQuery() instanceof StatementPattern pattern && ordinaryEdge(pattern)) {
+			input = filter.getArg();
+		}
+		if (!(input instanceof Join path) || !(path.getLeftArg() instanceof StatementPattern first)
+				|| !(path.getRightArg() instanceof StatementPattern second)
+				|| !ordinaryEdge(first) || !ordinaryEdge(second)
+				|| !path.getAssuredBindingNames().containsAll(shared)) {
+			return false;
+		}
+		StatementPattern start = first.getSubjectVar().getName().equals(key) ? first : second;
+		StatementPattern end = start == first ? second : first;
+		if (!start.getSubjectVar().getName().equals(key)
+				|| !start.getObjectVar().getName().equals(end.getSubjectVar().getName())
+				|| shared.contains(start.getObjectVar().getName()) || !shared.contains(end.getObjectVar().getName())) {
+			return false;
+		}
+		long predicate = idOf(start.getPredicateVar().getValue(), ValuePosition.PREDICATE);
+		return predicate != UNKNOWN && source.adjacencyKeyDomainCardinality(predicate, true).orElse(-1L) >= 16 * keys;
+	}
+
+	private static boolean ordinaryEdge(StatementPattern pattern) {
+		return pattern.getScope() == StatementPattern.Scope.DEFAULT_CONTEXTS && pattern.getContextVar() == null
+				&& pattern.getPredicateVar().hasValue() && !pattern.getSubjectVar().hasValue()
+				&& !pattern.getObjectVar().hasValue();
 	}
 
 	/** Lets the native compiler validate the physical operands of an eligible keyed join before choosing a host. */
@@ -2027,8 +2164,8 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	}
 
 	/**
-	 * The adjacency count provider when the subquery is a single-pattern {@code COUNT(DISTINCT)} over an unrestricted
-	 * dataset with a known predicate, otherwise the generic index.
+	 * The adjacency count provider when the subquery is a single-pattern {@code COUNT} over an unrestricted dataset
+	 * with a known predicate, otherwise the generic index.
 	 */
 	private NativeKeyedSubqueryProvider keyedProvider(TupleExpr subArg, String key, NativeSubqueryPlan subPlan) {
 		NativeKeyedSubqueryIndex generic = new NativeKeyedSubqueryIndex(subPlan);
@@ -2044,7 +2181,138 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if (predicate == UNKNOWN) {
 			return generic;
 		}
-		return new LmdbKeyedAdjacencyCountProvider(predicate, shape.keyIsSubject(), generic);
+		return new LmdbKeyedAdjacencyCountProvider(predicate, shape.keyIsSubject(), shape.distinct(), generic);
+	}
+
+	/**
+	 * Preserve the VALUES binding and row order. Compare visiting each incoming run with enumerating a smaller
+	 * fixed-object run per VALUES row and probing the original pattern fully bound. Degrees only price work.
+	 */
+	private SlotPlan selectiveValuesStart(SlotPlan plan, long preservedGroups, ValuesObservation observation) {
+		// A nonflattenable suffix (e.g., UNION) still receives exactly the same bindings. Do not cross it.
+		if (preservedGroups == -1L && plan instanceof JoinPlan root && root.left instanceof ValuesPlan values
+				&& root.right instanceof JoinPlan body && body.right instanceof JoinPlan rest
+				&& rest.right instanceof UnionPlan && SlotPlan.discardable(rest.right)
+				&& SlotPlan.encounterOrderReplaySafe(rest.right)
+				&& body.left instanceof FilterPlan filter && filter.arg instanceof PatternPlan run
+				&& filter.filterMask >= 0 && filter.filter.capabilities().effects() == EffectClass.PURE
+				&& filter.filter.capabilities().replaySafe()
+				&& !filter.filter.capabilities().requiresCompleteReads()
+				&& (filter.groupedReadMask() & ~run.producedMask()) == 0
+				&& rest.left instanceof PatternPlan anchor && prefersSubjectStart(values, run, anchor, observation)) {
+			return new JoinPlan(root.left, new JoinPlan(anchor, new JoinPlan(filter, rest.right)));
+		}
+		if (!(plan instanceof MultiJoinPlan join) || join.children.length < 3
+				|| !(join.children[0] instanceof ValuesPlan values) || !(join.children[1] instanceof PatternPlan run)) {
+			return plan;
+		}
+		for (int index = 2; index < join.children.length; index++) {
+			if (!(join.children[index] instanceof PatternPlan anchor) || !anchor.plainPredicate()) {
+				return plan;
+			}
+			if (!anchor.s.hasSlot() || anchor.s.slot != run.s.slot || !anchor.o.isConstant()) {
+				continue;
+			}
+			for (MaskedFilter filter : join.filters) {
+				var capabilities = filter.filter.capabilities();
+				if (capabilities.effects() != EffectClass.PURE || !capabilities.replaySafe()
+						|| capabilities.requiresCompleteReads() || filter.mask < 0
+						|| (capabilities.groupedReadMask(filter.mask) & ~filter.mask) != 0) {
+					return plan;
+				}
+			}
+			// An extremum may keep the first representative of a tie. Swapping adjacent fully grouped
+			// patterns preserves the entire input sequence within each group, including context copies.
+			if (preservedGroups != -1L && (index != 2 || (run.producedMask() & ~preservedGroups) != 0)
+					|| !prefersSubjectStart(values, run, anchor, null)) {
+				return plan;
+			}
+			SlotPlan[] order = join.children.clone();
+			System.arraycopy(order, 1, order, 2, index - 1);
+			order[1] = anchor;
+			return new MultiJoinPlan(order, join.filters);
+		}
+		return plan;
+	}
+
+	/** One planning call only. A partial read or an inverted join never publishes a prefix estimate. */
+	private static final class ValuesObservation {
+		NativeGroupStep.ValuesPrefix prefix;
+	}
+
+	private boolean prefersSubjectStart(ValuesPlan values, PatternPlan run, PatternPlan anchor,
+			ValuesObservation observation) {
+		if (values.exactFilterRewrite || !values.bindsAllSlotsEveryRow || values.rows.length > 16
+				|| values.rows.length < 2 || !run.plainPredicate() || !run.s.hasSlot() || !run.o.hasSlot()
+				|| values.producedMask() != 1L << run.o.slot || !anchor.plainPredicate()
+				|| !anchor.s.hasSlot() || anchor.s.slot != run.s.slot || !anchor.o.isConstant()) {
+			return false;
+		}
+		long roots = anchor.population.objectDegree();
+		if (roots <= 0) {
+			return false;
+		}
+		double threshold = roots * (1D + LmdbNativeWork.SEEK) * values.rows.length;
+		if (run.population.predicateRows() <= threshold) {
+			return false;
+		}
+		for (int i = 0; i < values.rows.length; i++) {
+			ValuesRow entry = values.rows[i];
+			if (entry.slots.length != 1 || entry.slots[0] != run.o.slot || entry.values[0] <= 0
+					|| ValueIds.termKind(entry.values[0]) != ValueIds.TERM_KIND_IRI) {
+				return false;
+			}
+			for (int j = 0; j < i; j++) {
+				if (values.rows[j].values[0] == entry.values[0]) {
+					return false;
+				}
+			}
+		}
+		var metadata = source.accessMetadata();
+		var scope = metadata == null ? null : metadata.scope();
+		if (scope == null) {
+			return false;
+		}
+		var request = new StorageRequest(UNKNOWN, run.p.constant, UNKNOWN, UNKNOWN, false, GraphScope.QUADS, null,
+				null);
+		// One quote at the query root. Reserve the complete small domain before accessing any mapped
+		// keys. No per-key cache, and no reads once the observed lower bound already beats the probe cost.
+		var budget = PlanningBudget.forEvaluation(0);
+		if (!budget.inspectDegreeRun(values.rows.length)) {
+			return false;
+		}
+		if (observation == null) {
+			// Every key outside the distinct VALUES domain owns at least one row. If even the
+			// remaining rows cannot pay for inversion, avoid touching the mapped runs altogether.
+			// A requested prefix observation still needs the actual degrees, not a bound.
+			var census = metadata.statistics(request);
+			long rows = census.rows().orElse(-1L);
+			long keys = census.distinctKeys().orElse(-1L);
+			if (census.evidence() == NativeLmdbQuerySource.AccessEvidence.SNAPSHOT_EXACT
+					&& rows == run.population.predicateRows() && keys > values.rows.length && keys <= rows
+					&& rows - (keys - values.rows.length) <= threshold && metadata.scope() == scope) {
+				return false;
+			}
+		}
+		double total = 0D;
+		for (ValuesRow entry : values.rows) {
+			if (budget.expired() || metadata.scope() != scope) {
+				return false;
+			}
+			long degree = metadata.degree(request, entry.values[0]).exact().orElse(-1L);
+			if (degree < 0) {
+				return false;
+			}
+			total += degree;
+			threshold -= degree;
+			if (threshold < 0) {
+				return true;
+			}
+		}
+		if (observation != null) {
+			observation.prefix = new NativeGroupStep.ValuesPrefix(scope, values, run, total);
+		}
+		return false;
 	}
 
 	/**

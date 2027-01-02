@@ -267,6 +267,57 @@ class LmdbNativeWeightedTreeTest {
 	}
 
 	@Test
+	void repeatedTerminalDegreesKeepExactSpillsAndQuadWeights() {
+		long[] degrees = { 0, 254, 255, 256, 257 };
+		long[] ids = new long[8192];
+		long expected = 0;
+		for (int i = 0; i < ids.length / 2; i++) {
+			ids[2 * i] = ids[2 * i + 1] = ((long) (i + 1) << 7) | 2L;
+			expected += 2 * (i < degrees.length ? degrees[i] : 3);
+		}
+		var child = mock(NativeAdjacency.class);
+		var probes = new AtomicInteger();
+		when(child.findBatch(any(), anyInt(), anyInt(), any(), anyInt())).thenAnswer(call -> {
+			long[] keys = call.getArgument(0);
+			int n = call.getArgument(2);
+			long[] handles = call.getArgument(3);
+			probes.addAndGet(n);
+			int found = 0;
+			for (int i = 0; i < n; i++) {
+				handles[i] = keys[i] == ids[0] ? NativeAdjacency.NOT_FOUND : keys[i];
+				if (handles[i] > 0) {
+					found++;
+				}
+			}
+			return found;
+		});
+		when(child.size(anyLong())).thenAnswer(call -> {
+			int i = (int) (call.<Long>getArgument(0) >>> 7) - 1;
+			return i < degrees.length ? degrees[i] : 3L;
+		});
+		try (var parent = pairedRoot(mock(NativeAdjacency.KeyRunCursor.class), ids, ids.length);
+				var tail = new WeightedTreeCursor(child, null)) {
+			assertThat(parent.range(0L, -1L)).isTrue();
+			for (int pass = 0; pass < 3; pass++) {
+				assertThat(parent.sumDegrees(7, tail, false)).isEqualTo(expected);
+			}
+			probes.set(0);
+			assertThat(parent.sumDegrees(7, tail, false)).isEqualTo(expected);
+			assertThat(probes.get()).isLessThanOrEqualTo(3);
+			assertThat(tail.degree(ids[0])).isZero();
+			assertThat(tail.degree(ids[2])).isEqualTo(254);
+			verify(child, never()).find(anyLong());
+
+			// A different tag, a hole in the window, and the first position outside must all probe.
+			for (long key : new long[] { ids[0] + 1, ids[0] + (5000L << 7), ids[0] + (8192L << 7) }) {
+				when(child.find(key)).thenReturn(NativeAdjacency.NOT_COVERED);
+				assertThatThrownBy(() -> tail.degree(key)).isInstanceOf(WeightedTreeCursor.Uncovered.class);
+				verify(child).find(key);
+			}
+		}
+	}
+
+	@Test
 	void uncoveredTerminalDegreeIsNeverCachedAsAbsent() {
 		var child = mock(NativeAdjacency.class);
 		when(child.findBatch(any(), anyInt(), anyInt(), any(), anyInt())).thenAnswer(call -> {
@@ -283,6 +334,69 @@ class LmdbNativeWeightedTreeTest {
 					.isInstanceOf(WeightedTreeCursor.Uncovered.class);
 			assertThatThrownBy(() -> tail.degree(130)).isInstanceOf(WeightedTreeCursor.Uncovered.class);
 		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void orderedGapKeepsUnsignedSuccessorAndWorkerCut(boolean seekable) {
+		var view = mock(NativeAdjacency.class);
+		var initial = mock(NativeAdjacency.KeyRunCursor.class);
+		var resumed = mock(NativeAdjacency.KeyRunCursor.class);
+		long missing = Long.MIN_VALUE;
+		long hit = missing + 2;
+		long cut = missing + 2048;
+		when(view.supportsKeyWindowSeek()).thenReturn(seekable);
+		when(view.lowerBoundKeyOrdinal(cut)).thenReturn(2048L);
+		when(view.lowerBoundKeyOrdinal(missing)).thenReturn(1024L);
+		when(view.openKeyRunCursor(0L, 2048L)).thenReturn(initial);
+		when(view.openKeyRunCursor(1024L, 2048L)).thenReturn(resumed);
+		var index = new AtomicInteger();
+		when(initial.nextKey()).thenAnswer(call -> {
+			int i = index.getAndIncrement();
+			return i == 2048 ? -1L : i < 1024 ? i + 1L : hit + i - 1024;
+		});
+		var suffix = new AtomicInteger();
+		when(resumed.nextKey()).thenAnswer(call -> hit + suffix.getAndIncrement());
+		when(initial.runSize()).thenReturn(3L);
+		when(resumed.runSize()).thenReturn(3L);
+		var work = new WeightedTreeCursor.Work();
+		try (var cursor = new WeightedTreeCursor(view, null, work)) {
+			assertThat(cursor.range(0, cut)).isTrue();
+			assertThat(cursor.bind(missing)).isZero();
+			assertThat(cursor.bind(hit)).isEqualTo(3);
+			assertThat(cursor.bind(hit)).isEqualTo(3);
+			assertThat(cursor.bind(cut)).isZero();
+			assertThat(cursor.bind(cut + 1)).isZero();
+			assertThat(work.seeks).isEqualTo(seekable ? 2 : 0);
+			assertThat(work.runKeys).isEqualTo(seekable ? 513 : 2048);
+		}
+		verify(initial).close();
+		verify(resumed, times(seekable ? 1 : 0)).close();
+		verify(view, times(seekable ? 1 : 0)).lowerBoundKeyOrdinal(missing);
+	}
+
+	@Test
+	void cancelledGapDoesNotOpenTheNextWindow() {
+		var signal = KernelCancellation.forOrdinaryExecution(null, null, null);
+		var view = mock(NativeAdjacency.class);
+		var initial = mock(NativeAdjacency.KeyRunCursor.class);
+		when(view.supportsKeyWindowSeek()).thenReturn(true);
+		when(view.keyCount()).thenReturn(4096L);
+		when(view.openKeyRunCursor(eq(0L), eq(4096L), any(Runnable.class))).thenReturn(initial);
+		var index = new AtomicInteger();
+		when(initial.nextKey()).thenAnswer(call -> {
+			int key = index.incrementAndGet();
+			if (key == 256) {
+				signal.cancel();
+			}
+			return (long) key;
+		});
+		try (var cursor = new WeightedTreeCursor(view, signal)) {
+			assertThat(cursor.range(0, -1)).isTrue();
+			assertThatThrownBy(() -> cursor.bind(4096)).isInstanceOf(KernelCancelledException.class);
+		}
+		verify(view, never()).lowerBoundKeyOrdinal(anyLong());
+		verify(initial).close();
 	}
 
 	@ParameterizedTest
@@ -338,9 +452,15 @@ class LmdbNativeWeightedTreeTest {
 			return n;
 		});
 		when(child.size(anyLong())).thenReturn(3L);
-		try (var parent = new WeightedTreeCursor(view, null); var tail = new WeightedTreeCursor(child, null)) {
+		var work = new WeightedTreeCursor.Work();
+		try (var parent = new WeightedTreeCursor(view, null, work);
+				var tail = new WeightedTreeCursor(child, null, work)) {
 			assertThat(parent.range(0L, -1L)).isTrue();
 			assertThat(parent.sumDegrees(7L, tail, false)).isEqualTo(3072L);
+			assertThat(work.runKeys).isOne();
+			assertThat(work.fiberEntries).isEqualTo(512);
+			assertThat(work.probes).isEqualTo(512);
+			assertThat(work.neighborReads).isZero();
 			verify(runs, never()).neighborAt(anyLong());
 		}
 	}
@@ -501,5 +621,75 @@ class LmdbNativeWeightedTreeTest {
 			return copied;
 		});
 		return new WeightedTreeCursor(view, null);
+	}
+
+	@Test
+	void pairedSmallRootsMergeOnceAcrossContextsAndReplay() {
+		var a = mock(NativeAdjacency.KeyRunCursor.class);
+		var b = mock(NativeAdjacency.KeyRunCursor.class);
+		long[] left = { 2, 4, 8, 8, Long.MIN_VALUE, Long.MIN_VALUE };
+		long[] right = { 8, 8, 8, 12, Long.MIN_VALUE };
+		try (var edge = pairedRoot(a, left, left.length); var pair = pairedRoot(b, right, right.length)) {
+			shortCopy(a, left);
+			shortCopy(b, right);
+			assertThat(edge.range(0L, -1L)).isTrue();
+			assertThat(pair.range(0L, -1L)).isTrue();
+			for (int pass = 1; pass <= 2; pass++) {
+				edge.bind(7L);
+				pair.bind(7L);
+				assertThat(edge.next(pair)).isTrue();
+				assertThat(edge.neighbor()).isEqualTo(8L);
+				assertThat(edge.weight()).isEqualTo(2L);
+				assertThat(pair.weight()).isEqualTo(3L);
+				assertThat(edge.next(pair)).isTrue();
+				assertThat(edge.neighbor()).isEqualTo(Long.MIN_VALUE);
+				assertThat(edge.weight()).isEqualTo(2L);
+				assertThat(pair.weight()).isOne();
+				assertThat(edge.next(pair)).isFalse();
+				verify(a, times(pass)).copyNeighbors(eq(0L), eq(left.length), any(), eq(0));
+				verify(b, times(pass)).copyNeighbors(eq(0L), eq(right.length), any(), eq(0));
+			}
+			verify(a, never()).neighborAt(anyLong());
+			verify(b, never()).neighborAt(anyLong());
+		}
+	}
+
+	private static void shortCopy(NativeAdjacency.KeyRunCursor runs, long[] ids) {
+		when(runs.copyNeighbors(eq(0L), eq(ids.length), any(), eq(0))).thenAnswer(call -> {
+			long[] target = call.getArgument(2);
+			System.arraycopy(ids, 0, target, 0, ids.length);
+			return ids.length;
+		});
+	}
+
+	@Test
+	void partialRightCopyFallsBackAndCanRebindMidRun() {
+		var a = mock(NativeAdjacency.KeyRunCursor.class);
+		var b = mock(NativeAdjacency.KeyRunCursor.class);
+		long[] left = { 3, 7, 7 };
+		long[] right = { 3, 3, 7 };
+		try (var edge = pairedRoot(a, left, left.length); var pair = pairedRoot(b, right, right.length)) {
+			shortCopy(a, left);
+			when(b.copyNeighbors(eq(0L), eq(right.length), any(), eq(0))).thenAnswer(call -> {
+				long[] target = call.getArgument(2);
+				target[0] = right[0];
+				return 1;
+			});
+			assertThat(edge.range(0L, -1L)).isTrue();
+			assertThat(pair.range(0L, -1L)).isTrue();
+			for (int pass = 0; pass < 2; pass++) {
+				edge.bind(7L);
+				pair.bind(7L);
+				assertThat(edge.next(pair)).isTrue();
+				assertThat(edge.neighbor()).isEqualTo(3L);
+				assertThat(pair.weight()).isEqualTo(2L);
+			}
+			assertThat(edge.next(pair)).isTrue();
+			assertThat(edge.neighbor()).isEqualTo(7L);
+			assertThat(edge.weight()).isEqualTo(2L);
+			assertThat(pair.weight()).isOne();
+			assertThat(edge.next(pair)).isFalse();
+			verify(b, times(2)).copyNeighbors(eq(0L), eq(right.length), any(), eq(0));
+		}
 	}
 }

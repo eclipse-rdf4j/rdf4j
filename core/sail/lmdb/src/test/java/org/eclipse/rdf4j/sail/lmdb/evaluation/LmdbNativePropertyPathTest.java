@@ -323,6 +323,50 @@ public class LmdbNativePropertyPathTest {
 	}
 
 	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "false")
+	void repeatedBoundPathReusesExistenceProof() throws Exception {
+		addRepeatedStartDrivers(3);
+		// Give the unreachable target predecessors outside the driver's component.
+		// Otherwise the cheapest plan enumerates the empty reverse path once.
+		try (var conn = repository.getConnection()) {
+			var vf = conn.getValueFactory();
+			for (int i = 0; i < 8; i++) {
+				conn.add(vf.createIRI(EX, "other" + i), vf.createIRI(EX, "p"), vf.createIRI(EX, "qOnlyObject"));
+			}
+		}
+		assertThat(((LmdbStore) repository.getSail()).awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+		for (String target : List.of("ex:e", "ex:qOnlyObject")) {
+			String query = q("SELECT ?driver WHERE { ?driver ex:start ?start . ?start ex:p+ " + target + " . }");
+			assertSameAsGeneric(query);
+			String rendered = withProperty(PATH_MEMO_ENABLED, "true", () -> telemetry(query));
+			assertThat(rendered).contains("nativePathExistenceSearchesActual=1")
+					.contains("nativePathMemoHitsActual=2")
+					.contains("nativePathMemoMissesActual=1")
+					.contains("nativePathMemoReleasedEntriesActual=1");
+			assertThat(withProperty(PATH_MEMO_MAX_VALUES, "0", () -> telemetry(query)))
+					.doesNotContain("nativePathMemoHitsActual=");
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "false")
+	void repeatedOccupationAcrossPeopleSharesPathSearch() throws Exception {
+		addRepeatedStartDrivers(3);
+		try (var conn = repository.getConnection()) {
+			var vf = conn.getValueFactory();
+			for (int i = 1; i <= 3; i++) {
+				conn.add(vf.createIRI(EX, "driver" + i), vf.createIRI(EX, "born"), vf.createIRI(EX, "city"));
+			}
+		}
+		assertThat(((LmdbStore) repository.getSail()).awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+		String query = q("SELECT ?driver WHERE { VALUES ?city { ex:city } "
+				+ "?driver ex:born ?city ; ex:start/ex:p+ ex:e . }");
+		assertSameAsGeneric(query);
+		assertThat(rows(query)).hasSize(3);
+		assertThat(telemetry(query)).contains("nativePathMemoHitsActual=2");
+	}
+
+	@Test
 	public void repeatedDrivingStartRunsOneTraversal() {
 		addRepeatedStartDrivers(3);
 		String query = repeatedStartQuery();
@@ -941,6 +985,202 @@ public class LmdbNativePropertyPathTest {
 			assertThat(source.pathStepCalls).hasValue(0);
 		} finally {
 			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = PATH_MEMO_ENABLED, value = "true")
+	void repeatedNegativePathsPollCancellation() throws Exception {
+		var owner = new NativeCancellationToken();
+		var source = partialSource(new long[][] { { 10, 20 } }, 0);
+		var layout = new NativeSlotLayout(Map.of("start", 0, "target", 1), null);
+		layout.freeze(List.of("start", "target"));
+		var row = new RowState(source, layout, new QueryBindingSet(), null, null, owner);
+		var left = new RowCursor() {
+			int count;
+
+			@Override
+			public boolean next() {
+				if (++count == 2) {
+					owner.requestCancellation();
+				}
+				row.slots[0] = 10;
+				row.recomputeBoundMask();
+				return count <= 5000;
+			}
+
+			@Override
+			public void close() {
+			}
+		};
+		var step = new PatternPlan(Term.slot(0), Term.constant(PathGraphSource.PREDICATE), Term.slot(1),
+				Term.unbound(), ContextConstraint.UNRESTRICTED, false, source.edges.length);
+		var path = new PathPlan(step, 0, NativeLmdbQuerySource.UNKNOWN_ID, -1, 30,
+				TripleIndex.SUBJ_IDX, TripleIndex.OBJ_IDX, false);
+		try (var cursor = new JoinCursor(left, path, row, 1L)) {
+			assertThatThrownBy(cursor::next).isInstanceOfSatisfying(KernelQueryCancelledException.class,
+					cancelled -> assertThat(cancelled.origin()).isSameAs(owner));
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = PATH_MEMO_ENABLED, value = "true")
+	void enclosingPathMemoRetainsSingleSourceTraversals() throws Exception {
+		var source = partialSource(new long[][] { { 10, 20 } }, 0);
+		var layout = new NativeSlotLayout(Map.of("start", 0, "target", 1), null);
+		layout.freeze(List.of("start", "target"));
+		var row = new RowState(source, layout, new QueryBindingSet(), null, null, new NativeCancellationToken());
+		var step = new PatternPlan(Term.slot(0), Term.constant(PathGraphSource.PREDICATE), Term.slot(1),
+				Term.unbound(), ContextConstraint.UNRESTRICTED, false, source.edges.length);
+		var path = new PathPlan(step, 0, NativeLmdbQuerySource.UNKNOWN_ID, -1, 20,
+				TripleIndex.SUBJ_IDX, TripleIndex.OBJ_IDX, false);
+		var memo = PathResultMemo.tryCreate(path, row);
+		try {
+			for (int i = 0; i < 2; i++) {
+				row.slots[0] = NativeLmdbQuerySource.UNKNOWN_ID;
+				row.recomputeBoundMask();
+				try (var cursor = path.open(row)) {
+					assertThat(cursor.next()).isTrue();
+					assertThat(row.slots[0]).isEqualTo(10);
+					assertThat(cursor.next()).isFalse();
+				}
+			}
+			assertThat(memo.hits).isEqualTo(1);
+		} finally {
+			memo.close();
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = PATH_MEMO_ENABLED, value = "true")
+	void cancelledPathMemoGrowthPreservesEarlierResults() {
+		var owner = new NativeCancellationToken();
+		var source = partialSource(new long[][] { { 10, 20 } }, 0);
+		var layout = new NativeSlotLayout(Map.of("start", 0, "target", 1), null);
+		layout.freeze(List.of("start", "target"));
+		var row = new RowState(source, layout, new QueryBindingSet(), null, null, owner);
+		var path = pathPlan(source);
+		var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+		var memo = PathResultMemo.tryCreate(path, row);
+		try {
+			for (int i = 1; i <= 1536; i++) {
+				assertThat(memo.store(path, PathCursor.MODE_FORWARD, i, new long[] { i + 1 }, 1)).isTrue();
+			}
+			long retained = ledger.usedBytes();
+			assertThat(retained).isPositive();
+			owner.requestCancellation();
+			assertThatThrownBy(() -> memo.store(path, PathCursor.MODE_FORWARD, 1537, new long[] { 1538 }, 1))
+					.isInstanceOfSatisfying(KernelQueryCancelledException.class,
+							cancelled -> assertThat(cancelled.origin()).isSameAs(owner));
+			assertThat(ledger.usedBytes()).isEqualTo(retained);
+			assertThat(memo.size).isEqualTo(1536);
+			assertThat(memo.lookup(path, PathCursor.MODE_FORWARD, 1537)).isNull();
+			for (int i = 1; i <= 1536; i++) {
+				assertThat(memo.lookup(path, PathCursor.MODE_FORWARD, i)).containsExactly(i + 1L);
+			}
+		} finally {
+			memo.close();
+			assertThat(ledger.usedBytes()).isZero();
+			row.memoryScope.close();
+		}
+		assertThat(memo.storedValues).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = PATH_MEMO_ENABLED, value = "true")
+	void fixedEndMissesRespectQueryBudget() throws Exception {
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		var manager = LmdbQueryMemoryManager.createForTesting(1024, 1024);
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		try {
+			var source = partialSource(new long[][] { { 10, 20 } }, 0);
+			var layout = new NativeSlotLayout(Map.of("start", 0, "target", 1), null);
+			layout.freeze(List.of("start", "target"));
+			var row = new RowState(source, layout, new QueryBindingSet(), null, null, new NativeCancellationToken());
+			var step = new PatternPlan(Term.slot(0), Term.constant(PathGraphSource.PREDICATE), Term.slot(1),
+					Term.unbound(), ContextConstraint.UNRESTRICTED, false, source.edges.length);
+			var path = new PathPlan(step, 0, NativeLmdbQuerySource.UNKNOWN_ID, -1, 30,
+					TripleIndex.SUBJ_IDX, TripleIndex.OBJ_IDX, false);
+			var memo = PathResultMemo.tryCreate(path, row);
+			try {
+				for (int pass = 0; pass < 2; pass++) {
+					for (int i = 0; i < 4096; i++) {
+						row.slots[0] = 128L * (1 + i) + 2;
+						row.recomputeBoundMask();
+						try (var cursor = path.open(row)) {
+							assertThat(cursor.next()).isFalse();
+						}
+					}
+				}
+				assertThat(memo.hits).isPositive();
+				assertThat(memo.bypasses).isPositive();
+				assertThat(memo.stores).isLessThan(4096);
+				long keysOnly = (long) memo.starts.length * Long.BYTES;
+				assertThat(keysOnly).isLessThanOrEqualTo(manager.perQueryMaxBytes());
+				assertThat(manager.usedBytes()).isGreaterThan(keysOnly);
+			} finally {
+				memo.close();
+				assertThat(manager.usedBytes()).isZero();
+				row.memoryScope.close();
+			}
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = PATH_MEMO_ENABLED, value = "true")
+	void pathMemoPricesCopiesAndOverlappingTablesBeforeGrowth() {
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		try {
+			for (int limit : new int[] { 1, 1024, 2048 }) {
+				var manager = LmdbQueryMemoryManager.createForTesting(limit, limit);
+				LmdbNativeHashJoin.queryMemoryOverride = manager;
+				var source = partialSource(new long[][] { { 10, 20 } }, 0);
+				var layout = new NativeSlotLayout(Map.of("start", 0, "target", 1), null);
+				layout.freeze(List.of("start", "target"));
+				var row = new RowState(source, layout, new QueryBindingSet(), null, null,
+						new NativeCancellationToken());
+				var path = pathPlan(source);
+				var memo = PathResultMemo.tryCreate(path, row);
+				try {
+					int direction = PathCursor.MODE_FORWARD;
+					if (limit == 1) {
+						assertThat(memo.store(path, direction, 1, new long[] { 2 }, 1)).isFalse();
+						assertThat(memo.starts).isNull();
+						continue;
+					}
+					for (int i = 1; i <= 12; i++) {
+						assertThat(memo.store(path, direction, i, new long[] { i + 1 }, 1)).isTrue();
+					}
+					long before = manager.usedBytes();
+					assertThat(before).isGreaterThan(12L * Long.BYTES);
+					// A 32-slot replacement fits by itself under 1 KiB but not alongside the old table.
+					boolean grew = memo.store(path, direction, 13, new long[] { 14 }, 1);
+					assertThat(grew).isEqualTo(limit == 2048);
+					if (grew) {
+						assertThat(manager.peakUsedBytes()).isGreaterThan(manager.usedBytes());
+					} else {
+						assertThat(manager.usedBytes()).isEqualTo(before);
+						assertThat(memo.lookup(path, direction, 13)).isNull();
+					}
+					long retained = manager.usedBytes();
+					assertThat(memo.store(path, direction, 14, new long[512], 512)).isFalse();
+					assertThat(manager.usedBytes()).isEqualTo(retained);
+					for (int i = 1; i <= 12; i++) {
+						assertThat(memo.lookup(path, direction, i)).containsExactly(i + 1L);
+					}
+				} finally {
+					memo.close();
+					assertThat(manager.usedBytes()).isZero();
+					row.memoryScope.close();
+				}
+			}
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
 		}
 	}
 

@@ -35,6 +35,18 @@ JVM_ARGS=(
   "-Dlogging.config=${LOGGING_CONFIG}"
 )
 
+# An explicit addition can expand a caller's limited module graph. Check even the
+# options we unset in the probe subshell so agents run only in the server JVM.
+case " ${RDF4J_JAVA_OPTS:-} ${JAVA_OPTS:-} ${JAVA_TOOL_OPTIONS:-} ${_JAVA_OPTIONS:-} ${JDK_JAVA_OPTIONS:-} " in
+  *--limit-modules*|*" --add-modules=jdk.incubator.vector "*|*" --add-modules jdk.incubator.vector "*) ;;
+  *)
+    if (unset JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS
+        "${JAVA_CMD}" --describe-module jdk.incubator.vector) >/dev/null 2>&1; then
+      JVM_ARGS+=("--add-modules=jdk.incubator.vector")
+    fi
+    ;;
+esac
+
 if [[ -n "${RDF4J_JAVA_OPTS:-}" ]]; then
   # shellcheck disable=SC2206
   EXTRA_OPTS=(${RDF4J_JAVA_OPTS})

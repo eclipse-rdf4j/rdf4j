@@ -37,6 +37,7 @@ import java.util.function.Consumer;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.iteration.IterationWrapper;
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -60,6 +61,43 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbRepositoryObservedReadTest {
 	private static final String QUERY = "SELECT ?s ?value WHERE { ?s <urn:observed-read:p> ?value }";
+
+	@Test
+	void snapshotPullsRespectRepeatedAvailabilityAndIndependentCursors(@TempDir File directory) {
+		var store = new ObservedStore(directory);
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			seed(connection, 513);
+			connection.begin(IsolationLevels.SNAPSHOT);
+			var query = connection.prepareTupleQuery(QUERY);
+			var delivered = new HashSet<Integer>();
+			try (var outer = query.evaluate()) {
+				for (int i = 0; i < 513; i++) {
+					if ((i & 1) == 0) {
+						assertTrue(outer.hasNext());
+						assertTrue(outer.hasNext());
+					}
+					if (i == 256) {
+						try (var inner = query.evaluate()) {
+							assertTrue(inner.hasNext());
+							assertEquals(2, inner.next().size());
+						}
+					}
+					var row = outer.next();
+					int id = Integer.parseInt(row.getValue("value").stringValue());
+					assertEquals("urn:observed-read:s" + id, row.getValue("s").stringValue());
+					assertTrue(delivered.add(id));
+					assertEquals(0, store.activeReads.get());
+				}
+				assertFalse(outer.hasNext());
+				assertFalse(outer.hasNext());
+			}
+			assertEquals(513, delivered.size());
+			connection.rollback();
+		} finally {
+			repository.shutDown();
+		}
+	}
 
 	@Test
 	void repositoryPreparesEachObservedRowUnderOneReadActivation(@TempDir File directory) {

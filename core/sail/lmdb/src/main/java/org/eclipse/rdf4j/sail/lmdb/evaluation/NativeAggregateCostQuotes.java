@@ -179,8 +179,14 @@ final class NativeAggregateCostQuotes {
 			estimate = proposal.directTimingQuote();
 		}
 		if (producer == null && partial == null && (physical != null || representation != null)) {
-			if (!estimate.workEvidence().isComplete() && proposal.costQuote() != null
-					&& proposal.costQuote().hasExpectedWork()) {
+			// A typed ordered join certifies the actual group boundary and rechecks its input order.
+			// Its sequential execution profile can price a prefix even without a physical row ceiling.
+			// Keep the incomplete evidence so this estimate never becomes a pruning bound.
+			boolean modeledPrefix = actual != null && actual.producer() instanceof NativeTypedGroupingProducer
+					&& actual.input() instanceof MultiJoinPlan && physical != null && !fullConcat
+					&& physical.quote().hasExpectedWork();
+			if (!estimate.workEvidence().isComplete() && (modeledPrefix
+					|| proposal.costQuote() != null && proposal.costQuote().hasExpectedWork())) {
 				// The aggregate extends the executable's profile with reduction and output work. This
 				// remains a model even when the input grain cannot certify a physical ceiling.
 				proposal.withCostQuote(estimate.quote());

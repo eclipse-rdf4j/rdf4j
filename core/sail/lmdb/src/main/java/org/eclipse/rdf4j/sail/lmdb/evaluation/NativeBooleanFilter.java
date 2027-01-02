@@ -17,6 +17,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.memoReadMask;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.safeResourceId;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.slotsOf;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSliceMath.saturatingAdd;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -39,7 +40,9 @@ import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 @Experimental
 interface NativeBooleanFilter {
@@ -225,6 +228,14 @@ final class PlannedNativeBooleanFilter implements NativeBooleanFilter {
  */
 @Experimental
 final class NativeValueOutcomeBooleanFilter implements NativeBooleanFilter {
+	// A missing dictionary ID need not mean a missing numeric match. Keep the query operands
+	// for range proofs while retaining the semantic evaluator for residuals and fallback.
+	record ConstantMembership(int slot, Value[] values, boolean language) {
+	}
+
+	final ConstantMembership membership;
+	final LmdbNativePredicateProof.InputProof fieldMembership;
+
 	/** The shared evaluator (compile-once mode); null in per-evaluation mode. */
 	private final NativeBindingSetValueEvaluator evaluator;
 	private final long readMask;
@@ -235,6 +246,18 @@ final class NativeValueOutcomeBooleanFilter implements NativeBooleanFilter {
 	private volatile NativeBindingSetValueEvaluator sharedFallback;
 
 	NativeValueOutcomeBooleanFilter(NativeBindingSetValueEvaluator evaluator, long readMask) {
+		this(evaluator, readMask, null);
+	}
+
+	NativeValueOutcomeBooleanFilter(NativeBindingSetValueEvaluator evaluator, long readMask,
+			ConstantMembership membership) {
+		this(evaluator, readMask, membership, null);
+	}
+
+	NativeValueOutcomeBooleanFilter(NativeBindingSetValueEvaluator evaluator, long readMask,
+			ConstantMembership membership, LmdbNativePredicateProof.InputProof fieldMembership) {
+		this.fieldMembership = fieldMembership;
+		this.membership = membership;
 		this.evaluator = evaluator;
 		this.readMask = readMask;
 		this.descriptor = null;
@@ -251,6 +274,8 @@ final class NativeValueOutcomeBooleanFilter implements NativeBooleanFilter {
 	NativeValueOutcomeBooleanFilter(GenericSubplanDescriptor descriptor,
 			Function<NativeExecutionContext, NativeBindingSetValueEvaluator> perEvaluationCompile,
 			Supplier<NativeBindingSetValueEvaluator> sharedFallbackCompile, long readMask) {
+		this.fieldMembership = null;
+		this.membership = null;
 		this.evaluator = null;
 		this.readMask = readMask;
 		this.descriptor = descriptor;
@@ -361,9 +386,9 @@ final class RecordingNativeBooleanFilter implements NativeBooleanFilter {
 
 	private boolean record(boolean accepted, long rows) {
 		if (accepted) {
-			localPassed += rows;
+			localPassed = saturatingAdd(localPassed, rows);
 		} else {
-			localFiltered += rows;
+			localFiltered = saturatingAdd(localFiltered, rows);
 		}
 		return accepted;
 	}
@@ -381,8 +406,8 @@ final class RecordingNativeBooleanFilter implements NativeBooleanFilter {
 	@Override
 	public int selectBatch(NativeBatch batch, int[] sel, int n, RowState scratch) {
 		int accepted = delegate.selectBatch(batch, sel, n, scratch);
-		localPassed += accepted;
-		localFiltered += n - accepted;
+		localPassed = saturatingAdd(localPassed, accepted);
+		localFiltered = saturatingAdd(localFiltered, n - accepted);
 		return accepted;
 	}
 
@@ -426,8 +451,8 @@ final class RecordingNativeBooleanFilter implements NativeBooleanFilter {
 
 	@Override
 	public void close() {
-		long passedCount = localPassed + passed.getAndSet(0L);
-		long filteredCount = localFiltered + filtered.getAndSet(0L);
+		long passedCount = saturatingAdd(localPassed, passed.getAndSet(0L));
+		long filteredCount = saturatingAdd(localFiltered, filtered.getAndSet(0L));
 		localPassed = 0L;
 		localFiltered = 0L;
 		if (passedCount > 0L || filteredCount > 0L) {
@@ -445,8 +470,8 @@ final class RecordingNativeBooleanFilter implements NativeBooleanFilter {
 	}
 
 	private void mergeOutcomes(long passedCount, long filteredCount) {
-		passed.addAndGet(passedCount);
-		filtered.addAndGet(filteredCount);
+		passed.accumulateAndGet(passedCount, NativeSliceMath::saturatingAdd);
+		filtered.accumulateAndGet(filteredCount, NativeSliceMath::saturatingAdd);
 	}
 
 	void discardOutcomes() {
@@ -996,7 +1021,9 @@ final class StatementPatternExistsFilter implements NativeBooleanFilter {
 				return false;
 			}
 			if (namedContextScope && context == UNKNOWN) {
-				try (RecordIterator records = source.statements(subj, pred, obj, context, null, cancellation)) {
+				RecordIterator records = source.statements(subj, pred, obj, context, null, cancellation);
+				Throwable primary = null;
+				try {
 					long[] quad;
 					int probePollTick = 0;
 					while ((quad = records.next()) != null) {
@@ -1008,6 +1035,11 @@ final class StatementPatternExistsFilter implements NativeBooleanFilter {
 						}
 					}
 					return false;
+				} catch (RuntimeException | Error failure) {
+					primary = failure;
+					throw failure;
+				} finally {
+					KernelRuntime.closeCursor(records, primary);
 				}
 			}
 			return source.has(subj, pred, obj, context, null, cancellation);
@@ -1158,7 +1190,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 			}
 		}
 		if (memoSlots == null) {
-			return exists(row);
+			return state.graphSlots == null ? exists(row) : state.graphWitness(row);
 		}
 		KeyedMatches memo = state.memo();
 		Boolean cached = memo.memoGet(row.slots, memoSlots);
@@ -1314,8 +1346,17 @@ final class ExistsFilter implements NativeBooleanFilter {
 			}
 			NativeRowDemand previousDemand = row.demand;
 			row.demand = NativeRowDemand.FIRST;
-			try (RowCursor cursor = subPlan.open(row)) {
-				return cursor.next();
+			try {
+				RowCursor cursor = subPlan.open(row);
+				Throwable primary = null;
+				try {
+					return cursor.next();
+				} catch (IOException | RuntimeException | Error failure) {
+					primary = failure;
+					throw failure;
+				} finally {
+					KernelRuntime.closeCursor(cursor, primary);
+				}
 			} finally {
 				row.demand = previousDemand;
 			}
@@ -1333,7 +1374,54 @@ final class ExistsFilter implements NativeBooleanFilter {
 		return null;
 	}
 
+	// A GRAPH still requires its immutable invocation frame on a miss. Never expose these slots as a
+	// general memoReadMask, which would let lowering bypass the graph's lexical input boundary.
+	private int[] graphWitnessSlots() {
+		if (retainedBindingNames == null || !(subPlan instanceof FilterPlan filter)
+				|| !(filter.arg instanceof NativeGraphPlan graph)) {
+			return null;
+		}
+		var proof = filter.filter.capabilities();
+		long graphReads = graph.witnessReadMask();
+		long reads = filter.groupedReadMask();
+		return graphReads >= 0 && reads >= 0 && proof.effects() == EffectClass.PURE && proof.replaySafe()
+				&& proof.correlationReads() >= 0 && (reads & ~graphReads) == 0 ? slotsOf(graphReads) : null;
+	}
+
 	private final class State implements AutoCloseable {
+		final int[] graphSlots = graphWitnessSlots();
+		long[] lastGraphKey;
+		boolean lastGraphVerdict;
+
+		boolean graphWitness(RowState row) {
+			row.cancellation.check();
+			if (!(row.source instanceof SyntheticValueSource source) || source.executionContext() == null) {
+				return exists(row);
+			}
+			boolean same = lastGraphKey != null;
+			for (int i = 0; i < graphSlots.length; i++) {
+				int slot = graphSlots[i];
+				long id = row.slots[slot];
+				if (row.summaryCell(slot) != null
+						|| id != UNKNOWN && source.synthetic(id)) {
+					return exists(row);
+				}
+				same = same && lastGraphKey[i] == id;
+			}
+			if (same) {
+				return lastGraphVerdict;
+			}
+			boolean result = exists(row);
+			if (lastGraphKey == null) {
+				lastGraphKey = new long[graphSlots.length];
+			}
+			for (int i = 0; i < graphSlots.length; i++) {
+				lastGraphKey[i] = row.slots[graphSlots[i]];
+			}
+			lastGraphVerdict = result;
+			return result;
+		}
+
 		final PatternMembershipProbe membershipProbe;
 		final AdjacencyIntersectionProbe adjacencyProbe;
 		/** Build-once mark tier for multi-operator subplans; single patterns use the probes above. */
@@ -1352,6 +1440,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 				if (projected != null) {
 					projected.closeDecodedInputs();
 				}
+				lastGraphKey = null;
 				RowState next = row.projectConditionInput(retainedBindingNames);
 				if (projected != null && !projected.base.equals(next.base)) {
 					// Correlation callbacks may borrow the evaluation with a different base mapping.

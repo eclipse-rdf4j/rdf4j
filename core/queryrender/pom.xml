@@ -9,6 +9,9 @@
 	<artifactId>rdf4j-queryrender</artifactId>
 	<name>RDF4J: Query Rendering</name>
 	<description>Query Render and Builder tools</description>
+	<properties>
+		<rdf4j.mvnf.skipTestCompile>false</rdf4j.mvnf.skipTestCompile>
+	</properties>
 	<dependencies>
 		<dependency>
 			<groupId>${project.groupId}</groupId>

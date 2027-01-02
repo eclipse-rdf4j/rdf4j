@@ -98,6 +98,17 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 		return new WordStar(union || driver < 0 ? c.index() : driver, union);
 	}
 
+	private Op witnessWords() {
+		if (inputs == 3 && !distinct && expression instanceof Binary pair && domains() != null
+				&& (mandatory(pair.left()) & (1 << driver)) != 0) {
+			return switch (pair.op()) {
+			case OPTIONAL, EXISTS, NOT_EXISTS -> pair.op();
+			default -> null;
+			};
+		}
+		return null;
+	}
+
 	private Op leftWords() {
 		if (inputs == 2 && !distinct && expression instanceof Binary pair
 				&& pair.left() instanceof Input a && pair.right() instanceof Input b
@@ -236,6 +247,14 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 		if (left != null) {
 			var result = StructuralCountCursor.countLeftWords(cursors, driver, left == Op.OPTIONAL,
 					left == Op.NOT_EXISTS);
+			if (result != null) {
+				return result;
+			}
+		}
+		Op witness = groups == null ? witnessWords() : null;
+		if (witness != null) {
+			var result = StructuralCountCursor.countWitnessWords(cursors, driver, mandatory(expression),
+					witness == Op.OPTIONAL, witness == Op.NOT_EXISTS);
 			if (result != null) {
 				return result;
 			}
@@ -379,6 +398,18 @@ record LmdbNativeStructuralKernel(Expr expression, int inputs, int driver, boole
 					.append(left == Op.OPTIONAL)
 					.append(", ")
 					.append(left == Op.NOT_EXISTS)
+					.append("); if (result != null) return result; }\n");
+		}
+		Op witness = witnessWords();
+		if (witness != null) {
+			out.append("if (groups == null) { BigInteger result = StructuralCountCursor.countWitnessWords(inputs, ")
+					.append(driver)
+					.append(", ")
+					.append(mandatory(expression))
+					.append(", ")
+					.append(witness == Op.OPTIONAL)
+					.append(", ")
+					.append(witness == Op.NOT_EXISTS)
 					.append("); if (result != null) return result; }\n");
 		}
 		WordStar words = wordStar();

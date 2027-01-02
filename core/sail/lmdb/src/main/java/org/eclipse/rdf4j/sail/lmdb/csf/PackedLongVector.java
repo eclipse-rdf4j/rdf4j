@@ -1550,7 +1550,7 @@ final class PackedLongVector {
 
 	private static void decodeNativeRange(long blockAddress, int valueCount, int fromLane, int length,
 			long[] target, int targetOffset) {
-		int header = UnsafeAccess.getIntLE(blockAddress);
+		int header = UnsafeAccess.getIntLE(blockAddress, "csfPayload");
 		int mode = header & MODE_MASK;
 		int type = header >>> TYPE_SHIFT & 0x3f;
 		int width = header >>> Byte.SIZE & 0xff;

@@ -13,12 +13,16 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.*;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelIdMasks;
 
 /**
  * Generic source emitter for kernel IR trees (plan: plans/lmdb-native-engine/19-kernel-ir-primitives.md). Turns any
@@ -702,6 +706,7 @@ final class LmdbNativeKernelEmitter {
 				source.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRunCounts;\n");
 			}
 			source.append("import org.eclipse.rdf4j.sail.lmdb.ValueIds;\n")
+					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLexicalProbe;\n")
 					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;\n")
 					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;\n")
 					.append("import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;\n")
@@ -1533,6 +1538,16 @@ final class LmdbNativeKernelEmitter {
 						.append("    private int cap;\n")
 						.append("    private boolean full;\n")
 						.append("    private boolean done;\n");
+				if (kernel.slicedBinds != null) {
+					for (BindHook bind : kernel.slicedBinds) {
+						source.append("    private long slicedValue")
+								.append(bind.dstCol)
+								.append(";\n")
+								.append("    private boolean slicedPending")
+								.append(bind.dstCol)
+								.append(";\n");
+					}
+				}
 				if (kernel.terminal.mods.offset != 0 || kernel.terminal.mods.limit >= 0) {
 					source.append("    private long streamSkipped;\n    private long streamReturned;\n");
 				}
@@ -2678,6 +2693,8 @@ final class LmdbNativeKernelEmitter {
 						.append(stride)
 						.append(" > rowBuffer.length) throw new IllegalArgumentException(\"row buffer too small\");\n")
 						.append(kernel.terminal.mods.limit == 0 ? "        done = true; if (done) return 0;\n" : "")
+						// A resumed fill can copy a cached result without another producer or evaluator poll.
+						.append("        KernelRuntime.checkCancelled(cancel);\n")
 						.append("        sink = rowBuffer;\n")
 						.append("        cap = maxRows;\n")
 						.append("        sinkRows = 0;\n")
@@ -2870,6 +2887,31 @@ final class LmdbNativeKernelEmitter {
 					source.append("        if (streamReturned >= ")
 							.append(emit.mods.limit)
 							.append("L) { done = full = true; return; }\n");
+				}
+				if (kernel.slicedBinds != null) {
+					for (BindHook bind : kernel.slicedBinds) {
+						int col = bind.dstCol;
+						source.append("        if (slicedPending")
+								.append(col)
+								.append(") {\n")
+								.append("            workCounters.recordBind();\n")
+								.append("            slicedValue")
+								.append(col)
+								.append(" = hooks.computeBind(")
+								.append(bind.bindId)
+								.append(", slicedValue")
+								.append(kernel.slicedInputColumn(bind))
+								.append(", -1L);\n")
+								.append("            slicedPending")
+								.append(col)
+								.append(" = false;\n")
+								.append("        }\n")
+								.append("        v")
+								.append(col)
+								.append(" = slicedValue")
+								.append(col)
+								.append(";\n");
+					}
 				}
 				source.append("        int base = sinkRows * ").append(stride).append(";\n");
 				for (int i = 0; i < emit.cols.length; i++) {
@@ -3809,7 +3851,8 @@ final class LmdbNativeKernelEmitter {
 			emitStreamingAggregateUpdates(source, aggregate, false);
 			source.append("    }\n\n");
 
-			if (needsBulkCountUpdate()) {
+			var root = kernel.producerSchedules.get(kernel.pipeline, kernel.pipeline.getFirst());
+			if (needsBulkCountUpdate() || root != null && root.streamingRootCount()) {
 				emitAggregateUpdateStart(source, true);
 				source.append("        beginGroup();\n");
 				emitStreamingAggregateUpdates(source, aggregate, true);
@@ -4238,18 +4281,22 @@ final class LmdbNativeKernelEmitter {
 				}
 				emitFusedWildcard(body, site, continuation, continuationMethod, booleanMode, retainOnPause);
 			}
-			if (schedule.aggregate) {
+			if (schedule.aggregate || schedule.streamingRootCount()) {
 				body.append(indent)
 						.append("while (ppCursor")
 						.append(siteId)
 						.append(".advance()) {\n")
-						.append(indent)
-						.append("    ppUpdate")
-						.append(siteId)
-						.append("(ppCursor")
-						.append(siteId)
-						.append(".grain(), ppCursor")
-						.append(siteId)
+						.append(indent);
+				if (schedule.streamingRootCount()) {
+					body.append("    updateBy(ppCursor");
+				} else {
+					body.append("    ppUpdate")
+							.append(siteId)
+							.append("(ppCursor")
+							.append(siteId)
+							.append(".grain(), ppCursor");
+				}
+				body.append(siteId)
 						.append(".weight());\n")
 						.append(indent)
 						.append("}\n")
@@ -4519,14 +4566,13 @@ final class LmdbNativeKernelEmitter {
 					.append("                    boolean accepted;\n")
 					.append("                    switch (grain) {\n");
 			for (int level = LmdbNativeProducerSchedule.INPUT; level < LmdbNativeProducerSchedule.GRAINS; level++) {
+				boolean soleRoot = level == LmdbNativeProducerSchedule.ROOT && schedule.canBypassRootTest(kernel);
 				source.append("                    case ")
 						.append(level)
 						.append(": accepted = ")
-						.append(level == LmdbNativeProducerSchedule.ROOT && schedule.canBypassRootTest(kernel)
-								? "physical.wholePageMatches() || "
-								: "")
+						.append(soleRoot ? "physical.rootFilterMatches() || physical.observeRootFilter(" : "")
 						.append(site.programs.get(level))
-						.append("(); break;\n");
+						.append(soleRoot ? "()); break;\n" : "(); break;\n");
 			}
 			source.append("                    default: return false;\n")
 					.append("                    }\n")
@@ -4760,11 +4806,247 @@ final class LmdbNativeKernelEmitter {
 						+ "        int idFact = ppIdFact" + id + '_' + proof + "(a0, a1, a2);\n"
 						+ "        if ((idFact & KernelTermKindProof.TRUE_BIT) == 0) return false;\n"
 						+ "        if (idFact == KernelTermKindProof.TRUE_BIT) return true;\n"
-						+ "        workCounters.recordValueFilter();\n"
 						+ scalarBody(filter, "ppTree" + id + "_" + proof, schedule.layout.pageGrains(filter))
 						+ "    }\n\n");
 			}
 			emitEarlyPhysicalProofMethod(site);
+		}
+
+		private String literalSpecialization(ProjectionSite site, int[] probe) {
+			String name = "LITERAL_" + site.id;
+			methods.add("    private static final int[] " + name + " = new int[] "
+					+ Arrays.toString(probe).replace('[', '{').replace(']', '}') + ";\n");
+			return ", " + name + ", " + wordTest(name, probe);
+		}
+
+		private String wildcardArguments(ProjectionSite site) {
+			int filter = site.schedule.wildcardFilter();
+			if (filter < 0) {
+				return "";
+			}
+			int[] probe = site.schedule.wildcardProbe();
+			String arguments = ", hooks, " + filter;
+			if (probe != null) {
+				return arguments + literalSpecialization(site, probe);
+			}
+			int[] folded = site.schedule.wildcardFoldedProbe();
+			if (folded == null) {
+				return arguments;
+			}
+			String name = foldedConstant(site, folded);
+			var group = new TreeMap<Integer, Long>();
+			var pairs = new TreeMap<Integer, Long>();
+			int first = NativeFoldedProbe.rawEnd(folded) + 3;
+			int firstPair = first + folded[first - 1];
+			for (int i = first; i < folded.length; i++) {
+				int offset = i < firstPair ? NativeLexicalProbe.LOWER_SCALAR_WORD : NativeLexicalProbe.LOWER_PAIR_WORD;
+				requireBit(pairs, offset * Long.SIZE + folded[i]);
+				if (i < firstPair) {
+					requireBit(group, NativeLexicalProbe.LOWER_GROUP_WORD * Long.SIZE + (folded[i] >>> 1));
+				}
+			}
+			return arguments + ", " + name + ", " + wordTest(name, Map.of(), group, pairs);
+		}
+
+		private String foldedConstant(ProjectionSite site, int[] words) {
+			String name = "FOLDED_" + site.id;
+			methods.add("    private static final int[] " + name + " = new int[] "
+					+ Arrays.toString(words).replace('[', '{').replace(']', '}') + ";\n");
+			return name;
+		}
+
+		private String pageSpecialization(ProjectionSite site, int filterId) {
+			var incoming = site.schedule.incomingFilter(kernel);
+			int[] probe = incoming == null ? null : incoming.literalProbe;
+			if (probe != null) {
+				return literalSpecialization(site, probe);
+			}
+			if (filterId < 0) {
+				return "";
+			}
+			var filter = (FilterValue) site.schedule.programs.get(LmdbNativeProducerSchedule.ROOT).getFirst();
+			String shape = filter.maskShape;
+			if (shape == null) {
+				return "";
+			}
+			// Emit only the closed grammar of the shape. Values and dictionary IDs stay in the bound page program.
+			var expression = new StringBuilder();
+			int operand = 0;
+			for (int i = 0; i < shape.length(); i++) {
+				char token = shape.charAt(i);
+				switch (token) {
+				case 'x' -> expression.append("m[").append(operand++).append("][i]");
+				case '(', ')', '&', '|' -> expression.append(token);
+				default -> throw new IllegalArgumentException("Invalid lexical mask shape");
+				}
+			}
+			String name = "MASK_" + site.id;
+			int[][] probes = incoming == null ? null : incoming.maskProbes;
+			String constants = "PROBES_" + site.id;
+			String gap = "";
+			if (probes != null) {
+				methods.add("    private static final int[][] " + constants + " = new int[][] "
+						+ Arrays.deepToString(probes).replace('[', '{').replace(']', '}') + ";\n");
+				String[] tests = new String[probes.length];
+				for (int i = 0; i < probes.length; i++) {
+					if (probes[i] != null) {
+						tests[i] = wordTest(constants + "_" + i, probes[i]);
+					}
+				}
+				gap = new MaskGap(shape, constants, tests).method();
+			}
+			methods.add("    private static final KernelHooks.MaskReducer " + name
+					+ " = new KernelHooks.MaskReducer() {\n"
+					+ "        public void reduce(long[][] m, int words) {\n"
+					+ "            for (int i = 0; i < words; i++) m[0][i] = " + expression + ";\n"
+					+ "        }\n" + gap + "    };\n");
+			return ", \"" + shape + "\", " + name + (probes == null ? "" : ", " + constants);
+		}
+
+		// The generated class holds no view. Each test borrows the validated extent for this call only.
+		// Collapse repeated word addresses, including collisions, into a single required-bit comparison.
+		private String wordTest(String name, int[] probe) {
+			var shard = new TreeMap<Integer, Long>();
+			var group = new TreeMap<Integer, Long>();
+			var pairs = new TreeMap<Integer, Long>();
+			for (int i = 1; i <= NativeLexicalProbe.scalarCount(probe); i++) {
+				int hash = probe[i] >>> 8 & 4095;
+				requireBit(shard, probe[i] & 255);
+				requireBit(shard, 256 + hash);
+				requireBit(group, hash >>> 1);
+			}
+			for (int i = NativeLexicalProbe.scalarCount(probe) + 1; i < probe.length; i++) {
+				requireBit(pairs, probe[i]);
+				int hash = probe[i] - NativeLexicalProbe.LOWER_SCALAR_WORD * Long.SIZE;
+				if (hash >= 0 && hash < 4096) {
+					requireBit(group, NativeLexicalProbe.LOWER_GROUP_WORD * Long.SIZE + (hash >>> 1));
+				}
+			}
+			return wordTest(name, shard, group, pairs);
+		}
+
+		private String wordTest(String name, Map<Integer, Long> shard, Map<Integer, Long> group,
+				Map<Integer, Long> pairs) {
+			String field = name + "_WORDS";
+			var source = new StringBuilder("    private static final NativeLexicalProbe.WordTest ")
+					.append(field)
+					.append(" = new NativeLexicalProbe.WordTest() {\n")
+					.append("        public boolean excludesShard(long[] w, int b, long[] p, int a) {\n");
+			source.append(
+					"            return shardResult(w,b,p,a) != NativeLexicalProbe.ShardResult.PASS;\n        }\n")
+					.append("        public NativeLexicalProbe.ShardResult shardResult(long[] w, int b, long[] p, int a) {\n");
+			emitRequiredWords(source, shard, "w[b", NativeLexicalProbe.ShardResult.SCALAR);
+			if (!pairs.isEmpty()) {
+				source.append("            if (p == null) return NativeLexicalProbe.ShardResult.PASS;\n");
+				emitRequiredWords(source, pairs, "p[a", NativeLexicalProbe.ShardResult.BIGRAM);
+			}
+			source.append("            return NativeLexicalProbe.ShardResult.PASS;\n        }\n")
+					.append("        public boolean excludesGroup(long[] w, int b) {\n");
+			emitRequiredWords(source, group, "w[b", null);
+			methods.add(source.append("            return false;\n        }\n    };\n").toString());
+			return field;
+		}
+
+		private static void requireBit(Map<Integer, Long> words, int bit) {
+			words.merge(bit >>> 6, 1L << bit, (a, b) -> a | b);
+		}
+
+		private static void emitRequiredWords(StringBuilder source, Map<Integer, Long> words, String access,
+				NativeLexicalProbe.ShardResult family) {
+			for (var entry : words.entrySet()) {
+				String miss = "true";
+				if (family != null) {
+					var result = family;
+					if (family == NativeLexicalProbe.ShardResult.BIGRAM) {
+						int word = entry.getKey();
+						if (word >= NativeLexicalProbe.TRIGRAM_WORD) {
+							result = NativeLexicalProbe.ShardResult.TRIGRAM;
+						} else if (word >= NativeLexicalProbe.LOWER_SCALAR_WORD) {
+							result = NativeLexicalProbe.ShardResult.SCALAR;
+						}
+					}
+					miss = "NativeLexicalProbe.ShardResult." + result.name();
+				}
+				String bits = "0x" + Long.toHexString(entry.getValue()) + "L";
+				source.append("            if ((")
+						.append(access)
+						.append(" + ")
+						.append(entry.getKey())
+						.append("] & ")
+						.append(bits)
+						.append(") != ")
+						.append(bits)
+						.append(") return ")
+						.append(miss)
+						.append(";\n");
+			}
+		}
+
+		// Lower the same bounded, fully parenthesized shape as the word reducer. Assign one
+		// local per operand. An OR passes its smaller proven prefix to the right branch.
+		private static final class MaskGap {
+			private final String shape;
+			private final String constants;
+			private final String[] tests;
+			private final StringBuilder body = new StringBuilder();
+			private int token;
+			private int operand;
+
+			MaskGap(String shape, String constants, String[] tests) {
+				this.shape = shape;
+				this.constants = constants;
+				this.tests = tests;
+			}
+
+			String method() {
+				body.append(
+						"        public int gap(NativeLmdbQuerySource.NativeAdjacency view, long page, int limit) {\n");
+				String result = emit("limit", "            ");
+				return body.append("            return ").append(result).append(";\n        }\n").toString();
+			}
+
+			private String emit(String limit, String indent) {
+				if (shape.charAt(token++) == 'x') {
+					int index = operand++;
+					String local = "g" + index;
+					body.append(indent).append("int ").append(local).append(" = ");
+					if (tests[index] == null) {
+						body.append("0");
+					} else {
+						body.append("view.lexicalMaskGap(page, ")
+								.append(constants)
+								.append("[")
+								.append(index)
+								.append("], ")
+								.append(limit)
+								.append(", ")
+								.append(tests[index])
+								.append(")");
+					}
+					body.append(";\n");
+					return local;
+				}
+				String left = emit(limit, indent);
+				boolean union = shape.charAt(token++) == '|';
+				body.append(indent)
+						.append("if (")
+						.append(left)
+						.append(union ? " != 0" : " != " + limit)
+						.append(") {\n");
+				String right = emit(union ? left : limit, indent + "    ");
+				body.append(indent)
+						.append("    ")
+						.append(left)
+						.append(union ? " = Math.min(" : " = Math.max(")
+						.append(left)
+						.append(", ")
+						.append(right)
+						.append(");\n")
+						.append(indent)
+						.append("}\n");
+				token++;
+				return left;
+			}
 		}
 
 		private String projectionSourceExpression(ProjectionSite site) {
@@ -4774,16 +5056,25 @@ final class LmdbNativeKernelEmitter {
 			if (producer instanceof EnumerateAdjKeys keys) {
 				var pageSite = schedule.pageSite(kernel);
 				if (pageSite != null) {
+					var incoming = schedule.incomingFilter(kernel);
+					if (incoming != null && incoming.foldedProbe != null) {
+						String name = foldedConstant(site, incoming.foldedProbe);
+						return "KernelProjectionCursor.fixedFolded(a" + keys.adjacency + ", hooks, " + keys.adjacency
+								+ ", " + pageSite.filter() + ", " + pageSite.bind() + ", " + pageSite.reduce() + ", "
+								+ name + ")";
+					}
 					return "KernelProjectionCursor.fixed(a" + keys.adjacency + ", hooks, " + keys.adjacency + ", "
-							+ pageSite.filter() + ", " + pageSite.bind() + ", " + pageSite.reduce() + ")";
+							+ pageSite.filter() + ", " + pageSite.bind() + ", " + pageSite.reduce()
+							+ pageSpecialization(site, pageSite.filter()) + ")";
 				}
-				return keys.wildcard
-						? "KernelProjectionCursor.wildcardKeys(wa" + keys.adjacency + ", "
-								+ keys.runtimePredicate.token() + ")"
-						: "KernelProjectionCursor.fixed(a" + keys.adjacency + ")";
+				if (keys.wildcard) {
+					return "KernelProjectionCursor.wildcardKeys(wa" + keys.adjacency + ", "
+							+ keys.runtimePredicate.token() + wildcardArguments(site) + ")";
+				}
+				return "KernelProjectionCursor.fixed(a" + keys.adjacency + ")";
 			}
 			if (producer instanceof EnumerateWildcard wildcard) {
-				return "KernelProjectionCursor.wildcard(wa" + wildcard.view + ")";
+				return "KernelProjectionCursor.wildcard(wa" + wildcard.view + wildcardArguments(site) + ")";
 			}
 			if (producer instanceof Probe probe) {
 				if (reusableProjection(schedule)) {
@@ -5628,9 +5919,15 @@ final class LmdbNativeKernelEmitter {
 		}
 
 		private String scalarBody(FilterValue filter, String name, int[] grains) {
+			String prefix = "        workCounters.recordValueFilter();\n";
+			if (filter.probesUnaryMemo()) {
+				prefix = "        int memo = hooks.tryUnaryFilter(" + filter.filterId + ", a0, workCounters);\n"
+						+ "        if (memo == KernelTermKindProof.TRUE_BIT) return true;\n"
+						+ "        if (memo == KernelTermKindProof.FALSE_BIT) return false;\n" + prefix;
+			}
 			String fallback = "        return " + scalarCondition(filter) + ";\n";
 			if (filter.tree == null) {
-				return fallback;
+				return prefix + fallback;
 			}
 			methods.add(filter.tree.method(name, filter.filterId, grains));
 			String accepted = "truth == KernelTermKindProof.TRUE_BIT";
@@ -5638,7 +5935,7 @@ final class LmdbNativeKernelEmitter {
 				accepted = "hooks.recordScalarOutcome(" + filter.filterId + ", " + accepted + ")";
 			}
 			return "        if (hooks == null) throw new IllegalStateException(\"Missing FILTER binding\");\n"
-					+ "        if (directScalarEvaluation) {\n"
+					+ prefix + "        if (directScalarEvaluation) {\n"
 					+ "            int truth = " + name + "(a0, a1, a2);\n"
 					+ "            if (truth != KernelTermKindProof.ALL_OUTCOMES) return " + accepted + ";\n"
 					+ "        }\n" + fallback;
@@ -5646,8 +5943,9 @@ final class LmdbNativeKernelEmitter {
 
 		private static String scalarCondition(FilterValue filter) {
 			String args = "(" + filter.filterId + ", a0, a1, a2)";
-			if (filter.direct != null) {
-				String condition = filter.direct.javaExpression();
+			if (filter.direct != null || filter.packed != null) {
+				String condition = filter.packed != null ? filter.packed.javaExpression()
+						: filter.direct.javaExpression();
 				String result = filter.observed
 						? "hooks.recordScalarOutcome(" + filter.filterId + ", " + condition + ")"
 						: condition;
@@ -5662,7 +5960,6 @@ final class LmdbNativeKernelEmitter {
 				FilterValue filter = valueFilterMethods.get(i);
 				methods.add("    private boolean vf" + i
 						+ "(long a0, long a1, long a2) {\n"
-						+ "        workCounters.recordValueFilter();\n"
 						+ scalarBody(filter, "vfTree" + i, new int[filter.args.length])
 						+ "    }\n\n");
 			}
@@ -9672,6 +9969,29 @@ final class LmdbNativeKernelEmitter {
 					mask.append("0L");
 				}
 			}
+			if (KernelIdMasks.vectorEnabled() && candidates != null && candidates.length > 0) {
+				source.append("        if (KernelIdMasks.vectorWindow(size)) return KernelIdMasks.vectorFinite(a")
+						.append(varyingPosition)
+						.append(", weights, size");
+				for (int i = 0; i < 4; i++) {
+					int key = i < candidates.length ? i : 0;
+					source.append(", ").append(candidates[key]).append(", pick").append(key);
+				}
+				source.append(");\n");
+			} else if (KernelIdMasks.vectorEnabled()
+					&& ((Long.bitCount(region) == 1 && !ranges.isEmpty() && varyingPosition >= 0)
+							|| (Integer.bitCount(layout) == 2 && spec.pairedRange(region) != null))) {
+				String[] bounds = ranges.get("r0");
+				source.append("        if (KernelIdMasks.vectorWindow(size)) return KernelIdMasks.vectorRange(a")
+						.append(positions[0])
+						.append(", ")
+						.append(varyingPosition < 0 ? "a" + positions[1] : "null")
+						.append(", weights, size, ")
+						.append(bounds[0])
+						.append(", ")
+						.append(bounds[1])
+						.append(");\n");
+			}
 			source.append("        long total = 0L;\n        for (int i = 0; i < size; i++) {\n");
 			for (int i = 0; i < positions.length; i++) {
 				if ((layout & (1 << i)) != 0) {
@@ -11042,6 +11362,22 @@ final class LmdbNativeKernelEmitter {
 						.append(next(nextTemplate, indent));
 			} else if (node instanceof BindHook) {
 				BindHook bind = (BindHook) node;
+				if (kernel.slicedBinds != null) {
+					if (kernel.slicedInputColumn(bind) == bind.dstCol) {
+						body.append(indent)
+								.append("slicedValue")
+								.append(bind.dstCol)
+								.append(" = ")
+								.append(bind.args[0].token())
+								.append(";\n");
+					}
+					body.append(indent)
+							.append("slicedPending")
+							.append(bind.dstCol)
+							.append(" = true;\n")
+							.append(next(nextTemplate, indent));
+					return;
+				}
 				if (bind.args.length > 2) {
 					for (int i = 0; i < bind.args.length; i++) {
 						body.append(indent)

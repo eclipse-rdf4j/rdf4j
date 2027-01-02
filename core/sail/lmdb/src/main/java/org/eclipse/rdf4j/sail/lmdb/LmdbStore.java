@@ -41,6 +41,7 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.concurrent.locks.Lock;
 import org.eclipse.rdf4j.common.concurrent.locks.LockManager;
+import org.eclipse.rdf4j.common.iteration.CancellationSignal;
 import org.eclipse.rdf4j.common.transaction.IsolationLevel;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -68,6 +69,7 @@ import org.eclipse.rdf4j.sail.base.SailStore;
 import org.eclipse.rdf4j.sail.base.SnapshotSailStore;
 import org.eclipse.rdf4j.sail.helpers.AbstractNotifyingSail;
 import org.eclipse.rdf4j.sail.helpers.DirectoryLockManager;
+import org.eclipse.rdf4j.sail.helpers.SailShutdownProgress;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -217,7 +219,10 @@ public class LmdbStore extends AbstractNotifyingSail
 	private SailStore store;
 
 	private LmdbSailStore backingStore;
+	// Only unmapped private files, never a live worker or native store. Guarded by initializationLock.
+	private LmdbRangeBacking.FilesOwner deferredFiles;
 	private volatile LmdbQueryWarmup queryWarmup;
+	private volatile RequiredStartup requiredStartup;
 	private boolean offlineMaintenance;
 	private PreparedBulkStore.Snapshot preparedBulkSnapshot;
 	private LmdbBackupServiceImpl backupService;
@@ -352,8 +357,26 @@ public class LmdbStore extends AbstractNotifyingSail
 
 	@Override
 	public void setDataDir(File dataDir) {
-		super.setDataDir(dataDir);
-		isTmpDatadir = (dataDir == null);
+		if (!initializationLock.writeLock().tryLock()) {
+			throw new IllegalStateException("Cannot change the directory during a store operation");
+		}
+		try {
+			checkAdjacencyShutdown();
+			super.setDataDir(dataDir);
+			isTmpDatadir = (dataDir == null);
+		} finally {
+			initializationLock.writeLock().unlock();
+		}
+	}
+
+	private boolean adjacencyClosePending() {
+		return backingStore != null && backingStore.adjacencyClosePending();
+	}
+
+	private void checkAdjacencyShutdown() {
+		if (adjacencyClosePending()) {
+			throw new IllegalStateException("Retry shutdown before reopening the LMDB store");
+		}
 	}
 
 	/**
@@ -547,7 +570,12 @@ public class LmdbStore extends AbstractNotifyingSail
 		super.init();
 		LmdbSailStore current = backingStore;
 		if (!offlineMaintenance && isInitialized() && current != null) {
-			current.startBackgroundMaintenanceAfterInitialization();
+			RequiredStartup required = requiredStartup;
+			if (required == null) {
+				current.startBackgroundMaintenanceAfterInitialization();
+			} else {
+				required.start();
+			}
 			LmdbQueryWarmup warmup = queryWarmup;
 			if (warmup != null) {
 				warmup.startOnce();
@@ -557,6 +585,7 @@ public class LmdbStore extends AbstractNotifyingSail
 
 	@Override
 	protected void initializeInternal() throws SailException {
+		checkAdjacencyShutdown();
 		logger.debug("Initializing LmdbStore...");
 		config.validate();
 
@@ -575,6 +604,9 @@ public class LmdbStore extends AbstractNotifyingSail
 			isTmpDatadir = true;
 			initializeStore(dataDir);
 		} catch (RuntimeException | Error failure) {
+			if (adjacencyClosePending()) {
+				throw failure;
+			}
 			// AbstractSail skips shutDownInternal when initialization did not complete.
 			try {
 				deleteTemporaryDirectory(dataDir);
@@ -587,6 +619,12 @@ public class LmdbStore extends AbstractNotifyingSail
 	}
 
 	private void initializeStore(File dataDir) throws SailException {
+		try (var timings = LmdbStartupDiagnostics.timings("open")) {
+			openStore(dataDir);
+		}
+	}
+
+	private void openStore(File dataDir) throws SailException {
 		if (!dataDir.exists()) {
 			boolean success = dataDir.mkdirs();
 			if (!success) {
@@ -602,7 +640,9 @@ public class LmdbStore extends AbstractNotifyingSail
 		}
 
 		// try to lock the directory or fail
+		long opening = LmdbStartupDiagnostics.start();
 		dirLock = new DirectoryLockManager(dataDir).lockOrFail();
+		opening = LmdbStartupDiagnostics.record("directoryLock", opening);
 
 		logger.debug("Data dir is " + dataDir);
 
@@ -620,11 +660,14 @@ public class LmdbStore extends AbstractNotifyingSail
 			if (resetInitialImport) {
 				properties.recreateNativeGeneration();
 			}
+			LmdbStartupDiagnostics.record("storeProperties", opening);
 			preparedBulkSnapshot = resetInitialImport ? null
 					: PreparedBulkStore.read(dataDir.toPath(), properties, config);
 			properties.preparedBulkStore = preparedBulkSnapshot;
 			if (preparedBulkSnapshot == null) {
+				opening = LmdbStartupDiagnostics.start();
 				LegacyStoreDiscovery.discover(dataDir, properties, config);
+				LmdbStartupDiagnostics.record("legacyDiscovery", opening);
 			}
 			format = loadedFormat != null ? loadedFormat : LmdbStoreFormat.resolve(dataDir, properties, config);
 			if (!properties.isLoaded() && !properties.hasNativeGeneration()) {
@@ -635,7 +678,12 @@ public class LmdbStore extends AbstractNotifyingSail
 			}
 
 			boolean useSketchBasedJoinEstimator = shouldUseSketchBasedJoinEstimator();
+			opening = LmdbStartupDiagnostics.start();
 			backingStore = createBackingStore(dataDir, properties, config, useSketchBasedJoinEstimator);
+			LmdbStartupDiagnostics.record("backingStore", opening);
+			if (deferredFiles != null && backingStore.directAdjacencyStore() != null) {
+				backingStore.directAdjacencyStore().inheritPrivateFiles(deferredFiles);
+			}
 			properties.completeNativeGenerationRecreation();
 			postCommitPublisher = backingStore.backupPublisher();
 			backupService = new LmdbBackupServiceImpl(this, backingStore, config, postCommitPublisher);
@@ -675,12 +723,16 @@ public class LmdbStore extends AbstractNotifyingSail
 				}
 			};
 
+			var adjacency = backingStore.directAdjacencyStore();
+			requiredStartup = !offlineMaintenance && adjacency != null && adjacency.requiresStartupRestore()
+					? new RequiredStartup(backingStore)
+					: null;
 			if (!offlineMaintenance && isNativeQueryEngineEnabled()) {
 				// Discover providers once during repository startup. Query preparation still pins the
 				// current functions, including registrations made after this store was opened.
 				FunctionRegistry.getInstance();
 				TupleFunctionRegistry.getInstance();
-				if (backingStore.directAdjacencyStore() != null && config.getDirectAdjacencyBuildOnStart()
+				if (requiredStartup == null && adjacency != null && config.getDirectAdjacencyBuildOnStart()
 						&& explicitEvalStratFactory == null) {
 					queryWarmup = new LmdbQueryWarmup(this::openWarmupConnection);
 				}
@@ -693,6 +745,9 @@ public class LmdbStore extends AbstractNotifyingSail
 				}
 			} catch (Throwable cleanupFailure) {
 				e.addSuppressed(cleanupFailure);
+				if (adjacencyClosePending()) {
+					throw new SailException(e);
+				}
 			}
 			try {
 				if (postCommitPublisher != null) {
@@ -725,22 +780,10 @@ public class LmdbStore extends AbstractNotifyingSail
 
 		try {
 			try {
-				if (format != null && !format.isLegacy()) {
-					backingStore.ensureNamespacePersistenceCertain();
-				}
-				// Stop admission and settle native/publication owners before draining external publication.
 				backingStore.close();
 			} finally {
-				try {
-					if (postCommitPublisher != null) {
-						postCommitPublisher.close();
-						postCommitPublisher = null;
-					}
-				} finally {
-					if (backupService != null) {
-						backupService.close();
-						backupService = null;
-					}
+				if (!adjacencyClosePending()) {
+					closePublicationServices();
 				}
 			}
 			if (format != null && !format.isLegacy()) {
@@ -754,20 +797,14 @@ public class LmdbStore extends AbstractNotifyingSail
 				}
 			}
 		} finally {
-			dirLock.release();
-			if (dependentServiceResolver != null) {
-				dependentServiceResolver.shutDown();
+			if (!adjacencyClosePending()) {
+				dirLock.release();
+				if (dependentServiceResolver != null) {
+					dependentServiceResolver.shutDown();
+				}
 			}
 		}
 
-		File dataDir = getDataDir();
-		if (isTmpDatadir && dataDir != null) {
-			try {
-				deleteTemporaryDirectory(dataDir);
-			} catch (IOException | UncheckedIOException failure) {
-				logger.error("Could not delete temporary data directory " + dataDir, failure);
-			}
-		}
 		logger.debug("LmdbStore shut down");
 	}
 
@@ -779,12 +816,80 @@ public class LmdbStore extends AbstractNotifyingSail
 		}
 	}
 
+	private void closePublicationServices() {
+		try {
+			if (postCommitPublisher != null) {
+				postCommitPublisher.close();
+				postCommitPublisher = null;
+			}
+		} finally {
+			if (backupService != null) {
+				backupService.close();
+				backupService = null;
+			}
+		}
+	}
+
+	private void retryPrivateFiles() {
+		if (backingStore != null && backingStore.directAdjacencyStore() != null) {
+			var pending = backingStore.directAdjacencyStore().pendingPrivateFiles();
+			if (pending != null) {
+				deferredFiles = pending;
+			}
+		}
+		if (deferredFiles != null) {
+			try {
+				deferredFiles.drain(SailShutdownProgress.current());
+				if (deferredFiles.quota.totalChargedBytes() == 0) {
+					deferredFiles = null;
+				}
+			} catch (IOException failure) {
+				// A moved file and an external deletion are indistinguishable. Preserve its quota and identity.
+				logger.warn("Native shutdown complete, private backing cleanup deferred ({} bytes)",
+						deferredFiles.quota.totalChargedBytes(), failure);
+			}
+		}
+	}
+
 	@Override
 	public void shutDown() throws SailException {
-		super.shutDown();
-		// edge case when re-initialize after shutdown
-		if (isTmpDatadir) {
-			setDataDir(null);
+		initializationLock.writeLock().lock();
+		try {
+			if (adjacencyClosePending()) {
+				// AbstractSail already closed all connections and marked the Sail uninitialized.
+				// Resume only the retained teardown, under the same lock and cancellation scope.
+				CancellationSignal previous = CancellationSignal.swapCurrent(CancellationSignal.NONE);
+				try {
+					shutDownInternal();
+				} finally {
+					CancellationSignal.restoreCurrent(previous);
+				}
+			} else {
+				super.shutDown();
+			}
+		} finally {
+			try {
+				// A successful retry can still report a failure saved before the applier timed out.
+				// Preserve the private file owner before a later init replaces the closed backing store.
+				boolean closed = !isInitialized() && backingStore != null && backingStore.nativeStoresClosed();
+				if (closed) {
+					retryPrivateFiles();
+				}
+				if (isTmpDatadir && closed) {
+					File directory = getDataDir();
+					if (directory != null) {
+						try {
+							deleteTemporaryDirectory(directory);
+						} catch (IOException | UncheckedIOException failure) {
+							logger.error("Could not delete temporary data directory " + directory, failure);
+						} finally {
+							setDataDir(null);
+						}
+					}
+				}
+			} finally {
+				initializationLock.writeLock().unlock();
+			}
 		}
 	}
 
@@ -836,6 +941,75 @@ public class LmdbStore extends AbstractNotifyingSail
 	@Override
 	public boolean isWritable() {
 		return isWritable;
+	}
+
+	// AbstractSail publishes initialized before init() schedules maintenance. A concurrent first client may
+	// win that race. Serialize scheduling only, never wait for the applier under the lifecycle lock.
+	private static final class RequiredStartup {
+		private final LmdbSailStore owner;
+		private final ReentrantLock scheduling = new ReentrantLock();
+		private volatile boolean admitted;
+
+		RequiredStartup(LmdbSailStore owner) {
+			this.owner = owner;
+		}
+
+		void start() {
+			scheduling.lock();
+			try {
+				owner.startBackgroundMaintenanceAfterInitialization();
+			} finally {
+				scheduling.unlock();
+			}
+		}
+
+		boolean awaitReady(long budget) throws InterruptedException {
+			// An observer can be first too. Do not mistake the interval before startupScheduling
+			// is installed for an idle applier with no restore scheduled.
+			long started = System.nanoTime();
+			if (!scheduling.tryLock(budget, TimeUnit.NANOSECONDS)) {
+				return false;
+			}
+			try {
+				owner.startBackgroundMaintenanceAfterInitialization();
+			} finally {
+				scheduling.unlock();
+			}
+			long remaining = Math.max(0L, budget - (System.nanoTime() - started));
+			return owner.directAdjacencyStore().awaitCurrentRevisionReady(remaining, TimeUnit.NANOSECONDS);
+		}
+
+		void await() {
+			try {
+				if (!awaitReady(Long.MAX_VALUE)) {
+					throw new SailException("Required adjacency checkpoint unavailable: "
+							+ owner.directAdjacencyStore().lastBuildFailureDescription());
+				}
+				admitted = true;
+			} catch (InterruptedException interrupted) {
+				Thread.currentThread().interrupt();
+				throw new InterruptedSailException(interrupted);
+			}
+		}
+	}
+
+	@Override
+	public NotifyingSailConnection getConnection() throws SailException {
+		var connection = super.getConnection();
+		RequiredStartup required = requiredStartup;
+		if (required != null && !required.admitted) {
+			try {
+				required.await();
+				if (!connection.isOpen()) {
+					throw new SailException("LMDB store closed during required restore");
+				}
+			} catch (RuntimeException | Error failure) {
+				try (connection) {
+					throw failure;
+				}
+			}
+		}
+		return connection;
 	}
 
 	@Override
@@ -954,7 +1128,7 @@ public class LmdbStore extends AbstractNotifyingSail
 	LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
 			boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
 		return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, format,
-				getQueryExecutionPolicy());
+				getQueryExecutionPolicy(), false, isTmpDatadir);
 	}
 
 	LmdbSailStore getBackingStore() {
@@ -1113,6 +1287,12 @@ public class LmdbStore extends AbstractNotifyingSail
 		Objects.requireNonNull(unit, "unit");
 		if (timeout < 0L) {
 			throw new IllegalArgumentException("timeout must be non-negative");
+		}
+		if (isInitialized()) {
+			RequiredStartup required = requiredStartup;
+			if (required != null && !required.admitted && required.owner == backingStore) {
+				return required.awaitReady(unit.toNanos(timeout));
+			}
 		}
 		LmdbSailStore current = backingStore;
 		if (current == null) {

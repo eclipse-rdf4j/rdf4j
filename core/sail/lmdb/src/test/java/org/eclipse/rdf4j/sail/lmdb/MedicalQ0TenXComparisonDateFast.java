@@ -248,10 +248,7 @@ public final class MedicalQ0TenXComparisonDateFast {
 	}
 
 	static LmdbDecodedNativeAdjacency light(ImmutablePagedQuadCsfIndex x) {
-		return new LmdbDecodedNativeAdjacency(x, x.sharedPartitionLookup(0, 0), x.keyDomain(0, 0), x.quadCount(0, 0),
-				null, () -> {
-					throw new UnsupportedOperationException("The compared kernels read no page summaries");
-				});
+		return new LmdbDecodedNativeAdjacency(x, x.sharedPartitionLookup(0, 0), x.keyDomain(0, 0), x.quadCount(0, 0));
 	}
 
 	static void promote(ImmutablePagedQuadCsfIndex x) {

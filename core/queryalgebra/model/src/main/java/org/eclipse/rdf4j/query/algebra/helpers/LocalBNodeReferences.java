@@ -109,7 +109,13 @@ public final class LocalBNodeReferences {
 			}
 			// A provider may override value access or row iteration. Only inspect built-in getters in the
 			// preliminary pass so the full analysis invokes each custom accessor in its original order.
-			if (node instanceof BindingSetAssignment || node instanceof Var && node.getClass() != Var.class
+			if (node instanceof BindingSetAssignment assignment) {
+				if (!BindingSetAssignment.hasScalarSnapshot(assignment)) {
+					return analyze(expression);
+				}
+				continue;
+			}
+			if (node instanceof Var && node.getClass() != Var.class
 					|| node instanceof ValueConstant && node.getClass() != ValueConstant.class) {
 				return analyze(expression);
 			}

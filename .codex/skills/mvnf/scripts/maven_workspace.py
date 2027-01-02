@@ -54,10 +54,13 @@ OWNED_PROPERTIES = frozenset(
         "rdf4j.test.tmpDirectory",
         "java.io.tmpdir",
         "formatter.skip",
+        "rdf4j.mvnf.skipTestCompile",
+        "rdf4j.lmdb.testOutput",
+        "rdf4j.lmdb.testIncludes",
     }
 )
 
-OWNED_PROFILES = frozenset({"workspace-build-root"})
+OWNED_PROFILES = frozenset({"workspace-build-root", "mvnf-prerequisites", "rdf4j-lmdb-units"})
 
 MUTATING_LIFECYCLE_GOALS = frozenset(
     {
@@ -239,17 +242,24 @@ def validate_reused_workspace_trees(paths: WorkspacePaths) -> None:
     workspace_root = paths.root.resolve()
     for tree in (paths.repository, paths.build_root):
         validate_workspace_owned_path(tree, paths.root)
-        for current, directory_names, file_names in os.walk(tree, topdown=True, followlinks=False):
-            current_path = Path(current)
-            for name in tuple(directory_names):
-                candidate = current_path / name
-                if candidate.is_symlink():
-                    _validate_nested_symlink_target(candidate, workspace_root)
-                    directory_names.remove(name)
-            for name in file_names:
-                candidate = current_path / name
-                if candidate.is_symlink():
-                    _validate_nested_symlink_target(candidate, workspace_root)
+        # Validation only needs the entry type. The separate fingerprint scans still
+        # stat every file before and after Maven to detect even backdated edits.
+        pending = [str(tree)]
+        try:
+            while pending:
+                current = pending.pop()
+                # A queued directory may have been replaced after its parent was read.
+                if os.path.islink(current):
+                    _validate_nested_symlink_target(Path(current), workspace_root)
+                    continue
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        if entry.is_symlink():
+                            _validate_nested_symlink_target(Path(entry.path), workspace_root)
+                        elif entry.is_dir(follow_symlinks=False):
+                            pending.append(entry.path)
+        except OSError as exc:
+            raise MavenWorkspaceError(f"Cannot inspect reusable workspace tree {tree}: {exc}") from exc
 
 
 def _validate_nested_symlink_target(candidate: Path, workspace_root: Path) -> None:
@@ -369,7 +379,7 @@ def validate_forwarded_arguments(
                 owned_profile = sorted(owned_profiles)[0]
                 raise MavenWorkspaceError(
                     f"Workspace mode owns Maven profile `{owned_profile}`; "
-                    "remove explicit activation or deactivation and let rdf4j.build.root activate it"
+                    "remove explicit activation or deactivation and let the runner select it"
                 )
             if any(any(token in profile for token in ("release", "deploy", "format")) for profile in profiles):
                 raise MavenWorkspaceError(
@@ -406,6 +416,36 @@ def validate_inherited_maven_arguments(
         )
     except MavenWorkspaceError as exc:
         raise MavenWorkspaceError(f"Unsafe inherited MAVEN_ARGS: {exc}") from exc
+
+
+def validate_internal_profiles(root: Path, version: str) -> None:
+    """A normal workspace must never inherit partial outputs from a startup override."""
+    profiles = OWNED_PROFILES - {"workspace-build-root"}
+    keys = {"rdf4j.lmdb.testOutput", "rdf4j.lmdb.testIncludes", "rdf4j.mvnf.skipTestCompile"}
+    settings = [Path.home() / ".m2/settings.xml"]
+    settings.extend(Path(line[12:]) / "conf/settings.xml" for line in version.splitlines()
+                    if line.startswith("Maven home: "))
+    try:
+        config = root / ".mvn/jvm.config"
+        jvm = [os.environ.get(k, "") for k in ("MAVEN_OPTS", "JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS")]
+        if config.exists():
+            jvm.append(config.read_text(encoding="utf-8"))
+        if any("-D" + key in arg for key in keys for arg in jvm):
+            raise MavenWorkspaceError("Remove inherited mvnf compiler properties from JVM options")
+        for path in settings:
+            if not path.exists():
+                continue
+            try:
+                settings_model = ET.parse(path)
+            except ET.ParseError:
+                # Receipt validation declines a malformed model. Let Maven diagnose it on the clean path.
+                continue
+            for node in settings_model.iter():
+                name = node.tag.rsplit("}", 1)[-1]
+                if name in keys or (name in ("activeProfile", "id") and (node.text or "").strip() in profiles):
+                    raise MavenWorkspaceError(f"Reserved mvnf compiler setting in {path}")
+    except (OSError, UnicodeError) as exc:
+        raise MavenWorkspaceError(f"Cannot check workspace compiler settings: {exc}") from exc
 
 
 def validate_project_maven_config(
@@ -510,12 +550,19 @@ def isolation_arguments(repo_root: Path, paths: WorkspacePaths, threads: str | i
     ]
 
 
+def is_repo_root(directory: Path) -> bool:
+    # A nested source archive ships the project runner but has no .git marker.
+    return (directory / "pom.xml").is_file() and (
+        (directory / ".git").exists() or (directory / ".codex/skills/mvnf/scripts/mvnf.py").is_file()
+    )
+
+
 def find_repo_root(start: Path) -> Path:
     candidate = start.resolve()
     if candidate.is_file():
         candidate = candidate.parent
     for current in (candidate, *candidate.parents):
-        if (current / "pom.xml").is_file() and (current / ".git").exists():
+        if is_repo_root(current):
             return current
     for current in (candidate, *candidate.parents):
         if (current / "pom.xml").is_file():
@@ -535,18 +582,19 @@ def load_project_gav(pom_path: Path) -> ProjectGav:
 
 
 def reactor_projects(repo_root: Path) -> list[ProjectGav]:
-    root_pom = repo_root.resolve() / "pom.xml"
-    pending = [root_pom]
-    seen: set[Path] = set()
     models: dict[Path, _ProjectModel] = {}
-    projects: list[ProjectGav] = []
+    return [_load_project_model(pom, models).gav for pom in reactor_poms(repo_root)]
+
+
+def reactor_poms(repo_root: Path) -> Iterator[Path]:
+    pending = [repo_root.resolve() / "pom.xml"]
+    seen: set[Path] = set()
     while pending:
         pom_path = pending.pop(0).resolve()
         if pom_path in seen or not pom_path.is_file():
             continue
         seen.add(pom_path)
-        model = _load_project_model(pom_path, models)
-        projects.append(model.gav)
+        yield pom_path
         root = _parse_xml(pom_path)
         module_values: list[str] = []
         direct_modules = _child(root, "modules")
@@ -564,7 +612,6 @@ def reactor_projects(repo_root: Path) -> list[ProjectGav]:
             module_pom = (pom_path.parent / module_value / "pom.xml").resolve()
             if module_pom.is_file():
                 pending.append(module_pom)
-    return projects
 
 
 def project_build_directory(paths: WorkspacePaths, gav: ProjectGav) -> Path:
@@ -573,14 +620,21 @@ def project_build_directory(paths: WorkspacePaths, gav: ProjectGav) -> Path:
     return directory
 
 
-def prepare_reactor_tmp_directories(repo_root: Path, paths: WorkspacePaths) -> list[Path]:
+def prepare_reactor_tmp_directories(
+    repo_root: Path, paths: WorkspacePaths, *, selected: ProjectGav | None = None
+) -> list[Path]:
     directories: list[Path] = []
-    for project in reactor_projects(repo_root):
+    projects = reactor_projects(repo_root) if selected is None else (selected,)
+    for project in projects:
         project_build_directory(paths, project)
         directory = paths.tmp_dir / project.relative_path()
         _create_directory_within(directory, paths.tmp_dir)
         directories.append(directory)
     return directories
+
+
+def install_receipt(paths: WorkspacePaths) -> Path:
+    return validate_workspace_owned_path(paths.root / "verified-install.json", paths.root)
 
 
 def write_run_metadata(
@@ -590,6 +644,9 @@ def write_run_metadata(
     command: Sequence[str],
     module: str | None = None,
 ) -> Path:
+    if runner != "mvnf":
+        # Another lifecycle can replace only a subset of outputs, even when it fails.
+        install_receipt(paths).unlink(missing_ok=True)
     metadata = {
         "runId": paths.run_id,
         "workspace": paths.workspace_id,
@@ -698,11 +755,9 @@ def tracked_maven_process(
     arguments = dict(popen_arguments)
     arguments["start_new_session"] = True
     process = subprocess.Popen(list(command), **arguments)
-    try:
-        process_group = os.getpgid(process.pid)
-    except BaseException:
-        _terminate_process_group(process, process.pid)
-        raise
+    # start_new_session makes the child its own process group leader before exec.
+    # A short version probe may already have exited by the time Popen returns.
+    process_group = process.pid
 
     child: RegisteredChild | None = None
     previous_handlers: dict[signal.Signals, object] = {}

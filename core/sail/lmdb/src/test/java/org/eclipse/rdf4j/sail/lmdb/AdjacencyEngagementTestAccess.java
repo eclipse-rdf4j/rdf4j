@@ -14,10 +14,15 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMetrics.FallbackReason;
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 
 /**
  * Test-scope bridge so tests and benchmarks outside {@code org.eclipse.rdf4j.sail.lmdb} can observe direct-adjacency
@@ -32,6 +37,43 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMetrics.FallbackReason;
 public final class AdjacencyEngagementTestAccess {
 
 	private AdjacencyEngagementTestAccess() {
+	}
+
+	/** Publish one complete list and verify the exact sorted result before retaining only its planning metadata. */
+	public static LexicalPostingProfile literalPosting(String needle, long[] ids) {
+		var account = new LmdbAdjacencyMemoryAccount(16L << 20);
+		LexicalPostingProfile profile;
+		try (var index = LmdbTrigramIndex.create(account)) {
+			for (int i = 0; i < ids.length; i++) {
+				char[] text = (needle + (char) (0x4e00 + i)).toCharArray();
+				index.add(ids[i], text, text.length, 1);
+			}
+			index.sealWorker();
+			index.finishPublication();
+			profile = index.profile(needle, false);
+			if (!Arrays.equals(ids, index.candidates(needle, false))) {
+				throw new AssertionError("Published IDs differ from the input");
+			}
+		}
+		if (account.totalChargedBytes() != 0) {
+			throw new AssertionError("Posting charge survived close");
+		}
+		return profile;
+	}
+
+	/** Exercise the actual direct page adapter with a counted physical cursor. */
+	public static AdjacencyPageCursor directPage(ImmutablePagedQuadCsfIndex.PageCursor page) {
+		return new LmdbDirectNativeAdjacency.DirectPageCursor(page, LmdbStoreFormat.forNewStore(new LmdbStoreConfig()));
+	}
+
+	/** Require room for both the posting build and publication before testing a funded search path. */
+	public static void requireSearchHeadroom(long bytes) {
+		LmdbSnapshotTestHeap.requireSearchHeadroom(bytes);
+	}
+
+	/** Exercise the ordinary scan when the optional membership allocation is refused on this fixture's store. */
+	public static void refuseLexicalSearch(LmdbStore store) {
+		adjacency(store).memoryAccount().refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.LEXICAL_SEARCH);
 	}
 
 	/** Startup work can overlap a foreground query under observation in another package. */
@@ -193,6 +235,11 @@ public final class AdjacencyEngagementTestAccess {
 
 	/** Gates unbound-root scans that merge a committed delta over the built adjacency planes. */
 	public static final String ROOT_SCAN_PROPERTY = LmdbDirectAdjacencyStore.ROOT_SCAN_PROPERTY;
+
+	/** Physical root visits by adjacency prefix cursors, including misses that peek the next root. */
+	public static long prefixRootsVisited() {
+		return LmdbPrefixRunPlan.ROOTS_VISITED.get();
+	}
 
 	/** Gates aggregate prefix scans over the adjacency planes. */
 	public static final String SCAN_AGGREGATES_PROPERTY = LmdbDirectAdjacencyStore.SCAN_AGGREGATES_PROPERTY;

@@ -246,14 +246,18 @@ final class LmdbNativeSelector {
 				}
 			}
 		}
-		if (!inferMaterialization && (sliceRows < 0D || fullInputOnly(candidates, eliminatedBy))) {
+		// An unpriced blocking alternative must not force a priced prefix ahead of a cheaper
+		// priced reduction. Keep the incomplete-price policy for unpriced prefixes.
+		if (!inferMaterialization && (sliceRows < 0D || fullInputOnly(candidates, eliminatedBy)
+				|| boundedGroup && pricedStreamingAlternative)) {
 			boolean pricedGroup = false;
 			for (int i = 0; i < n; i++) {
 				pricedGroup |= eliminatedBy[i] == null && hasPrice[i];
 			}
 			if (pricedGroup) {
 				for (int i = 0; i < n; i++) {
-					if (eliminatedBy[i] == null && !hasPrice[i]) {
+					if (eliminatedBy[i] == null && !hasPrice[i] && (!boundedGroup
+							|| candidates.get(i).completion().boundary() == LmdbNativeCandidate.Boundary.FULL_INPUT)) {
 						eliminatedBy[i] = "Unpriced: an admitted route can quote the complete grouped workload";
 					}
 				}

@@ -15,9 +15,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.jar.Attributes;
@@ -58,9 +60,7 @@ class BenchmarkJarIT {
 
 	@Test
 	void wrapperSelectsTheExecutableJar(@TempDir Path repository) throws Exception {
-		Path wrapper = repository.resolve("scripts/run-single-benchmark.sh");
-		Files.createDirectories(wrapper.getParent());
-		Files.copy(Path.of("../../scripts/run-single-benchmark.sh"), wrapper);
+		Path wrapper = installWrapper(repository);
 		Path target = Files.createDirectories(repository.resolve("benchmark-module/target"));
 		Path thinJar = target.resolve("rdf4j-benchmark-6.2.0-SNAPSHOT.jar");
 		Path executableJar = target.resolve("rdf4j-benchmark.jar");
@@ -77,9 +77,7 @@ class BenchmarkJarIT {
 
 	@Test
 	void wrapperSelectsMainFromManifestClassPath(@TempDir Path repository) throws Exception {
-		Path wrapper = repository.resolve("scripts/run-single-benchmark.sh");
-		Files.createDirectories(wrapper.getParent());
-		Files.copy(Path.of("../../scripts/run-single-benchmark.sh"), wrapper);
+		Path wrapper = installWrapper(repository);
 		Path target = Files.createDirectories(repository.resolve("benchmark-module/target"));
 		Path source = repository.resolve("ManifestMain.java");
 		Files.writeString(source, "package example; public class ManifestMain {"
@@ -103,6 +101,14 @@ class BenchmarkJarIT {
 				"benchmark-module", "--main-class", "example.ManifestMain"));
 		assertTrue(output.contains("/benchmark-module/target/a-benchmark.jar"), output);
 		assertTrue(output.contains("manifest main launched"), output);
+	}
+
+	private static Path installWrapper(Path repository) throws IOException {
+		Path scripts = Files.createDirectories(repository.resolve("scripts"));
+		Path source = Path.of("../../scripts");
+		Files.copy(source.resolve("java-vector-option.sh"), scripts.resolve("java-vector-option.sh"),
+				StandardCopyOption.COPY_ATTRIBUTES);
+		return Files.copy(source.resolve("run-single-benchmark.sh"), scripts.resolve("run-single-benchmark.sh"));
 	}
 
 	private static void writeJar(Path path, String mainClass) throws Exception {

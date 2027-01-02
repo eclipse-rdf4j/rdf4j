@@ -61,9 +61,30 @@ record LmdbNativeValueRunExtrema(long predicate, long keys) {
 	}
 
 	static boolean unrestrictedExceptRange(PatternPlan pattern) {
+		return !pattern.s.isConstant() && objectDomain(pattern);
+	}
+
+	// A screen on already enumerated outgoing objects can use the entire predicate as
+	// a superset even when the original probe restricts the subject to a constant.
+	static boolean unrestrictedObjects(PatternPlan pattern) {
+		return pattern.range == null && objectDomain(pattern);
+	}
+
+	// Pair specialization needs a superset of possible objects only. A predicate that also
+	// binds a slot always probes its constant ID. Keep the original producer and its slot check.
+	static boolean pairObjectDomain(PatternPlan pattern) {
+		return !pattern.s.isConstant() && objectDomain(pattern, pattern.p.bindConstant);
+	}
+
+	private static boolean objectDomain(PatternPlan pattern) {
+		return objectDomain(pattern, false);
+	}
+
+	private static boolean objectDomain(PatternPlan pattern, boolean allowBoundPredicate) {
 		if (pattern.namedContextScope || pattern.contexts.isFixed() || pattern.c.isConstant()
-				|| pattern.c.hasSlot() || !pattern.p.isConstant() || pattern.p.constant <= 0 || pattern.p.hasSlot()
-				|| pattern.s.isConstant() || pattern.o.isConstant() || !pattern.o.hasSlot()
+				|| pattern.c.hasSlot() || !pattern.p.isConstant() || pattern.p.constant <= 0
+				|| pattern.p.hasSlot() && !allowBoundPredicate
+				|| pattern.o.isConstant() || !pattern.o.hasSlot()
 				|| pattern.hasRepeatedSlot()) {
 			return false;
 		}
@@ -134,7 +155,17 @@ record LmdbNativeValueRunExtrema(long predicate, long keys) {
 				&& view.readIriBounds(ordinal, ids);
 	}
 
+	// A single non-IRI rules out ordering the entire subject domain by IRI bounds.
+	// Even a uniform plane still needs page winners before we can use that order.
+	static boolean excludesSubjectIriOrder(NativeAdjacency view) {
+		var kinds = view.planeKindWeights(TermKindColumn.ROW);
+		return kinds != null && (kinds.blanks() > 0 || kinds.literals() > 0);
+	}
+
 	static long[] iriHeaders(NativeAdjacency view, RowState row, boolean bySubject) throws IOException {
+		if (bySubject && excludesSubjectIriOrder(view)) {
+			return null;
+		}
 		var codec = row.source.nativeValueCodec();
 		if (codec == null || view.pageCount() <= 0) {
 			return null;

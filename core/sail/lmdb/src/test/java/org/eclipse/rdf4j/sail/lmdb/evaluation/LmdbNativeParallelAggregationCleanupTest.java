@@ -1563,6 +1563,96 @@ class LmdbNativeParallelAggregationCleanupTest {
 		assertThat(branchFilter.delegate.closeCalls).isOne();
 	}
 
+	@ParameterizedTest(name = "termination={0}, rows={1}, named={2}")
+	@CsvSource({ "CANCEL,1,false", "TRIP,1,false", "CANCEL,0,false", "TRIP,0,false", "CANCEL,1,true", "TRIP,1,true",
+			"THROW,1,false", "FAIL,1,false", "NONE,1,false" })
+	void existsFillKeepsControlAndIteratorFailure(String termination, int rows, boolean named) {
+		var stop = LmdbNativeProbeDeadline.trippableOnly();
+		var readFailure = new IllegalStateException("read");
+		var cleanup = new IllegalStateException("retained iterator close");
+		var source = new CloseTrackingSource(null) {
+			Runnable signal;
+			int reads;
+			int iteratorCloses;
+			int probeCloses;
+
+			@Override
+			public NativeProbe newProbe() {
+				return new NativeProbe() {
+					@Override
+					public RecordIterator open(long subj, long pred, long obj, long context) {
+						return new RecordIterator() {
+							@Override
+							public long[] next() {
+								reads++;
+								signal.run();
+								return reads <= rows ? new long[] { 1L, 7L, 3L, 4L } : null;
+							}
+
+							@Override
+							public void close() {
+								iteratorCloses++;
+								throw cleanup;
+							}
+						};
+					}
+
+					@Override
+					public void close() {
+						probeCloses++;
+					}
+				};
+			}
+		};
+		try (var ignored = LmdbNativeProbeDeadline.enter(stop)) {
+			var row = rowState(source);
+			source.signal = switch (termination) {
+			case "CANCEL" -> row.cancellation::requestCancellation;
+			case "TRIP" -> stop::trip;
+			case "THROW" -> () -> {
+				throw LmdbNativeProbeDeadlineExceeded.INSTANCE;
+			};
+			case "FAIL" -> () -> {
+				throw readFailure;
+			};
+			case "NONE" -> () -> {
+			};
+			default -> throw new AssertionError(termination);
+			};
+			var pattern = new PatternPlan(Term.constant(1L), Term.constant(7L), Term.slot(0), Term.unbound(),
+					ContextConstraint.UNRESTRICTED, named, 1D);
+			var branch = new LmdbNativeFactorizedRows.TailBranch(pattern, LmdbNativeFactorizedRows.ROLE_EXISTS,
+					new int[0], new int[] { 0 }, new int[] { 2 }, new int[0], new int[0], new NativeBooleanFilter[0],
+					named);
+			branch.memoBudget = new FactorizedTail.MemoBudget(FactorizedTail.MEMO_BYPASSES);
+			Throwable failure;
+			try {
+				long[] buffer = new long[4 * LmdbNativeFactorizedRows.BATCH_ROWS];
+				failure = catchThrowable(() -> branch.scanCountOrExists(row, buffer));
+			} finally {
+				branch.close();
+			}
+			assertThat(source.reads).isPositive();
+			assertThat(source.probeCloses).isOne();
+			assertThat(source.iteratorCloses).isOne();
+			assertThat(row.boundMask()).isZero();
+			if (termination.equals("FAIL")) {
+				assertThat(failure).isSameAs(readFailure);
+				assertThat(failure.getSuppressed()).containsExactly(cleanup);
+			} else if (termination.equals("NONE")) {
+				assertThat(failure).isSameAs(cleanup);
+				assertThat(failure.getSuppressed()).isEmpty();
+			} else if (!termination.equals("CANCEL")) {
+				assertThat(failure).isSameAs(cleanup);
+				assertThat(failure.getSuppressed()).containsExactly(LmdbNativeProbeDeadlineExceeded.INSTANCE);
+			} else {
+				assertThat(failure).isInstanceOf(KernelQueryCancelledException.class);
+				assertThat(((KernelQueryCancelledException) failure).observedBy(row.cancellation)).isTrue();
+				assertThat(failure.getSuppressed()).containsExactly(cleanup);
+			}
+		}
+	}
+
 	@Test
 	void throwingFactorizedBranchFiltersAlwaysRollbackFreshBindings() {
 		IllegalStateException branchFailure = new IllegalStateException("synthetic factorized-tail filter failure");

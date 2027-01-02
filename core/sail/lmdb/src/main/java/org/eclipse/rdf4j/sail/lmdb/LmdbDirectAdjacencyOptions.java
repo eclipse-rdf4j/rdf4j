@@ -115,6 +115,12 @@ final class LmdbDirectAdjacencyOptions {
 		this.failOnMaintenanceError = failOnMaintenanceError;
 	}
 
+	// Reserve capacity for foreground work in both structural and deferred lexical builds.
+	static int buildWorkerLimit(int visibleProcessors) {
+		int reserved = visibleProcessors >= 16 ? 4 : visibleProcessors >= 12 ? 2 : 1;
+		return Math.max(1, visibleProcessors - reserved);
+	}
+
 	static LmdbDirectAdjacencyOptions resolve(LmdbStoreConfig config) {
 		Objects.requireNonNull(config, "config");
 		if (!config.getDirectAdjacencyEnabled()) {
@@ -155,7 +161,7 @@ final class LmdbDirectAdjacencyOptions {
 		long supernodeChunkEdges = positiveLongProperty(properties, SUPERNODE_CHUNK_EDGES_PROPERTY, 4_096L);
 		long supernodeTargetBytes = positiveLongProperty(properties, SUPERNODE_TARGET_BYTES_PROPERTY, 65_536L);
 		int visibleProcessors = Math.max(1, availableProcessors);
-		int workerLimit = Math.max(1, visibleProcessors - 1);
+		int workerLimit = buildWorkerLimit(visibleProcessors);
 		int buildThreads = Math.min(workerLimit,
 				boundedIntProperty(properties, BUILD_THREADS_PROPERTY, workerLimit, 1, visibleProcessors));
 		long buildTargetMillis = positiveLongProperty(properties, BUILD_TARGET_MILLIS_PROPERTY, 43_200_000L);

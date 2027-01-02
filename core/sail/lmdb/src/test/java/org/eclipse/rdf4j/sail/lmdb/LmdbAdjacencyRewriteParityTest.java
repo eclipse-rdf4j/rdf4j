@@ -37,6 +37,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.KernelExecutionTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeForceableStrategies;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
@@ -117,6 +118,37 @@ class LmdbAdjacencyRewriteParityTest {
 
 	@TempDir
 	File directory;
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.minWorkEstimate", value = "0")
+	void forcedWorkersCanEachOwnOneRootButCannotSplitABoundProbe() {
+		SailRepository repository = open(true, true, G1 + G2);
+		try (var connection = repository.getConnection()) {
+			String body = " WHERE { GRAPH ?g { ?s :p ?x . ?s :q ?y } }";
+			String projection = "SELECT ?g ?s ?x ?y" + body;
+			String count = "SELECT (COUNT(*) AS ?n)" + body;
+			var expected = List.of("g1 a u u", "g1 a u w", "g1 a u z", "g1 a v u", "g1 a v w", "g1 a v z");
+			for (String tier : List.of("", "Interpreted")) {
+				var rows = connection.prepareTupleQuery(QueryLanguage.SPARQL, PREFIX + projection, null);
+				rows.setIncludeInferred(false);
+				rows.setForcedLmdbExecutionStrategy("irKernelParallel" + tier);
+				assertThat(assertRows(rows, projection, expected, true)).containsExactly("irKernelParallel" + tier);
+				var aggregate = connection.prepareTupleQuery(QueryLanguage.SPARQL, PREFIX + count, null);
+				aggregate.setIncludeInferred(false);
+				aggregate.setForcedLmdbExecutionStrategy("irAggregateParallel" + tier);
+				assertThat(assertRows(aggregate, count, List.of("6"), true))
+						.containsExactly("irAggregateParallel" + tier);
+			}
+			var lookup = connection.prepareTupleQuery(QueryLanguage.SPARQL,
+					PREFIX + "SELECT (COUNT(*) AS ?n) WHERE { GRAPH ?g { :a :p ?x } }", null);
+			lookup.setIncludeInferred(false);
+			var plan = lookup.explain(Explanation.Level.Optimized).toGenericPlanNode();
+			assertThat(KernelExecutionTestAccess.eligibleStrategies(plan)).contains("irAggregate")
+					.doesNotContain("irAggregateParallel", "irAggregateParallelInterpreted");
+		} finally {
+			repository.shutDown();
+		}
+	}
 
 	@ParameterizedTest
 	@CsvSource({ "false,true", "true,true", "true,false", "false,false" })

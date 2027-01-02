@@ -218,9 +218,9 @@ final class NativeCancellationToken implements KernelCancellation.QueryCancellat
 			// the enclosing evaluation or of sibling operators.
 			if (parent != null && parent.isCancellationRequested(false)) {
 				publishCancellation(parent.cancellationOrigin);
-			} else if (evaluationThread.isInterrupted()) {
+			} else if (parent == null && evaluationThread.isInterrupted()) {
 				publishCancellation(evaluationOwner);
-			} else if (includeCurrentThreadInterrupt && Thread.currentThread().isInterrupted()) {
+			} else if (includeCurrentThreadInterrupt && workerInterrupted()) {
 				publishCancellation(QueryExecutionContext.consumeInterruptionOwner());
 			}
 		}
@@ -230,13 +230,19 @@ final class NativeCancellationToken implements KernelCancellation.QueryCancellat
 		return cancellationRequested;
 	}
 
+	// Every ancestor shares the evaluation thread. The root already checked it once this poll.
+	private boolean workerInterrupted() {
+		Thread current = Thread.currentThread();
+		return current != evaluationThread && current.isInterrupted();
+	}
+
 	/**
 	 * Checks cancellation inherited from the query owner or a thread interrupt without consulting this token's local
 	 * stop bit. Owners use this to distinguish their own close request from a concurrent parent cancellation.
 	 */
 	boolean isUpstreamCancellationRequested() {
-		return parent != null && parent.isCancellationRequested(false)
-				|| evaluationThread.isInterrupted() || Thread.currentThread().isInterrupted();
+		return (parent == null ? evaluationThread.isInterrupted() : parent.isCancellationRequested(false))
+				|| workerInterrupted();
 	}
 
 	long evaluationId() {

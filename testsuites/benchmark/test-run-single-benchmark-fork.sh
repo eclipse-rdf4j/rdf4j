@@ -7,7 +7,7 @@ fixture="$(mktemp -d)"
 trap 'rm -rf -- "$fixture"' EXIT
 cd "$fixture"
 mkdir -p scripts classes 'temp "parent"' module/target
-cp "$root/scripts/run-single-benchmark.sh" scripts/
+cp "$root/scripts/"{run-single-benchmark,java-vector-option}.sh scripts/
 repo="$root/.m2_repo"
 jmh="$repo/org/openjdk/jmh"
 ln -s "$jmh/jmh-core/1.37/jmh-core-1.37.jar" module/target/core.jar
@@ -38,6 +38,11 @@ import org.openjdk.jmh.annotations.Fork;
 public class Probe {
     @Benchmark
     public void run() throws Exception {
+        String vector = "jdk.incubator.vector";
+        if (java.lang.module.ModuleFinder.ofSystem().find(vector).isPresent()
+                != ModuleLayer.boot().findModule(vector).isPresent()) {
+            throw new AssertionError("Fork must resolve the available Vector API");
+        }
         Path scratch = Files.createTempFile("fork", ".tmp");
         // The usable heap reported by Runtime.maxMemory() depends on the collector.
         String heap = ManagementFactory.getRuntimeMXBean().getInputArguments().stream()

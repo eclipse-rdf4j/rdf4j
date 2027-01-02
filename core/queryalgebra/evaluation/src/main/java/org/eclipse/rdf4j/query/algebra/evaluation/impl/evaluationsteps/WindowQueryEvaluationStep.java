@@ -144,8 +144,9 @@ public final class WindowQueryEvaluationStep implements QueryEvaluationStep {
 		this.context = context;
 		this.allocation = context.getBlankNodeAllocationScope();
 		this.vf = vf;
-		Comparator<Value> comparator = context.getComparator();
-		this.valueComparator = comparator != null ? comparator : new ValueComparator();
+		// The context comparator orders physical store keys for merge joins. Window order, peers,
+		// partitions and extrema need strict RDF value ordering, including values absent from the store.
+		this.valueComparator = new ValueComparator();
 		for (WindowElem element : window.getElements()) {
 			WindowFunctionCall call = element.getOperator();
 			Kind kind = kind(call.getURI());
@@ -201,7 +202,7 @@ public final class WindowQueryEvaluationStep implements QueryEvaluationStep {
 								.allMatch(computation -> computation.kind == Kind.ROW_NUMBER
 										|| computation.kind == Kind.RANK || computation.kind == Kind.DENSE_RANK));
 		navigation = canStream && !streamingRanks ? navigation(window) : List.of();
-		contiguousPartitionKey = canStream && !streamingRanks && navigation.isEmpty() && comparator == null
+		contiguousPartitionKey = canStream && !streamingRanks && navigation.isEmpty()
 				? contiguousPartitionKey(window)
 				: null;
 	}

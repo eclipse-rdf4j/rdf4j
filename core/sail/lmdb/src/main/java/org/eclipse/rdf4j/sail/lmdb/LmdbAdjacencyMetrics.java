@@ -83,7 +83,14 @@ final class LmdbAdjacencyMetrics {
 	private final LongAdder selfContainedFlattenOperations = new LongAdder();
 	private final LongAdder preparationNanos = new LongAdder();
 	private final LongAdder coalescedPreparations = new LongAdder();
-	private final LongAdder helpedUnits = new LongAdder();
+	private final LongAdder confirmationUnits = new LongAdder();
+	private final LongAdder publicationUnits = new LongAdder();
+	private final LongAdder declinedHelp = new LongAdder();
+	private final LongAdder helpNanos = new LongAdder();
+	private final LongAdder helpCpuNanos = new LongAdder();
+	private final LongAdder helpCpuSamples = new LongAdder();
+	private final LongAdder writerWaitCalls = new LongAdder();
+	private final LongAdder writerWaitNanos = new LongAdder();
 	private final LongAdder coalescedRecords = new LongAdder();
 	private final LongAdder preparationCount = new LongAdder();
 	private final LongAdder publicationNanos = new LongAdder();
@@ -145,7 +152,13 @@ final class LmdbAdjacencyMetrics {
 	}
 
 	void recordBuildStarted() {
+		// A checkpoint restore bypasses beginParallelBuild and the source scan entirely.
+		recordPass3(0, 0);
 		buildsStarted.increment();
+	}
+
+	long pass3SourceVisits() {
+		return pass3SourceVisits.get();
 	}
 
 	void recordBuildCompleted() {
@@ -338,13 +351,44 @@ final class LmdbAdjacencyMetrics {
 		return coalescedPreparations.sum();
 	}
 
-	void recordHelpedUnit() {
-		helpedUnits.increment();
+	void recordHelpedUnit(boolean confirming, long nanos, long cpuNanos) {
+		(confirming ? confirmationUnits : publicationUnits).increment();
+		helpNanos.add(nanos);
+		if (cpuNanos >= 0) {
+			helpCpuNanos.add(cpuNanos);
+			helpCpuSamples.increment();
+		}
 	}
 
-	/** Applier units a waiting committer ran on its own thread. */
+	void recordDeclinedHelp() {
+		declinedHelp.increment();
+	}
+
+	void beginWriterWait() {
+		writerWaitCalls.increment();
+	}
+
+	void endWriterWait(long nanos) {
+		writerWaitNanos.add(nanos);
+	}
+
+	/** Applier units the committer ran during confirmation or while awaiting publication. */
 	long helpedUnits() {
-		return helpedUnits.sum();
+		return confirmationUnits.sum() + publicationUnits.sum();
+	}
+
+	WriterTimings writerTimings() {
+		return new WriterTimings(writerWaitCalls.sum(), writerWaitNanos.sum(), confirmationUnits.sum(),
+				publicationUnits.sum(), declinedHelp.sum(), helpNanos.sum(), helpCpuNanos.sum(), helpCpuSamples.sum());
+	}
+
+	/**
+	 * Waits count calls into awaitApplied and awaitServing, including retries and immediate returns. Elapsed time
+	 * accrues on exit. Successful help can include preparation and publication already counted in phase timings. CPU
+	 * totals cover only units with a usable thread clock at both ends.
+	 */
+	record WriterTimings(long waitCalls, long waitNanos, long confirmationUnits, long publicationUnits,
+			long declinedHelp, long helpNanos, long helpCpuNanos, long helpCpuSamples) {
 	}
 
 	long coalescedRecords() {

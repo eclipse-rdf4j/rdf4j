@@ -23,5 +23,9 @@ if [ "$#" -eq 0 ]; then
 	set -- --interactive
 fi
 
-exec "$java_command" --enable-native-access=ALL-UNNAMED -cp "$lib_directory/*" \
-	org.eclipse.rdf4j.tools.lmdb.bulk.LmdbBulkLoad "$@"
+set -- --enable-native-access=ALL-UNNAMED -cp "$lib_directory/*" org.eclipse.rdf4j.tools.lmdb.bulk.LmdbBulkLoad "$@"
+if "$java_command" --describe-module jdk.incubator.vector >/dev/null 2>&1; then
+	set -- --add-modules=jdk.incubator.vector "$@"
+fi
+
+exec "$java_command" "$@"

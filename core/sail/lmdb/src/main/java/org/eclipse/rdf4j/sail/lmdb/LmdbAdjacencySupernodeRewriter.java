@@ -79,6 +79,10 @@ final class LmdbAdjacencySupernodeRewriter {
 			return edgeCount;
 		}
 
+		long singleEditOrdinal() {
+			return persistent == null ? -1 : persistent.singleEditOrdinal;
+		}
+
 		long decodedPairs() {
 			return decodedPairs;
 		}

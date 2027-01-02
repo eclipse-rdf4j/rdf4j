@@ -108,8 +108,22 @@
 		<rdf4j.test.tmpDirectory>${project.build.directory}/tmp</rdf4j.test.tmpDirectory>
 		<skipTests>false</skipTests>
 		<argLine />
+		<rdf4j.vector.args />
 	</properties>
 	<profiles>
+		<!-- JDK 25 distributions may omit jmods. Use the installed module's legal directory
+		     as a conservative hint. Override with -Drdf4j.vector.args= for a different fork JDK. -->
+		<profile>
+			<id>vector-api</id>
+			<activation>
+				<file>
+					<exists>${java.home}/legal/jdk.incubator.vector</exists>
+				</file>
+			</activation>
+			<properties>
+				<rdf4j.vector.args>--add-modules=jdk.incubator.vector</rdf4j.vector.args>
+			</properties>
+		</profile>
 		<profile>
 			<id>workspace-build-root</id>
 			<activation>
@@ -333,6 +347,30 @@
 						</configuration>
 					</plugin>
 				</plugins>
+			</build>
+		</profile>
+		<profile>
+			<!-- Only mvnf's prerequisite install. Keep test resources and attached test JARs. -->
+			<id>mvnf-prerequisites</id>
+			<properties>
+				<rdf4j.mvnf.skipTestCompile>true</rdf4j.mvnf.skipTestCompile>
+			</properties>
+			<build>
+				<pluginManagement>
+					<plugins>
+						<plugin>
+							<artifactId>maven-compiler-plugin</artifactId>
+							<executions>
+								<execution>
+									<id>default-testCompile</id>
+									<configuration>
+										<skip>${rdf4j.mvnf.skipTestCompile}</skip>
+									</configuration>
+								</execution>
+							</executions>
+						</plugin>
+					</plugins>
+				</pluginManagement>
 			</build>
 		</profile>
 		<profile>
@@ -1420,6 +1458,8 @@
 						<doclint>none</doclint>
 						<additionalOptions>
 							<additionalOption>-html5</additionalOption>
+							<!-- Release and aggregate documentation parse the optional LMDB kernels. -->
+							<additionalOption>--add-modules=jdk.incubator.vector</additionalOption>
 						</additionalOptions>
 					</configuration>
 				</plugin>
@@ -1456,7 +1496,7 @@
 					<version>3.6.1</version>
 					<configuration>
 						<!-- Prepend JaCoCo agent args when profile 'jacoco' sets @{argLine} -->
-						<argLine>@{argLine} ${mockito.javaagent} -Xmx8G -Djava.awt.headless=true</argLine>
+						<argLine>@{argLine} ${rdf4j.vector.args} ${mockito.javaagent} -Xmx8G -Djava.awt.headless=true</argLine>
 						<systemPropertyVariables>
 							<rdf4j.test.outputDirectory>${project.build.directory}</rdf4j.test.outputDirectory>
 							<rdf4j.test.tmpDirectory>${rdf4j.test.tmpDirectory}</rdf4j.test.tmpDirectory>
@@ -1471,7 +1511,7 @@
 						<forkCount>1</forkCount>
 						<reuseForks>true</reuseForks>
 						<!-- Prepend JaCoCo agent args when profile 'jacoco' sets @{argLine} -->
-						<argLine>@{argLine} ${mockito.javaagent} -Xmx8G -Djava.awt.headless=true</argLine>
+						<argLine>@{argLine} ${rdf4j.vector.args} ${mockito.javaagent} -Xmx8G -Djava.awt.headless=true</argLine>
 						<systemPropertyVariables>
 							<rdf4j.test.outputDirectory>${project.build.directory}</rdf4j.test.outputDirectory>
 							<rdf4j.test.tmpDirectory>${rdf4j.test.tmpDirectory}</rdf4j.test.tmpDirectory>

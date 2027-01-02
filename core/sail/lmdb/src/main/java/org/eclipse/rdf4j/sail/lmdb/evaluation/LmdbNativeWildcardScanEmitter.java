@@ -167,7 +167,13 @@ record LmdbNativeWildcardScanEmitter(int id, WildcardScanProgram scan, List<Stri
 
 	private void emitRoot(StringBuilder out) {
 		line(out, 5, "if (!s.rootReady) {");
-		line(out, 6, "if (s.row == s.rootEnd) {");
+		if (scan.schedule().wildcardFilter() >= 0) {
+			line(out, 6, "s.row = ppCursor" + id + ".nextWildcardRow(s.row, s.rows);");
+			line(out, 6, "if (s.row == s.rows) continue;");
+			line(out, 6, "if (s.row >= s.rootEnd) {");
+		} else {
+			line(out, 6, "if (s.row == s.rootEnd) {");
+		}
 		line(out, 7, "KernelRuntime.checkCancelled(cancel);");
 		line(out, 7, "int n = Math.min(" + demand + ", s.rows - s.row);");
 		line(out, 7, "int count = page.copyRootCounts(s.row, n, batch.roots(), 0, batch.rootCounts(), 0);");

@@ -22,6 +22,7 @@ import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -211,6 +212,190 @@ class LmdbDirectAdjacencyRowResolutionTest {
 		}
 	}
 
+	@Test
+	void pendingScopeEndsAtThePinAndChecksHashCollisionsExactly() {
+		long other = PREDICATE + 1;
+		while (PendingTable.predicateBit(other) != PendingTable.predicateBit(PREDICATE)) {
+			other++;
+		}
+		var first = pendingIncoming(1, PREDICATE, 1);
+		var second = pendingIncoming(2, other, 1);
+		try (var older = pendingView(1, first, second); var newer = pendingView(2, first, second)) {
+			assertThat(older.completeForPredicate(PREDICATE, true)).isFalse();
+			assertThat(older.completeForPredicate(other, true)).isTrue();
+			assertThat(older.completeForPredicate(other, false)).isFalse();
+			assertThat(older.completeForPredicate(-1, true)).isFalse();
+			assertThat(newer.completeForPredicate(other, true)).isFalse();
+			assertThat(older.pendingRows()).isOne();
+			assertThat(newer.pendingRows()).isEqualTo(2);
+			long[] keys = { -1, -1, -1 };
+			assertThat(older.collectPendingIncomingKeys(PREDICATE, other, keys, 1)).isEqualTo(2);
+			assertThat(keys).containsExactly(-1, KEY + 1, -1);
+			assertThat(newer.collectPendingIncomingKeys(PREDICATE, other, keys, 1)).isEqualTo(3);
+			assertThat(keys).containsExactly(-1, KEY + 1, KEY + 2);
+		}
+	}
+
+	@Test
+	void predicateProofAndCorrectionBudgetAreIndependent() {
+		long collision = PREDICATE + 1;
+		while (PendingTable.predicateBit(collision) != PendingTable.predicateBit(PREDICATE)) {
+			collision++;
+		}
+		var first = pendingIncoming(1, PREDICATE, 64);
+		try (var gap = pendingView(3, first, pending(3));
+				var atLimit = pendingView(1, first);
+				var above = pendingView(2, first, pending(2))) {
+			assertThat(gap.pendingRows()).isNegative();
+			assertThat(gap.completeForPredicate(PREDICATE + 1, true)).isFalse();
+			assertThat(atLimit.completeForPredicate(PREDICATE + 1, true)).isTrue();
+			assertThat(atLimit.completeForPredicate(collision, true)).isTrue();
+			assertThat(above.completeForPredicate(collision, true)).isFalse();
+			assertThat(above.completeForPredicate(PREDICATE + 1, true)).isTrue();
+			assertThat(above.pendingRows()).isEqualTo(65);
+			assertThat(above.collectPendingIncomingKeys(PREDICATE, PREDICATE, new long[65], 0)).isEqualTo(64);
+		}
+	}
+
+	@Test
+	void largeDisjointTablesDoNotConsumeCorrectionCapacity() {
+		long other = PREDICATE + 1;
+		long third = PREDICATE + 2;
+		var noise = pendingIncoming(1, PREDICATE, 8192);
+		var relevant = pendingIncoming(2, other, 2);
+		var later = pendingIncoming(3, third, 128);
+		try (var view = pendingView(2, noise, relevant, later)) {
+			assertThat(view.pendingRows()).isEqualTo(8194);
+			assertThat(view.pendingRows(other, third)).isEqualTo(2);
+			assertThat(view.pendingRows(PREDICATE, other)).isEqualTo(8194);
+			assertThat(view.pendingRows(third, third)).isZero();
+			assertThat(view.completeForPredicate(other, true)).isFalse();
+			assertThat(view.completeForPredicate(third, true)).isTrue();
+			assertThat(view.completeForPredicate(third, false)).isFalse();
+			long[] keys = new long[2];
+			assertThat(view.collectPendingIncomingKeys(other, third, keys, 0)).isEqualTo(2);
+			assertThat(keys).containsExactly(KEY + 2, KEY + 3);
+		}
+	}
+
+	@Test
+	void saturatedPendingDirectoryFallsBackToCompleteRows() {
+		long[] keys = new long[1024];
+		long[] predicates = new long[keys.length];
+		byte[] planes = new byte[keys.length];
+		Arrays.setAll(keys, i -> i + 1);
+		Arrays.setAll(predicates, i -> i + 2000);
+		Arrays.fill(planes, (byte) LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+		var table = new PendingTable(keys, predicates, planes);
+		assertThat(table.predicateScanRows()).isEqualTo(keys.length);
+		assertThat(table.correctionRows(3023, 2000)).isEqualTo(keys.length);
+		long[] result = new long[2];
+		assertThat(table.collectIncomingKeys(3023, 2000, result, 0)).isEqualTo(2);
+		assertThat(result).containsExactly(1, 1024);
+	}
+
+	@Test
+	void mixedCommitScopesRowsWithoutLosingCollisionsOrLaterPins() {
+		long other = PREDICATE + 1;
+		while (PendingTable.predicateBit(other) != PendingTable.predicateBit(PREDICATE)) {
+			other++;
+		}
+		long absent = other + 1;
+		while (PendingTable.predicateBit(absent) != PendingTable.predicateBit(PREDICATE)) {
+			absent++;
+		}
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var delta = new LmdbDirectAdjacencyCommitDelta(account, account.maxBytes());
+		delta.begin(0);
+		for (int i = 0; i < 2048; i++) {
+			delta.recordAdd(10000 + i, PREDICATE, 20000 + i, 0, true);
+		}
+		delta.recordAdd(111, other, 90, 0, true);
+		delta.recordAdd(112, other, 90, 1, true);
+		delta.recordAdd(113, other, 91, 0, false);
+		delta.recordAdd(114, other, 92, 0, true);
+		delta.recordAdd(115, other + 1, 89, 0, true);
+		try (var sealed = delta.seal(1)) {
+			var table = sealed.pendingTable();
+			assertThat(table.tryRetain()).isTrue();
+			sealed.close();
+			assertThat(account.totalChargedBytes()).isPositive();
+			var later = pendingIncoming(2, absent, 3);
+			try (var early = pendingView(1, table, later); var fresh = pendingView(2, table, later)) {
+				assertThat(fresh.pendingRows(absent, absent)).isEqualTo(3);
+				assertThat(fresh.completeForPredicate(absent, true)).isFalse();
+				assertThat(early.pendingRows()).isGreaterThan(4096);
+				assertThat(early.pendingRows(other, other)).isEqualTo(2);
+				assertThat(early.pendingRows(other, other + 1)).isEqualTo(3);
+				var subjects = early.changes(other, other + 1, LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT, 4);
+				assertThat(subjects.coverage()).isEqualTo(LmdbAdjacencyReadView.Coverage.CORRECTABLE);
+				assertThat(subjects.capacity()).isEqualTo(4);
+				var merged = new long[] { 111, -3, 0, 0, 0, 0 };
+				assertThat(subjects.orderedKeys(merged, 2)).isEqualTo(5);
+				assertThat(Arrays.copyOf(merged, 5)).containsExactly(111, 112, 114, 115, -3);
+				assertThat(subjects.mayTouch(113)).isFalse();
+				assertThat(subjects.mayTouch(115)).isTrue();
+				var refused = early.changes(other, other + 1, LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT, 3);
+				assertThat(refused.coverage()).isEqualTo(LmdbAdjacencyReadView.Coverage.OVER_BUDGET);
+				assertThat(refused.orderedKeys(merged, 0)).isNegative();
+				assertThat(refused.mayTouch(111)).isTrue();
+				assertThat(early.pendingRows(absent, absent)).isZero();
+				assertThat(early.completeForPredicate(absent, true)).isTrue();
+				assertThat(early.completeForPredicate(absent, false)).isFalse();
+				assertThat(early.completeForPredicate(other, true)).isFalse();
+				long[] ids = { -1, -1, -1, -1 };
+				assertThat(early.collectPendingIncomingKeys(other + 1, other, ids, 1)).isEqualTo(4);
+				assertThat(ids).containsExactly(-1, 89, 90, 92);
+			} finally {
+				table.release();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void orderedCorrectionsRespectGraphDirectionAndPinnedCutoff() {
+		int incoming = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var first = pendingIncoming(1, PREDICATE, 3);
+		var second = pendingIncoming(2, PREDICATE, 3);
+		var future = pendingIncoming(3, PREDICATE, 4);
+		try (var pin = pendingView(2, first, second, future);
+				var gap = pendingView(3, first, future)) {
+			var changes = pin.changes(PREDICATE, PREDICATE, incoming, 6);
+			assertThat(changes.capacity()).isEqualTo(6);
+			long[] keys = new long[6];
+			assertThat(changes.orderedKeys(keys, 0)).isEqualTo(4);
+			assertThat(Arrays.copyOf(keys, 4)).containsExactly(KEY + 1, KEY + 2, KEY + 3, KEY + 4);
+			assertThat(changes.mayTouch(KEY + 5)).isFalse();
+			assertThat(changes.mayTouch(KEY + 4)).isTrue();
+			assertThat(pin.changes(PREDICATE, PREDICATE, LmdbAdjacencyPlane.PLANE_INCOMING_INFERRED, 0)
+					.coverage()).isEqualTo(LmdbAdjacencyReadView.Coverage.UNCHANGED);
+			var unknown = gap.changes(PREDICATE, PREDICATE, incoming, 8);
+			assertThat(unknown.coverage()).isEqualTo(LmdbAdjacencyReadView.Coverage.INCOMPLETE);
+			assertThat(unknown.mayTouch(KEY + 99)).isTrue();
+			assertThat(unknown.orderedKeys(keys, 0)).isNegative();
+		}
+	}
+
+	private static LmdbAdjacencyReadView pendingView(long snapshot, PendingTable... tables) {
+		var state = new LmdbAdjacencyPublishedState(1, mock(LmdbInMemoryAdjacencyIndex.class), null, tables, 0,
+				Long.MAX_VALUE, LmdbAdjacencyPublishedState.AdjacencyServingState.ROW_EXACT, 0,
+				LmdbAdjacencyPlaneStatistics.empty());
+		return LmdbAdjacencyReadView.exact(snapshot, state, null);
+	}
+
+	private static PendingTable pendingIncoming(long revision, long predicate, int count) {
+		long[] keys = new long[count];
+		Arrays.setAll(keys, i -> KEY + revision + i);
+		long[] predicates = new long[count];
+		Arrays.fill(predicates, predicate);
+		byte[] planes = new byte[count];
+		Arrays.fill(planes, (byte) LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+		var table = new PendingTable(keys, predicates, planes);
+		table.stampRevision(revision);
+		return table;
+	}
+
 	private static PendingTable pending(long revision) {
 		PendingTable pending = new PendingTable(new long[] { KEY }, new long[] { PREDICATE },
 				new byte[] { (byte) PLANE });
@@ -221,6 +406,7 @@ class LmdbDirectAdjacencyRowResolutionTest {
 	private static void assertNoGenerationSearch(LmdbAdjacencyDeltaGeneration... generations) {
 		for (LmdbAdjacencyDeltaGeneration generation : generations) {
 			verify(generation, never()).find(anyLong(), anyInt(), anyLong());
+			verify(generation, never()).rowIndex(anyLong(), anyInt(), anyLong());
 		}
 	}
 
@@ -290,6 +476,8 @@ class LmdbDirectAdjacencyRowResolutionTest {
 			when(generation.rowPredicateAt(0)).thenReturn(predicate);
 			when(generation.handleAt(0)).thenReturn(handle);
 			when(generation.catalog()).thenReturn(catalog);
+			when(generation.rowIndex(anyLong(), anyInt(), anyLong())).thenReturn(-1);
+			when(generation.rowIndex(key, plane, predicate)).thenReturn(0);
 			when(generation.find(anyLong(), anyInt(), anyLong())).thenAnswer(
 					invocation -> invocation.<Long>getArgument(0) == key && invocation.<Integer>getArgument(1) == plane
 							&& invocation.<Long>getArgument(2) == predicate

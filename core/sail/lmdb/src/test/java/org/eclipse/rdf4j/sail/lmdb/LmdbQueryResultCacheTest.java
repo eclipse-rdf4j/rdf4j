@@ -19,6 +19,7 @@ import java.io.Serializable;
 import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.stream.IntStream;
 
@@ -31,6 +32,8 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy.LangTagCase;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
@@ -47,6 +50,12 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junitpioneer.jupiter.DefaultLocale;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /** Tuple queries that ask for the result cache are answered from it until the store's next write. */
 class LmdbQueryResultCacheTest {
@@ -165,6 +174,107 @@ class LmdbQueryResultCacheTest {
 			assertThat(rows(query)).isEqualTo(first);
 			assertThat(stats().hits()).isEqualTo(1);
 		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "LCASE, Istanbul, ist", "UCASE, istanbul, IST" })
+	@DefaultLocale("en")
+	@ResourceLock(Resources.LOCALE)
+	void caseConversionFollowsLocaleAcrossCachedEvaluations(String function, String label, String needle) {
+		try (RepositoryConnection connection = repository.getConnection()) {
+			connection.add(PERSON, PLACE, VF.createLiteral(label));
+			String sparql = "SELECT ?s WHERE { ?s <" + PLACE + "> ?o FILTER(CONTAINS(" + function
+					+ "(STR(?o)), '" + needle + "')) }";
+			SailTupleQuery query = hinted(connection, sparql);
+			assertThat(rows(query)).containsExactly(PERSON.stringValue());
+			assertThat(rows(query)).containsExactly(PERSON.stringValue());
+			assertThat(stats().hits()).isEqualTo(1);
+
+			Locale.setDefault(Locale.forLanguageTag("tr"));
+			assertThat(evaluate(sparql, false)).isEmpty();
+			assertThat(rows(query)).isEmpty();
+			assertThat(stats().hits()).isEqualTo(1);
+
+			Locale.setDefault(Locale.ENGLISH);
+			assertThat(rows(query)).containsExactly(PERSON.stringValue());
+			assertThat(stats().hits()).isEqualTo(2);
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = QueryExecutionPolicy.LANG_TAG_CASE_PROPERTY, value = "BCP47")
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void langUsesEffectiveCaseForPreparedAndFreshQueries() {
+		try (RepositoryConnection connection = repository.getConnection()) {
+			connection.add(PERSON, PLACE, VF.createLiteral("label", "zh-hans"));
+			String sparql = "SELECT (LANG(?o) AS ?s) WHERE { ?subject <" + PLACE + "> ?o }";
+			SailTupleQuery prepared = hinted(connection, sparql);
+			assertThat(evaluate(sparql, false)).containsExactly("zh-Hans");
+			assertThat(rows(prepared)).containsExactly("zh-Hans");
+			assertThat(rows(prepared)).containsExactly("zh-Hans");
+			assertThat(stats().hits()).isEqualTo(1);
+
+			System.setProperty(QueryExecutionPolicy.LANG_TAG_CASE_PROPERTY, "PRESERVE");
+			assertThat(evaluate(sparql, false)).containsExactly("zh-hans");
+			assertThat(List.of(rows(prepared), evaluate(sparql, true)))
+					.containsExactly(List.of("zh-hans"), List.of("zh-hans"));
+			assertThat(stats().stores()).isEqualTo(2);
+			assertThat(stats().hits()).isEqualTo(2);
+
+			System.setProperty(QueryExecutionPolicy.LANG_TAG_CASE_PROPERTY, " bcp47 ");
+			assertThat(rows(prepared)).containsExactly("zh-Hans");
+			assertThat(stats().hits()).isEqualTo(3);
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = QueryExecutionPolicy.LANG_TAG_CASE_PROPERTY, value = "BCP47")
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void doesNotPublishAcrossLangTagCaseChanges() {
+		LmdbQueryResultCache cache = new LmdbQueryResultCache(3, 5);
+		var key = key("changing");
+		try (var result = cache.record(key, 1, () -> 1, rows(2))) {
+			result.next();
+			System.setProperty(QueryExecutionPolicy.LANG_TAG_CASE_PROPERTY, "PRESERVE");
+			drain(result);
+		}
+		assertThat(cache.stats().stores()).isZero();
+	}
+
+	@Test
+	@SetSystemProperty(key = QueryExecutionPolicy.LANG_TAG_CASE_PROPERTY, value = "PRESERVE")
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void clearingTheOverrideRestoresTheConfiguredLangTagCase(@TempDir File configuredDirectory) {
+		var configuredStore = new LmdbStore(configuredDirectory, new LmdbStoreConfig("spoc,posc"));
+		configuredStore.setQueryExecutionPolicy(QueryExecutionPolicy.DEFAULT.withLangTagCase(LangTagCase.BCP47));
+		var configured = new SailRepository(configuredStore);
+		try (var connection = configured.getConnection()) {
+			connection.add(PERSON, PLACE, VF.createLiteral("label", "zh-hans"));
+			var query = hinted(connection, "SELECT (LANG(?o) AS ?s) WHERE { ?subject <" + PLACE + "> ?o }");
+			assertThat(rows(query)).containsExactly("zh-hans");
+			System.clearProperty(QueryExecutionPolicy.LANG_TAG_CASE_PROPERTY);
+			assertThat(rows(query)).containsExactly("zh-Hans");
+			assertThat(rows(query)).containsExactly("zh-Hans");
+			assertThat(configuredStore.getBackingStore().queryResultCache().stats().hits()).isEqualTo(1);
+		} finally {
+			configured.shutDown();
+		}
+	}
+
+	@Test
+	@DefaultLocale("en")
+	@ResourceLock(Resources.LOCALE)
+	void doesNotPublishResultsAcrossLocaleChanges() {
+		LmdbQueryResultCache cache = new LmdbQueryResultCache(3, 5);
+		var english = key("changing");
+		try (var result = cache.record(english, 1, () -> 1, rows(2))) {
+			result.next();
+			Locale.setDefault(Locale.forLanguageTag("tr"));
+			drain(result);
+		}
+		Locale.setDefault(Locale.ENGLISH);
+		assertThat(cache.lookup(english, 1)).isEmpty();
+		assertThat(cache.stats().stores()).isZero();
 	}
 
 	@Test

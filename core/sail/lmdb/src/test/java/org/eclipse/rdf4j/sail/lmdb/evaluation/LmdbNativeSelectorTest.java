@@ -90,6 +90,19 @@ class LmdbNativeSelectorTest {
 	}
 
 	@Test
+	void unrelatedUnpricedBlockingGroupDoesNotOverridePricedAlternatives() {
+		var prefix = candidate("orderedGroup", 0D, 100_000D, Double.POSITIVE_INFINITY)
+				.withCompletion(LmdbNativeCandidate.Completion.groupPrefix(100_000D, 1000D, 1000D, 1D));
+		var full = candidate("fullInput", 0D, 10_000D, Double.POSITIVE_INFINITY)
+				.withCompletion(LmdbNativeCandidate.Completion.FULL_INPUT);
+		var unknown = candidate("unpriced", 1D, Double.NaN, Double.POSITIVE_INFINITY)
+				.withCompletion(LmdbNativeCandidate.Completion.FULL_INPUT);
+		var candidates = List.of(full, unknown, prefix);
+		assertThat(LmdbNativeSelector.rankPhysicalGroup(candidates, PRIOR, 1D, false, null).winner()).isEqualTo(2);
+		assertThat(LmdbNativeSelector.rankPhysicalGroup(candidates, PRIOR, 999D, false, null).winner()).isZero();
+	}
+
+	@Test
 	void unboundedBlockingGroupsCannotStartBeforeReadingTheirInput() {
 		var unknown = LmdbNativeCostVector.bounds(Feature.INTERPRETED_ROW, 0D, Double.NaN,
 				Double.POSITIVE_INFINITY);

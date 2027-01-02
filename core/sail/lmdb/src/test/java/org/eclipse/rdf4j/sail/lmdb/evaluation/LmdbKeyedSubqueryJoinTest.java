@@ -26,12 +26,14 @@ import java.util.Random;
 import java.util.Set;
 import java.util.regex.Pattern;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
@@ -324,6 +326,249 @@ public class LmdbKeyedSubqueryJoinTest {
 			.replace("SELECT ?item ?category ?members WHERE {",
 					"SELECT ?item ?category ?members FROM <" + EX + "g1> WHERE {");
 
+	private static final String KEYED_CYCLE = PREFIXES
+			+ "SELECT (SUM(?freq * ?lc * ?rc) AS ?n) WHERE { "
+			+ "{ SELECT ?k (COUNT(*) AS ?freq) WHERE { ?person ex:works ?k } GROUP BY ?k } "
+			+ "{ SELECT ?k ?g (COUNT(*) AS ?lc) WHERE { ?k ex:e0 ?a . ?a ex:e2 ?g . "
+			+ "OPTIONAL { ?a ex:e4 ?tag } } GROUP BY ?k ?g } "
+			+ "{ SELECT ?k ?g (COUNT(*) AS ?rc) WHERE { ?k ex:e1 ?b . ?b ex:e3 ?g . "
+			+ "FILTER EXISTS { ?b ex:e5 ?yes } } GROUP BY ?k ?g } }";
+
+	private void loadCycle() {
+		for (SailRepository repository : List.of(nativeRepository, referenceRepository)) {
+			try (SailRepositoryConnection connection = repository.getConnection()) {
+				ValueFactory vf = connection.getValueFactory();
+				connection.begin();
+				for (int i = 0; i < 257; i++) {
+					IRI key = vf.createIRI(EX, "k" + i);
+					IRI a = vf.createIRI(EX, "a" + i);
+					IRI b = vf.createIRI(EX, "b" + i);
+					IRI g = vf.createIRI(EX, "group" + (i % 3));
+					connection.add(key, vf.createIRI(EX, "e0"), a);
+					connection.add(key, vf.createIRI(EX, "e1"), b);
+					connection.add(a, vf.createIRI(EX, "e2"), g);
+					connection.add(b, vf.createIRI(EX, "e3"), g);
+					connection.add(b, vf.createIRI(EX, "e5"), g);
+					if (i < 2) {
+						connection.add(a, vf.createIRI(EX, "works"), key);
+						connection.add(a, vf.createIRI(EX, "e2"), vf.createIRI(EX, "wrong"));
+					}
+					if (i == 0) {
+						connection.add(b, vf.createIRI(EX, "works"), key);
+						connection.add(a, vf.createIRI(EX, "e4"), a);
+						connection.add(a, vf.createIRI(EX, "e4"), b);
+					}
+				}
+				connection.commit();
+			}
+		}
+		assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) nativeRepository.getSail())).isTrue();
+	}
+
+	private List<Long> cycleGroupInputRows() {
+		try (SailRepositoryConnection connection = nativeRepository.getConnection()) {
+			Explanation plan = connection.prepareTupleQuery(KEYED_CYCLE).explain(Explanation.Level.Telemetry);
+			assertThat(plan.toString()).contains("frameInputs=[k]");
+			List<Long> work = new ArrayList<>();
+			collectCountRows(plan.toGenericPlanNode(), work);
+			return work;
+		}
+	}
+
+	// The human-readable explanation rounds larger counts, including 1,026 inputs in the fanout test.
+	private static void collectCountRows(GenericPlanNode node, List<Long> work) {
+		Long count = node.getLongMetricActual("nativePrimitiveCountGroupRowsActual");
+		if (count != null) {
+			work.add(count);
+		}
+		if (node.getPlans() != null) {
+			node.getPlans().forEach(child -> collectCountRows(child, work));
+		}
+	}
+
+	@Test
+	void thinCycleHighFanoutRetainsSharedKeysAndDistinctProducts() {
+		loadCycle();
+		for (int groups : List.of(32, 128, 512)) {
+			for (SailRepository repository : List.of(nativeRepository, referenceRepository)) {
+				try (SailRepositoryConnection connection = repository.getConnection()) {
+					ValueFactory vf = connection.getValueFactory();
+					connection.begin();
+					connection.remove(vf.createIRI(EX, "a1"), vf.createIRI(EX, "works"), vf.createIRI(EX, "k1"));
+					for (int i = 1; i < groups; i++) {
+						IRI group = vf.createIRI(EX, "fanout" + i);
+						connection.add(vf.createIRI(EX, "a0"), vf.createIRI(EX, "e2"), group);
+						connection.add(vf.createIRI(EX, "b0"), vf.createIRI(EX, "e3"), group);
+					}
+					connection.commit();
+				}
+			}
+			assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) nativeRepository.getSail())).isTrue();
+			List<String> expected = rows(referenceRepository, KEYED_CYCLE, "n");
+			assertThat(expected)
+					.containsExactly("\"" + (4 * groups) + "\"^^<http://www.w3.org/2001/XMLSchema#integer>|");
+			long before = NativeLazyResultReplay.PUBLICATIONS.get();
+			long builds = NativeKeyedSubqueryJoinPlan.GENERIC_INDEX_BUILDS.get();
+			long fallback = NativeKeyedSubqueryJoinPlan.LEGACY_FALLBACKS.get();
+			assertThat(rows(nativeRepository, KEYED_CYCLE, "n")).isEqualTo(expected);
+			assertThat(NativeLazyResultReplay.PUBLICATIONS.get() - before).isEqualTo(2);
+			assertThat(NativeKeyedSubqueryJoinPlan.GENERIC_INDEX_BUILDS.get() - builds)
+					.as("one right index for %s shared groups in one driver frame", groups)
+					.isEqualTo(1L);
+			assertThat(NativeKeyedSubqueryJoinPlan.LEGACY_FALLBACKS.get() - fallback).isZero();
+			assertThat(cycleGroupInputRows()).containsExactlyInAnyOrder(2L * (groups + 1), (long) groups);
+			String distinct = KEYED_CYCLE.replace("SUM(", "SUM(DISTINCT ");
+			List<String> unique = rows(referenceRepository, distinct, "n");
+			assertThat(unique).containsExactly("\"4\"^^<http://www.w3.org/2001/XMLSchema#integer>|");
+			assertThat(rows(nativeRepository, distinct, "n")).isEqualTo(unique);
+		}
+	}
+
+	@Test
+	void thinCycleRestrictsBothGroupsToDemandedKeys() {
+		loadCycle();
+		List<String> expected = rows(referenceRepository, KEYED_CYCLE, "n");
+		assertThat(expected).containsExactly("\"5\"^^<http://www.w3.org/2001/XMLSchema#integer>|");
+		long replays = NativeLazyResultReplay.PUBLICATIONS.get();
+		assertThat(rows(nativeRepository, KEYED_CYCLE, "n")).isEqualTo(expected);
+		long published = NativeLazyResultReplay.PUBLICATIONS.get() - replays;
+		assertThat(published).as("one replay for each demanded company in each branch").isEqualTo(4);
+		assertThat(cycleGroupInputRows())
+				.as("the OPTIONAL yields four plus two rows, the EXISTS branch one per company")
+				.containsExactlyInAnyOrder(6L, 2L);
+	}
+
+	@Test
+	void thinCycleKeepsTheSecondGroupKeyAndRechecksFreshInputs() {
+		loadCycle();
+		remember(LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY);
+		remember(LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY);
+		System.setProperty(LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, "0");
+		System.setProperty(LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, "true");
+		for (String mode : List.of("interpreted", "compiled")) {
+			System.setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(mode.equals("compiled")));
+			System.setProperty(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, "true");
+			assertThat(rows(nativeRepository, KEYED_CYCLE, "n")).as(mode)
+					.isEqualTo(rows(referenceRepository, KEYED_CYCLE, "n"));
+			assertThat(telemetry(nativeRepository, KEYED_CYCLE)).as(mode).contains("frameInputs=[k]");
+		}
+		for (SailRepository repository : List.of(nativeRepository, referenceRepository)) {
+			try (SailRepositoryConnection connection = repository.getConnection()) {
+				ValueFactory vf = connection.getValueFactory();
+				connection.begin();
+				connection.remove(vf.createIRI(EX, "b0"), vf.createIRI(EX, "e5"), null);
+				connection.add(vf.createIRI(EX, "a3"), vf.createIRI(EX, "works"), vf.createIRI(EX, "k3"));
+				connection.commit();
+			}
+		}
+		List<String> expected = rows(referenceRepository, KEYED_CYCLE, "n");
+		assertThat(expected).containsExactly("\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>|");
+		assertThat(rows(nativeRepository, KEYED_CYCLE, "n")).isEqualTo(expected);
+	}
+
+	@Test
+	void groupedCycleDeclinesUnsupportedAndBroadDemand() {
+		loadCycle();
+		for (String query : List.of(
+				KEYED_CYCLE.replace("SUM(?freq * ?lc * ?rc)", "MAX(?lc)"),
+				KEYED_CYCLE.replace("COUNT(*) AS ?lc", "COUNT(DISTINCT ?a) AS ?lc"),
+				KEYED_CYCLE.replace("?person ex:works ?k", "?k ex:e0 ?person"),
+				KEYED_CYCLE.replace("GROUP BY ?k ?g }", "GROUP BY ?k ?g ORDER BY ?k ?g LIMIT 4 }"))) {
+			assertThat(rows(nativeRepository, query, "n")).as(query).isEqualTo(rows(referenceRepository, query, "n"));
+			assertThat(telemetry(nativeRepository, query)).as(query).doesNotContain("frameInputs=[k]");
+		}
+		System.setProperty(ADJACENCY_KILL_SWITCH, "false");
+		assertThat(rows(nativeRepository, KEYED_CYCLE, "n")).isEqualTo(rows(referenceRepository, KEYED_CYCLE, "n"));
+		assertThat(telemetry(nativeRepository, KEYED_CYCLE)).doesNotContain("frameInputs=[k]");
+	}
+
+	@Test
+	void keyedRowsCountOnlyDemandedRootsIncludingCachedMisses() {
+		for (SailRepository repository : List.of(nativeRepository, referenceRepository)) {
+			try (SailRepositoryConnection connection = repository.getConnection()) {
+				ValueFactory vf = connection.getValueFactory();
+				connection.begin();
+				IRI works = vf.createIRI(EX, "works");
+				IRI want = vf.createIRI(EX, "want");
+				for (int i = 0; i < 257; i++) {
+					connection.add(vf.createIRI(EX, "member" + i), works, vf.createIRI(EX, "company" + i));
+				}
+				connection.add(vf.createIRI(EX, "member0"), works, vf.createIRI(EX, "company0"),
+						vf.createIRI(EX, "g1"));
+				for (int i = 0; i < 6; i++) {
+					connection.add(vf.createIRI(EX, "ticket" + i), want,
+							vf.createIRI(EX, "company" + (i % 3 == 2 ? 300 : i % 3)));
+				}
+				connection.commit();
+			}
+		}
+		assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) nativeRepository.getSail())).isTrue();
+		String query = PREFIXES + "SELECT ?ticket ?k ?n WHERE { ?ticket ex:want ?k . "
+				+ "{ SELECT ?k (COUNT(*) AS ?n) WHERE { ?member ex:works ?k } GROUP BY ?k } }";
+		String[] variables = { "ticket", "k", "n" };
+		List<String> expected = rows(referenceRepository, query, variables);
+		assertThat(expected).hasSize(4)
+				.contains(EX + "ticket0|" + EX + "company0|\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>|");
+		long visited = AdjacencyEngagementTestAccess.prefixRootsVisited();
+		long builds = NativeKeyedSubqueryJoinPlan.GENERIC_INDEX_BUILDS.get();
+		long probes = NativeKeyedSubqueryJoinPlan.ADJACENCY_KEY_PROBES.get();
+		assertThat(rows(nativeRepository, query, variables)).isEqualTo(expected);
+		assertThat(NativeKeyedSubqueryJoinPlan.GENERIC_INDEX_BUILDS.get() - builds).isZero();
+		assertThat(NativeKeyedSubqueryJoinPlan.ADJACENCY_KEY_PROBES.get() - probes).isEqualTo(3);
+		assertThat(AdjacencyEngagementTestAccess.prefixRootsVisited() - visited).isBetween(2L, 3L);
+		assertThat(telemetry(nativeRepository, query))
+				.contains("nativeExecutionPath=keyedSubqueryJoin(adjacencyRowCount)");
+
+		System.setProperty(ADJACENCY_KILL_SWITCH, "false");
+		builds = NativeKeyedSubqueryJoinPlan.GENERIC_INDEX_BUILDS.get();
+		assertThat(rows(nativeRepository, query, variables)).isEqualTo(expected);
+		assertThat(NativeKeyedSubqueryJoinPlan.GENERIC_INDEX_BUILDS.get() - builds).isEqualTo(1);
+	}
+
+	@Test
+	void rowCountsRespectContextRestrictionsAndAggregateOperands() {
+		String[] variables = { "item", "category", "members" };
+		for (String query : List.of(
+				MISSING_KEYS_FROM_GRAPH.replace("COUNT(DISTINCT ?member)", "COUNT(*)"),
+				MISSING_KEYS.replace("COUNT(DISTINCT ?member)", "COUNT(DISTINCT *)"),
+				MISSING_KEYS.replace("COUNT(DISTINCT ?member)", "COUNT(?unbound)"),
+				MISSING_KEYS.replace("COUNT(DISTINCT ?member)", "COUNT(?category)"),
+				MISSING_KEYS.replace("COUNT(DISTINCT ?member)", "COUNT(*)")
+						.replace("?member rdf:type ?category .", "GRAPH ?g { ?member rdf:type ?category . }"))) {
+			List<String> expected = rows(referenceRepository, query, variables);
+			assertThat(expected).as(query).isNotEmpty();
+			assertThat(rows(nativeRepository, query, variables)).as(query).isEqualTo(expected);
+			assertThat(telemetry(nativeRepository, query)).as(query).doesNotContain("adjacencyRowCount");
+		}
+	}
+
+	@Test
+	void rowCountsUseBothDirectionsAndEveryBackend() {
+		remember(LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY);
+		remember(LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY);
+		System.setProperty(LmdbNativeJaninoCodegen.THRESHOLD_ROWS_PROPERTY, "0");
+		System.setProperty(LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, "true");
+		String[] variables = { "item", "category", "members" };
+		for (String query : List.of(MISSING_KEYS.replace("COUNT(DISTINCT ?member)", "COUNT(?member)"),
+				MISSING_KEYS.replace("COUNT(DISTINCT ?member)", "COUNT(*)"),
+				MISSING_KEYS.replace("COUNT(DISTINCT ?member)", "COUNT(?member)")
+						.replace("?member rdf:type ?category", "?category rdf:type ?member")
+						.replace("?item ex:category ?category", "?item ex:p0 ?category"))) {
+			List<String> expected = rows(referenceRepository, query, variables);
+			assertThat(expected).as(query).isNotEmpty();
+			for (String mode : List.of("disabled", "interpreted", "compiled")) {
+				System.setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, Boolean.toString(mode.equals("compiled")));
+				System.setProperty(LmdbNativeKernelInterpreter.ENABLED_PROPERTY,
+						Boolean.toString(!mode.equals("disabled")));
+				long builds = NativeKeyedSubqueryJoinPlan.GENERIC_INDEX_BUILDS.get();
+				assertThat(rows(nativeRepository, query, variables)).as(mode).isEqualTo(expected);
+				assertThat(NativeKeyedSubqueryJoinPlan.GENERIC_INDEX_BUILDS.get() - builds).as(mode).isZero();
+				assertThat(telemetry(nativeRepository, query)).as(mode)
+						.contains("nativeExecutionPath=keyedSubqueryJoin(adjacencyRowCount)");
+			}
+		}
+	}
+
 	@Test
 	public void adjacencyProviderProbesOnlyTheKeysTheProbeProduces() {
 		String[] variables = { "sourceClass", "instanceCount", "targetClass", "edgeCount" };
@@ -400,6 +645,73 @@ public class LmdbKeyedSubqueryJoinTest {
 		} finally {
 			AdjacencyEngagementTestAccess.pauseApplier(nativeStore, false);
 			AdjacencyEngagementTestAccess.eagerFolding(nativeStore, true);
+		}
+	}
+
+	@Test
+	void keyedRowCountsKeepPinnedWeightsAcrossCommitAndRollback() {
+		String query = MISSING_KEYS.replace("COUNT(DISTINCT ?member)", "COUNT(*)");
+		try (var pinned = nativeRepository.getConnection(); var writer = nativeRepository.getConnection()) {
+			pinned.begin(IsolationLevels.SNAPSHOT);
+			long probes = NativeKeyedSubqueryJoinPlan.ADJACENCY_KEY_PROBES.get();
+			assertThat(lonelyRows(pinned, query, true)).isEqualTo(3);
+			assertThat(NativeKeyedSubqueryJoinPlan.ADJACENCY_KEY_PROBES.get()).isGreaterThan(probes);
+			var vf = writer.getValueFactory();
+			var type = vf.createIRI(EX, "Lonely");
+			writer.begin();
+			writer.add(vf.createIRI(EX, "lonely0"), RDF.TYPE, type, vf.createIRI(EX, "g1"));
+			writer.commit();
+			assertThat(lonelyRows(pinned, query, true)).isEqualTo(3);
+			assertThat(lonelyRows(writer, query, true)).isEqualTo(4);
+			writer.begin();
+			writer.remove(vf.createIRI(EX, "lonely0"), RDF.TYPE, type);
+			assertThat(lonelyRows(writer, query, true)).isEqualTo(2);
+			writer.rollback();
+			assertThat(lonelyRows(writer, query, true)).isEqualTo(4);
+			pinned.commit();
+			assertThat(lonelyRows(pinned, query, true)).isEqualTo(4);
+		}
+	}
+
+	@Test
+	void keyedRowCountsMergeInferredAndExplicitContextsOnlyWhenRequested() {
+		for (var repository : List.of(nativeRepository, referenceRepository)) {
+			var store = (LmdbStore) repository.getSail();
+			try (var connection = (InferencerConnection) store.getConnection()) {
+				var vf = store.getValueFactory();
+				var type = vf.createIRI(EX, "Lonely");
+				connection.begin();
+				connection.addInferredStatement(vf.createIRI(EX, "lonely0"), RDF.TYPE, type, vf.createIRI(EX, "g1"));
+				connection.addInferredStatement(vf.createIRI(EX, "lonely3"), RDF.TYPE, type);
+				connection.commit();
+			}
+		}
+		assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) nativeRepository.getSail())).isTrue();
+		for (String count : List.of("COUNT(*)", "COUNT(?member)")) {
+			String query = MISSING_KEYS.replace("COUNT(DISTINCT ?member)", count);
+			try (var reference = referenceRepository.getConnection(); var actual = nativeRepository.getConnection()) {
+				for (boolean inferred : List.of(true, false)) {
+					long expected = lonelyRows(reference, query, inferred);
+					assertThat(expected).isEqualTo(inferred ? 5 : 3);
+					long probes = NativeKeyedSubqueryJoinPlan.ADJACENCY_KEY_PROBES.get();
+					assertThat(lonelyRows(actual, query, inferred)).isEqualTo(expected);
+					assertThat(NativeKeyedSubqueryJoinPlan.ADJACENCY_KEY_PROBES.get()).isGreaterThan(probes);
+				}
+			}
+		}
+	}
+
+	private static long lonelyRows(SailRepositoryConnection connection, String query, boolean inferred) {
+		var prepared = connection.prepareTupleQuery(query);
+		prepared.setIncludeInferred(inferred);
+		try (var result = prepared.evaluate()) {
+			var counts = QueryResults.asList(result)
+					.stream()
+					.filter(row -> row.getValue("category").stringValue().equals(EX + "Lonely"))
+					.map(row -> Long.parseLong(row.getValue("members").stringValue()))
+					.toList();
+			assertThat(counts).hasSize(1);
+			return counts.getFirst();
 		}
 	}
 
@@ -614,5 +926,38 @@ public class LmdbKeyedSubqueryJoinTest {
 					vf.createLiteral(BigInteger.valueOf(3L)));
 			connection.commit();
 		}
+	}
+
+	@Test
+	void secondaryGroupsUseRdfTermsWithinTheirOwnDriverFrame() {
+		loadCycle();
+		for (SailRepository repository : List.of(nativeRepository, referenceRepository)) {
+			try (SailRepositoryConnection connection = repository.getConnection()) {
+				ValueFactory vf = connection.getValueFactory();
+				IRI left = vf.createIRI(EX, "e2");
+				IRI right = vf.createIRI(EX, "e3");
+				connection.begin();
+				// Same numeric value, different terms. The matching long term belongs only to the second company.
+				connection.add(vf.createIRI(EX, "a0"), left, vf.createLiteral(7));
+				connection.add(vf.createIRI(EX, "b0"), right, vf.createLiteral(7L));
+				connection.add(vf.createIRI(EX, "a1"), left, vf.createLiteral(7L));
+				connection.add(vf.createIRI(EX, "b1"), right, vf.createLiteral(7L));
+				// The same secondary key in both frames has different right-hand weights.
+				for (int i = 0; i < 2; i++) {
+					connection.add(vf.createIRI(EX, "a" + i), left, vf.createLiteral("common"));
+					connection.add(vf.createIRI(EX, "b" + i), right, vf.createLiteral("common"));
+				}
+				connection.add(vf.createIRI(EX, "k1"), vf.createIRI(EX, "e1"), vf.createIRI(EX, "extra"));
+				connection.add(vf.createIRI(EX, "extra"), vf.createIRI(EX, "e5"), vf.createLiteral(true));
+				connection.add(vf.createIRI(EX, "extra"), right, vf.createLiteral("common"));
+				connection.commit();
+			}
+		}
+		assertThat(AdjacencyEngagementTestAccess.buildNow((LmdbStore) nativeRepository.getSail())).isTrue();
+		List<String> expected = rows(referenceRepository, KEYED_CYCLE, "n");
+		assertThat(expected).containsExactly("\"12\"^^<http://www.w3.org/2001/XMLSchema#integer>|");
+		long before = NativeKeyedSubqueryJoinPlan.GENERIC_INDEX_BUILDS.get();
+		assertThat(rows(nativeRepository, KEYED_CYCLE, "n")).isEqualTo(expected);
+		assertThat(NativeKeyedSubqueryJoinPlan.GENERIC_INDEX_BUILDS.get() - before).isEqualTo(2L);
 	}
 }

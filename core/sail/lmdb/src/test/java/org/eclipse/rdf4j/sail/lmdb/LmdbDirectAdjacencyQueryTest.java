@@ -56,7 +56,6 @@ import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.Repository;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
-import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.base.SailSink;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMetrics.FallbackReason;
@@ -299,6 +298,10 @@ class LmdbDirectAdjacencyQueryTest {
 	@Test
 	void readinessReportsAdjacencyMemory() throws IOException {
 		openStore(DirectAdjacencyMode.PREFER, null, null);
+		// Consolidation and deferred lexical construction can each change the charge between snapshots.
+		assertThat(direct.awaitApplierIdleForTest(20, TimeUnit.SECONDS)).isTrue();
+		var base = direct.publishedStateForTest().base();
+		assertThat(ApplierStepping.awaitCondition(() -> !base.lexicalActiveForTest(), 20, TimeUnit.SECONDS)).isTrue();
 		var metrics = direct.snapshotMetrics();
 		assertThat(sail.getDirectAdjacencyReadinessDescription())
 				.contains("totalChargedBytes=" + metrics.totalChargedBytes,
@@ -448,6 +451,155 @@ class LmdbDirectAdjacencyQueryTest {
 
 	private void openPreferStore(String tripleIndexes) throws IOException {
 		openStore(tripleIndexes, DirectAdjacencyMode.PREFER, null, null);
+	}
+
+	@Test
+	void projectedNodeWithResidualDoesNotScanAllItsGroupsForPricing() throws Exception {
+		openPreferStore("spoc,posc");
+		try (var connection = repo.getConnection()) {
+			connection.begin();
+			for (int i = 0; i < 64; i++) {
+				connection.add(S2, F.createIRI("urn:fan:" + i), O1);
+			}
+			connection.add(S1, P1, O1, G1);
+			connection.commit();
+		}
+		LmdbTestUtil.awaitPostReadyInitialization(sail, 30L, TimeUnit.SECONDS);
+		awaitDirectAdjacencyReady();
+		assertThat(direct.rebuildNowForTest()).isTrue();
+		try (CloseableDataset dataset = dataset();
+				var parallel = dataset.source.openParallelSources(1)[0]) {
+			for (NativeLmdbQuerySource source : List.of(dataset.source, parallel)) {
+				List<String> events = new ArrayList<>();
+				var observer = recordingObserver(events);
+				// Neither index starts with O. Every projected predicate contributes at least one row.
+				try (var probe = source.newProbe()) {
+					var rows = CloseableDataset.collect(probe.open(-1, -1, o1, -1, observer));
+					assertThat(rows).hasSize(68)
+							.allSatisfy(quad -> assertThat(quad[TripleIndex.OBJ_IDX]).isEqualTo(o1));
+					assertThat(rows).filteredOn(quad -> quad[TripleIndex.PRED_IDX] == p1).hasSize(3);
+				}
+				assertThat(source.has(-1, -1, o1, -1, observer)).isTrue();
+				assertThat(events).filteredOn(reason -> reason.startsWith("SELECTED_ADJACENCY")).hasSize(2);
+				assertThat(events).noneMatch(reason -> reason.startsWith("CANDIDATE_LMDB"));
+
+				// The subject is an index prefix, so both candidates still need prices.
+				events.clear();
+				assertThat(CloseableDataset.collect(source.statements(s1, -1, -1, -1, observer))).hasSize(5);
+				assertThat(events).anyMatch(reason -> reason.startsWith("CANDIDATE_LMDB"));
+				// Context pruning may drop entire groups, invalidating the bound.
+				events.clear();
+				assertThat(CloseableDataset.collect(source.statements(-1, -1, o1, g1, observer))).hasSize(1);
+				assertThat(events).anyMatch(reason -> reason.startsWith("CANDIDATE_LMDB"));
+			}
+		}
+	}
+
+	@Test
+	void projectedNodePricingIgnoresUnrelatedOverlayRows() throws Exception {
+		openPreferStore("spoc,posc");
+		try (var connection = repo.getConnection()) {
+			connection.begin();
+			for (int i = 0; i < 64; i++) {
+				connection.add(S2, F.createIRI("urn:fan:" + i), O1);
+			}
+			connection.add(S1, P1, O1, G1);
+			connection.commit();
+		}
+		LmdbTestUtil.awaitPostReadyInitialization(sail, 30L, TimeUnit.SECONDS);
+		awaitDirectAdjacencyReady();
+		assertThat(direct.rebuildNowForTest()).isTrue();
+		var base = direct.publishedStateForTest().base();
+		direct.eagerFoldingForTest(false);
+		direct.pauseApplierForTest(true);
+		direct.inlineSmallPreparesForTest(true);
+		try {
+			// Same raw key in the opposite plane and a different incoming key.
+			try (var connection = repo.getConnection()) {
+				connection.add(O1, P2, O2);
+			}
+			awaitProjectedEdit();
+			assertThat(direct.publishedStateForTest().base()).isSameAs(base);
+			try (var pinned = dataset()) {
+				assertProjectedPrice(pinned.source, 68, false);
+				// Remove an entire projected group. Pricing must still consider the tombstone.
+				try (var connection = repo.getConnection()) {
+					connection.remove(S1, P2, O1);
+				}
+				awaitProjectedEdit();
+				assertThat(direct.publishedStateForTest().base()).isSameAs(base);
+				assertProjectedPrice(pinned.source, 68, false);
+				try (var current = dataset();
+						var parallel = current.source.openParallelSources(1)[0]) {
+					assertProjectedPrice(current.source, 67, true);
+					assertProjectedPrice(parallel, 67, true);
+				}
+			}
+		} finally {
+			direct.pauseApplierForTest(false);
+		}
+	}
+
+	private void awaitProjectedEdit() {
+		long revision = backing.getTripleStore().getDataRevision();
+		assertThat(direct.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
+		ApplierStepping.stepUntil(direct, () -> direct.publishedStateForTest().appliedRevision() >= revision,
+				"the committed edit reached the projection");
+		assertThat(direct.publishedStateForTest().overlays().generationCount()).isPositive();
+	}
+
+	private void assertProjectedPrice(NativeLmdbQuerySource source, int count, boolean priced) throws IOException {
+		List<String> events = new ArrayList<>();
+		var observer = recordingObserver(events);
+		assertThat(source.has(-1, -1, o1, -1, observer)).isTrue();
+		try (var probe = source.newProbe()) {
+			var rows = CloseableDataset.collect(probe.open(-1, -1, o1, -1, observer));
+			assertThat(rows).hasSize(count).allSatisfy(quad -> assertThat(quad[TripleIndex.OBJ_IDX]).isEqualTo(o1));
+			assertThat(rows).filteredOn(quad -> quad[TripleIndex.PRED_IDX] == p1).hasSize(3);
+			assertThat(rows).filteredOn(quad -> quad[TripleIndex.PRED_IDX] == p2).hasSize(count - 67);
+		}
+		assertThat(events).filteredOn(reason -> reason.startsWith("SELECTED_ADJACENCY")).hasSize(2);
+		assertThat(events).filteredOn(reason -> reason.startsWith("CANDIDATE_LMDB")).hasSize(priced ? 2 : 0);
+	}
+
+	@Test
+	void lowDegreePointsDoNotResolveRowsJustForStatementPricing() throws Exception {
+		openPreferStore("spoc,posc,cspo");
+		for (int degree = 5; degree <= 6; degree++) {
+			try (RepositoryConnection connection = repo.getConnection()) {
+				connection.begin();
+				if (degree == 5) {
+					// Many two-edge rows defeat the simple quad-minus-key upper bound.
+					for (int i = 0; i < 16; i++) {
+						IRI subject = F.createIRI("urn:two:" + i);
+						connection.add(subject, P1, O1);
+						connection.add(subject, P1, O2);
+					}
+					connection.add(S1, P1, O1, G2);
+					connection.add(S1, P1, O2);
+				}
+				connection.add(S1, P1, F.createIRI("urn:extra:" + degree));
+				connection.commit();
+			}
+			LmdbTestUtil.awaitPostReadyInitialization(sail, 30L, TimeUnit.SECONDS);
+			awaitDirectAdjacencyReady();
+			try (CloseableDataset dataset = dataset();
+					var parallel = dataset.source.openParallelSources(1)[0]) {
+				for (NativeLmdbQuerySource source : List.of(dataset.source, parallel)) {
+					List<String> events = new ArrayList<>();
+					var observer = recordingObserver(events);
+					try (var probe = source.newProbe()) {
+						assertThat(CloseableDataset.collect(probe.open(s1, p1, o1, -1, observer))).hasSize(2);
+						assertThat(CloseableDataset.collect(probe.open(s2, p1, o2, -1, observer))).isEmpty();
+					}
+					assertThat(events).filteredOn(reason -> reason.startsWith("CANDIDATE_LMDB"))
+							.hasSize(degree == 5 ? 0 : 2);
+					if (degree == 5) {
+						assertThat(events).filteredOn(reason -> reason.startsWith("SELECTED_ADJACENCY")).hasSize(2);
+					}
+				}
+			}
+		}
 	}
 
 	@Test
@@ -1974,28 +2126,41 @@ class LmdbDirectAdjacencyQueryTest {
 	@Test
 	void admittedWorkerBindsCommittedAdjacencyDuringUncommittedWrite() throws Exception {
 		openPreferStore();
+		// A NONE flush can commit its chunk before the probe binds. Hold a synchronous removal until rollback.
+		backing.enableMultiThreading = false;
+		var writerReady = new CountDownLatch(1);
 		var releaseWriter = new CountDownLatch(1);
 		try (var executor = Executors.newSingleThreadExecutor()) {
 			Future<?> writer = null;
 			try (var dataset = dataset();
 					var source = dataset.source.openParallelSources(1)[0]) {
 				writer = executor.submit(() -> {
-					try (var connection = (SailRepositoryConnection) repo.getConnection()) {
-						connection.begin(IsolationLevels.NONE);
-						connection.remove(S1, P1, O1);
-						assertThat(releaseWriter.await(10, TimeUnit.SECONDS)).isTrue();
-						connection.rollback();
+					try (SailSink sink = backing.getExplicitSailSource().sink(IsolationLevels.READ_COMMITTED)) {
+						try {
+							sink.deprecate(F.createStatement(S1, P1, O1));
+							writerReady.countDown();
+							assertThat(releaseWriter.await(10, TimeUnit.SECONDS)).isTrue();
+						} finally {
+							backing.rollback();
+						}
 					}
 					return null;
 				});
-				long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-				while (!direct.writeTransactionBlocksAdjacency()) {
-					assertThat(System.nanoTime()).as("the writer must dirty the store before the worker binds")
-							.isLessThan(deadline);
-					Thread.onSpinWait();
-				}
+				assertThat(writerReady.await(5, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.storeTxnDirtyFlag()).as("the removal must still be uncommitted").isTrue();
+				assertThat(direct.writeTransactionBlocksAdjacency())
+						.as("the writer must dirty the store before the worker binds")
+						.isTrue();
 				try (var worker = source.newProbe();
+						var wildcard = worker.wildcardAdjacency(true);
 						var adjacency = worker.adjacency(p1, true)) {
+					assertThat(wildcard).isNotNull();
+					wildcard.bind(wildcard.predicateOrdinal(p1));
+					long[] handles = new long[1];
+					wildcard.findBatch(new long[] { s1 }, 0, 1, handles, 0);
+					assertThat(wildcard.size(handles[0])).isEqualTo(2);
+					assertThat(source.adjacencyKeyDomainCardinality(p1, true)).hasValue(2L);
+					assertThat(dataset.source.adjacencyKeyDomainCardinality(p1, true)).hasValue(2L);
 					assertThat(adjacency).as("the worker still owns the original committed snapshot").isNotNull();
 					assertThat(adjacency.size(adjacency.find(s1))).isEqualTo(2);
 				}
@@ -3521,8 +3686,19 @@ class LmdbDirectAdjacencyQueryTest {
 				var metadata = dataset.source.accessMetadata();
 				var capabilities = metadata.capabilities(request);
 				assertThat(capabilities.knownKey()).isTrue();
-				assertThat(capabilities.allKeys()).isFalse();
-				assertThat(capabilities.enumerateKeys()).isFalse();
+				// The pinned pending window proves P1 unchanged. Only P2 has an unmerged key.
+				assertThat(capabilities.allKeys()).isTrue();
+				assertThat(capabilities.enumerateKeys()).isTrue();
+				var touched = new StorageRequest(s1, p2, -1, -1, true, GraphScope.QUADS, null, null);
+				var partial = metadata.capabilities(touched);
+				assertThat(partial.knownKey()).isTrue();
+				assertThat(partial.allKeys()).isFalse();
+				assertThat(partial.enumerateKeys()).isFalse();
+				assertThat(dataset.rows(-1, p1, -1, -1)).hasSize(3);
+				long added = dataset.idOf(F.createIRI("http://example.org/unrelated"));
+				assertSameRows(dataset.rows(-1, p2, -1, -1), List.of(
+						new long[] { s1, p2, o1, 0 },
+						new long[] { added, p2, o2, 0 }));
 				assertThat(metadata.degree(request, s1).exact()).hasValue(2L);
 				long hitsBefore = direct.snapshotMetrics().lookupHits;
 				assertThat(CloseableDataset.collect(dataset.source.statements(s1, p1, -1, -1))).hasSize(2);

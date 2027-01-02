@@ -21,6 +21,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.Literal;
@@ -36,6 +37,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.string.LowerCase;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.UpperCase;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.ValueStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
@@ -46,6 +48,228 @@ import org.junit.jupiter.api.parallel.Resources;
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 @ResourceLock(Resources.LOCALE)
 class NativeGeneratedPipelineTest {
+
+	@Test
+	void hiddenSortKeysReuseRepeatedStoredIds(@TempDir File directory) throws Exception {
+		ValueStore store = new ValueStore(directory, new LmdbStoreConfig());
+		var previousManager = LmdbNativeHashJoin.queryMemoryOverride;
+		var manager = LmdbQueryMemoryManager.createForTesting(1L << 24, 1L << 24);
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		try {
+			store.startTransaction(true);
+			long[] ids = new long[16];
+			for (int i = 0; i < ids.length; i++) {
+				ids[i] = store.storeValue(store.createIRI("urn:multiple:labels:per:subject:" + i));
+			}
+			store.commit();
+			var dictionary = storedSource(store);
+			var source = new SyntheticValueSource(dictionary, PlanValueCatalog.EMPTY);
+			var expression = new Str(new Var("intermediate"));
+			var compiled = new LmdbNativeScalarExpressionCompiler(source, new LmdbNativeValueCodec(store),
+					name -> 0, 1L).compileValue(expression);
+			var plan = NativeScalarPlan.create(expression, name -> 0, NativeScalarPlan.ResultKind.VALUE, false,
+					1L, true, true);
+			var calls = new AtomicInteger();
+			var key = CopyBinding.computedValue(1, new LmdbNativeCompiledValue(1L, slots -> {
+				calls.incrementAndGet();
+				return compiled.evaluator.eval(slots);
+			}, plan), true);
+			ValuesRow[] rows = new ValuesRow[4096];
+			for (int i = 0; i < rows.length; i++) {
+				rows[i] = new ValuesRow(new int[] { 0 }, new long[] { ids[i % ids.length] });
+			}
+			var producer = SlotPlan.extension(SlotPlan.values(rows), new CopyBinding[] { key });
+			var proof = NativeGeneratedKeyPlan.order(producer, new int[] { 1 }, new int[] { 0 });
+			assertTrue(proof.accepts(key));
+			var entry = EmptyBindingSet.getInstance();
+			var evaluation = source.forInvocation(proof, layout(), entry);
+			try {
+				RowState row = new RowState(evaluation, layout(), entry);
+				assertTrue(NativeRowSeeder.seed(row.slots, layout(), entry, evaluation));
+				try (RowCursor cursor = producer.open(row)) {
+					for (int i = 0; i < rows.length; i++) {
+						assertTrue(cursor.next());
+						int index = i % ids.length;
+						assertEquals(ids[index], row.id(0));
+						assertEquals(store.createLiteral("urn:multiple:labels:per:subject:" + index),
+								evaluation.lazyValue(row.id(1)));
+					}
+					assertFalse(cursor.next());
+				}
+				assertEquals(0L, dictionary.calls.get());
+				assertTrue(calls.get() < rows.length / 8, "repeated STR evaluations: " + calls);
+				var ledger = evaluation.executionContext().memoryLedger();
+				long before = ledger.usedBytes();
+				calls.set(0);
+				try (RowCursor cursor = LmdbWildcardPredicateBatch.asRows(producer.openBatch(row, 64), row, 64)) {
+					for (int i = 0; i < rows.length; i++) {
+						assertTrue(cursor.next());
+						int index = i % ids.length;
+						assertEquals(ids[index], row.id(0));
+						assertEquals(store.createLiteral("urn:multiple:labels:per:subject:" + index),
+								evaluation.lazyValue(row.id(1)));
+					}
+					assertFalse(cursor.next());
+				}
+				assertTrue(calls.get() < rows.length / 8, "batch STR evaluations: " + calls);
+				assertEquals(before, ledger.usedBytes());
+				// Reclaim the optional table in mid-stream. Existing keys are already interned.
+				try (RowCursor cursor = producer.open(row)) {
+					// The VALUES producer owns its own expression policy until the cursor closes.
+					assertTrue(cursor.next());
+					long openCursor = ledger.usedBytes();
+					for (int i = 1; i < 128; i++) {
+						assertTrue(cursor.next());
+					}
+					assertTrue(ledger.usedBytes() > openCursor);
+					try (var pressure = ledger.reserve(ledger.regularRemainingBytes() + 1, null)) {
+						assertTrue(pressure != null);
+					}
+					assertEquals(openCursor, ledger.usedBytes());
+					calls.set(0);
+					for (int i = 0; i < 128; i++) {
+						assertTrue(cursor.next());
+						assertEquals(store.createLiteral("urn:multiple:labels:per:subject:" + i % ids.length),
+								evaluation.lazyValue(row.id(1)));
+					}
+					assertEquals(128, calls.get());
+				}
+				assertEquals(before, ledger.usedBytes());
+			} finally {
+				evaluation.executionContext().close();
+			}
+			assertEquals(0L, manager.usedBytes());
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previousManager;
+			store.close();
+		}
+	}
+
+	@Test
+	void hiddenStrSortKeysAvoidDictionaryMembershipLookups(@TempDir File directory) throws Exception {
+		ValueStore store = new ValueStore(directory, new LmdbStoreConfig());
+		try {
+			var known = store.createIRI("urn:stored:item:with-an-existing-string-literal");
+			var fresh = store.createIRI("urn:stored:item:without-a-string-literal");
+			store.startTransaction(true);
+			long knownId = store.storeValue(known);
+			long freshId = store.storeValue(fresh);
+			store.storeValue(store.createLiteral(known.stringValue()));
+			store.commit();
+
+			var dictionary = storedSource(store);
+			var source = new SyntheticValueSource(dictionary, PlanValueCatalog.EMPTY);
+			var codec = new LmdbNativeValueCodec(store);
+			var compiler = new LmdbNativeScalarExpressionCompiler(source, codec, name -> 0, 1L);
+			var str = compiler.compileValue(new Str(new Var("intermediate")));
+			assertTrue(str != null);
+			var layout = layout();
+			for (int keys : new int[] { 1, 2 }) {
+				CopyBinding first = CopyBinding.computedValue(1, str, true);
+				CopyBinding second = CopyBinding.computedValue(2, str, true);
+				var producer = SlotPlan.extension(SlotPlan.singleton(), keys == 1
+						? new CopyBinding[] { first }
+						: new CopyBinding[] { first, second });
+				var step = new NativeRowsStep(source, producer, layout, new int[] { 0 }, new String[] { "item" },
+						false, keys == 1 ? new int[] { 1 } : new int[] { 1, 2 },
+						keys == 1 ? new boolean[] { true } : new boolean[] { true, false },
+						0L, 65536L, false, null, null, null, Set.of(), null, null);
+				var proof = step.generatedKeys;
+				var entry = EmptyBindingSet.getInstance();
+				var evaluation = source.forInvocation(proof, layout, entry);
+				try {
+					for (long id : new long[] { knownId, freshId }) {
+						RowState row = new RowState(evaluation, layout, entry);
+						assertTrue(NativeRowSeeder.seed(row.slots, layout, entry, evaluation));
+						row.slots[0] = id;
+						row.recomputeBoundMask();
+						var item = id == knownId ? known : fresh;
+						try (RowCursor cursor = producer.open(row)) {
+							assertTrue(cursor.next());
+							assertEquals(id, row.id(0));
+							assertEquals(item, evaluation.lazyValue(row.id(0)));
+							for (int slot = 1; slot <= keys; slot++) {
+								assertEquals(store.createLiteral(item.stringValue()),
+										evaluation.lazyValue(row.id(slot)));
+							}
+						}
+					}
+					assertEquals(0L, dictionary.calls.get(), "hidden STR keys need no value-to-ID lookups");
+					assertTrue(proof.accepts(first));
+					if (keys == 2) {
+						assertTrue(proof.accepts(second));
+					}
+					for (String name : keys == 1 ? List.of("key") : List.of("key", "unused")) {
+						assertFalse(proof.enabled(layout, new ListBindingSet(List.of(name), known)));
+					}
+				} finally {
+					evaluation.executionContext().close();
+				}
+			}
+		} finally {
+			store.close();
+		}
+	}
+
+	@Test
+	void onlyPrivateTerminalSortKeysUseLocalIdentity() {
+		CopyBinding key = string(1, "generated");
+		SlotPlan child = SlotPlan.singleton();
+		SlotPlan producer = SlotPlan.extension(child, new CopyBinding[] { key });
+		int[] order = { 1 };
+		int[] projected = { 0 };
+		assertTrue(NativeGeneratedKeyPlan.order(producer, order, projected).accepts(key));
+		assertTrue(NativeGeneratedKeyPlan.order(producer, order, order).isEmpty(), "visible result");
+		assertTrue(NativeGeneratedKeyPlan.order(producer, new int[0], projected).isEmpty(), "no sort");
+		for (SlotPlan unsafe : List.of(
+				SlotPlan.extension(child, new CopyBinding[] { key, CopyBinding.slot(2, 1) }),
+				SlotPlan.extension(child, new CopyBinding[] { key, string(1, "overwrite") }),
+				SlotPlan.extension(producer, new CopyBinding[] { string(1, "rebind") }),
+				SlotPlan.extension(child, new CopyBinding[] { CopyBinding.slot(1, 0) }),
+				SlotPlan.extension(child,
+						new CopyBinding[] { CopyBinding.computedValue(1, key.computedValue, false) }))) {
+			assertTrue(NativeGeneratedKeyPlan.order(unsafe, order, projected).isEmpty());
+		}
+	}
+
+	@Test
+	void hiddenSortReusesUnchangedStoredStrings(@TempDir File directory) throws Exception {
+		ValueStore store = new ValueStore(directory, new LmdbStoreConfig());
+		try {
+			store.startTransaction(true);
+			long[] ids = new long[512];
+			for (int i = 0; i < ids.length; i++) {
+				ids[i] = store.storeValue(store.createLiteral("a non-inline stored label number " + i));
+			}
+			store.commit();
+
+			var dictionary = storedSource(store);
+			var source = new SyntheticValueSource(dictionary, PlanValueCatalog.EMPTY);
+			var compiler = new LmdbNativeScalarExpressionCompiler(source, new LmdbNativeValueCodec(store),
+					name -> 0, 1L);
+			var key = CopyBinding.computedValue(1, compiler.compileValue(new Str(new Var("intermediate"))), true);
+			var producer = SlotPlan.extension(SlotPlan.singleton(), new CopyBinding[] { key });
+			var proof = NativeGeneratedKeyPlan.order(producer, new int[] { 1 }, new int[] { 0 });
+			assertTrue(proof.accepts(key));
+			var entry = EmptyBindingSet.getInstance();
+			var evaluation = source.forInvocation(proof, layout(), entry);
+			try {
+				RowState row = new RowState(evaluation, layout(), entry);
+				assertTrue(NativeRowSeeder.seed(row.slots, layout(), entry, evaluation));
+				for (long id : ids) {
+					row.slots[0] = id;
+					row.recomputeBoundMask();
+					assertEquals(id, key.value(row), "unchanged sort inputs should retain their stored ID");
+				}
+				assertEquals(0, evaluation.executionContext().runtimeValueTable().size());
+				assertEquals(0L, dictionary.calls.get());
+			} finally {
+				evaluation.executionContext().close();
+			}
+		} finally {
+			store.close();
+		}
+	}
 
 	@Test
 	void unchangedStoredInputPreservesItsExactIdWithoutResolution(@TempDir File directory) throws Exception {

@@ -223,19 +223,171 @@ final class NativeSubqueryPlan implements SlotPlan {
 		return discardable && independentOfOuterRow() && workerBindable();
 	}
 
+	private NativeRowsStep plainProjection(RowState row, QueryEvaluationStep prepared) {
+		if (!independentJoinOperand() || !(prepared instanceof NativeRowsStep rows)
+				|| rows.distinct || rows.snapshotRows
+				|| rows.orderSlots.length != 0 || rows.offset != 0L || rows.limit >= 0L
+				|| rows.sourceSlots.length != outSlots.length || rows.optionalOnlyNames.length != 0
+				|| statementSource(rows.source) != statementSource(row.source)) {
+			return null;
+		}
+		return rows;
+	}
+
+	/**
+	 * Trace a single projected object through fresh identity assignments and independent projections. Each preserves
+	 * occurrences, including repeated subjects and graph contexts. Child slots are local to their layout.
+	 */
+	static PatternPlan wholeObjectPopulation(SlotPlan input, int slot, RowState row) {
+		NativeLmdbQuerySource owner = null;
+		while (!(input instanceof PatternPlan)) {
+			if (input instanceof ExtensionPlan extension && extension.copies.length == 1) {
+				var alias = extension.copies[0];
+				if (alias.targetSlot != slot || alias.sourceSlot < 0 || alias.termChecked
+						|| alias.computed != null || alias.computedValue != null || alias.semanticValue != null
+						|| alias.setNullOnError || !alias.encounterOrderReplaySafe
+						|| (extension.arg.producedMask() & (1L << slot)) != 0) {
+					return null;
+				}
+				slot = alias.sourceSlot;
+				input = extension.arg;
+			} else if (input instanceof NativeSubqueryPlan subquery) {
+				var rows = subquery.objectProjection(row, slot);
+				if (rows == null) {
+					return null;
+				}
+				owner = rows.source;
+				slot = rows.sourceSlots[0];
+				input = rows.arg;
+			} else {
+				return null;
+			}
+		}
+		PatternPlan pattern = (PatternPlan) input;
+		return pattern.o.slot == slot && LmdbNativeValueRunExtrema.unrestricted(pattern)
+				&& (owner == null || portablePatternTerms(pattern, owner)) ? pattern : null;
+	}
+
+	private NativeRowsStep objectProjection(RowState row, int slot) {
+		var rows = outSlots.length == 1 && outSlots[0] == slot ? independentProjection(row) : null;
+		return rows != null && outNames[0].equals(rows.targetNames[0]) ? rows : null;
+	}
+
+	private NativeRowsStep independentProjection(RowState row) {
+		NativeExecutionContext execution = executionContextOrNull(row);
+		if (execution == null || !execution.queryBase().isEmpty()
+				|| physicalBindings != null && !physicalBindings.isEmpty()) {
+			return null;
+		}
+		// With no query or inherited inputs, the assignment guard cannot dispatch to the generic body.
+		QueryEvaluationStep prepared = step instanceof NativeBindingAssignmentGuardStep guard
+				&& !guard.occupied(execution.queryBase()) ? guard.compiledNativeStep() : step;
+		var rows = plainProjection(row, prepared);
+		return rows != null && rows.prefixRunPlan == null ? rows : null;
+	}
+
+	/** Child slots in outer comparison order. This carries no cardinality or distinctness proof. */
+	record ProjectedPair(SlotPlan input, int first, int second) {
+	}
+
+	ProjectedPair projectedPair(RowState row, long mask) {
+		var rows = independentProjection(row);
+		if (rows == null || rows.requiresPhysicalResults() || Long.bitCount(mask) != 2) {
+			return null;
+		}
+		var input = rows.arg instanceof ExtensionPlan extension ? extension.arg : rows.arg;
+		if (!(input instanceof MultiJoinPlan join)) {
+			return null;
+		}
+		for (var child : join.children) {
+			if (!(child instanceof PatternPlan pattern) || !portablePatternTerms(pattern, rows.source)) {
+				return null;
+			}
+		}
+		int first = projectedSource(rows, Long.numberOfTrailingZeros(mask));
+		int second = projectedSource(rows, Long.numberOfTrailingZeros(mask & (mask - 1)));
+		return first < 0 || second < 0 || first == second ? null : new ProjectedPair(rows.arg, first, second);
+	}
+
+	private int projectedSource(NativeRowsStep rows, int slot) {
+		for (int i = 0; i < outSlots.length; i++) {
+			if (outSlots[i] == slot) {
+				var targets = Arrays.asList(rows.targetNames);
+				int column = targets.indexOf(outNames[i]);
+				return column < 0 || targets.lastIndexOf(outNames[i]) != column ? -1 : rows.sourceSlots[column];
+			}
+		}
+		return -1;
+	}
+
 	/**
 	 * A projection of all variable positions of one local pattern is its own compatible probe. The body must not change
 	 * cardinality or order the rows before selecting a slice. Slot positions stay private to each layout.
 	 */
 	PatternPlan compatiblePatternProbe(RowState row) {
-		if (!independentJoinOperand() || !(step instanceof NativeRowsStep rows)
-				|| !(rows.arg instanceof PatternPlan pattern) || rows.distinct || rows.snapshotRows
-				|| rows.orderSlots.length != 0 || rows.offset != 0L || rows.limit >= 0L
-				|| rows.sourceSlots.length != outSlots.length || rows.optionalOnlyNames.length != 0
-				|| statementSource(rows.source) != statementSource(row.source)
-				|| !portablePatternTerms(pattern, rows.source)) {
+		NativeRowsStep rows = plainProjection(row, step);
+		if (rows == null || !(rows.arg instanceof PatternPlan pattern) || !portablePatternTerms(pattern, rows.source)) {
 			return null;
 		}
+		return remapPatternProbe(row, rows, pattern, -1);
+	}
+
+	// Only an independent full projection of (subject, object) can move below the subject probe.
+	// A fresh object alias still denotes the original object in the child layout.
+	private PatternPlan projectedLabels(RowState row) {
+		var execution = executionContextOrNull(row);
+		if (execution == null || !execution.queryBase().isEmpty() || outSlots.length != 2
+				|| physicalBindings != null && !physicalBindings.isEmpty()) {
+			return null;
+		}
+		var prepared = step instanceof NativeBindingAssignmentGuardStep guard
+				&& !guard.occupied(execution.queryBase()) ? guard.compiledNativeStep() : step;
+		var rows = plainProjection(row, prepared);
+		if (rows == null || rows.prefixRunPlan != null) {
+			return null;
+		}
+		if (rows.arg instanceof PatternPlan) {
+			return compatiblePatternProbe(row);
+		}
+		if (!(rows.arg instanceof ExtensionPlan extension) || !(extension.arg instanceof PatternPlan pattern)
+				|| extension.copies.length != 1 || !portablePatternTerms(pattern, rows.source)) {
+			return null;
+		}
+		int alias = extension.copies[0].targetSlot;
+		return wholeObjectPopulation(extension, alias, row) == pattern
+				? remapPatternProbe(row, rows, pattern, alias)
+				: null;
+	}
+
+	static SlotPlan lexicalJoin(JoinPlan join, RowState row) {
+		if (!(join.left instanceof FilterPlan filter) || !(filter.arg instanceof NativeSubqueryPlan subquery)
+				|| !(join.right instanceof PatternPlan driver) || !driver.plainPredicate() || !driver.o.isConstant()
+				|| !driver.s.hasSlot() || driver.o.hasSlot() || row.boundMask() != 0 || !row.base.isEmpty()
+				|| row.lexicalInputMask != 0
+				|| row.encounterOrderRequired) {
+			return join;
+		}
+		var labels = subquery.projectedLabels(row);
+		if (labels == null || !labels.plainPredicate() || !LmdbNativeValueRunExtrema.unrestricted(labels)
+				|| !labels.s.hasSlot()
+				|| driver.s.slot != labels.s.slot || filter.filterMask != 1L << labels.o.slot) {
+			return join;
+		}
+		var recipe = LmdbNativeLexicalCandidates.recipe(filter.filter, labels.o.slot);
+		if (recipe == null || !LmdbNativeLexicalCandidates.directFoldedStr(filter.filter, recipe)) {
+			return join;
+		}
+		// Do not trade a single scan for more estimated work on high fan-out probes.
+		double probes = LmdbNativeWork.rowsOut(driver, row, 0L);
+		double fanOut = LmdbNativeWork.rowsOut(labels, row, driver.producedMask());
+		if (!(probes * Math.max(1D, fanOut) < LmdbNativeWork.rowsOut(labels, row, 0L))) {
+			return join;
+		}
+		return new MultiJoinPlan(new SlotPlan[] { driver, labels },
+				new MaskedFilter[] { MultiJoinPlan.compiledFilter(filter.filter, filter.filterMask, 1) });
+	}
+
+	private PatternPlan remapPatternProbe(RowState row, NativeRowsStep rows, PatternPlan pattern, int alias) {
 		NativeExecutionContext execution = executionContextOrNull(row);
 		BindingSet queryBase = execution == null ? row.base : execution.queryBase();
 		int[] remap = new int[rows.layout.slotNames().length];
@@ -243,6 +395,9 @@ final class NativeSubqueryPlan implements SlotPlan {
 		long projected = 0L;
 		for (int column = 0; column < rows.sourceSlots.length; column++) {
 			int childSlot = rows.sourceSlots[column];
+			if (alias >= 0 && childSlot == alias) {
+				childSlot = pattern.o.slot;
+			}
 			int output = Arrays.asList(outNames).indexOf(rows.targetNames[column]);
 			if (childSlot < 0 || output < 0 || remap[childSlot] >= 0) {
 				return null;
@@ -471,23 +626,28 @@ final class NativeSubqueryPlan implements SlotPlan {
 				state = evaluateOnce(row, frameBindings(row, row.base));
 				ownsState = true;
 			} else {
-				long[] frameIds = new long[frameInputSlots.length];
-				Value[] suppliedGraphs = null;
-				for (int i = 0; i < frameInputSlots.length; i++) {
-					if (graphFrameInputs[i] && GraphFrameBindings.isSupplied(row.base, frameParameterNames[i])) {
-						if (suppliedGraphs == null) {
-							suppliedGraphs = new Value[frameInputSlots.length];
-						}
-						suppliedGraphs[i] = row.base.getValue(frameParameterNames[i]);
-					} else {
-						frameIds[i] = row.slots[frameInputSlots[i]];
-					}
-				}
-				state = replayState(execution, new FrameKey(this, frameIds, suppliedGraphs),
-						() -> evaluateOnce(row, frameBindings(row, row.base)));
+				state = framedState(row, execution);
 			}
 		}
 		return new NativeSubqueryCursor(this, row, state.cursor(row.cancellation), state, ownsState);
+	}
+
+	/** The keyed reader and compatibility fallback must consume the same attempt's exact frame. */
+	NativeLazyResultReplay framedState(RowState row, NativeExecutionContext execution) {
+		long[] frameIds = new long[frameInputSlots.length];
+		Value[] suppliedGraphs = null;
+		for (int i = 0; i < frameInputSlots.length; i++) {
+			if (graphFrameInputs[i] && GraphFrameBindings.isSupplied(row.base, frameParameterNames[i])) {
+				if (suppliedGraphs == null) {
+					suppliedGraphs = new Value[frameInputSlots.length];
+				}
+				suppliedGraphs[i] = row.base.getValue(frameParameterNames[i]);
+			} else {
+				frameIds[i] = row.slots[frameInputSlots[i]];
+			}
+		}
+		return replayState(execution, new FrameKey(this, frameIds, suppliedGraphs),
+				() -> evaluateOnce(row, frameBindings(row, row.base)));
 	}
 
 	/** Whether this boundary's solutions depend on the entry base only, never on the current outer row. */

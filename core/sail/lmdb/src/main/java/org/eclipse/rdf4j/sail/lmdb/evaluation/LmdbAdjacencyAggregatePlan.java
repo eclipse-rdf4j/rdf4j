@@ -383,6 +383,10 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		return Math.min(Double.MAX_VALUE, left + right);
 	}
 
+	boolean reducesCompleteVisiblePlaneFromMetadata(RowState row) {
+		return reducesCompleteVisiblePlaneFromMetadata(row, predicate);
+	}
+
 	/**
 	 * Proof for a global COUNT reduction from the complete visible predicate metadata of a lowered key/neighbor loop.
 	 * Each requested endpoint domain must be exact for this revision; enumeration direction does not change that
@@ -733,7 +737,7 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 					if (pages == null) {
 						return false;
 					}
-					long pending = UNKNOWN, degree = 0, skipped = 0;
+					long pending = UNKNOWN, degree = 0, skipped = 0, avoided = 0;
 					while (pages.advance()) {
 						row.cancellation.check();
 						int rows = pages.rowCount();
@@ -751,11 +755,16 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 							}
 							rank.accept(pending, degree, 0L);
 						}
-						// Never discard a boundary fragment. A later fragment can push an otherwise losing
-						// row over the cutoff. Unit-degree pages need only the first and last header IDs.
+						// A later fragment can push a losing row over the cutoff. Once the directory rules
+						// that out, skip the tail too instead of reading the degree column for one row.
 						long maximum = pages.headerMaxRowDegree();
 						if (best.rejectsLaterIntegerUpperBound(maximum)) {
 							skipped++;
+							if (maximum > 1 && pages.lastRowComplete()) {
+								pending = UNKNOWN;
+								avoided++;
+								continue;
+							}
 						} else {
 							for (int i = start; i < rows - 1; i++) {
 								row.cancellation.poll(i);
@@ -768,6 +777,8 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 					if (pending != UNKNOWN) {
 						rank.accept(pending, degree, 0L);
 					}
+					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget,
+							"adjacencyDegreeBoundaryReadsAvoidedActual", avoided);
 					LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "adjacencyDegreePagesSkippedActual",
 							skipped);
 					phase.complete();

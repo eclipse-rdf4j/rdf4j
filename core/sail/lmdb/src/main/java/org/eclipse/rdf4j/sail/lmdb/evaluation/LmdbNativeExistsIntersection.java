@@ -130,13 +130,9 @@ final class LmdbNativeExistsIntersection {
 		boolean existsBySubject = existsField == org.eclipse.rdf4j.sail.lmdb.TripleIndex.SUBJ_IDX;
 		try (NativeLmdbQuerySource.NativeProbe probe = source
 				.newProbe(NativeLmdbQuerySource.captureCursorCancellation(row.cancellation))) {
-			if (outerBySubject == existsBySubject) {
-				probe.nodeDomainSynopsis(outerBySubject);
-			} else {
-				probe.nodeDomainSynopsis(false);
-				probe.nodeDomainPresence(true);
+			if (probe.prepareNodeDomainIntersection(outerBySubject, existsBySubject)) {
+				DOMAIN_SYNOPSIS_PREPARATIONS.incrementAndGet();
 			}
-			DOMAIN_SYNOPSIS_PREPARATIONS.incrementAndGet();
 		} catch (IOException e) {
 			throw new QueryEvaluationException(e);
 		}

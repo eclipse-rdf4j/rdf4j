@@ -290,7 +290,30 @@ final class PathPlan implements SlotPlan {
 			return EmptyCursor.INSTANCE;
 		}
 		NativeExecutionPhaseEvent.activateInput("scan", row.cancellation);
+		if (memo == null && targets == null) {
+			memo = PathResultMemo.enclosing(this, row);
+		}
+		if (memo != null && memo.plan == this && memo.row == row && targets == null
+				&& start != UNKNOWN && target != UNKNOWN && start != target && hasFixedEnd()) {
+			int cached = memo.existence(objConst != UNKNOWN ? start : target);
+			if (cached == 0) {
+				return EmptyCursor.INSTANCE;
+			}
+			if (cached == 1) {
+				// Only the constant endpoint could still need binding.
+				if ((objConst != UNKNOWN ? objSlot : subjSlot) < 0) {
+					return new SingletonCursor();
+				}
+				PathCursor cursor = new PathCursor(this, row, start, target, probe, memo, null);
+				cursor.existenceFound = true;
+				return cursor;
+			}
+		}
 		return new PathCursor(this, row, start, target, probe, memo, targets);
+	}
+
+	boolean hasFixedEnd() {
+		return (objConst != UNKNOWN) != (subjConst != UNKNOWN);
 	}
 
 	static long endpointId(int slot, long constant, RowState row) {
@@ -728,6 +751,8 @@ final class PathTargetSet {
 @Experimental
 final class PathResultMemo {
 	private static final int INITIAL_CAPACITY = 16;
+	private static final long[] FOUND = { 1 };
+	private static final long[] ABSENT = { 0 };
 
 	final PathPlan plan;
 	final RowState row;
@@ -739,7 +764,9 @@ final class PathResultMemo {
 	long[][] reachable;
 	int size;
 	long storedValues;
+	private Reservation memory;
 	long traversals;
+	long existenceSearches;
 	long hits;
 	long misses;
 	long stores;
@@ -763,6 +790,34 @@ final class PathResultMemo {
 		long configured = row.properties().nativePathMemoMaxValues();
 		long maxStoredValues = Math.max(0L, Math.min(configured, FactorizedTail.MEMO_MAX_STORED_VALUES));
 		return new PathResultMemo(plan, row, maxStoredValues);
+	}
+
+	static PathResultMemo enclosing(PathPlan plan, RowState row) {
+		for (var entry = row.pathEstimateMemos; entry != null; entry = entry.nextEstimateMemo) {
+			if (entry.plan == plan && entry.row == row && !entry.closed) {
+				return entry;
+			}
+		}
+		return null;
+	}
+
+	// A right-deep join reopens the same path for each outer binding. The enclosing
+	// cursor owns its memo until all those bindings have been released.
+	static PathResultMemo forNestedPath(JoinPlan join, RowState row) {
+		if (!row.properties().nativePathMemoEnabled()) {
+			return null;
+		}
+		while (true) {
+			PathPlan path = join.left instanceof PathPlan left ? left
+					: join.right instanceof PathPlan right ? right : null;
+			if (path != null && path.hasFixedEnd()) {
+				return enclosing(path, row) == null ? tryCreate(path, row) : null;
+			}
+			if (!(join.right instanceof JoinPlan next)) {
+				return null;
+			}
+			join = next;
+		}
 	}
 
 	long[] lookup(PathPlan candidate, int direction, long start) {
@@ -790,6 +845,27 @@ final class PathResultMemo {
 
 	boolean store(PathPlan candidate, int direction, long start, long[] values, int length) {
 		checkIdentity(candidate, direction);
+		return retain(direction, start, values, length);
+	}
+
+	// The other endpoint and graph scope are fixed by this memo's plan. Keep
+	// existence answers separate from complete single-source traversals.
+	int existence(long key) {
+		int index = find(PathCursor.MODE_EXISTENCE, key);
+		if (index < 0) {
+			misses++;
+			return -1;
+		}
+		hits++;
+		return reachable[index] == FOUND ? 1 : 0;
+	}
+
+	void storeExistence(long key, boolean found) {
+		existenceSearches++;
+		retain(PathCursor.MODE_EXISTENCE, key, found ? FOUND : ABSENT, 1);
+	}
+
+	private boolean retain(int direction, long start, long[] values, int length) {
 		if (find(direction, start) >= 0) {
 			return true;
 		}
@@ -802,18 +878,59 @@ final class PathResultMemo {
 			bypasses++;
 			return false;
 		}
+		int capacity = reachable == null ? 0 : reachable.length;
+		int replacement = capacity == 0 ? INITIAL_CAPACITY : (size + 1L) * 4L > capacity * 3L ? capacity * 2 : 0;
+		// Existence entries share immutable sentinels. A single-source entry owns its encounter-order copy.
+		long copyBytes = direction == PathCursor.MODE_EXISTENCE ? 0 : 16L + (long) length * Long.BYTES;
+		long additional = tableBytes(replacement) + copyBytes;
+		boolean funded = false;
+		boolean retained = false;
 		try {
-			ensureInsertCapacity();
-			long[] copy = Arrays.copyOf(values, length);
-			insert(direction, start, copy);
+			funded = reserve(additional);
+			if (!funded) {
+				bypasses++;
+				return false;
+			}
+			long[] copy = direction == PathCursor.MODE_EXISTENCE ? values : Arrays.copyOf(values, length);
+			if (replacement != 0) {
+				replaceTable(replacement);
+			}
+			insert(starts, directions, reachable, direction, start, copy);
 			size++;
 			storedValues += length;
 			stores++;
+			retained = true;
+			if (replacement != 0 && capacity != 0) {
+				memory.release(tableBytes(capacity));
+			}
 			return true;
-		} catch (RuntimeException | Error problem) {
-			budget.release(1, length);
-			throw problem;
+		} finally {
+			if (!retained) {
+				budget.release(1, length);
+				if (funded && additional != 0) {
+					memory.release(additional);
+					if (capacity == 0) {
+						memory = null;
+					}
+				}
+			}
 		}
+	}
+
+	private boolean reserve(long bytes) {
+		if (bytes == 0) {
+			return true;
+		}
+		if (memory == null) {
+			memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).reserveIfAvailable(bytes);
+			return memory != null;
+		}
+		return memory.tryGrowIfAvailable(bytes);
+	}
+
+	// Starts, directions and references, conservatively counting an uncompressed pointer per slot.
+	private static long tableBytes(int capacity) {
+		return capacity == 0 ? 0 : 3 * 16L + (long) capacity * (Long.BYTES + Byte.BYTES + Long.BYTES);
 	}
 
 	private void checkIdentity(PathPlan candidate, int direction) {
@@ -840,30 +957,26 @@ final class PathResultMemo {
 		return -1;
 	}
 
-	private void ensureInsertCapacity() {
-		if (reachable == null) {
-			starts = new long[INITIAL_CAPACITY];
-			directions = new byte[INITIAL_CAPACITY];
-			reachable = new long[INITIAL_CAPACITY][];
-			return;
-		}
-		if ((size + 1L) * 4L <= reachable.length * 3L) {
-			return;
-		}
-		long[] oldStarts = starts;
-		byte[] oldDirections = directions;
-		long[][] oldReachable = reachable;
-		starts = new long[Math.multiplyExact(oldStarts.length, 2)];
-		directions = new byte[starts.length];
-		reachable = new long[starts.length][];
-		for (int index = 0; index < oldReachable.length; index++) {
-			if (oldReachable[index] != null) {
-				insert(oldDirections[index], oldStarts[index], oldReachable[index]);
+	private void replaceTable(int capacity) {
+		// Keep the original table intact and charged if cancellation interrupts the rehash.
+		row.cancellation.check();
+		long[] newStarts = new long[capacity];
+		byte[] newDirections = new byte[newStarts.length];
+		long[][] newReachable = new long[newStarts.length][];
+		int oldCapacity = reachable == null ? 0 : reachable.length;
+		for (int index = 0; index < oldCapacity; index++) {
+			row.cancellation.poll(index);
+			if (reachable[index] != null) {
+				insert(newStarts, newDirections, newReachable, directions[index], starts[index], reachable[index]);
 			}
 		}
+		starts = newStarts;
+		directions = newDirections;
+		reachable = newReachable;
 	}
 
-	private void insert(int direction, long start, long[] values) {
+	private static void insert(long[] starts, byte[] directions, long[][] reachable, int direction, long start,
+			long[] values) {
 		int mask = reachable.length - 1;
 		int index = mix(start, direction) & mask;
 		while (reachable[index] != null) {
@@ -898,6 +1011,11 @@ final class PathResultMemo {
 		size = 0;
 		storedValues = 0L;
 		budget.release(releasedEntries, releasedValues);
+		if (memory != null) {
+			memory.close();
+			memory = null;
+		}
+		LmdbNativeExplain.addRuntimeMetric(telemetryTarget, "nativePathExistenceSearchesActual", existenceSearches);
 		LmdbNativeExplain.addRuntimeMetric(telemetryTarget, "nativePathTraversalsActual", traversals);
 		LmdbNativeExplain.addRuntimeMetric(telemetryTarget, "nativePathMemoHitsActual", hits);
 		LmdbNativeExplain.addRuntimeMetric(telemetryTarget, "nativePathMemoMissesActual", misses);
@@ -1982,6 +2100,9 @@ final class PathCursor implements RowCursor {
 					}
 				}
 			}
+			if (memo != null && memo.plan == plan && memo.row == row && startId != targetId && plan.hasFixedEnd()) {
+				memo.storeExistence(plan.objConst != UNKNOWN ? startId : targetId, existenceFound);
+			}
 		}
 		if (!existenceFound) {
 			done = true;
@@ -3049,9 +3170,19 @@ final class PathCursor implements RowCursor {
 				failure = addCloseFailure(failure, problem);
 			}
 		}
+		// Keep per-counter updates off the ordinary close path. A physical copy may report to a logical origin.
+		if (LmdbNativeExplain.recordsRuntimeTelemetry(row.telemetryTarget)) {
+			recordPathMetrics();
+		}
+		if (failure != null) {
+			rethrowCloseFailure(failure);
+		}
+	}
+
+	private void recordPathMetrics() {
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "nativePathExpansionsActual", expansions);
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "nativePathFrontierLevelsActual", frontierLevels);
-		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "nativePathMaximumFrontierWidthActual",
+		LmdbNativeExplain.maxRuntimeMetric(row.telemetryTarget, "nativePathMaximumFrontierWidthActual",
 				maximumFrontierWidth);
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "nativePathCsrFrontierLevelsActual",
 				csrFrontierLevels);
@@ -3072,9 +3203,6 @@ final class PathCursor implements RowCursor {
 				bidirectionalForwardExpansions);
 		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "nativePathBidirectionalBackwardExpansionsActual",
 				bidirectionalBackwardExpansions);
-		if (failure != null) {
-			rethrowCloseFailure(failure);
-		}
 	}
 
 	private static Throwable addCloseFailure(Throwable failure, Throwable problem) {

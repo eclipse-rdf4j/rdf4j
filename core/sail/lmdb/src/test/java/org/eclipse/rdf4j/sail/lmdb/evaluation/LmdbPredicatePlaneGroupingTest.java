@@ -17,6 +17,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
@@ -84,19 +85,20 @@ public class LmdbPredicatePlaneGroupingTest {
 						+ ((Literal) row.getValue("predicates")).longValue());
 			}
 			assertThat(rows).containsExactly(EX + "a/=4=2", EX + "b#=2=1", EX + "end/=1=1");
-			assertThat(findExecutionPath(planeQuery(connection, NAMESPACE_COUNTS)
-					.explain(Explanation.Level.Telemetry)
-					.toGenericPlanNode())).isEqualTo("predicatePlaneGroups");
-			assertThat(planeQuery(connection, NAMESPACE_COUNTS)
-					.explain(Explanation.Level.Telemetry)
-					.toString())
-							.contains(
-									"nativeAdjacencyOptimizationSummary=grain=PLANE;directions=SOC+OSC;pageHeaders=NOT_USED")
-							.contains("source=PREDICATE_PLANE_METADATA")
-							.contains("nativeAdjacencyPlanesVisitedActual=4")
-							.contains("nativeAdjacencyRootIdsDecodedActual=0")
-							.contains("nativeAdjacencyNeighborIdsDecodedActual=0")
-							.contains("nativeAdjacencyContextIdsDecodedActual=0");
+			var telemetry = planeQuery(connection, NAMESPACE_COUNTS).explain(Explanation.Level.Telemetry);
+			GenericPlanNode order = telemetry.toGenericPlanNode();
+			assertThat(order.getType()).isEqualTo("Order");
+			assertThat(order.getStringMetricActual(LmdbNativeExplain.EXECUTION_PATH)).isEqualTo("orderedFullSort");
+			GenericPlanNode group = namespaceGroup(order);
+			assertThat(group.getStringMetricActual(LmdbNativeExplain.EXECUTION_PATH)).isEqualTo("predicatePlaneGroups");
+			assertThat(group.getStringMetricActual(LmdbAdjacencyOptimizationTelemetry.OPTIMIZATION_SUMMARY))
+					.contains("grain=PLANE;directions=SOC+OSC;pageHeaders=NOT_USED")
+					.contains("source=PREDICATE_PLANE_METADATA");
+			assertThat(group.getLongMetricActual("nativeAdjacencyPlanesVisitedActual")).isEqualTo(4L);
+			assertThat(group.getLongMetricActual("nativeAdjacencyPlaneMetadataReadsActual")).isEqualTo(4L);
+			assertThat(group.getLongMetricActual("nativeAdjacencyRootIdsDecodedActual")).isZero();
+			assertThat(group.getLongMetricActual("nativeAdjacencyNeighborIdsDecodedActual")).isZero();
+			assertThat(group.getLongMetricActual("nativeAdjacencyContextIdsDecodedActual")).isZero();
 		}
 	}
 
@@ -165,7 +167,11 @@ public class LmdbPredicatePlaneGroupingTest {
 			assertThat(rows.get(0).getValue("ns").stringValue()).isEqualTo(EX + "a/");
 			assertThat(longValue(rows.get(0), "statements")).isEqualTo(1L);
 			assertThat(longValue(rows.get(0), "predicates")).isEqualTo(1L);
-			assertThat(executionPath(connection, restricted)).isNotEqualTo("predicatePlaneGroups");
+			var plan = connection.prepareTupleQuery(restricted)
+					.explain(Explanation.Level.Telemetry)
+					.toGenericPlanNode();
+			assertThat(namespaceGroup(plan).getStringMetricActual(LmdbNativeExplain.EXECUTION_PATH))
+					.isNotEqualTo("predicatePlaneGroups");
 		}
 	}
 
@@ -200,32 +206,19 @@ public class LmdbPredicatePlaneGroupingTest {
 		return prepared;
 	}
 
-	private static String executionPath(SailRepositoryConnection connection, String query) {
-		return findExecutionPath(connection.prepareTupleQuery(query)
-				.explain(Explanation.Level.Telemetry)
-				.toGenericPlanNode());
-	}
-
 	private static long longValue(BindingSet row, String name) {
 		return ((Literal) row.getValue(name)).longValue();
 	}
 
-	private static String findExecutionPath(GenericPlanNode node) {
-		if (node == null) {
-			return null;
-		}
-		String path = node.getStringMetricActual("nativeExecutionPath");
-		if (path != null) {
-			return path;
-		}
-		if (node.getPlans() != null) {
-			for (GenericPlanNode child : node.getPlans()) {
-				String childPath = findExecutionPath(child);
-				if (childPath != null) {
-					return childPath;
-				}
-			}
-		}
-		return null;
+	private static GenericPlanNode namespaceGroup(GenericPlanNode plan) {
+		var groups = nodes(plan).filter(node -> "Group (ns)".equals(node.getType())).toList();
+		assertThat(groups).hasSize(1);
+		return groups.getFirst();
+	}
+
+	private static Stream<GenericPlanNode> nodes(GenericPlanNode node) {
+		return node.getPlans() == null ? Stream.of(node)
+				: Stream.concat(Stream.of(node),
+						node.getPlans().stream().flatMap(LmdbPredicatePlaneGroupingTest::nodes));
 	}
 }

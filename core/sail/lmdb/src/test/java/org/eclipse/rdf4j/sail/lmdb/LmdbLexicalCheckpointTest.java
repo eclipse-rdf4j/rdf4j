@@ -44,6 +44,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 /** Real capacity pressure, with publication faults at two distinct native boundaries. */
@@ -82,6 +83,7 @@ class LmdbLexicalCheckpointTest {
 		REMOVE_BEFORE_FINAL_DICTIONARY
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(ints = { 1024, ROWS })
 	@SetSystemProperty(key = PROPERTY, value = "false")
@@ -90,6 +92,7 @@ class LmdbLexicalCheckpointTest {
 		exercise(dir, Cut.COMMIT, false, null, ROWS - count);
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@EnumSource(Cut.class)
 	@SetSystemProperty(key = PROPERTY, value = "true")
@@ -114,6 +117,7 @@ class LmdbLexicalCheckpointTest {
 		exercise(dir, cut, enabled, null);
 	}
 
+	@RestoreSystemProperties
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	@SetSystemProperty(key = PROPERTY, value = "true")

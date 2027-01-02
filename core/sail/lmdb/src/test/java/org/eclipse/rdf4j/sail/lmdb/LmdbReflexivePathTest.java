@@ -249,6 +249,7 @@ class LmdbReflexivePathTest {
 
 	@Test
 	void storesAgreeOnReflexiveStarsAtEveryTreePosition(@TempDir Path dataDir) {
+		String valuesStar = "SELECT ?s WHERE { VALUES ?s { :a :missing \"not-on-p\" \"absent\" } ?s :p* ?s }";
 		List<String> selects = List.of(
 				"SELECT ?s WHERE { ?s :p* ?s }",
 				"SELECT DISTINCT ?s WHERE { ?s :p* ?s }",
@@ -262,7 +263,7 @@ class LmdbReflexivePathTest {
 				"SELECT ?s WHERE { ?s a :Type FILTER EXISTS { ?s :p* ?s } }",
 				"SELECT ?s WHERE { VALUES ?s { :a :missing } FILTER EXISTS { ?s :p* ?s } }",
 				"SELECT ?s WHERE { VALUES ?s { :a :missing } FILTER NOT EXISTS { ?s :p* ?s } }",
-				"SELECT ?s WHERE { VALUES ?s { :a :missing \"not-on-p\" \"absent\" } ?s :p* ?s }",
+				valuesStar,
 				"SELECT ?s WHERE { ?s :p* ?s MINUS { ?s a :Type } }",
 				"SELECT ?s WHERE { { SELECT ?s WHERE { ?s :p* ?s } } }",
 				"SELECT ?s FROM :g WHERE { ?s :p* ?s }",
@@ -279,6 +280,9 @@ class LmdbReflexivePathTest {
 				for (Value supplied : new Value[] { null, source.a, source.lit,
 						source.vf.createIRI("urn:ref:missing") }) {
 					List<String> expected = rows(memory, select, supplied);
+					if (select.equals(valuesStar) && source.a.equals(supplied)) {
+						assertEquals(List.of("{s=urn:ref:a}"), expected);
+					}
 					if (supplied == null && !select.contains("NOT EXISTS")) {
 						assertTrue(expected.size() > 0, select);
 					}

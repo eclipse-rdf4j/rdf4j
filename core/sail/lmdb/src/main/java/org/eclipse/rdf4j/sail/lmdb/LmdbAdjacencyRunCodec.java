@@ -1869,7 +1869,7 @@ final class LmdbAdjacencyRunCodec {
 			long mid = (low + high) >>> 1;
 			long midNeighbor = neighborAt(cursor, mid);
 			int cmp = Long.compareUnsigned(midNeighbor, neighbor);
-			if (cmp == 0) {
+			if (cmp == 0 && rawContext != 0) {
 				long midOrdinal = contextOrdinalAt(cursor, mid);
 				long midRaw = midOrdinal == 0 ? 0 : contexts.rawForOrdinal(midOrdinal);
 				cmp = Long.compareUnsigned(midRaw, rawContext);
@@ -2032,7 +2032,7 @@ final class LmdbAdjacencyRunCodec {
 			while (low < high) {
 				long mid = (low + high) >>> 1;
 				int cmp = Long.compareUnsigned(neighborAt(cursor, mid), neighbor);
-				if (cmp == 0) {
+				if (cmp == 0 && rawContext != 0) {
 					cmp = Long.compareUnsigned(contextAt(contexts, cursor, mid), rawContext);
 				}
 				if (cmp < 0) {
@@ -2230,6 +2230,7 @@ final class LmdbAdjacencyRunCodec {
 		long endOrdinal = fromOrdinal + copied;
 		int output = 0;
 		while (ordinal < endOrdinal) {
+			cursor.pollCancellation();
 			long blockIndex = ordinal >>> BLOCK_SHIFT;
 			long blockAt = blockPayloadAt(cursor, blockIndex);
 			validateBlockLayout(cursor, blockAt);
@@ -2391,7 +2392,7 @@ final class LmdbAdjacencyRunCodec {
 			long mid = (low + high) >>> 1;
 			long midNeighbor = inPersistent(contexts, node, mid, false);
 			int cmp = Long.compareUnsigned(midNeighbor, neighbor);
-			if (cmp == 0) {
+			if (cmp == 0 && rawContext != 0) {
 				cmp = Long.compareUnsigned(inPersistent(contexts, node, mid, true), rawContext);
 			}
 			if (cmp < 0) {
@@ -2939,11 +2940,35 @@ final class LmdbAdjacencyRunCodec {
 		target[targetOffset + 63] = base + ((word14 >>> 49) & 0x7FFFL);
 	}
 
+	private static void emitBytes(long word, long base, long[] target, int output) {
+		target[output] = base + (word & 0xFFL);
+		target[output + 1] = base + ((word >>> 8) & 0xFFL);
+		target[output + 2] = base + ((word >>> 16) & 0xFFL);
+		target[output + 3] = base + ((word >>> 24) & 0xFFL);
+		target[output + 4] = base + ((word >>> 32) & 0xFFL);
+		target[output + 5] = base + ((word >>> 40) & 0xFFL);
+		target[output + 6] = base + ((word >>> 48) & 0xFFL);
+		target[output + 7] = base + (word >>> 56);
+	}
+
 	/**
 	 * Decodes byte-wide packed lanes eight at a time.
 	 */
 	private static void copyByteLanes(MemorySegment slice, long lanesAt, int fromLane, int count, long base,
 			long[] target, int targetOffset) {
+		// Copy a clipped block directly from its first requested byte. Unaligned reads are
+		// valid for U64_LE. Never include lanes beyond the requested range in a word load.
+		if (count >= BLOCK_LANES / 2) {
+			long start = lanesAt + fromLane;
+			int i = 0;
+			for (; i <= count - Long.BYTES; i += Long.BYTES) {
+				emitBytes(slice.get(LmdbAdjacencyArena.U64_LE, start + i), base, target, targetOffset + i);
+			}
+			for (; i < count; i++) {
+				target[targetOffset + i] = base + Byte.toUnsignedLong(slice.get(LmdbAdjacencyArena.U8, start + i));
+			}
+			return;
+		}
 		int lane = fromLane;
 		int output = targetOffset;
 		int remaining = count;
@@ -2952,14 +2977,7 @@ final class LmdbAdjacencyRunCodec {
 			long word = slice.get(LmdbAdjacencyArena.U64_LE, lanesAt + (long) (lane >>> 3) * Long.BYTES);
 			int take = Math.min(remaining, Long.BYTES - wordLane);
 			if (wordLane == 0 && take == Long.BYTES) {
-				target[output] = base + (word & 0xFFL);
-				target[output + 1] = base + ((word >>> 8) & 0xFFL);
-				target[output + 2] = base + ((word >>> 16) & 0xFFL);
-				target[output + 3] = base + ((word >>> 24) & 0xFFL);
-				target[output + 4] = base + ((word >>> 32) & 0xFFL);
-				target[output + 5] = base + ((word >>> 40) & 0xFFL);
-				target[output + 6] = base + ((word >>> 48) & 0xFFL);
-				target[output + 7] = base + (word >>> 56);
+				emitBytes(word, base, target, output);
 			} else {
 				for (int i = 0; i < take; i++) {
 					target[output + i] = base + ((word >>> ((wordLane + i) << 3)) & 0xFFL);

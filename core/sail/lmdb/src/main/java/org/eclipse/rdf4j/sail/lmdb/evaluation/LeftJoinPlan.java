@@ -365,12 +365,19 @@ final class LexicalFrameLeftJoinCursor implements RowCursor {
 				right = null;
 				clearProblemValues();
 				if (!rightMatched && observedCount < problemCount) {
-					try (RowCursor independent = rightPlan.open(row)) {
+					RowCursor independent = rightPlan.open(row);
+					Throwable primary = null;
+					try {
 						if (!independent.next()) {
 							restoreProblemValues();
 							fallbackEmitted = true;
 							return true;
 						}
+					} catch (IOException | RuntimeException | Error failure) {
+						primary = failure;
+						throw failure;
+					} finally {
+						KernelRuntime.closeCursor(independent, primary);
 					}
 				} else if (!rightMatched) {
 					restoreProblemValues();
@@ -511,7 +518,7 @@ final class LexicalLeftJoinCursor implements RowCursor {
 		try {
 			this.left = leftPlan.open(row);
 		} catch (IOException | RuntimeException | Error failure) {
-			closeSuppressing(rightRows, failure);
+			closeRetainingFailure(rightRows, failure);
 			throw failure;
 		}
 	}
@@ -532,7 +539,9 @@ final class LexicalLeftJoinCursor implements RowCursor {
 						.resolvingStoreTermsWith(row.source);
 		int entryMark = row.mark();
 		try {
-			try (RowCursor cursor = rightPlan.open(row)) {
+			RowCursor cursor = rightPlan.open(row);
+			Throwable primary = null;
+			try {
 				while (true) {
 					check();
 					boolean next = cursor.next();
@@ -551,12 +560,17 @@ final class LexicalLeftJoinCursor implements RowCursor {
 					}
 					materialized.append(new NativeResultRow(schema, cells));
 				}
+			} catch (IOException | RuntimeException | Error failure) {
+				primary = failure;
+				throw failure;
+			} finally {
+				closeRetainingFailure(cursor, primary);
 			}
 			check();
 			materialized.finish();
 			return materialized;
 		} catch (IOException | RuntimeException | Error failure) {
-			closeSuppressing(materialized, failure);
+			closeRetainingFailure(materialized, failure);
 			throw failure;
 		} finally {
 			row.rollback(entryMark);
@@ -604,7 +618,10 @@ final class LexicalLeftJoinCursor implements RowCursor {
 			}
 		} catch (IOException | RuntimeException | Error failure) {
 			terminalFailure = failure;
-			closeSuppressing(this, failure);
+			terminalFailure = KernelRuntime.closeResource(this, failure);
+			if (terminalFailure != failure) {
+				NativeContextClosingIteration.throwFailure(terminalFailure);
+			}
 			throw failure;
 		}
 	}
@@ -707,8 +724,12 @@ final class LexicalLeftJoinCursor implements RowCursor {
 		}
 	}
 
-	private static void closeSuppressing(AutoCloseable resource, Throwable failure) {
-		KernelRuntime.closeResource(resource, failure);
+	private static void closeRetainingFailure(AutoCloseable resource, Throwable primary) {
+		// A shared deadline cannot retain suppressed exceptions. An owned cancellation can and stays primary.
+		Throwable outcome = KernelRuntime.closeResource(resource, primary);
+		if (outcome != primary) {
+			NativeContextClosingIteration.throwFailure(outcome);
+		}
 	}
 }
 
@@ -746,6 +767,7 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 	boolean rightProbeCacheBacked;
 	/** M-F1: path-under-OPTIONAL memo — same lifecycle and eligibility as JoinCursor's. */
 	PathResultMemo pathMemo;
+	private boolean closed;
 	boolean pathMemoInitialized;
 	long leftMultiplicity = 1L;
 	long currentMultiplicity = 1L;
@@ -773,6 +795,9 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 
 	@Override
 	public boolean next() throws IOException {
+		if (closed) {
+			return false;
+		}
 		if (rightMaterialized) {
 			return replayNext();
 		}
@@ -1092,41 +1117,53 @@ final class LeftJoinCursor implements FactorizedRowCursor {
 
 	@Override
 	public void close() {
-		releaseReplay();
-		closeRight();
+		if (closed) {
+			return;
+		}
+		closed = true;
+		Throwable failure = JoinCleanup.close(this::releaseReplay, null);
+		failure = JoinCleanup.close(this::closeRight, failure);
 		if (pathMemo != null) {
-			pathMemo.close();
+			PathResultMemo owned = pathMemo;
 			pathMemo = null;
+			failure = JoinCleanup.close(owned::close, failure);
 		}
 		if (rightProbe != null) {
-			rightProbe.close();
+			NativeLmdbQuerySource.NativeProbe owned = rightProbe;
 			rightProbe = null;
+			failure = JoinCleanup.close(owned, failure);
 		}
 		if (payloadProbe != null) {
-			payloadProbe.close();
+			failure = JoinCleanup.close(payloadProbe::close, failure);
 		}
 		if (rightMemo != null) {
-			rightMemo.close();
+			failure = JoinCleanup.close(rightMemo::close, failure);
 		}
 		if (patternBatchMemory != null) {
-			patternBatchMemory.close();
+			LmdbAdaptiveLongArray owned = patternBatchMemory;
 			patternBatchMemory = null;
+			failure = JoinCleanup.close(owned, failure);
 		}
 		if (replayMemory != null) {
-			replayMemory.close();
+			LmdbAdaptiveLongArray owned = replayMemory;
 			replayMemory = null;
+			failure = JoinCleanup.close(owned, failure);
 		}
-		leftCursor.close();
+		failure = JoinCleanup.close(leftCursor, failure);
+		if (failure != null) {
+			NativeContextClosingIteration.throwFailure(failure);
+		}
 	}
 
 	void closeRight() {
 		if (patternRightActive) {
 			closePatternRight();
 		}
-		if (rightCursor != null) {
-			rightCursor.close();
-			rightCursor = null;
-		}
+		RowCursor owned = rightCursor;
+		rightCursor = null;
 		rightCursorFromPayload = false;
+		if (owned != null) {
+			owned.close();
+		}
 	}
 }

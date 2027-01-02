@@ -13,6 +13,8 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.function.UnaryOperator;
 
 import org.eclipse.rdf4j.model.base.CoreDatatype;
@@ -25,6 +27,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.bitwise.BitShiftLeft;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.bitwise.BitShiftRight;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.bitwise.BitXor;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.bitwise.BitwiseFunction;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.ext.DateDiff;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.ext.DateTrunc;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Mod;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.math.Sign;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.LTrim;
@@ -34,8 +38,10 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.Reverse;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.Right;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.SplitPart;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.string.ext.Trim;
+import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFunctionLibrary.FunctionEvaluator;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeValueCodec.DecodedValue;
+import org.eclipse.rdf4j.sail.lmdb.inlined.Dates;
 
 /** Decoded argument paths shared by interpreted and generated scalar steps. */
 final class LmdbNativeExtensionScalars {
@@ -44,6 +50,8 @@ final class LmdbNativeExtensionScalars {
 
 	static FunctionEvaluator evaluator(Function function) {
 		return switch (function) {
+		case DateTrunc trunc -> truncateDecade(trunc);
+		case DateDiff diff -> completeYears(diff);
 		case BitwiseFunction bitwise -> args -> bits(bitwise, args);
 		case Sign sign -> args -> signum(args[0]);
 		case Mod mod -> remainder(mod);
@@ -58,6 +66,58 @@ final class LmdbNativeExtensionScalars {
 		case SplitPart split -> args -> splitPart(args[0], args[1], args[2]);
 		default -> LmdbNativeFunctionLibrary.delegating(function);
 		};
+	}
+
+	private static final long YEAR_MASK = 0x1FFFL;
+
+	private static long dateTimeBits(DecodedValue value) {
+		long id = value.packedCalendarId();
+		long bits = ValueIds.getValue(id);
+		return id != 0 && ValueIds.getIdType(id) == ValueIds.T_DATETIME
+				&& LmdbNativePackedCalendar.valid(ValueIds.T_DATETIME, bits) ? bits : 0L;
+	}
+
+	private static FunctionEvaluator truncateDecade(DateTrunc trunc) {
+		var fallback = LmdbNativeFunctionLibrary.delegating(trunc);
+		return args -> {
+			if (args.length == 2 && args[0].coreDatatype() == CoreDatatype.XSD.STRING
+					&& "decade".equals(args[0].label())) {
+				long bits = dateTimeBits(args[1]);
+				long year = bits & YEAR_MASK;
+				if (year >= 10) {
+					// January 1 at midnight, no fractional seconds, preserving the original offset.
+					long start = (bits & (0x7FL << 49)) | (0x3FFL << 39) | (1L << 17) | (1L << 13)
+							| (year - year % 10);
+					return DecodedValue.packedCalendar(ValueIds.createId(ValueIds.T_DATETIME, start));
+				}
+			}
+			return fallback.apply(args);
+		};
+	}
+
+	private static FunctionEvaluator completeYears(DateDiff diff) {
+		var fallback = LmdbNativeFunctionLibrary.delegating(diff);
+		return args -> {
+			if (args.length == 3 && args[0].coreDatatype() == CoreDatatype.XSD.STRING
+					&& "year".equals(args[0].label())) {
+				long start = dateTimeBits(args[1]);
+				long end = dateTimeBits(args[2]);
+				if (start != 0 && end != 0
+						&& LmdbNativePackedCalendar.timezoneBits(start) == LmdbNativePackedCalendar.timezoneBits(end)) {
+					// With equal offsets, DateDiff uses local chronology. Leave incomplete anniversaries,
+					// including backwards leap-day crossings, to the same JDK calculation.
+					long years = ChronoUnit.YEARS.between(localDateTime(start), localDateTime(end));
+					return DecodedValue.decimal(BigDecimal.valueOf(years), CoreDatatype.XSD.INTEGER);
+				}
+			}
+			return fallback.apply(args);
+		};
+	}
+
+	private static LocalDateTime localDateTime(long bits) {
+		int millis = Math.max(0, Dates.fractionalSecondMillis(bits));
+		return LocalDateTime.of((int) (bits & YEAR_MASK), (int) (bits >>> 13 & 15), (int) (bits >>> 17 & 31),
+				(int) (bits >>> 22 & 31), (int) (bits >>> 27 & 63), (int) (bits >>> 33 & 63), millis * 1_000_000);
 	}
 
 	private static FunctionEvaluator trim(Function function, UnaryOperator<String> strip) {

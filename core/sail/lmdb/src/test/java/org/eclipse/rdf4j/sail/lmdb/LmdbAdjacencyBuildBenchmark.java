@@ -98,7 +98,7 @@ public class LmdbAdjacencyBuildBenchmark {
 			}
 			tripleStore = new TripleStore(triples, new LmdbStoreConfig(indexes), null);
 			resolvedBuildThreads = "auto".equals(buildThreads)
-					? Math.max(1, Runtime.getRuntime().availableProcessors() - 1)
+					? LmdbDirectAdjacencyOptions.buildWorkerLimit(Runtime.getRuntime().availableProcessors())
 					: Integer.parseInt(buildThreads);
 			buildCoverage = "FULL".equals(coverage) ? LmdbAdjacencyCoverage.full() : selectedCoverage();
 			memoryAccount = new LmdbAdjacencyMemoryAccount(MEMORY_LIMIT);

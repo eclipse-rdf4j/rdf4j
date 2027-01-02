@@ -21,6 +21,8 @@ import java.util.function.ToLongFunction;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
+import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.FilterHook;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateAdjKeys;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateDomain;
@@ -406,6 +408,37 @@ final class LmdbNativeKernelPartitions {
 		return seeded.boundMask() == row.boundMask() && Arrays.equals(seeded.slots, row.slots);
 	}
 
+	/** Clip each member's half-open partition to the filter in the same physical key space. */
+	static LmdbRootScanPartition[] restrictRanges(LmdbRootScanPartition[] planned, LmdbKeyRange filter) {
+		if (filter == null || planned == null) {
+			return planned;
+		}
+		var result = new LmdbRootScanPartition[planned.length];
+		int size = 0;
+		for (var partition : planned) {
+			var range = partition.range();
+			if (!filter.indexFieldSeq().equals(range.indexFieldSeq()) || range.firstVaryingField() >= 0
+					&& range.firstVaryingField() != filter.firstVaryingField()) {
+				return null;
+			}
+			byte[] low = range.lowKey();
+			byte[] high = range.highKeyExclusive();
+			if (low == null || filter.lowKey() != null && Arrays.compareUnsigned(low, filter.lowKey()) < 0) {
+				low = filter.lowKey();
+			}
+			if (high == null || filter.highKeyExclusive() != null
+					&& Arrays.compareUnsigned(high, filter.highKeyExclusive()) > 0) {
+				high = filter.highKeyExclusive();
+			}
+			if (low != null && high != null && Arrays.compareUnsigned(low, high) >= 0) {
+				continue;
+			}
+			result[size++] = new LmdbRootScanPartition(partition.member(),
+					new LmdbKeyRange(low, high, filter.indexFieldSeq(), filter.firstVaryingField()));
+		}
+		return size == result.length ? result : Arrays.copyOf(result, size);
+	}
+
 	/**
 	 * The root producer's scan site when the pipeline is rooted at a {@link LmdbNativeKernelIr.ScanQuad} that no other
 	 * node re-reads, or -1. This is the scan-rooted twin of {@link #partitionableRootAdjacency}: the interpreted
@@ -526,8 +559,7 @@ final class LmdbNativeKernelPartitions {
 			if (fork == null) {
 				closeForkedHooks(forked, new ParallelKernelDecline("filter-fork-unavailable"));
 			}
-			forked[i] = new FilterHook(new MaskedFilter(fork, source.mask, source.adaptive, source.plannedDepth),
-					hooks[i].argSlots);
+			forked[i] = hooks[i].withFilter(fork, hooks[i].argSlots);
 		}
 		return forked;
 	}
@@ -971,6 +1003,7 @@ final class LmdbNativeKernelPartitions {
 			if (mass <= units || directory.estimatedWorkBeforeKey(0) != 0L) {
 				return null;
 			}
+			long interval = Math.ceilDiv(mass, count);
 			long[] cuts = new long[count + 1];
 			cuts[count] = units;
 			for (int i = 1; i < count; i++) {
@@ -980,7 +1013,7 @@ final class LmdbNativeKernelPartitions {
 				long high = units - (count - i);
 				while (low < high) {
 					long middle = low + ((high - low) >>> 1);
-					long weight = directory.estimatedWorkBeforeKey(middle);
+					long weight = directory.partitionWorkBeforeKey(middle, target, interval);
 					if (weight < 0 || weight > mass) {
 						return null;
 					}
@@ -1021,6 +1054,11 @@ final class LmdbNativeKernelPartitions {
 	}
 
 	static boolean integerShardFilter(LmdbNativeKernelLowering.Lowered lowered, boolean requireReduction) {
+		return pageFilter(lowered, requireReduction, null);
+	}
+
+	static boolean pageFilter(LmdbNativeKernelLowering.Lowered lowered, boolean requireReduction,
+			NativeLmdbQuerySource.NativeAdjacency view) {
 		var root = LmdbNativeKernelPartitions.partitionableRootProducer(lowered.kernel.pipeline);
 		var schedule = root == null ? null : lowered.kernel.producerSchedules.forNode(root);
 		var site = schedule == null ? null : schedule.pageSite(lowered.kernel);
@@ -1037,7 +1075,8 @@ final class LmdbNativeKernelPartitions {
 			return false;
 		}
 		var predicate = LmdbNativePagePredicate.compile(hook.source.filter, hook.argSlots[0]);
-		return predicate != null && predicate.test() instanceof LmdbNativePagePredicate.IntegerTest;
+		return predicate != null && (predicate.test() instanceof LmdbNativePagePredicate.IntegerTest
+				|| view != null && predicate.test().groupProbe(view) != null);
 	}
 
 	static ConcurrentLinkedQueue<long[]> pageRanges(int index, NativeLmdbQuerySource.NativeAdjacency view,
@@ -1121,13 +1160,40 @@ final class LmdbNativeKernelPartitions {
 	 */
 	static final class KeyWindowView implements NativeLmdbQuerySource.NativeAdjacency {
 		private final NativeLmdbQuerySource.NativeAdjacency delegate;
+		private final long[] keys;
+		private final Runnable cancellationPoll;
+		private int scalarReads;
 		private final long from;
 		private final long to;
 
 		KeyWindowView(NativeLmdbQuerySource.NativeAdjacency delegate, long from, long to) {
+			this(delegate, from, to, null);
+		}
+
+		KeyWindowView(NativeLmdbQuerySource.NativeAdjacency delegate, long from, long to, long[] keys) {
+			this(delegate, from, to, keys, null);
+		}
+
+		private KeyWindowView(NativeLmdbQuerySource.NativeAdjacency delegate, long from, long to, long[] keys,
+				Runnable cancellationPoll) {
+			this.cancellationPoll = cancellationPoll;
+			this.keys = keys;
 			this.delegate = delegate;
 			this.from = from;
 			this.to = to;
+		}
+
+		// Only a clipped posting cursor has a private poll. Physical cursors receive it directly.
+		private void pollScalar() {
+			if (cancellationPoll != null && (scalarReads++ & 255) == 0) {
+				cancellationPoll.run();
+			}
+		}
+
+		private void pollBatch() {
+			if (cancellationPoll != null) {
+				cancellationPoll.run();
+			}
 		}
 
 		@Override
@@ -1142,22 +1208,26 @@ final class LmdbNativeKernelPartitions {
 
 		@Override
 		public void contextSpan(long runHandle, long fromOffset, ContextSpan target) {
+			pollBatch();
 			delegate.contextSpan(runHandle, fromOffset, target);
 		}
 
 		@Override
 		public long neighborInContextSpan(long runHandle, long offset) {
+			pollScalar();
 			return delegate.neighborInContextSpan(runHandle, offset);
 		}
 
 		@Override
 		public long contextInContextSpan(long runHandle, long offset) {
+			pollScalar();
 			return delegate.contextInContextSpan(runHandle, offset);
 		}
 
 		@Override
 		public int copyContextSpan(long runHandle, long fromOffset, int length, long[] neighbors, int neighborOffset,
 				long[] contexts, int contextOffset) {
+			pollBatch();
 			return delegate.copyContextSpan(runHandle, fromOffset, length, neighbors, neighborOffset, contexts,
 					contextOffset);
 		}
@@ -1169,21 +1239,25 @@ final class LmdbNativeKernelPartitions {
 
 		@Override
 		public long neighborAt(long runHandle, long runOffset) {
+			pollScalar();
 			return delegate.neighborAt(runHandle, runOffset);
 		}
 
 		@Override
 		public long contextAt(long runHandle, long runOffset) {
+			pollScalar();
 			return delegate.contextAt(runHandle, runOffset);
 		}
 
 		@Override
 		public int copyNeighbors(long runHandle, long runOffset, int length, long[] target, int targetOffset) {
+			pollBatch();
 			return delegate.copyNeighbors(runHandle, runOffset, length, target, targetOffset);
 		}
 
 		@Override
 		public int copyContexts(long runHandle, long runOffset, int length, long[] target, int targetOffset) {
+			pollBatch();
 			return delegate.copyContexts(runHandle, runOffset, length, target, targetOffset);
 		}
 
@@ -1209,11 +1283,15 @@ final class LmdbNativeKernelPartitions {
 
 		@Override
 		public long keyAt(long keyOrdinal) {
-			return delegate.keyAt(from + keyOrdinal);
+			pollScalar();
+			return keys == null ? delegate.keyAt(from + keyOrdinal) : keys[Math.toIntExact(from + keyOrdinal)];
 		}
 
 		@Override
 		public long lowerBoundKeyOrdinal(long key) {
+			if (keys != null) {
+				return NativeLmdbQuerySource.NativeAdjacency.super.lowerBoundKeyOrdinal(key);
+			}
 			long ordinal = delegate.lowerBoundKeyOrdinal(key);
 			if (ordinal <= from) {
 				return 0;
@@ -1223,6 +1301,9 @@ final class LmdbNativeKernelPartitions {
 
 		@Override
 		public KeyRunCursor openKeyRunCursor() {
+			if (keys != null) {
+				return NativeLmdbQuerySource.NativeAdjacency.super.openKeyRunCursor();
+			}
 			return delegate.openKeyRunCursor(from, to);
 		}
 
@@ -1237,6 +1318,10 @@ final class LmdbNativeKernelPartitions {
 			if (fromOrdinal < 0 || toOrdinal < fromOrdinal || toOrdinal > count) {
 				throw new IllegalArgumentException(
 						"invalid key window: [" + fromOrdinal + ", " + toOrdinal + ") of " + count);
+			}
+			if (keys != null) {
+				return new KeyWindowView(delegate, from + fromOrdinal, from + toOrdinal, keys, cancellationPoll)
+						.openKeyRunCursor();
 			}
 			return cancellationPoll == null ? delegate.openKeyRunCursor(from + fromOrdinal, from + toOrdinal)
 					: delegate.openKeyRunCursor(from + fromOrdinal, from + toOrdinal, cancellationPoll);
@@ -1267,6 +1352,12 @@ final class LmdbNativeKernelPartitions {
 			}
 			this.fromPage = fromPage;
 			this.toPage = toPage;
+		}
+
+		// Borrow the same pinned plane only to test a necessary posting against this
+		// worker's own rows. Never enumerate the full plane or translate page ordinals here.
+		NativeLmdbQuerySource.NativeAdjacency postingSource() {
+			return delegate;
 		}
 
 		@Override
@@ -1407,8 +1498,27 @@ final class LmdbNativeKernelPartitions {
 		}
 
 		@Override
+		public boolean copyTrigramMatches(long page, long key, long[] mask, int rows) {
+			return page >= 0 && page < pageCount() && delegate.copyTrigramMatches(fromPage + page, key, mask, rows);
+		}
+
+		@Override
+		public void publishTrigramMatches(long page, long key, long[] mask, int rows) {
+			if (page >= 0 && page < pageCount()) {
+				delegate.publishTrigramMatches(fromPage + page, key, mask, rows);
+			}
+		}
+
+		@Override
 		public long reduceLexicalRuns(long page, ToLongFunction<byte[]> reducer) {
 			return page >= 0 && page < pageCount() ? delegate.reduceLexicalRuns(fromPage + page, reducer) : -1;
+		}
+
+		@Override
+		public int lexicalLengthPrefix(long first, int limit, long[] result) {
+			return first >= 0 && limit > 0 && first <= pageCount() - limit
+					? delegate.lexicalLengthPrefix(fromPage + first, limit, result)
+					: 0;
 		}
 
 		@Override
@@ -1427,9 +1537,50 @@ final class LmdbNativeKernelPartitions {
 		}
 
 		@Override
+		public int lexicalMaskGap(long page, int[] probe, int limit) {
+			return page >= 0 && limit > 0 && page <= pageCount() - limit
+					? delegate.lexicalMaskGap(fromPage + page, probe, limit)
+					: 0;
+		}
+
+		@Override
+		public int lexicalMaskGap(long page, int[] probe, int limit, NativeLexicalProbe.WordTest compiled) {
+			return page >= 0 && limit > 0 && page <= pageCount() - limit
+					? delegate.lexicalMaskGap(fromPage + page, probe, limit, compiled)
+					: 0;
+		}
+
+		@Override
+		public GroupProbe groupProbe(GroupField field, String value) {
+			var probe = delegate.groupProbe(field, value);
+			return probe == null ? null
+					: (page, limit) -> page >= 0 && limit > 0 && page <= pageCount() - limit
+							? probe.gap(fromPage + page, limit)
+							: 0;
+		}
+
+		@Override
+		public int lexicalGroupSpan(long page) {
+			if (page < 0 || page >= pageCount()) {
+				return 0;
+			}
+			long absolute = fromPage + page;
+			int span = delegate.lexicalGroupSpan(absolute);
+			if (span <= 0 || span > LEXICAL_GROUP_PAGES) {
+				span = LEXICAL_GROUP_PAGES - (int) (absolute % LEXICAL_GROUP_PAGES);
+			}
+			return (int) Math.min(span, pageCount() - page);
+		}
+
+		@Override
+		public boolean readLexicalTail(long page, int length, long[] target) {
+			return page >= 0 && length > 0 && length < LEXICAL_GROUP_PAGES && page <= pageCount() - length
+					&& delegate.readLexicalTail(fromPage + page, length, target);
+		}
+
+		@Override
 		public boolean readLexicalGroup(long page, long[] target) {
 			return page >= 0 && page <= pageCount() - LEXICAL_GROUP_PAGES
-					&& (fromPage + page) % LEXICAL_GROUP_PAGES == 0
 					&& delegate.readLexicalGroup(fromPage + page, target);
 		}
 
@@ -1653,6 +1804,12 @@ final class LmdbNativeKernelPartitions {
 			}
 			delegate.bind(predicateOrdinal);
 			bound = true;
+		}
+
+		@Override
+		public NativeLmdbQuerySource.NativeAdjacency lexicalPlane() {
+			// The posting covers the entire predicate. Only intersect it with pages inside this window.
+			return boundPredicateOrdinal() < 0 ? null : delegate.lexicalPlane();
 		}
 
 		@Override

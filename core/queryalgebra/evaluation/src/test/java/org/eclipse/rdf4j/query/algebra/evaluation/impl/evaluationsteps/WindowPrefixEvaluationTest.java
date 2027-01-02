@@ -16,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -24,6 +25,7 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.LimitIteration;
 import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.WINF;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
@@ -96,10 +98,14 @@ class WindowPrefixEvaluationTest {
 		assertThat(closed).isTrue();
 	}
 
-	@Test
-	void compatibleOrderLetsWindowComputeOnlyTheFirstPartition() {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void compatibleOrderLetsWindowComputeOnlyTheFirstPartition(boolean storeOrder) {
 		var vf = SimpleValueFactory.getInstance();
-		var context = new QueryEvaluationContext.Minimal(null);
+		Comparator<Value> physical = (left, right) -> {
+			throw new AssertionError("Window evaluation used the store comparator");
+		};
+		var context = new QueryEvaluationContext.Minimal(null, storeOrder ? physical : null);
 		var strategy = mock(EvaluationStrategy.class);
 		var partition = Var.of("p");
 		QueryValueEvaluationStep partitionValue = row -> row.getValue("p");

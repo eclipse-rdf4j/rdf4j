@@ -14,11 +14,22 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.atMost;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import java.io.IOException;
+import java.lang.foreign.MemorySegment;
+import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbPagedCsfBaseBuilderTest {
 
@@ -39,6 +50,69 @@ class LmdbPagedCsfBaseBuilderTest {
 			assertThat(base.lexicalPageCount(0, plane, 3)).isEqualTo(2);
 			assertThat(base.lexicalBounds(0, plane, 3, 2, words, true)).isTrue();
 			assertThat(base.lexicalPageCount(0, plane, 3)).isEqualTo(3);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void mixedLexicalCoverageSkipsWholeGroupsAndStopsAtLastLearnedGroup() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		try (var base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(), LmdbAdjacencyCoverage.full(),
+				account, 1L << 20, 1L << 16)) {
+			int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			int pages = 259;
+			long[] words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			words[0] = 12;
+			words[1] = 13;
+			for (int page = 1; page < 145; page++) {
+				assertThat(base.lexicalBounds(0, plane, pages, page, words, true)).isTrue();
+			}
+			var table = LmdbPageSummaries.create(1, account);
+			for (int page = 0; page < 68; page++) {
+				assertThat(table.install(plane, pages, page, words, 0)).isTrue();
+			}
+			assertThat(table.install(plane, pages, 192, words, 0)).isTrue();
+			assertThat(table.install(plane, pages, 256, words, 0)).isTrue();
+			base.attachSummaries(table);
+			var eager = spy(base.eager(0, plane));
+			var pricing = spy(base);
+			doReturn(eager).when(pricing).eager(0, plane);
+			long charged = account.totalChargedBytes();
+			// Full eager, full learned and empty eager groups need at most one block each.
+			assertThat(pricing.lexicalPageCount(0, plane, pages)).isEqualTo(147);
+			verify(eager, atMost(3)).block(anyLong());
+
+			assertThat(base.lexicalBounds(0, plane, pages, 258, words, true)).isTrue();
+			assertThat(pricing.lexicalPageCount(0, plane, pages)).isEqualTo(148);
+			// Two partially covered groups, including the three-page tail, share one page each.
+			for (int page : new int[] { 192, 194, 256 }) {
+				assertThat(base.lexicalBounds(0, plane, pages, page, words, true)).isTrue();
+			}
+			assertThat(pricing.lexicalPageCount(0, plane, pages)).isEqualTo(149);
+			assertThat(account.totalChargedBytes()).isEqualTo(charged);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void completeLearnedCoverageRequiresNoEagerBlockLookups() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(1L << 30);
+		try (var base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(), LmdbAdjacencyCoverage.full(),
+				account, 1L << 20, 1L << 16)) {
+			int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			long[] words = new long[LmdbInMemoryAdjacencyIndex.IRI_WORDS];
+			words[1] = -1;
+			for (int page = 0; page < 65; page++) {
+				assertThat(base.lexicalBounds(0, plane, 65, page, words, true)).isTrue();
+			}
+			var table = LmdbPageSummaries.create(1, account);
+			assertThat(table.install(plane, 65, 32, words, 0)).isTrue();
+			base.attachSummaries(table);
+			var eager = spy(base.eager(0, plane));
+			var pricing = spy(base);
+			doReturn(eager).when(pricing).eager(0, plane);
+			assertThat(pricing.lexicalPageCount(0, plane, 65)).isEqualTo(65);
+			verify(eager, never()).block(anyLong());
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}
@@ -545,7 +619,81 @@ class LmdbPagedCsfBaseBuilderTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
-	private static final class SyntheticScanner implements AdjacencySourceScanner {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void dictionaryCapacityStaysReservedUntilReaped(boolean failScan) throws Exception {
+		long limit = 1L << 28;
+		var repository = new LmdbAdjacencyMemoryAccount(limit);
+		var account = repository.childBudget(limit);
+		MemorySegment dictionary = null;
+		// The reserved null word, one predicate and one named context.
+		long capacity = 3L * Long.BYTES;
+		assertThat(LmdbAdjacencyArenaReaper.awaitIdleForTest(10, TimeUnit.SECONDS)).isTrue();
+		LmdbAdjacencyArenaReaper.holdForTest(true);
+		try {
+			// Absorb a poll already past the hold check.
+			new LmdbAdjacencyArena(4096).close();
+			if (failScan) {
+				var failing = new SyntheticScanner() {
+					@Override
+					public void scanOutgoing(boolean explicit, GroupConsumer consumer) {
+						throw new IllegalStateException("failed after dictionary allocation");
+					}
+				};
+				assertThatThrownBy(() -> LmdbPagedCsfBaseBuilder.build(failing, LmdbAdjacencyCoverage.full(),
+						account, 1L << 20, 1L << 16)).hasMessage("failed after dictionary allocation");
+			} else {
+				try (var base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(), LmdbAdjacencyCoverage.full(),
+						account, 1L << 20, 1L << 16)) {
+					var arena = base.arenaCatalog().arena(0);
+					assertThat(arena.capacityBytes()).isEqualTo(capacity);
+					dictionary = arena.slice(1, Long.BYTES);
+				}
+				assertThat(dictionary.scope().isAlive()).isTrue();
+			}
+			for (var budget : new LmdbAdjacencyMemoryAccount[] { account, repository }) {
+				assertThat(budget.totalChargedBytes()).isZero();
+				try (var replacement = budget.tryCharge(MemoryKind.BASE, limit)) {
+					assertThat(replacement).as("the dictionary is still physically allocated").isNull();
+				}
+				assertThat(budget.availableBytes()).isEqualTo(limit - capacity);
+			}
+		} finally {
+			LmdbAdjacencyArenaReaper.holdForTest(false);
+			assertThat(LmdbAdjacencyArenaReaper.awaitIdleForTest(10, TimeUnit.SECONDS)).isTrue();
+		}
+		if (dictionary != null) {
+			assertThat(dictionary.scope().isAlive()).isFalse();
+		}
+		assertThat(account.availableBytes()).isEqualTo(limit);
+		assertThat(repository.availableBytes()).isEqualTo(limit);
+	}
+
+	@Test
+	void retainedDictionaryOutlivesItsBaseAndSharedCharge() throws Exception {
+		long limit = 1L << 28;
+		var account = new LmdbAdjacencyMemoryAccount(limit);
+		LmdbAdjacencySharedCharge shared;
+		LmdbAdjacencyArena raw;
+		try (var base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(), LmdbAdjacencyCoverage.full(),
+				account, 1L << 20, 1L << 16)) {
+			shared = base.retainSharedBaseCharge();
+			raw = base.arenaCatalog().arena(0);
+			raw.retainOwner();
+		}
+		try (raw) {
+			try (shared) {
+				assertThat(account.totalChargedBytes()).isEqualTo(raw.capacityBytes()).isPositive();
+			}
+			assertThat(account.totalChargedBytes()).isZero();
+			assertThat(account.availableBytes()).isEqualTo(limit - raw.capacityBytes());
+			assertThat(raw.slice(1, Long.BYTES).get(LmdbAdjacencyArena.U64_LE, 0)).isEqualTo(id(1, 5));
+		}
+		assertThat(LmdbAdjacencyArenaReaper.awaitIdleForTest(10, TimeUnit.SECONDS)).isTrue();
+		assertThat(account.availableBytes()).isEqualTo(limit);
+	}
+
+	private static class SyntheticScanner implements AdjacencySourceScanner {
 		@Override
 		public void scanPredicates(PredicateConsumer consumer) {
 			consumer.predicate(id(1, 5));

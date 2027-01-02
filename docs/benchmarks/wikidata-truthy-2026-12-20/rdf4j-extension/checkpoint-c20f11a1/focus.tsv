@@ -1,0 +1,16 @@
+name	request	result	first_binding_ms	elapsed_ms
+norwegian	first25	25	1212.670	1212.712
+e016-nord	first25	25	43.351	43.351
+helmet	first25	25	8.727	8.727
+norwegian	first	3027	2387.452	9019.275
+norwegian	count	3027	115.380	115.381
+e016-nord	first	3004	44.811	122.217
+e016-nord	count	3004	100.968	100.968
+helmet	first	8740	19.190	144.952
+helmet	count	8740	123.461	123.461
+norwegian	repeat	3027	53.642	842.850
+norwegian	repeatcount	3027	105.707	105.708
+e016-nord	repeat	3004	42.688	111.725
+e016-nord	repeatcount	3004	94.593	94.594
+helmet	repeat	8740	29.983	1245.744
+helmet	repeatcount	8740	115.883	115.883

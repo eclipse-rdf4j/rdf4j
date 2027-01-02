@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -30,6 +31,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -384,6 +386,40 @@ class AdjacencyApplierModelTest {
 				harness.capture(view, head);
 			}
 		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void failedRowUnpinStillDeliversThePreparedGeneration(boolean synchronous) {
+		Harness harness = new Harness(3, false, synchronous);
+		RuntimeException firstFailure = new IllegalStateException("first row release");
+		RuntimeException lastFailure = new IllegalStateException("last row release");
+		try (harness) {
+			harness.settle();
+			harness.ops.coalesces = true;
+			harness.commitImmediately(Set.of(new Quad(1, 1, 1)));
+			harness.commitImmediately(Set.of(new Quad(1, 1, 1), new Quad(2, 1, 1)));
+			Record first = harness.log.record(1);
+			Record last = harness.log.record(2);
+			((ModelDelta) first.rows()).releaseFailure = firstFailure;
+			((ModelDelta) last.rows()).releaseFailure = lastFailure;
+			if (synchronous) {
+				// Simulate retirement while the rows are pinned, before submit returns.
+				harness.ops.afterPrepare = () -> harness.log.releaseRowsThrough(2);
+			} else {
+				harness.finishRebuildWithPreparationQueued();
+				assertTrue(harness.workers.runNext());
+			}
+			harness.scheduler.drain();
+			assertNull(first.rows());
+			assertNull(last.rows());
+			assertFalse(harness.applier.prepareInFlight());
+			assertEquals(2, harness.applier.state().appliedRevision());
+			assertEquals(synchronous ? 1 : 0, harness.applier.state().overlays().generations.size());
+		}
+		assertSame(firstFailure, assertThrows(IllegalStateException.class, harness.applier::close));
+		assertEquals(List.of(lastFailure), List.of(firstFailure.getSuppressed()));
+		harness.applier.close();
 	}
 
 	@ParameterizedTest
@@ -775,6 +811,7 @@ class AdjacencyApplierModelTest {
 		final boolean overflowed;
 		final ModelPending pending;
 		boolean rowsReleased;
+		RuntimeException releaseFailure;
 
 		ModelDelta(ModelChanges changes, boolean overflowed, ModelPending pending) {
 			this.revision = changes.revision();
@@ -817,6 +854,9 @@ class AdjacencyApplierModelTest {
 			rowsReleased = true;
 			if (pending != null) {
 				pending.release();
+			}
+			if (releaseFailure != null) {
+				throw releaseFailure;
 			}
 		}
 	}
@@ -986,6 +1026,7 @@ class AdjacencyApplierModelTest {
 		boolean inlinePrepares;
 		/** When set, a run of pending sealed records is prepared as one generation. */
 		boolean coalesces;
+		Runnable afterPrepare;
 
 		@Override
 		public boolean prepareInline(long sealedBytes) {
@@ -1011,6 +1052,9 @@ class AdjacencyApplierModelTest {
 				assertFalse(rows.rowsReleased, "rows released before the record was applied: " + record.revision());
 				quads.addAll(rows.quads);
 				adds.addAll(rows.adds);
+			}
+			if (afterPrepare != null) {
+				afterPrepare.run();
 			}
 			return track(new ModelGeneration(records.get(0).revision(), records.get(records.size() - 1).revision(),
 					quads, adds));
@@ -1198,11 +1242,27 @@ class AdjacencyApplierModelTest {
 		boolean writerWasBlocked;
 
 		Harness(long seed, boolean verbose) {
+			this(seed, verbose, false);
+		}
+
+		Harness(long seed, boolean verbose, boolean synchronous) {
 			this.random = new Random(seed);
 			this.verbose = verbose;
 			history.add(Set.of());
 			committedSubjects.add(Set.of());
-			applier = new AdjacencyApplier<>(log, ops, policy, workers, scheduler, BACKLOG_MAX_BYTES, 1_000L);
+			AdjacencyWorkerPool pool = synchronous ? new AdjacencyWorkerPool() {
+				@Override
+				public <T> void submit(Callable<T> work, Consumer<Outcome<T>> onDone) {
+					workers.submit(work, onDone);
+					workers.runNext();
+				}
+
+				@Override
+				public void shutdown() {
+					workers.shutdown();
+				}
+			} : workers;
+			applier = new AdjacencyApplier<>(log, ops, policy, pool, scheduler, BACKLOG_MAX_BYTES, 1_000L);
 			applier.start();
 			// post-ready initialisation requests the first build; the test drives when it runs
 			applier.requestRebuild();

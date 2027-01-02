@@ -53,7 +53,7 @@ final class LmdbNativeKeyedSelectivity {
 			return cached;
 		}
 		var population = KeyPopulation.fromValues(values, keySlot, row, budget);
-		if (population == null) {
+		if (population == null || !budget.canPrice(frame, population)) {
 			return null;
 		}
 		long hits = 0L;
@@ -61,6 +61,22 @@ final class LmdbNativeKeyedSelectivity {
 		long inner = 0L;
 		long unmatched = 0L;
 		try {
+			// An untouched key can still have an exact degree while a pending commit makes the
+			// whole plane unavailable. Check the required UNDEF population before faulting rows.
+			int undefined = population.undefinedRows();
+			if (undefined != 0) {
+				row.cancellation.check();
+				var count = budget.population(metadata, scope, request, UNKNOWN_ID);
+				if (count.isEmpty()) {
+					return null;
+				}
+				if (count.getAsLong() > 0L) {
+					matchingInputs = undefined;
+					inner = Math.multiplyExact(count.getAsLong(), undefined);
+				} else {
+					unmatched = undefined;
+				}
+			}
 			for (var entry : population.frequencies().entrySet()) {
 				row.cancellation.check();
 				var count = budget.population(metadata, scope, request, entry.getKey());
@@ -75,20 +91,6 @@ final class LmdbNativeKeyedSelectivity {
 					inner = Math.addExact(inner, Math.multiplyExact(degree, frequency));
 				} else {
 					unmatched += frequency;
-				}
-			}
-			int undefined = population.undefinedRows();
-			if (undefined != 0) {
-				row.cancellation.check();
-				var count = budget.population(metadata, scope, request, UNKNOWN_ID);
-				if (count.isEmpty()) {
-					return null;
-				}
-				if (count.getAsLong() > 0L) {
-					matchingInputs += undefined;
-					inner = Math.addExact(inner, Math.multiplyExact(count.getAsLong(), undefined));
-				} else {
-					unmatched += undefined;
 				}
 			}
 			var result = new Estimate(values.rows.length - undefined, population.frequencies().size(), hits,

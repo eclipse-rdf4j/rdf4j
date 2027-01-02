@@ -16,12 +16,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.UNKNOWN_ID;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalDouble;
+import java.util.OptionalLong;
 import java.util.Set;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
@@ -97,6 +101,60 @@ class LmdbNativeAggregateValuesCompilerTest {
 	private static final long PLAIN_TRIPLE_TERM_ID = ValueIds.createId(ValueIds.T_TRIPLE, 7L);
 	private static final long NESTED_TRIPLE_TERM_ID = ValueIds.createId(ValueIds.T_TRIPLE, 8L);
 	private static final long LANGUAGE_TRIPLE_TERM_ID = ValueIds.createId(ValueIds.T_TRIPLE, 9L);
+
+	@Test
+	void valuesIrisKeepExplicitNamespaceBoundariesAndSnapshotMisses() {
+		IRI canonical = VF.createIRI("urn:test:", "subject");
+		IRI explicit = VF.createIRI("urn:test:sub", "ject");
+		assertThat(explicit).isEqualTo(canonical);
+		assertThat(explicit.getNamespace()).isNotEqualTo(canonical.getNamespace());
+
+		// Model a noncanonical dictionary that can return different exact records for alternative splits.
+		var source = new SingleStatementSource() {
+			Object scope = new Object();
+			long alternative = NAME_2_ID;
+			int reads;
+
+			@Override
+			public Object valueLookupScope() {
+				return scope;
+			}
+
+			@Override
+			public long idOf(Value value) {
+				reads++;
+				return ((IRI) value).getNamespace().equals(canonical.getNamespace()) ? SUBJECT_ID : alternative;
+			}
+		};
+		var strategy = new LmdbNativeEvaluationStrategy(new EmptyTripleSource(), null, null, 0L,
+				new EvaluationStatistics(), false);
+		var planner = new LmdbNativeAggregatePlanner(new QueryEvaluationContext.Minimal((Dataset) null), strategy,
+				source);
+		var first = new MapBindingSet(1);
+		first.addBinding("term", canonical);
+		var second = new MapBindingSet(1);
+		second.addBinding("term", explicit);
+		var assignment = new BindingSetAssignment();
+		assignment.setBindingNames(Set.of("term"));
+		assignment.setBindingSets(List.of(first, second, first));
+		planner.collectSyntheticValues(assignment);
+		var compiled = (ValuesPlan) planner.compileValues(assignment);
+		assertThat(compiled.rows[0].values).containsExactly(SUBJECT_ID);
+		assertThat(compiled.rows[1].values).containsExactly(NAME_2_ID);
+		assertThat(compiled.rows[2].values).containsExactly(SUBJECT_ID);
+		assertThat(source.reads).isEqualTo(2);
+
+		source.scope = new Object();
+		source.alternative = UNKNOWN_ID;
+		assertThat(planner.valuesId(explicit, 0)).isEqualTo(UNKNOWN_ID);
+		assertThat(planner.valuesId(explicit, 0)).isEqualTo(UNKNOWN_ID);
+		assertThat(planner.valuesId(canonical, 0)).isEqualTo(SUBJECT_ID);
+		assertThat(source.reads).isEqualTo(4);
+		source.scope = new Object();
+		source.alternative = NAME_1_ID;
+		assertThat(planner.valuesId(explicit, 0)).isEqualTo(NAME_1_ID);
+		assertThat(source.reads).isEqualTo(5);
+	}
 
 	@Test
 	void semanticConditionCompilerPropagatesQueryFatalPreparationErrors() {
@@ -605,11 +663,82 @@ class LmdbNativeAggregateValuesCompilerTest {
 		return call;
 	}
 
+	@Test
+	void residentIncomingDomainRulesOutValuesReorderingWithoutPointReads() {
+		// A real-time planning deadline could expire before either adverse case inspects the keys.
+		try (var budget = mockStatic(PlanningBudget.class, CALLS_REAL_METHODS)) {
+			budget.when(() -> PlanningBudget.forEvaluation(0L))
+					.thenAnswer(call -> new PlanningBudget(64, 256, 0L, 1_000_000L, () -> 0L));
+			// Two distinct incoming keys, one anchor row, 18 rows to break even.
+			assertThat(valuesPriceReads(84L)).isZero();
+			assertThat(valuesPriceReads(83L)).isEqualTo(2);
+			assertThat(valuesPriceReads(-1L)).isEqualTo(2);
+		}
+	}
+
+	private static int valuesPriceReads(long distinct) {
+		var source = new SingleStatementSource() {
+			int reads;
+			final AccessMetadata metadata = new AccessMetadata() {
+				private final SnapshotScope scope = new SnapshotScope();
+
+				@Override
+				public SnapshotScope scope() {
+					return scope;
+				}
+
+				@Override
+				public AccessStatistics statistics(StorageRequest request) {
+					return new AccessStatistics(OptionalLong.of(100L),
+							distinct < 0 ? OptionalLong.empty() : OptionalLong.of(distinct),
+							OptionalDouble.empty(), OptionalDouble.empty(), AccessEvidence.SNAPSHOT_EXACT);
+				}
+
+				@Override
+				public DegreeFact degree(StorageRequest request, long key) {
+					reads++;
+					return new DegreeFact(OptionalLong.of(key == NAME_1_ID ? 1L : distinct == 84L ? 17L : 18L),
+							OptionalDouble.empty(),
+							AccessEvidence.SNAPSHOT_EXACT);
+				}
+			};
+
+			@Override
+			public AccessMetadata accessMetadata() {
+				return metadata;
+			}
+
+			@Override
+			public OptionalLong exactPredicateCount(long predicate) {
+				return OptionalLong.of(predicate == LINK_ID ? 100L : 1L);
+			}
+
+			@Override
+			public OptionalLong exactDegree(long predicate, long key, boolean bySubject) {
+				return OptionalLong.of(1L);
+			}
+		};
+		var domain = values("term", NAME_1);
+		var second = new MapBindingSet();
+		second.addBinding("term", NAME_2);
+		domain.setBindingSets(List.of(domain.getBindingSets().iterator().next(), second));
+		var anchor = new StatementPattern(Var.of("subject"), Var.of("anchor", SUBJECT, true),
+				Var.of("fixed", NAME_1, true));
+		Group group = new Group(new Join(domain, new Join(patternForTerm(), anchor)));
+		group.addGroupElement(new GroupElem("count", new Count(null)));
+		var strategy = new LmdbNativeEvaluationStrategy(new EmptyTripleSource(), null, null, 0L,
+				new EvaluationStatistics(), false);
+		var planner = new LmdbNativeAggregatePlanner(new QueryEvaluationContext.Minimal((Dataset) null),
+				strategy, source);
+		assertThat(planner.compileGroup(group, null, group)).isNotNull();
+		return source.reads;
+	}
+
 	private static StatementPattern patternForTerm() {
 		return new StatementPattern(Var.of("subject"), Var.of("predicate", LINK, true), Var.of("term"));
 	}
 
-	private static final class SingleStatementSource implements NativeLmdbQuerySource {
+	private static class SingleStatementSource implements NativeLmdbQuerySource {
 		private static final Map<Value, Long> IDS = Map.of(
 				SUBJECT, SUBJECT_ID,
 				LINK, LINK_ID,

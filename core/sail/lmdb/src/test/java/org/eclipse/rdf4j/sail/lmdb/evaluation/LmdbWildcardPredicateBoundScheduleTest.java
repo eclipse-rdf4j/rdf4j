@@ -28,6 +28,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 
+import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
@@ -45,6 +49,100 @@ class LmdbWildcardPredicateBoundScheduleTest {
 	private static final long SECOND_PREDICATE = 102L;
 	private static final long ABSENT_PREDICATE = 103L;
 	private static final long UNKNOWN = NativeLmdbQuerySource.UNKNOWN_ID;
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void weightedRoutedConstantRootHonorsOptionalAndLateralScope(boolean lateral) throws IOException {
+		Fixture fixture = new Fixture();
+		RowState row = fixture.row(true);
+		SlotPlan prefix = SlotPlan.values(new ValuesRow[] {
+				new ValuesRow(new int[] { 0 }, new long[] { 3L }),
+				new ValuesRow(new int[0], new long[0])
+		});
+		IRI fixed = SimpleValueFactory.getInstance().createIRI("urn:fixed");
+		when(row.source.idOf(fixed, 1 << NativePatternField.SUBJECT.ordinal())).thenReturn(1L);
+		LmdbNativeAggregatePlanner planner = new LmdbNativeAggregatePlanner(mock(QueryEvaluationContext.class),
+				mock(LmdbNativeEvaluationStrategy.class), row.source);
+		Term root = planner.compileTerm(Var.of("root", fixed), NativePatternField.SUBJECT);
+		assertThat(root.bindConstant).isTrue();
+		PatternPlan right = new PatternPlan(root, Term.slot(1), Term.unbound(), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 4D);
+		long builds = LmdbNodePredicateRoute.BUILDS.get();
+		try (BatchCursor cursor = lateral ? LmdbWildcardPredicateBatch.tryOpenLateral(prefix, right, 0L, row, 8)
+				: LmdbWildcardPredicateBatch.tryOpenOptional(prefix, right, row, 8)) {
+			assertThat(cursor).isInstanceOf(WeightedBatchCursor.class);
+			WeightedBatchCursor weighted = (WeightedBatchCursor) cursor;
+			NativeBatch output = new NativeBatch(3, 1);
+			List<List<Long>> weights = new ArrayList<>();
+			while (weighted.fill(output) > 0) {
+				int lane = output.selection[0];
+				weights.add(List.of(output.get(0, lane), output.get(1, lane), weighted.weight(lane)));
+			}
+			if (lateral) {
+				// The hidden left root survives, including its unbound lane.
+				assertThat(weights).containsExactlyInAnyOrder(output(3L, FIRST_PREDICATE, 2L),
+						output(3L, SECOND_PREDICATE, 2L), output(UNKNOWN, FIRST_PREDICATE, 2L),
+						output(UNKNOWN, SECOND_PREDICATE, 2L));
+			} else {
+				assertThat(weights).containsExactlyInAnyOrder(output(3L, UNKNOWN, 1L),
+						output(1L, FIRST_PREDICATE, 2L), output(1L, SECOND_PREDICATE, 2L));
+			}
+		}
+		assertThat(LmdbNodePredicateRoute.BUILDS.get()).isEqualTo(builds + 1L);
+		assertThat(fixture.probes).isEmpty();
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void weightedVisibleLateralRootRejectsConflicts(boolean routed) throws IOException {
+		Fixture fixture = new Fixture();
+		RowState row = fixture.row(routed);
+		SlotPlan prefix = SlotPlan.values(new ValuesRow[] {
+				new ValuesRow(new int[] { 0 }, new long[] { 3L }),
+				new ValuesRow(new int[] { 0 }, new long[] { 1L }),
+				new ValuesRow(new int[0], new long[0])
+		});
+		PatternPlan right = new PatternPlan(Term.constantSlot(0, 1L), Term.slot(1), Term.unbound(), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 4D);
+		try (BatchCursor cursor = LmdbWildcardPredicateBatch.tryOpenLateral(prefix, right, 1L, row, 8)) {
+			assertThat(cursor).isInstanceOf(WeightedBatchCursor.class);
+			WeightedBatchCursor weighted = (WeightedBatchCursor) cursor;
+			NativeBatch output = new NativeBatch(3, 1);
+			List<List<Long>> weights = new ArrayList<>();
+			while (weighted.fill(output) > 0) {
+				int lane = output.selection[0];
+				weights.add(List.of(output.get(0, lane), output.get(1, lane), weighted.weight(lane)));
+			}
+			assertThat(weights).containsExactlyInAnyOrder(output(1L, FIRST_PREDICATE, 2L),
+					output(1L, FIRST_PREDICATE, 2L), output(1L, SECOND_PREDICATE, 2L),
+					output(1L, SECOND_PREDICATE, 2L));
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "join", "optional", "fresh" })
+	void weightedWildcardChecksAndEmitsConstantRoot(String arm) throws IOException {
+		Fixture fixture = new Fixture();
+		RowState row = fixture.row();
+		boolean fresh = "fresh".equals(arm);
+		PatternPlan left = new PatternPlan(Term.constant(1L), Term.slot(1), Term.slot(fresh ? 2 : 0),
+				Term.unbound(), ContextConstraint.UNRESTRICTED, false, 4D);
+		PatternPlan right = new PatternPlan(Term.constantSlot(0, 10L), Term.slot(1), Term.unbound(),
+				Term.unbound(), ContextConstraint.UNRESTRICTED, false, 4D);
+		boolean outer = "optional".equals(arm);
+		SlotPlan join = outer ? new LeftJoinPlan(left, right) : new JoinPlan(left, right);
+		AggregateSpec count = new AggregateSpec("count", -1, UNKNOWN, false, AggKind.COUNT);
+		Map<Long, Long> weights = new HashMap<>();
+		try (RowCursor cursor = LmdbWildcardPredicateBatch.openWeightedAggregate(join, row, new int[] { 0 },
+				new AggregateSpec[] { count }, 8)) {
+			assertThat(cursor).isInstanceOf(FactorizedRowCursor.class);
+			while (cursor.next()) {
+				weights.merge(row.slots[0], ((FactorizedRowCursor) cursor).multiplicity(), Math::addExact);
+			}
+		}
+		// Two predicates, two left objects each, two right neighbors only for compatible bindings.
+		assertThat(weights).isEqualTo(outer ? Map.of(10L, 4L, 11L, 2L) : Map.of(10L, fresh ? 8L : 4L));
+	}
 
 	@ParameterizedTest
 	@ValueSource(strings = { "payload", "optional", "multiplicity" })

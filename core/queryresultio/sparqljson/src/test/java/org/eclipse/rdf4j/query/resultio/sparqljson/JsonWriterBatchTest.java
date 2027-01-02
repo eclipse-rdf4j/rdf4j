@@ -25,12 +25,14 @@ import java.util.ArrayList;
 import java.util.List;
 
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
 import org.eclipse.rdf4j.query.impl.IteratingTupleQueryResult;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
+import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
 import org.eclipse.rdf4j.query.impl.Utf8BindingSet.Term;
 import org.eclipse.rdf4j.query.impl.WriterBindingSet;
 import org.eclipse.rdf4j.query.resultio.BasicQueryWriterSettings;
@@ -215,6 +217,15 @@ class JsonWriterBatchTest {
 			try (var terms = identifiers.acquireTerms(true)) {
 				// The first thirty tokens use 30 * (512 + 25) bytes. One 249-byte IRI fits exactly.
 				for (int i = 0; i < 31; i++) {
+					if (i == 30) {
+						// 274 bytes remain. The 272-byte reservation for the label alone omits the tag.
+						var tagged = new Term(Value.Type.Literal, "x".repeat(24).getBytes(StandardCharsets.UTF_8),
+								"en");
+						tokens.clear();
+						terms.write(generator, tagged);
+						terms.write(generator, tagged);
+						assertThat(tokens).isEmpty();
+					}
 					var term = i == 30 ? last : Rows.term(Value.Type.IRI, "urn:" + i + "x".repeat(i < 10 ? 507 : 506));
 					tokens.clear();
 					for (int copy = 0; copy < 5; copy++) {
@@ -246,6 +257,93 @@ class JsonWriterBatchTest {
 			}
 			assertThat(tokens).isEmpty();
 		}
+	}
+
+	@Test
+	void detachedLanguageLiteralsMatchModelRowsAndWorkerFragments() {
+		String label = "a\"\t\\\n雪🍎";
+		byte[] bytes = label.getBytes(StandardCharsets.UTF_8);
+		var tagged = new Term(Value.Type.Literal, bytes, "nb-NO");
+		var other = new Term(Value.Type.Literal, bytes, "en");
+		var plain = new Term(Value.Type.Literal, bytes);
+		var values = List.of(tagged, other, tagged, plain, other, tagged);
+		String[] names = { "label" };
+		var header = List.of(names);
+		var factory = SimpleValueFactory.getInstance();
+		class Detached extends MapBindingSet implements Utf8BindingSet {
+			private final Term[] terms;
+
+			Detached(Term value) {
+				terms = new Term[] { value };
+				addBinding(names[0], value.toValue());
+			}
+
+			@Override
+			public Term[] utf8Terms() {
+				return terms;
+			}
+
+			@Override
+			public String columnName(int index) {
+				return names[index];
+			}
+		}
+		for (boolean plainStrings : List.of(true, false)) {
+			for (boolean pretty : List.of(true, false)) {
+				var expected = new ByteArrayOutputStream();
+				var actual = new ByteArrayOutputStream();
+				var reference = compact(expected);
+				var writer = compact(actual);
+				for (var output : List.of(reference, writer)) {
+					output.getWriterConfig().set(BasicWriterSettings.PRETTY_PRINT, pretty);
+					output.getWriterConfig().set(BasicWriterSettings.XSD_STRING_TO_PLAIN_LITERAL, plainStrings);
+					output.startQueryResult(header);
+				}
+				var batch = new WriterBindingSet.Batch();
+				for (var value : values) {
+					var model = new MapBindingSet();
+					model.addBinding(names[0], value == plain ? factory.createLiteral(label)
+							: factory.createLiteral(label, value == tagged ? "nb-NO" : "en"));
+					reference.handleSolution(model);
+					writer.handleSolution(new Detached(value));
+					batch.add(names, new Term[] { value }, 1);
+				}
+				reference.endQueryResult();
+				writer.endQueryResult();
+				assertThat(actual.toByteArray()).isEqualTo(expected.toByteArray());
+				if (!pretty) {
+					var serial = new ByteArrayOutputStream();
+					var detached = compact(serial);
+					detached.getWriterConfig().set(BasicWriterSettings.XSD_STRING_TO_PLAIN_LITERAL, plainStrings);
+					detached.startQueryResult(header);
+					detached.handleBatch(batch);
+					detached.endQueryResult();
+					assertThat(serial.toByteArray()).isEqualTo(expected.toByteArray());
+
+					var worker = new CompactJsonBatch(header, batch.size(), 1 << 20);
+					assertThat(worker.add(batch, 0)).isEqualTo(batch.size());
+					var fragments = new ByteArrayOutputStream();
+					worker.writeTo(fragments, plainStrings);
+					String document = expected.toString(StandardCharsets.UTF_8);
+					String bindings = "\"bindings\":[";
+					assertThat(fragments.toString(StandardCharsets.UTF_8))
+							.isEqualTo("," + document.substring(document.indexOf(bindings) + bindings.length(),
+									document.lastIndexOf(']')));
+				}
+			}
+		}
+	}
+
+	@Test
+	void detachedLanguageTagCountsAgainstWorkerBudget() {
+		String[] names = { "label" };
+		var header = List.of(names);
+		var input = new WriterBindingSet.Batch();
+		var term = new Term(Value.Type.Literal, new byte[0], "nb-NO");
+		input.add(names, new Term[] { term }, 1);
+		int oneRow = 3 + new CompactJsonColumns(header).get(0).budget() + 6 * term.language().length();
+		assertThat(new CompactJsonBatch(header, 1, oneRow - 1).add(input, 0)).isZero();
+		assertThat(new CompactJsonBatch(header, 1, oneRow).add(input, 0)).isOne();
 	}
 
 	@Test

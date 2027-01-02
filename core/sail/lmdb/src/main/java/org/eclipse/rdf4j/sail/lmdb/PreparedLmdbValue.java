@@ -201,6 +201,11 @@ final class PreparedLmdbValue {
 			this.decodeIdentity = payload == null ? identity : null;
 		}
 
+		// The public identity may already have been rebound. Only this original capability can decode a cold root.
+		LmdbValue.InternalIdentity pendingDecode() {
+			return payload == null ? decodeIdentity : null;
+		}
+
 		void protectDecodeCapability(Prepared value) {
 			LmdbValue.InternalIdentity decoding = decodeIdentity;
 			if (decoding != null) {

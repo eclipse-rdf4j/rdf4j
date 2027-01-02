@@ -26,6 +26,7 @@ import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
 
 @Experimental
 final class PatternPlan implements SlotPlan {
@@ -45,9 +46,36 @@ final class PatternPlan implements SlotPlan {
 	final NativeLmdbQuerySource.IndexAccessProfile accessProfile;
 	final Population population;
 
+	/** Pricing only. The scope identifies a pinned reader and its verified forks without retaining their resources. */
+	record RunDegree(SnapshotScope scope, long predicate, long key, boolean bySubject, long count) {
+		static SnapshotScope scopeOf(NativeLmdbQuerySource source) {
+			var metadata = source.accessMetadata();
+			return metadata == null ? null : metadata.scope();
+		}
+
+		static OptionalLong lookup(NativeLmdbQuerySource source, long predicate, long key, boolean bySubject,
+				RunDegree run) {
+			if (run != null && run.predicate == predicate && run.key == key && run.bySubject == bySubject
+					&& run.scope != null && run.scope == scopeOf(source)) {
+				return OptionalLong.of(run.count);
+			}
+			return source.exactDegree(predicate, key, bySubject);
+		}
+	}
+
+	RunDegree runDegree() {
+		return range == null && !namedContextScope && !contexts.isFixed() && !c.isConstant() && !c.hasSlot()
+				? population.run()
+				: null;
+	}
+
 	/** Counts from the same snapshot as the access profile. A negative value means unavailable. */
-	record Population(long predicateRows, long subjectDegree, long objectDegree) {
+	record Population(long predicateRows, long subjectDegree, long objectDegree, RunDegree run) {
 		static final Population UNKNOWN = new Population(-1, -1, -1);
+
+		Population(long predicateRows, long subjectDegree, long objectDegree) {
+			this(predicateRows, subjectDegree, objectDegree, null);
+		}
 
 		boolean empty() {
 			return predicateRows == 0 || subjectDegree == 0 || objectDegree == 0;
@@ -547,11 +575,10 @@ final class PatternPlan implements SlotPlan {
 		// Static LMDB estimates are captured once at compile time. At runtime, use them only for
 		// completely uncorrelated patterns; once another pattern has bound one of our slots, a cheap
 		// structural estimate is a better proxy for a direct lookup.
-		double structural = structuralEstimate(row);
 		if (!hasRuntimeBoundSlot(row) && Double.isFinite(staticEstimate)) {
 			return Math.max(0D, staticEstimate);
 		}
-		return structural;
+		return structuralEstimate(row);
 	}
 
 	@Override
@@ -616,7 +643,12 @@ final class PatternPlan implements SlotPlan {
 
 	/** Fixed predicate and no graph, range, equality or ordering that needs separate lowering. */
 	boolean plainPredicate() {
-		return p.isConstant() && !p.hasSlot() && !s.bindConstant && !o.bindConstant && !hasRepeatedSlot()
+		return !p.hasSlot() && fixedPredicateScan();
+	}
+
+	/** Also permits a named constant when the producer emits the predicate binding. */
+	boolean fixedPredicateScan() {
+		return p.isConstant() && !s.bindConstant && !o.bindConstant && !hasRepeatedSlot()
 				&& !namedContextScope && !contexts.isFixed() && !c.isConstant() && !c.hasSlot()
 				&& statementOrder == null && range == null;
 	}
@@ -894,7 +926,9 @@ final class PatternPlan implements SlotPlan {
 		}
 		boolean bySubject = subjectKnown;
 		long key = bySubject ? subject : object;
-		OptionalLong exact = row.source.exactDegree(predicate, key, bySubject);
+		RunDegree run = runDegree();
+		OptionalLong exact = RunDegree.lookup(row.source, predicate, key, bySubject,
+				run != null && boundConstantsAgree(row) ? run : null);
 		if (exact.isPresent() && exact.getAsLong() >= 0L) {
 			return OptionalDouble.of(exact.getAsLong());
 		}
@@ -1037,7 +1071,8 @@ final class PatternRowCursor implements RowCursor {
 	final PatternCursor cursor;
 	private NativeLmdbQuerySource.CursorCancellation cancellation;
 	int activeMark = -1;
-	int cancellationPollTick;
+	// Count raw pulls before binding. A successful current row includes its own pull.
+	long rawPulls;
 
 	PatternRowCursor(PatternPlan pattern, RowState row, PatternCursor cursor) {
 		this.pattern = pattern;
@@ -1049,11 +1084,11 @@ final class PatternRowCursor implements RowCursor {
 	@Override
 	public boolean next() throws IOException {
 		release();
-		if (cancellationPollTick == 0) {
+		if (rawPulls == 0) {
 			checkpointCancellation();
 		}
 		while (true) {
-			if ((++cancellationPollTick & (NativeCancellationToken.POLL_INTERVAL - 1)) == 0) {
+			if ((++rawPulls & (NativeCancellationToken.POLL_INTERVAL - 1)) == 0) {
 				row.cancellation.check();
 				cancellation.checkpointProbeDeadline();
 			}

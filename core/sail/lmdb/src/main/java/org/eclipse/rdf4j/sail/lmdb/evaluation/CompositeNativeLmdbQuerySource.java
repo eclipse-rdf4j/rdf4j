@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.function.Predicate;
+import java.util.function.ToLongBiFunction;
 import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -71,9 +72,32 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 			}
 		}
 		if (sources.size() == 1) {
-			return first;
+			return forEvaluation(first, idSpace);
 		}
-		return new CompositeNativeLmdbQuerySource(List.copyOf(sources), idSpace);
+		List<NativeLmdbQuerySource> selected = sources;
+		int index = 0;
+		for (NativeLmdbQuerySource source : sources) {
+			var next = forEvaluation(source, idSpace);
+			if (next == null) {
+				return null;
+			}
+			if (next != source) {
+				if (selected == sources) {
+					selected = new ArrayList<>(sources);
+				}
+				selected.set(index, next);
+			}
+			index++;
+		}
+		return new CompositeNativeLmdbQuerySource(List.copyOf(selected), idSpace);
+	}
+
+	private static NativeLmdbQuerySource forEvaluation(NativeLmdbQuerySource source, Object idSpace) {
+		if (!(source instanceof AppliedSnapshotSource pinned)) {
+			return source;
+		}
+		var selected = pinned.forEvaluation();
+		return selected != null && (selected == source || selected.idSpace() == idSpace) ? selected : null;
 	}
 
 	@Override
@@ -748,6 +772,49 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	public double estimatedLiteralPageFraction(long predicate) {
+		var active = onlyActiveSource();
+		return active == null ? 0 : active.estimatedLiteralPageFraction(predicate);
+	}
+
+	@Override
+	public boolean hasTrigramMembership(long predicate, long key) {
+		var active = onlyActiveSource();
+		return active != null && active.hasTrigramMembership(predicate, key);
+	}
+
+	@Override
+	public TrigramWork estimatedTrigramWork(long predicate, long key) {
+		var active = onlyActiveSource();
+		return active == null ? TrigramWork.UNKNOWN : active.estimatedTrigramWork(predicate, key);
+	}
+
+	@Override
+	public PairCorrection pendingStarCount(long first, long second, Runnable poll,
+			ToLongBiFunction<NativeAdjacency, NativeAdjacency> reduce) {
+		var active = onlyActiveSource();
+		return active == null ? null : active.pendingStarCount(first, second, poll, reduce);
+	}
+
+	@Override
+	public PairCorrection correctedPairCount(long first, long second, Runnable poll) {
+		var active = onlyActiveSource();
+		return active == null ? null : active.correctedPairCount(first, second, poll);
+	}
+
+	@Override
+	public long pendingLexicalWeight(long predicate, LexicalReduction reduction, Runnable poll) {
+		var active = onlyActiveSource();
+		return active == null ? -1 : active.pendingLexicalWeight(predicate, reduction, poll);
+	}
+
+	@Override
+	public boolean hasStoredUnitRelationProof(long first, long second, boolean bySubject) {
+		var active = onlyActiveSource();
+		return active != null && active.hasStoredUnitRelationProof(first, second, bySubject);
+	}
+
+	@Override
 	public OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 		if (activeSources.isEmpty()) {
 			return OptionalLong.of(0L);
@@ -927,6 +994,11 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	@Override
 	public boolean hasStatementsInSource() {
 		return !activeSources.isEmpty();
+	}
+
+	// Unordered statement scans concatenate these sources. Keep their page evidence independent.
+	List<NativeLmdbQuerySource> activeSources() {
+		return activeSources;
 	}
 
 	private NativeLmdbQuerySource onlyActiveSource() {
@@ -1745,6 +1817,26 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		@Override
 		public boolean supportsBorrowedFactorCounts() {
 			return delegate.supportsBorrowedFactorCounts();
+		}
+
+		@Override
+		public double estimatedLiteralPageFraction(long predicate) {
+			return delegate.estimatedLiteralPageFraction(predicate);
+		}
+
+		@Override
+		public boolean hasTrigramMembership(long predicate, long key) {
+			return delegate.hasTrigramMembership(predicate, key);
+		}
+
+		@Override
+		public TrigramWork estimatedTrigramWork(long predicate, long key) {
+			return delegate.estimatedTrigramWork(predicate, key);
+		}
+
+		@Override
+		public boolean hasStoredUnitRelationProof(long first, long second, boolean bySubject) {
+			return delegate.hasStoredUnitRelationProof(first, second, bySubject);
 		}
 
 		@Override

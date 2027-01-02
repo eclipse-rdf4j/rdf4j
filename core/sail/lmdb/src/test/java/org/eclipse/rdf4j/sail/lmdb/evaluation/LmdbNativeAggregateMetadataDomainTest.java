@@ -14,6 +14,8 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.List;
@@ -51,13 +53,31 @@ class LmdbNativeAggregateMetadataDomainTest {
 		assertThat(quote(1, OptionalLong.empty(), LmdbWildcardPhysicalDemand.Demand.NODE_ANY)).isNull();
 	}
 
+	@Test
+	void deferredWildcardCountsUseOnlyCertifiedSnapshotTotals() throws Exception {
+		var payload = LmdbWildcardPhysicalDemand.Demand.PAYLOAD;
+		var work = quote(1, OptionalLong.of(2L), payload, OptionalLong.of(15L));
+		assertThat(work.input().highRows()).isEqualTo(15D);
+		assertThat(quote(1, OptionalLong.of(2L), payload, OptionalLong.empty())).isNull();
+		assertThat(quote(1, OptionalLong.of(2L), payload, OptionalLong.of(1L))).isNull();
+	}
+
 	private static NativeAggregatePhysicalPlan.Work quote(int predicates, OptionalLong roots,
 			LmdbWildcardPhysicalDemand.Demand demand) throws Exception {
+		return quote(predicates, roots, demand, null);
+	}
+
+	private static NativeAggregatePhysicalPlan.Work quote(int predicates, OptionalLong roots,
+			LmdbWildcardPhysicalDemand.Demand demand, OptionalLong deferredQuads) throws Exception {
 		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
 		NativeLmdbQuerySource.NativeProbe probe = mock(NativeLmdbQuerySource.NativeProbe.class);
 		NativeLmdbQuerySource.WildcardAdjacency wildcard = mock(NativeLmdbQuerySource.WildcardAdjacency.class);
 		when(source.newProbe(any())).thenReturn(probe);
 		when(probe.wildcardAdjacency(true)).thenReturn(wildcard);
+		if (deferredQuads != null) {
+			when(wildcard.hasDeferredCounts()).thenReturn(true);
+			when(source.exactPredicateCount(9L)).thenReturn(deferredQuads);
+		}
 		when(wildcard.predicateCount()).thenReturn(predicates);
 		when(wildcard.predicateAt(0)).thenReturn(9L);
 		when(source.adjacencyKeyDomainCardinality(9L, true)).thenReturn(roots);
@@ -67,8 +87,10 @@ class LmdbNativeAggregateMetadataDomainTest {
 		try {
 			var input = new PatternPlan(Term.slot(0), Term.slot(1), Term.slot(2), Term.unbound(),
 					ContextConstraint.UNRESTRICTED, false, 10D);
+			var output = deferredQuads == null ? LmdbNativeKernelIr.AggregateOutput.countStar()
+					: LmdbNativeKernelIr.AggregateOutput.countDistinct(2);
 			var terminal = new LmdbNativeKernelIr.Aggregate(new int[0],
-					new LmdbNativeKernelIr.AggregateOutput[] { LmdbNativeKernelIr.AggregateOutput.countStar() },
+					new LmdbNativeKernelIr.AggregateOutput[] { output },
 					null, LmdbNativeKernelIr.OutputMods.none());
 			var root = new LmdbNativeKernelIr.EnumerateWildcard(0, true, demand, 0, 1, 2, -1, null, false);
 			var lowered = new LmdbNativeKernelLowering.Lowered(
@@ -77,6 +99,10 @@ class LmdbNativeAggregateMetadataDomainTest {
 					NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE, false, null).quote(row);
 		} finally {
 			row.memoryScope.close();
+			if (deferredQuads != null) {
+				verify(wildcard, never()).quadCount();
+				verify(wildcard, never()).pageCount();
+			}
 		}
 	}
 }

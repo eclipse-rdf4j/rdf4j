@@ -15,6 +15,10 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 import java.lang.foreign.MemorySegment;
 import java.lang.management.ManagementFactory;
@@ -579,6 +583,35 @@ class LmdbAdjacencyRunCodecTest {
 
 		LmdbAdjacencyContextCatalog contexts = catalogFor(arena, strict);
 		encodeAndVerify(arena, catalog, contexts, strict);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "leaf", "persistent", "restricted" })
+	void neighborOnlySeekDoesNotResolveGraphIds(String shape) {
+		var arena = newArena(1 << 20);
+		var catalog = newCatalog(arena);
+		var contexts = LmdbAdjacencyContextCatalog.base(arena, new long[] { 91 });
+		toClose.add(contexts);
+		var encoder = LmdbAdjacencyRunCodec.writingEncoder(contexts, arena);
+		encoder.accept(100, 0);
+		encoder.accept(100, 91);
+		encoder.accept(200, 91);
+		long ref = encoder.finish().rootRef;
+		if (!shape.equals("leaf")) {
+			var registry = catalog.sourceRegistry();
+			var child = new LmdbAdjacencyRunCodec.PersistentChild(100, 0, 3, 0, registry.sourceIdForArena(arena),
+					ref, LmdbAdjacencyRunCodec.LEAF_RUN_SLICE);
+			ref = LmdbAdjacencyRunCodec.writePersistentNode(arena, registry, 0, List.of(child), true, false);
+		}
+		var cursor = new LmdbAdjacencyRunCodec.RunCursor();
+		LmdbAdjacencyRunCodec.resolve(catalog, catalog.packHandle(0, ref), cursor,
+				shape.equals("restricted") ? 91 : -1);
+		ContextCatalog observed = mock(ContextCatalog.class, delegatesTo(contexts));
+		assertThat(LmdbAdjacencyRunCodec.lowerBound(observed, cursor, 0, 100, 0)).isZero();
+		assertThat(LmdbAdjacencyRunCodec.lowerBound(observed, cursor, 1, 200, 0)).isEqualTo(2);
+		verify(observed, never()).rawForOrdinal(1);
+		assertThat(LmdbAdjacencyRunCodec.lowerBound(observed, cursor, 0, 100, 91)).isOne();
+		assertThat(LmdbAdjacencyRunCodec.lowerBound(observed, cursor, 0, 200, 92)).isEqualTo(3);
 	}
 
 	@Test

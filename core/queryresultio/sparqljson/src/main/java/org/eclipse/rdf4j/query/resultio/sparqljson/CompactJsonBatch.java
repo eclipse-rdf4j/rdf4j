@@ -215,12 +215,13 @@ public final class CompactJsonBatch {
 	}
 
 	private void capture(CompactJsonColumns.Column column, Utf8BindingSet.Term term) {
+		long units = CompactJsonTerms.textUnits(term);
 		if (column == null || entries == capacity || remaining < column.budget()
-				|| term.lexical().length > (remaining - column.budget()) / 6) {
+				|| units > (remaining - column.budget()) / 6) {
 			rejected = true;
 			return;
 		}
-		remaining -= column.budget() + 6 * term.lexical().length;
+		remaining -= column.budget() + 6 * (int) units;
 		ensureCapacity();
 		if (utf8 == null) {
 			utf8 = new Utf8BindingSet.Term[lexicals.length];

@@ -1,0 +1,25 @@
+tag	arm	gate	accepted	rows	folds	missing	publisherSkips	stoppedFolds	skippedFolds	changedSearchAfterFirst	probeMatch	commitOver100	rebuilt	postFoldProbes	safeTotalMs	closeMs
+gap400a	1A	clear	False	400	400	0	0			0	True	0	2	東京 decline 0 0	11.9759	14.170417
+gap400a	2B	clear	False	400	400	0	0			0	True	0	2	東京 stream 5 1	16.1953	19.120042
+gap400a	3B	route,admission,coverage,search	False	400	400	5	0		148,149,150,151,252	253	False	3	6	東京 stream 6 2	15.8073	102.468917
+gap400a	4A	clear	False	400	400	0	0			0	True	0	2	東京 decline 0 0	16.541	67.652417
+map400a	1A	clear	True	400	400	0	0			0	True	0	0	com decline 0 0 cog stream 32768 8	15.2421	51.110458
+map400a	2B	clear	True	400	400	0	0			0	True	5	0	com stream 98306 25 cog stream 32768 8	13.6467	29.778958
+map400a	3B	clear	True	400	400	0	0			0	True	0	0	com stream 98306 25 cog stream 32768 8	14.2782	27.221375
+map400a	4A	clear	True	400	400	0	0			0	True	0	0	com decline 0 0 cog stream 32768 8	21.0491	28.140166
+gap400b	1A	clear	True	400	400	0	0			0	True	0	2	東京 decline 0 0	10.5742	10.104
+gap400b	2B	clear	True	400	400	0	0			0	True	0	2	東京 stream 5 1	10.632	11.019167
+gap400b	3B	clear	True	400	400	0	0			0	True	0	2	東京 stream 5 1	10.0493	11.021333
+gap400b	4A	admission,coverage,search	True	400	400	1	0	317		84	True	13	4	東京 decline 0 0	15.1622	73.484666
+map400b	1A	clear	False	400	400	0	0			0	True	0	0	com decline 0 0 cog stream 32768 8	10.8942	23.892875
+map400b	2B	clear	False	400	400	0	0			0	True	0	0	com stream 98306 25 cog stream 32768 8	12.1722	29.164167
+map400b	3B	route,admission,coverage,search	False	400	400	2	0		366,386	35	False	0	0	com stream 98307 26 cog stream 32770 9	16.235	20.505875
+map400b	4A	route,admission,coverage,search	False	400	400	8	0		38,39,40,41,42,43,44,45	363	False	7	0	com decline 0 0 cog stream 32770 9	11.3508	22.740625
+gap400c	1A	clear	False	400	400	0	0			0	True	0	2	東京 decline 0 0	10.3438	10.372625
+gap400c	2B	clear	False	400	400	0	0			0	True	0	2	東京 stream 5 1	11.2445	12.424083
+gap400c	3B	route,admission,coverage,search	False	400	400	7	0		258,259,260,261,262,263,264	143	False	7	4	東京 stream 6 2	10.0535	10.304834
+gap400c	4A	clear	False	400	400	0	0			0	True	0	2	東京 decline 0 0	10.3047	11.868791
+map400c	1A	clear	False	400	400	0	0			0	True	0	0	com decline 0 0 cog stream 32768 8	11.4493	24.664167
+map400c	2B	clear	False	400	400	0	0			0	True	0	0	com stream 98306 25 cog stream 32768 8	15.539	24.7755
+map400c	3B	route,admission,coverage,search,publisher	False	400	400	7	1		27,28,29,30,31,32,33	374	False	2	0	com stream 98307 26 cog stream 32770 9	13.1977	23.485375
+map400c	4A	clear	False	400	400	0	0			0	True	0	0	com decline 0 0 cog stream 32768 8	11.5416	24.467

@@ -19,6 +19,7 @@ import java.io.IOException;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 @Experimental
 enum NativePatternField {
@@ -401,8 +402,7 @@ final class PatternCursor implements AutoCloseable {
 			int rows = current.fill(buffer, requestedRows);
 			if (rows > 0) {
 				if (rows < requestedRows) {
-					current.close();
-					current = null;
+					finishFillRun();
 				}
 				if (range != null) {
 					int retained = 0;
@@ -423,8 +423,30 @@ final class PatternCursor implements AutoCloseable {
 				pollRawFillRows(rows);
 				return rows;
 			}
-			current.close();
-			current = null;
+			finishFillRun();
+		}
+	}
+
+	// A short fill or a completed existence probe ends the run. Detach before calling the
+	// iterator so unwinding the cursor cannot retry a failed close. Only a failing release
+	// needs to recover a control signalled since the last ordinary batch checkpoint.
+	void finishFillRun() {
+		RecordIterator finished = current;
+		current = null;
+		if (finished == null) {
+			return;
+		}
+		try {
+			finished.close();
+		} catch (RuntimeException | Error cleanup) {
+			try {
+				pollResidualCancellationBoundary();
+			} catch (RuntimeException control) {
+				NativeContextClosingIteration.throwFailure(KernelRuntime.closeResource(() -> {
+					throw cleanup;
+				}, control));
+			}
+			throw cleanup;
 		}
 	}
 

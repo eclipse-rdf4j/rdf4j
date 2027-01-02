@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.Arrays;
+import java.util.function.IntUnaryOperator;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyRunCodec.BaseSlices;
@@ -51,6 +52,7 @@ final class LmdbOverlayPages {
 	private long[] runStart;
 	private int ranges;
 	private long pages;
+	private long wholePages;
 
 	private LmdbOverlayPages(long[] keys, long[] runs, int[] deltas, long keyCount) {
 		this.deltas = deltas;
@@ -230,6 +232,9 @@ final class LmdbOverlayPages {
 
 	private void append(long physical, long bounds, long length) {
 		if (length > 0) {
+			if (bounds == 0) {
+				wholePages = Math.addExact(wholePages, length);
+			}
 			if (bounds == 0 && ranges > 0 && extent[ranges - 1] == 0
 					&& source[ranges - 1] + (pages - first[ranges - 1]) == physical) {
 				pages = Math.addExact(pages, length);
@@ -247,6 +252,18 @@ final class LmdbOverlayPages {
 		return pages;
 	}
 
+	long wholePages() {
+		return wholePages;
+	}
+
+	int clipGroupSpan(long page, int span) {
+		if (page < 0 || page >= pages) {
+			return 0;
+		}
+		int at = range(page);
+		return extent[at] == 0 ? (int) Math.min(span, first[at + 1] - page) : 1;
+	}
+
 	private int range(long page) {
 		int at = Arrays.binarySearch(first, 0, ranges + 1, page);
 		return at < 0 ? -at - 2 : at;
@@ -259,6 +276,21 @@ final class LmdbOverlayPages {
 		}
 		int at = range(page);
 		return extent[at] == 0 && page + length <= first[at + 1] ? source[at] + page - first[at] : -1;
+	}
+
+	// A row slice inherits necessary conditions from its source page. Replacements
+	// are decoded independently and have no such proof, even at an identical ID.
+	long groupMaskSlice(long page) {
+		if (page < 0 || page >= pages) {
+			return -1;
+		}
+		int at = range(page);
+		return extent[at] != 0 && source[at] >= 0 ? source[at] : -1;
+	}
+
+	long groupSliceBounds(long page) {
+		int at = range(page);
+		return source[at] >= 0 ? extent[at] : 0;
 	}
 
 	final class Cursor {
@@ -285,6 +317,38 @@ final class LmdbOverlayPages {
 			next = from;
 			end = to;
 			range = range(from);
+		}
+
+		// A shard proof applies only to whole base pages. Clip the offered span to
+		// this clean range and the caller's window. A declined or cancelled probe
+		// must leave the last visible page and the next range unchanged.
+		int trySkipShardPages(IntUnaryOperator skipPrefix) {
+			if (next == end) {
+				return 0;
+			}
+			int at = next == first[range + 1] ? range + 1 : range;
+			if (source[at] < 0 || extent[at] != 0) {
+				return 0;
+			}
+			var cursor = at == range && delegate != null ? delegate : openBase(at, next - first[at]);
+			int skipped = cursor.trySkipShardPages(skipPrefix);
+			if (skipped > 0) {
+				next += skipped;
+				range = at;
+				delegate = cursor;
+				partial = false;
+				replacement = null;
+			}
+			return skipped;
+		}
+
+		boolean basePage(LmdbObjectSummaryAdjacency view, boolean allowSlice) {
+			return view == adjacency && (allowSlice || !partial) && replacement == null && delegate != null;
+		}
+
+		private PageCursor openBase(int at, long local) {
+			long stop = Math.min(first[at + 1], end) - first[at];
+			return base.pageCursor(source[at] + local, source[at] + stop);
 		}
 
 		boolean advance() {
@@ -315,8 +379,7 @@ final class LmdbOverlayPages {
 				return true;
 			}
 			if (delegate == null) {
-				long stop = Math.min(first[range + 1], end) - first[range];
-				delegate = base.pageCursor(page + local, page + stop);
+				delegate = openBase(range, local);
 			}
 			if (!delegate.advance()) {
 				throw new IllegalStateException("visible page directory outlived its physical range");
@@ -324,6 +387,15 @@ final class LmdbOverlayPages {
 			if (partial) {
 				offset = (int) (bounds >>> 32);
 				rows = (int) bounds - offset;
+				// With one quad per fiber the clipped totals coincide, even for uneven root degrees.
+				if (delegate.hasUnitFiberWeights()) {
+					long count = delegate.rootRangeQuadCount(offset, offset + rows);
+					if (count >= 0) {
+						quads = count;
+						fibers = Math.toIntExact(count);
+						return true;
+					}
+				}
 				quads = 0;
 				fibers = 0;
 				for (int i = offset; i < offset + rows; i++) {

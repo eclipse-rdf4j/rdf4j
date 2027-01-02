@@ -53,6 +53,7 @@ import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.Varint;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AccessMetadata;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.GraphScope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
 
 @Experimental
@@ -63,6 +64,8 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 	static final java.util.concurrent.atomic.AtomicLong EXACT_EMPTY_PRUNES = new java.util.concurrent.atomic.AtomicLong();
 	private NativeLmdbQuerySource.IndexAccessProfile accessProfile;
 	private boolean accessProfileCaptured;
+	private PatternPlan.RunDegree lastPositiveRun;
+	private PatternPlan.RunDegree priorPositiveRun;
 
 	static boolean exactEmptyPruningEnabled() {
 		return LmdbRuntimeProperties.active().adjacencyExactEmptyPruningEnabled();
@@ -154,6 +157,12 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		if (base == null || !base.p.isConstant()) {
 			return null;
 		}
+		// Acquiring the domain can visit thousands of pages. An empty common prefix leaves the
+		// physical LMDB order unknown, so still check the index returned with the proof below.
+		String order = LmdbNativeOrderPlanner.rangeOrderComponents(base.indexName);
+		if (!order.isEmpty() && firstVaryingField(order, base) != varyingField) {
+			return null;
+		}
 		long subj = constant(base.s);
 		long pred = constant(base.p);
 		long obj = constant(base.o);
@@ -172,8 +181,10 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		if (range == null) {
 			return null;
 		}
-		double estimate = rangedEstimate(base.staticEstimate, domain.minValue(), domain.maxValue(),
-				filter.operator, filter.constant);
+		long rows = exactObjectRangeRows(base, range, domain, filter);
+		double estimate = rows >= 0 ? rows
+				: rangedEstimate(base.staticEstimate, domain.minValue(), domain.maxValue(),
+						filter.operator, filter.constant);
 		return new PatternPlan(base.s, base.p, base.o, base.c, base.contexts, base.namedContextScope,
 				base.statementOrder, domain.indexFieldSeq(), range, estimate, base.accessProfile, base.population);
 	}
@@ -355,6 +366,13 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 		return null;
 	}
 
+	static LmdbKeyRange incomingIntegerInterval(PatternPlan pattern, long low, long high) {
+		byte[] prefix = rangePrefix("posc", pattern, TripleIndex.OBJ_IDX);
+		return new LmdbKeyRange(orderedIntegerBoundary(prefix, low),
+				high == ValueIds.ORDERED_BIAS ? null : orderedIntegerBoundary(prefix, high), "posc",
+				TripleIndex.OBJ_IDX);
+	}
+
 	private static byte[] orderedIntegerBoundary(byte[] prefix, long value) {
 		long rawValue = (value + ValueIds.ORDERED_BIAS) << 7;
 		ByteBuffer buffer = ByteBuffer.allocate(prefix.length + Long.BYTES + 1);
@@ -373,6 +391,31 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 			}
 		}
 		return null;
+	}
+
+	private long exactObjectRangeRows(PatternPlan base, LmdbKeyRange range,
+			NativeLmdbQuerySource.OrderedIntegerDomain domain, OrderedRangeFilter filter) {
+		if (range.firstVaryingField() != TripleIndex.OBJ_IDX || !LmdbNativeValueRunExtrema.unrestricted(base)) {
+			return -1L;
+		}
+		// These one-sided predicates are monotone. Compare both bounds as integers before
+		// asking the incoming plane for exact ranks. Use quad multiplicity, not domain width.
+		boolean first = filter.accepts(domain.minValue());
+		if (first == filter.accepts(domain.maxValue())) {
+			if (!first) {
+				return 0L;
+			}
+			if (base.population.predicateRows() >= 0L) {
+				return base.population.predicateRows();
+			}
+		}
+		var metadata = source.accessMetadata();
+		if (metadata == null || metadata == AccessMetadata.UNAVAILABLE) {
+			return -1L;
+		}
+		var stats = metadata.statistics(new StorageRequest(UNKNOWN, base.p.constant, UNKNOWN, UNKNOWN, false,
+				GraphScope.QUADS, null, range));
+		return stats.evidence() == NativeLmdbQuerySource.AccessEvidence.SNAPSHOT_EXACT ? stats.rows().orElse(-1L) : -1L;
 	}
 
 	private double rangedEstimate(double base, long min, long max, Compare.CompareOp operator, long constant) {
@@ -659,18 +702,47 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 				&& !(contextTerm.isConstant() && contextTerm.constant == NULL_CONTEXT_ID);
 	}
 
+	private static boolean sameRun(PatternPlan.RunDegree run, SnapshotScope scope, long predicate, long key,
+			boolean bySubject) {
+		return run != null && run.scope() == scope && run.predicate() == predicate && run.key() == key
+				&& run.bySubject() == bySubject;
+	}
+
 	private PatternPlan.Population pruningPopulation(Term s, Term p, Term o) {
 		if (!p.isConstant() || p.constant <= 0L || !exactEmptyPruningEnabled()) {
 			return PatternPlan.Population.UNKNOWN;
 		}
 		long rows = source.exactPredicateCount(p.constant).orElse(-1L);
+		boolean oneKey = rows != 0 && (s.isConstant() != o.isConstant());
+		var scope = oneKey ? PatternPlan.RunDegree.scopeOf(source) : null;
+		// Two fixed runs can alternate across join or UNION arms. Keep their pinned all-quad degrees,
+		// never misses or graph-specific result counts.
+		long key = s.isConstant() ? s.constant : o.constant;
+		if (scope != null) {
+			var previous = lastPositiveRun;
+			if (!sameRun(previous, scope, p.constant, key, s.isConstant())) {
+				previous = priorPositiveRun;
+			}
+			if (sameRun(previous, scope, p.constant, key, s.isConstant())) {
+				return new PatternPlan.Population(rows, s.isConstant() ? previous.count() : -1L,
+						o.isConstant() ? previous.count() : -1L, previous);
+			}
+		}
 		long outgoing = rows != 0 && s.isConstant() && s.constant > 0L
 				? source.exactDegree(p.constant, s.constant, true).orElse(-1L)
 				: -1L;
 		long incoming = rows != 0 && outgoing != 0 && o.isConstant() && o.constant > 0L
 				? source.exactDegree(p.constant, o.constant, false).orElse(-1L)
 				: -1L;
-		return new PatternPlan.Population(rows, outgoing, incoming);
+		long degree = s.isConstant() ? outgoing : incoming;
+		var run = scope != null && degree >= 0 && scope == PatternPlan.RunDegree.scopeOf(source)
+				? new PatternPlan.RunDegree(scope, p.constant, key, s.isConstant(), degree)
+				: null;
+		if (run != null && degree > 0) {
+			priorPositiveRun = lastPositiveRun;
+			lastPositiveRun = run;
+		}
+		return new PatternPlan.Population(rows, outgoing, incoming, run);
 	}
 
 	/** All-graph work ceilings remain available when the execution shortcut is disabled. */
@@ -697,7 +769,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 					null);
 			fromObject = metadata.degree(incoming, o.constant).exact().orElse(-1L);
 		}
-		return new PatternPlan.Population(rows, fromSubject, fromObject);
+		return new PatternPlan.Population(rows, fromSubject, fromObject, pruning.run());
 	}
 
 	private String indexName(Term s, Term p, Term o, Term c) {
@@ -785,6 +857,15 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
 	}
 
 	private record OrderedRangeFilter(String variable, Compare.CompareOp operator, long constant) {
+		private boolean accepts(long value) {
+			return switch (operator) {
+			case LT -> value < constant;
+			case LE -> value <= constant;
+			case GT -> value > constant;
+			case GE -> value >= constant;
+			default -> throw new AssertionError(operator);
+			};
+		}
 	}
 
 }

@@ -14,6 +14,25 @@ These persisted `LmdbStoreConfig` settings are captured when a store is construc
 
 Set each option explicitly for repositories that should use it, for example `config.setNativeEvaluationEnabled(true)`, `config.setDirectAdjacencyEnabled(true)`, and `config.setValueOverlayEnabled(true)`. This separation allows a deployment to enable each accelerator independently while preserving the ordinary strict/standard query evaluation mode.
 
+### Reusing a saved adjacency index
+
+Eligible persistent format-10 stores with full direct adjacency enabled attempt to save and
+reuse an [immutable adjacency checkpoint](storage-adjacency-lifecycle.md#reopening-an-immutable-adjacency-checkpoint)
+by default. This leaves the three per-store accelerator defaults above unchanged. To skip
+restore and prevent checkpoint writes for all repositories in the JVM, start it with
+`-Drdf4j.lmdb.directAdjacency.snapshot.enabled=false`. Existing files stay in place.
+The ordinary build policy still applies, including `directAdjacencyBuildOnStart`.
+
+Set these JVM properties before opening the repository.
+
+| Property | Default | Effect |
+|---|---:|---|
+| `rdf4j.lmdb.directAdjacency.snapshot.enabled` | `true` | Allows checkpoint creation, restore and replay. Only a case-insensitive `true` enables the feature when a value is supplied. |
+| `rdf4j.lmdb.directAdjacency.snapshot.lazyVerification` | `true` | Verify eligible mapped bodies and posting sections on first use. Set to false for eager verification. Routing metadata is always checked before use. |
+| `rdf4j.lmdb.directAdjacency.snapshot.maxReplayBytes` | `4194304` | Limits the confirmed update log to 4 MiB by default. The range is 0 through 64 MiB. Zero still permits reuse after an unchanged clean close. |
+| `rdf4j.lmdb.directAdjacency.snapshot.minIntervalSeconds` | `900` | Minimum wait after a successful restore or a full save attempt before another full save in the same open repository. A refresh also needs an eligible publication. No timer initiates a save. |
+| `rdf4j.lmdb.directAdjacency.snapshot.minFreeBytes` | `0` | Minimum free bytes to leave on the output volume. On volumes larger than 200 GiB the effective reserve is at least 10 GiB, even when set to zero. A larger setting takes precedence. Other writers can consume the available space between checks. |
+
 ### Snapshot reads during LMDB map growth
 
 The current resize behavior depends on the read path. A map-backed reader whose LMDB snapshot is invalidated by environment growth fails safely with a `SNAPSHOT transaction invalidated` error that asks the caller to retry the transaction after the resize. Repository APIs may wrap that `SailException` in a `RepositoryException`. A query that can be served by a built immutable adjacency view can continue against its original `SNAPSHOT_READ` revision while a fresh query sees committed growth. Adjacency may decline a shape and fall back to mapped reads, so enabling it does not guarantee that every query avoids resize invalidation; callers should keep handling the retryable failure.
@@ -64,6 +83,7 @@ For each query-memory limit, a positive byte value takes precedence over the cor
 
 | Property | Default, units and validation | Read time and practical bound |
 |---|---|---|
+| rdf4j.lmdb.directAdjacency.mappedPageChargePercent | 15% by default. Specify an integer from 1 through 100. | Captured at store creation. Sets the [adjacency budget charge for verified, pageable checkpoint data](storage-adjacency-lifecycle.md). |
 | rdf4j.lmdb.queryMemory.maxBytes | Positive byte override for the process-wide limit. Absent or invalid values use `maxHeapPercent`. | Frozen at first initialization. Process-wide ledger for memory reserved by query operators. |
 | rdf4j.lmdb.queryMemory.maxHeapPercent | 70% of `Runtime.maxMemory()`. | Frozen at first initialization. |
 | rdf4j.lmdb.queryMemory.perQueryMaxBytes | Positive byte override for the per-query limit, clamped to the effective process-wide limit. Absent or invalid values use `perQueryMaxPercent`. | Frozen at first initialization. Per-query subledger within the process-wide limit. |
@@ -79,6 +99,9 @@ For each query-memory limit, a positive byte value takes precedence over the cor
 | rdf4j.lmdb.janinoCodegen.maxTrackedShapes | 16,384 shape-count entries per tracker; trimmed positive integer. Invalid, overflowing or nonpositive values use the default. | Captured at tracker construction; set at JVM startup and restart the JVM to change existing trackers. IR rows/aggregates share one process-wide tracker and legacy Janino aggregates use another (32,768 retained histories total by default across repositories). Recent-access eviction restarts an evicted count at one. Separate from the 512-entry compiled-class cache and query-memory byte caps. |
 | rdf4j.lmdb.nativeSpecialization.thresholdRows | 32,768 rows; maxEntries 128 and maxGeneratedBytes 512 KiB by default. | Read at request/eviction/compile publication. The process LRU keys (slotCount, readMask); a byte or entry refusal uses the interpreter. This uses Java Class-File API hidden classes, not Janino. |
 | rdf4j.lmdb.janinoCodegen.vectorSize | 2,048 rows. | KernelRuntime's compiled-kernel batch helper uses its class-level configured size. |
+| rdf4j.lmdb.adjacency.dualAccess | True. | Allows eligible lexical postings to serve both candidate enumeration and membership tests for bound IDs. Set to false before opening the store to disable optional directory construction and these bound probes. Memory and coverage checks still apply. |
+| rdf4j.lmdb.vector.enabled | False. | Experimental JDK Vector API reductions for dense domain intersections, weighted ID filters and balanced packed posting pairs. Set at JVM startup with `--add-modules=jdk.incubator.vector` on a JDK that includes the module. Each implementation checks a private sample before use. With the module unresolved or an implementation unavailable, the engine runs the scalar path. |
+| rdf4j.lmdb.vector.diagnostics | False. | Record process-wide internal counters when a vector path executes. Used in focused routing tests. Enable at startup for diagnostics only. |
 | rdf4j.lmdb.packedFtree.vectorRows | 2,048 rows, normalized to the nearest lower power of two after clamping to 64–65,536. | Static physical block width when the packed f-tree class initializes; it scales each active variable's packed vector. |
 | rdf4j.lmdb.packedFtree.rootBatchRows | 1,024 rows; clamped at least 64 and at most vector width. | Class initialization; root refill batch, not the capacity of all descendants. |
 | rdf4j.lmdb.packedFtree.initialNodeRows | Defaults to vector width; clamped 64–vector width. | Class initialization; initial node-vector allocation size. |

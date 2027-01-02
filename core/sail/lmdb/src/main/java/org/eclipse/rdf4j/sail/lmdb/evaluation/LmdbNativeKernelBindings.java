@@ -87,19 +87,40 @@ final class LmdbNativeKernelBindings {
 	static final class FilterHook {
 		final MaskedFilter source;
 		final KernelScalar.Binding scalar;
+		final NativeFoldedProbe.Prepared folded;
 		final int[] argSlots; // engine slots receiving testFilter's a0..aN, ascending mask order
 
 		FilterHook(MaskedFilter source, int[] argSlots) {
+			this(source, argSlots, prepareFolded(source.filter, argSlots));
+		}
+
+		private FilterHook(MaskedFilter source, int[] argSlots, NativeFoldedProbe.Prepared folded) {
+			this.folded = folded;
 			this.source = source;
 			this.scalar = source.filter.scalarBinding();
 			this.argSlots = argSlots;
 		}
 
+		private static NativeFoldedProbe.Prepared prepareFolded(NativeBooleanFilter filter, int[] slots) {
+			if (slots.length != 1) {
+				return null;
+			}
+			var recipe = LmdbNativeLexicalCandidates.foldedMaskRecipe(filter, slots[0]);
+			return recipe != null ? NativeFoldedProbe.prepare(recipe) : null;
+		}
+
+		int[] foldedWords() {
+			return folded == null ? null : folded.words();
+		}
+
 		FilterHook bindForWorker(NativeScalarPlan.WorkerContext context) {
 			NativeBooleanFilter fork = source.filter.forkForParallelWorker(context);
-			return fork == null ? null
-					: new FilterHook(new MaskedFilter(fork, source.mask, source.adaptive, source.plannedDepth),
-							argSlots.clone());
+			return fork == null ? null : withFilter(fork, argSlots.clone());
+		}
+
+		FilterHook withFilter(NativeBooleanFilter fork, int[] slots) {
+			return new FilterHook(new MaskedFilter(fork, source.mask, source.adaptive, source.plannedDepth), slots,
+					folded);
 		}
 	}
 
@@ -315,8 +336,11 @@ final class LmdbNativeKernelBindings {
 		final boolean bySubject; // true: key at subject, domain = objects; false: key at object, domain = subjects
 		final NativeAccessRequirement requirement;
 
+		final PatternPlan.RunDegree runDegree;
+
 		DomainRequest(long[] literal) {
 			this.literal = literal;
+			this.runDegree = null;
 			this.predicate = 0L;
 			this.key = 0L;
 			this.bySubject = true;
@@ -324,10 +348,12 @@ final class LmdbNativeKernelBindings {
 		}
 
 		DomainRequest(long predicate, long key, boolean bySubject) {
-			this(predicate, key, bySubject, null);
+			this(predicate, key, bySubject, null, null);
 		}
 
-		DomainRequest(long predicate, long key, boolean bySubject, NativeAccessRequirement requirement) {
+		DomainRequest(long predicate, long key, boolean bySubject, NativeAccessRequirement requirement,
+				PatternPlan.RunDegree runDegree) {
+			this.runDegree = runDegree;
 			this.literal = null;
 			this.predicate = predicate;
 			this.key = key;
@@ -464,13 +490,17 @@ final class LmdbNativeKernelBindings {
 	 * forced LMDB access is reserved for a matched benchmark shape that clearly beats the otherwise preferred adjacency
 	 * source and therefore cannot carry a competing order or range contract.
 	 */
-	record ScanSite(StatementOrder order, LmdbKeyRange range, boolean forceLmdb, int occurrence) {
+	record ScanSite(StatementOrder order, LmdbKeyRange range, boolean forceLmdb, PhysicalAccessPlan selected) {
 		ScanSite(StatementOrder order, LmdbKeyRange range, boolean forceLmdb) {
-			this(order, range, forceLmdb, -1);
+			this(order, range, forceLmdb, null);
 		}
 
-		ScanSite forOccurrence(int occurrence) {
-			return new ScanSite(order, range, forceLmdb, occurrence);
+		int occurrence() {
+			return selected == null ? -1 : selected.occurrence();
+		}
+
+		ScanSite forOccurrence(PhysicalAccessPlan plan) {
+			return new ScanSite(order, range, forceLmdb, plan);
 		}
 
 		ScanSite(StatementOrder order, LmdbKeyRange range) {
@@ -1010,9 +1040,12 @@ final class LmdbNativeKernelBindings {
 		}
 		for (var domain : keyDomains) {
 			var selected = domain.requirement;
+			var pattern = plans.getFirst().pattern();
+			var key = domain.bySubject ? pattern.s : pattern.o;
 			if (domain.literal != null || selected == null || selected.occurrence() != 0 || covered[0]
 					|| selected.capability() != NativeAccessRequirement.Capability.DOMAIN
 					|| selected.predicate() != domain.predicate || selected.bySubject() != domain.bySubject
+					|| !key.isConstant() || key.constant != domain.key
 					|| !selected.equals(plans.getFirst().requirement())) {
 				return false;
 			}
@@ -1021,7 +1054,8 @@ final class LmdbNativeKernelBindings {
 		for (var scan : scanSites) {
 			int index = scan.occurrence();
 			if (!scan.forceLmdb() || index < 0 || index >= covered.length || covered[index]
-					|| plans.get(index).kind() != PhysicalAccessPlan.Kind.LMDB_AUTO) {
+					|| plans.get(index).kind() != PhysicalAccessPlan.Kind.LMDB_AUTO
+					|| !plans.get(index).equals(scan.selected())) {
 				return false;
 			}
 			covered[index] = true;
@@ -1144,6 +1178,12 @@ final class LmdbNativeKernelBindings {
 
 	BoundDomains bindDomains(NativeLmdbQuerySource.NativeProbe probe, RowState row, String route,
 			LmdbNativePhysicalAccessTrace.Attempt trace) throws IOException {
+		return bindDomains(probe, row, route, trace, null);
+	}
+
+	BoundDomains bindDomains(NativeLmdbQuerySource.NativeProbe probe, RowState row, String route,
+			LmdbNativePhysicalAccessTrace.Attempt trace, LmdbNativeLexicalCandidates.SubjectRestriction restriction)
+			throws IOException {
 		long[][] values = new long[keyDomains.length][];
 		int[] offsets = new int[keyDomains.length];
 		int[] lengths = new int[keyDomains.length];
@@ -1165,7 +1205,7 @@ final class LmdbNativeKernelBindings {
 				if (request.requirement != null) {
 					row.cancellation.check();
 				}
-				nativeDomain = adjacency == null ? null : readNativeDomain(adjacency, request);
+				nativeDomain = adjacency == null ? null : readNativeDomain(adjacency, request, restriction);
 				if (nativeDomain == null && request.requirement != null) {
 					throw new IOException("Certified key domain lost coverage during execution");
 				}
@@ -1214,12 +1254,18 @@ final class LmdbNativeKernelBindings {
 	}
 
 	private static BoundDomain readNativeDomain(NativeLmdbQuerySource.NativeAdjacency adjacency,
-			DomainRequest request) throws IOException {
+			DomainRequest request, LmdbNativeLexicalCandidates.SubjectRestriction restriction) throws IOException {
 		NativeLmdbQuerySource.NativeAdjacency.NeighborSlice borrowed = new NativeLmdbQuerySource.NativeAdjacency.NeighborSlice();
 		if (adjacency.borrowNeighbors(request.key, borrowed)) {
 			long[] borrowedValues = borrowed.values();
 			if (borrowedValues == null) {
 				return new BoundDomain(NO_DOMAIN_VALUES, 0, 0);
+			}
+			if (restriction != null && adjacency.runsNeighborOrdered()) {
+				BoundDomains reduced = restriction.beforeCopy(adjacency, 0, borrowed.length(), borrowed);
+				if (reduced != null) {
+					return new BoundDomain(reduced.values[0], 0, reduced.length(0));
+				}
 			}
 			return new BoundDomain(borrowedValues, borrowed.offset(), borrowed.length());
 		}
@@ -1233,6 +1279,12 @@ final class LmdbNativeKernelBindings {
 		long size = adjacency.size(handle);
 		if (size < 0L || size > Integer.MAX_VALUE) {
 			throw new java.io.IOException("native key domain is too large to materialize: " + size);
+		}
+		if (restriction != null && adjacency.runsNeighborOrdered()) {
+			BoundDomains reduced = restriction.beforeCopy(adjacency, handle, (int) size, null);
+			if (reduced != null) {
+				return new BoundDomain(reduced.values[0], 0, reduced.length(0));
+			}
 		}
 		long[] values = new long[(int) size];
 		int copied = 0;

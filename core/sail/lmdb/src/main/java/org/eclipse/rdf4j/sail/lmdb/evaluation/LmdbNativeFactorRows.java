@@ -18,6 +18,8 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import java.io.IOException;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.MembershipFilter;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 import org.eclipse.rdf4j.sail.lmdb.factor.BorrowedFactorBatch;
 import org.eclipse.rdf4j.sail.lmdb.factor.FactorEnvironment;
 import org.eclipse.rdf4j.sail.lmdb.factor.FactorProductCursor;
@@ -61,7 +63,7 @@ final class LmdbNativeFactorRows {
 		try {
 			if (retainSelection && input.mayHaveFactors())
 				return new SelectingFilter(input, plan.filter, row, reads, scalarDemand);
-			return new Filter(expand(input, row, reads), plan.filter, row);
+			return restrict(input, plan, row, reads);
 		} catch (RuntimeException | Error problem) {
 			closeSuppressing(input, problem);
 			throw problem;
@@ -74,6 +76,23 @@ final class LmdbNativeFactorRows {
 		if (reads < 0L)
 			throw new IllegalArgumentException("opaque grouped filter");
 		return new Filter(expand(input, row, reads), filter, row);
+	}
+
+	// The factor algebra lowers each UNION arm independently. Only borrow from the
+	// mandatory right producer of this filter, never from a sibling's object slot.
+	static LmdbNativeFactorCursor restrict(LmdbNativeFactorCursor input, FilterPlan gate, RowState row, long reads) {
+		OptionalLabels labels = null;
+		if (gate.arg instanceof JoinPlan join && join.right instanceof PatternPlan pattern
+				&& pattern.s.hasSlot() && (join.left.producedMask() & (1L << pattern.s.slot)) != 0
+				&& (join.left.producedMask() & reads) == 0 && !row.remainingDemand().bounded()
+				&& pattern.o.hasSlot() && reads == (1L << pattern.o.slot) && MembershipFilter.dualAccessEnabled()
+				&& LmdbNativeLexicalCandidates.anchors(gate.filter, pattern.o.slot) != null) {
+			labels = OptionalLabels.prepare(gate, pattern, row);
+		}
+		var cursor = new Filter(expand(input, row, reads), gate.filter, row);
+		cursor.labels = labels;
+		cursor.ownsLabels = labels != null;
+		return cursor;
 	}
 
 	static LmdbNativeFactorCursor join(JoinPlan plan, RowState row) throws IOException {
@@ -580,10 +599,91 @@ final class LmdbNativeFactorRows {
 		}
 	}
 
+	/** One incoming view across subject rebindings, owned by a left join or a single grouped filter. */
+	static final class OptionalLabels implements AutoCloseable {
+		private final PatternPlan pattern;
+		private final NativeBooleanFilter filter;
+		private int rows;
+		private boolean attempted;
+		private MembershipFilter membership;
+		private MembershipFilter.Scatter scatter;
+
+		private OptionalLabels(PatternPlan pattern, NativeBooleanFilter filter) {
+			this.pattern = pattern;
+			this.filter = filter;
+		}
+
+		static OptionalLabels prepare(SlotPlan right, RowState row) {
+			return right instanceof FilterPlan gate && gate.arg instanceof PatternPlan pattern
+					? prepare(gate, pattern, row)
+					: null;
+		}
+
+		private static OptionalLabels prepare(FilterPlan gate, PatternPlan pattern, RowState row) {
+			if (!pattern.s.hasSlot() || !LmdbNativeValueRunExtrema.unrestricted(pattern)
+					|| gate.filterMask != (1L << pattern.o.slot) || gate.groupedReadMask() != gate.filterMask
+					|| !LmdbNativeStructuralPlan.cleanInput(row)) {
+				return null;
+			}
+			var capabilities = gate.filter.capabilities();
+			if (capabilities.effects() != EffectClass.PURE || capabilities.correlationReads() != gate.filterMask
+					|| capabilities.requiresCompleteReads() || capabilities.fixedPlacement()
+					|| !capabilities.replaySafe()) {
+				return null;
+			}
+			return new OptionalLabels(pattern, gate.filter);
+		}
+
+		void attach(LmdbNativeFactorCursor opened, long mask) {
+			if (mask == (1L << pattern.s.slot) && opened instanceof Filter cursor && cursor.filter == filter) {
+				cursor.labels = this;
+			}
+		}
+
+		private boolean rejects(RowState row) throws IOException {
+			if (!attempted && MembershipFilter.ready(row, ++rows)) {
+				attempted = true;
+				membership = MembershipFilter.openJoined(pattern, filter, row, rows);
+				if (membership != null && row.remainingDemand().bounded()) {
+					scatter = new MembershipFilter.Scatter();
+				} else if (membership != null) {
+					membership.enableSequentialAccess();
+				}
+			}
+			if (membership == null) {
+				return false;
+			}
+			int decision = membership.decision(row);
+			// A possible page can cover many consecutive subjects. Only shorten the sample
+			// when inconclusive probes repeatedly jump between distant IDs.
+			if ((scatter != null && scatter.retire(row.slots[pattern.o.slot], decision != 0))
+					|| membership.sparseRejections()) {
+				close();
+			}
+			if (decision < 0) {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalMembershipRowsActual", 1);
+				filter.recordPageOutcome(false, 1);
+			}
+			return decision < 0;
+		}
+
+		@Override
+		public void close() {
+			if (membership != null) {
+				var closing = membership;
+				membership = null;
+				scatter = null;
+				closing.close();
+			}
+		}
+	}
+
 	private static final class Filter implements LmdbNativeFactorCursor {
 		final LmdbNativeFactorCursor input;
 		final NativeBooleanFilter filter;
 		final RowState row;
+		OptionalLabels labels;
+		boolean ownsLabels;
 		boolean closed;
 		int tick;
 
@@ -602,6 +702,9 @@ final class LmdbNativeFactorRows {
 					if (cancelled(row, ++tick)) {
 						close();
 						return false;
+					}
+					if (labels != null && labels.rejects(row)) {
+						continue;
 					}
 					RowCursor previous = row.expressionProducer;
 					row.expressionProducer = expressionProducer(input);
@@ -641,7 +744,7 @@ final class LmdbNativeFactorRows {
 			if (closed)
 				return;
 			closed = true;
-			try {
+			try (var owned = ownsLabels ? labels : null) {
 				input.close();
 			} finally {
 				filter.close();

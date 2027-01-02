@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
+import java.util.function.IntUnaryOperator;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Literal;
@@ -420,6 +421,7 @@ class LmdbNativeGroupedLengthFoldTest {
 				assertThat(((Literal) result.next().getValue("total")).integerValue())
 						.isEqualTo(BigInteger.valueOf(sum).add(BigInteger.TWO));
 			}
+			verify(incoming, never()).pageCount();
 			verify(row.source, never()).prefixRuns(any(), anyLong(), anyLong(), anyLong(), anyLong(), eq(true), any(),
 					any());
 		}
@@ -432,7 +434,7 @@ class LmdbNativeGroupedLengthFoldTest {
 		var source = row.source;
 		var incoming = partialIncoming(row);
 		when(incoming.pageCount()).thenReturn(2L);
-		when(incoming.lexicalPageCount()).thenReturn(1L);
+		when(incoming.estimatedLengthPages()).thenReturn(1L);
 		when(incoming.lexicalLengthSum(0L)).thenReturn(4L);
 		when(incoming.lexicalLengthSum(1L)).thenReturn(-1L);
 		var pages = mock(NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.class);
@@ -457,6 +459,45 @@ class LmdbNativeGroupedLengthFoldTest {
 			verify(source).lazyValue(eq(8L), anyInt());
 		}
 		verify(source).lazyValue(eq(16L), anyInt());
+		verify(pages).close();
+		verify(full).close();
+	}
+
+	@Test
+	void weightedPrefixesResumeAfterUncoveredContinuation() throws IOException {
+		var row = exactCountedRuns(true);
+		var source = row.source;
+		var incoming = partialIncoming(row);
+		when(incoming.pageCount()).thenReturn(3L);
+		when(incoming.estimatedLengthPages()).thenReturn(2L);
+		when(incoming.lexicalLengthPrefix(anyLong(), anyInt(), any())).thenAnswer(call -> {
+			long page = call.getArgument(0);
+			if (page == 1) {
+				return 0;
+			}
+			// One copy of the first value and both copies of the last value each contribute two.
+			call.<long[]>getArgument(2)[0] = 2L;
+			return 1;
+		});
+		when(incoming.lexicalLengthSum(1L)).thenReturn(-1L);
+		var pages = mock(NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.class);
+		when(incoming.openPageCursor()).thenReturn(pages);
+		when(pages.tryReduceShardPages(any())).thenAnswer(call -> call.<IntUnaryOperator>getArgument(0).applyAsInt(1));
+		when(pages.advance()).thenReturn(true, false);
+		when(pages.quadCount()).thenReturn(1L, 1L, 2L);
+		when(pages.rowCount()).thenReturn(1);
+		when(pages.rowAt(0)).thenReturn(8L);
+		when(pages.rowQuadCount(0)).thenReturn(1L);
+		when(source.lazyValue(eq(8L), anyInt())).thenReturn(SimpleValueFactory.getInstance().createLiteral("a😀"));
+		var full = fullValueRuns(source);
+		try (var result = lengthFold().prepare(row).evaluate(row.base, row.cancellation)) {
+			assertThat(((Literal) result.next().getValue("total")).longValue()).isEqualTo(8L);
+		}
+		verify(incoming).lexicalLengthPrefix(eq(2L), eq(1), any());
+		verify(source).lazyValue(eq(8L), anyInt());
+		verify(source, never()).lazyValue(eq(16L), anyInt());
+		verify(pages).rowAt(0);
+		verify(full, never()).next();
 		verify(pages).close();
 		verify(full).close();
 	}
@@ -498,7 +539,7 @@ class LmdbNativeGroupedLengthFoldTest {
 		var incoming = partialIncoming(row);
 		// The first value spans a summarized page and a residual page. Only the last page holds the second.
 		when(incoming.pageCount()).thenReturn(3L);
-		when(incoming.lexicalPageCount()).thenReturn(2L);
+		when(incoming.estimatedLengthPages()).thenReturn(2L);
 		when(incoming.lexicalLengthSum(0L)).thenReturn(2L);
 		when(incoming.lexicalLengthSum(1L)).thenReturn(-1L);
 		when(incoming.lexicalLengthSum(2L)).thenReturn(2L);

@@ -75,25 +75,30 @@ final class LmdbLearnedFilterSelectivity {
 		return LmdbRuntimeProperties.active().learnedFilterSelectivityEnabled();
 	}
 
+	static long observations(long left, long right) {
+		long sum = left + right;
+		return sum < 0L ? Long.MAX_VALUE : sum;
+	}
+
+	static double observedRatio(long passed, long filtered) {
+		// Saturate the evidence count only. The denominator still includes both populations.
+		double total = (double) passed + filtered;
+		return total == 0 ? -1.0d : passed / total;
+	}
+
 	/** Rows a filter saw, split by whether they survived it. */
 	private record Outcome(long passed, long filtered) {
 
 		Outcome plus(long morePassed, long moreFiltered) {
-			return new Outcome(saturate(passed, morePassed), saturate(filtered, moreFiltered));
+			return new Outcome(observations(passed, morePassed), observations(filtered, moreFiltered));
 		}
 
 		long total() {
-			return saturate(passed, filtered);
+			return observations(passed, filtered);
 		}
 
 		double ratio() {
-			long total = total();
-			return total <= 0L ? -1.0d : (double) passed / (double) total;
-		}
-
-		private static long saturate(long left, long right) {
-			long sum = left + right;
-			return sum < 0L ? Long.MAX_VALUE : sum;
+			return observedRatio(passed, filtered);
 		}
 	}
 

@@ -350,4 +350,18 @@ class LmdbNativeKeyedSubqueryCostTest {
 			return LmdbNativeStrategyProposal.quote(proposal);
 		}
 	}
+
+	@ParameterizedTest
+	@EnumSource(Mode.class)
+	void priceTheSecondaryIndexForEveryDriverFrame(Mode mode) {
+		RowState row = row();
+		NativeSubqueryPlan sub = subquery(row, 20D);
+		when(sub.frameInputMask()).thenReturn(4L);
+		when(sub.independentOfOuterRow()).thenReturn(false);
+		NativeKeyedSubqueryJoinPlan keyed = keyed(probe(100D, 1_000D, 1_000D), sub, false);
+		LmdbNativeCostVector cost = LmdbNativePlanExecutionProfile.profile(new JoinPlan(values(10), keyed), row,
+				4L, mode);
+		assertThat(cost.expected(Feature.HASH_BUILD_ROW)).isEqualTo(200D);
+		row.memoryScope.close();
+	}
 }

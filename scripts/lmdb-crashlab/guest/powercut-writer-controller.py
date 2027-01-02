@@ -165,7 +165,9 @@ def main():
     if (ROOT / "actual-B-acknowledged-witness.tsv").exists():
         raise FileExistsError("B acknowledgment must not exist before the power-cut writer starts")
     with LOG.open("x", encoding="utf-8", buffering=1) as log, EVENTS.open("x", encoding="utf-8"):
-        command = [JAVA, "-cp", CP, MAIN_CLASS, str(DATA), SCENARIO]
+        probe = Path(__file__).resolve().parents[2] / "java-vector-option.sh"
+        vector = subprocess.check_output(["sh", probe, JAVA], text=True).split()
+        command = [JAVA, *vector, "-cp", CP, MAIN_CLASS, str(DATA), SCENARIO]
         log.write("writer_command=" + json.dumps(command) + "\n")
         child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, text=True, bufsize=1)

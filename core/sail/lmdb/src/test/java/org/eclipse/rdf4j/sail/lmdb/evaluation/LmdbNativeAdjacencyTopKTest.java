@@ -68,6 +68,121 @@ class LmdbNativeAdjacencyTopKTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
 	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
 	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	void weightedExtremaShareWitnessedBoundsAcrossWorkerRanges() {
+		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,psoc,posc,ospc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var p = vf.createIRI("urn:p");
+			var q = vf.createIRI("urn:q");
+			var a = vf.createIRI("urn:A");
+			var b = vf.createIRI("urn:B");
+			connection.begin();
+			for (int i = 0; i < 8192; i++) {
+				// The first worker sees both witnessed extremes. All later pages are wider
+				// than the second worker's local winners, but narrower than the global pair.
+				boolean endpoint = i % 128 < 2;
+				// B is the first witnessed group on worker two. Its interior winners must still be
+				// refined, even though worker one's first group covers the entire page interval.
+				String prefix = switch (i) {
+				case 0 -> "0";
+				case 1 -> "9";
+				case 4321 -> "2";
+				case 4399 -> "7";
+				default -> endpoint ? (i % 2 == 0 ? "1" : "8") : "5";
+				};
+				var subject = vf.createIRI("urn:" + prefix + (10000 + i));
+				connection.add(subject, p, i == 4098 || i == 4321 || i == 4399 || i == 4500 ? b : a);
+				if (!endpoint || i < 2) {
+					connection.add(subject, q, p);
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String query = """
+					SELECT ?g (COUNT(?s) AS ?n) (MIN(?s) AS ?min) (MAX(?s) AS ?max) (SAMPLE(?s) AS ?sample)
+					{ ?s <urn:p> ?g ; <urn:q> ?v } GROUP BY ?g ORDER BY DESC(?n) LIMIT 2
+					""";
+			var rows = QueryResults.asList(connection.prepareTupleQuery(query).evaluate());
+			assertThat(rows).extracting(row -> row.getValue("g")).containsExactly(a, b);
+			assertThat(rows).extracting(row -> ((Literal) row.getValue("n")).longValue()).containsExactly(8062L, 4L);
+			assertThat(rows).extracting(row -> row.getValue("min").stringValue())
+					.containsExactly("urn:010000", "urn:214321");
+			assertThat(rows).extracting(row -> row.getValue("max").stringValue())
+					.containsExactly("urn:910001", "urn:714399");
+			var plan = connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(metric(plan, "adjacencyExtremaWorkersActual")).isEqualTo(2L);
+			assertThat(metric(plan, "adjacencyExtremaWorkerLabelsActual")).isLessThan(512L);
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbNativeWork.PARALLEL_STARTUP_COST_PROPERTY, value = "0")
+	@SetSystemProperty(key = LmdbNativeParallelPipelines.MIN_WORK_ESTIMATE_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
+	void weightedExtremaPruneUnwitnessedOutliers() {
+		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,psoc,posc,ospc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var p = vf.createIRI("urn:p");
+			var q = vf.createIRI("urn:q");
+			var a = vf.createIRI("urn:A");
+			var b = vf.createIRI("urn:B");
+			connection.begin();
+			for (int i = 0; i < 8192; i++) {
+				// Unwitnessed outliers widen the grouping pages. Interior winners must
+				// still be discovered on the witness pages which actually contain them.
+				boolean outlier = i % 128 < 2;
+				String prefix = switch (i) {
+				case 1177 -> "2";
+				case 6377 -> "7";
+				case 1183 -> "3";
+				case 6383 -> "6";
+				default -> outlier ? (i % 2 == 0 ? "0" : "9") : "5";
+				};
+				var subject = vf.createIRI("urn:" + prefix + (10000 + i));
+				connection.add(subject, p, (i & 7) == 7 ? b : a);
+				if (!outlier) {
+					connection.add(subject, q, p);
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String query = """
+					SELECT ?g (COUNT(?s) AS ?n) (MIN(?s) AS ?min) (MAX(?s) AS ?max) (SAMPLE(?s) AS ?sample)
+					{ ?s <urn:p> ?g ; <urn:q> ?v } GROUP BY ?g ORDER BY DESC(?n) LIMIT 2
+					""";
+			var rows = QueryResults.asList(connection.prepareTupleQuery(query).evaluate());
+			assertThat(rows).extracting(row -> row.getValue("g")).containsExactly(a, b);
+			assertThat(rows).extracting(row -> ((Literal) row.getValue("n")).longValue()).containsExactly(7040L, 1024L);
+			assertThat(rows).extracting(row -> row.getValue("min").stringValue())
+					.containsExactly("urn:211177", "urn:311183");
+			assertThat(rows).extracting(row -> row.getValue("max").stringValue())
+					.containsExactly("urn:716377", "urn:616383");
+			var plan = connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(metric(plan, "adjacencyExtremaWorkersActual")).isEqualTo(2L);
+			assertThat(metric(plan, "adjacencyExtremaWorkerLabelsActual")).isLessThan(4096L);
+			assertThat(metric(plan, "adjacencyExtremaWitnessPrunedActual")).isGreaterThan(4000L);
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbNativeWork.PARALLEL_STARTUP_COST_PROPERTY, value = "0")
+	@SetSystemProperty(key = LmdbNativeParallelPipelines.MIN_WORK_ESTIMATE_PROPERTY, value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.buildThreads", value = "1")
 	void weightedWinnerCanLoseBothWorkerRanges() {
 		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,psoc,posc,ospc")
 				.setNativeEvaluationEnabled(true)
@@ -121,6 +236,56 @@ class LmdbNativeAdjacencyTopKTest {
 			assertThat(metric(plan, "adjacencyExtremaWorkersActual")).isEqualTo(2L);
 			// Both bounds of each witnessed page are already owned by seeded extrema.
 			assertThat(metric(plan, "adjacencyExtremaWorkerLabelsActual")).isEqualTo(4L);
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void degreeTopKSkipsNonuniformPageTailsWithoutReadingWeights() throws IOException {
+		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI("urn:p");
+			connection.begin();
+			for (int group = 0; group < 8192; group++) {
+				var key = vf.createIRI("urn:group:" + group);
+				int weight = group == 0 ? 10 : 1 + group % 2;
+				for (int i = 0; i < weight; i++) {
+					connection.add(vf.createIRI("urn:subject:" + i), predicate, key);
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			long losingPages;
+			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+				var source = (NativeLmdbQuerySource) dataset;
+				try (var probe = source.newProbe();
+						var view = probe.adjacency(source.idOf(predicate), false);
+						var pages = view.openPageCursor()) {
+					losingPages = view.pageCount() - 1;
+					assertThat(losingPages).isGreaterThanOrEqualTo(7);
+					assertThat(pages.advance()).isTrue();
+					assertThat(pages.headerMaxRowDegree()).isEqualTo(10);
+					while (pages.advance()) {
+						assertThat(pages.headerMaxRowDegree()).isEqualTo(2);
+						assertThat(pages.quadCount()).isLessThan(2L * pages.rowCount());
+					}
+				}
+			}
+			var query = connection.prepareTupleQuery(
+					"SELECT ?g (COUNT(?s) AS ?n) { ?s <urn:p> ?g } GROUP BY ?g ORDER BY DESC(?n) LIMIT 1");
+			assertThat(QueryResults.asList(query.evaluate())).singleElement().satisfies(result -> {
+				assertThat(result.getValue("g").stringValue()).isEqualTo("urn:group:0");
+				assertThat(((Literal) result.getValue("n")).longValue()).isEqualTo(10);
+			});
+			var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(metric(plan, "adjacencyDegreePagesSkippedActual")).isEqualTo(losingPages);
+			assertThat(metric(plan, "adjacencyDegreeBoundaryReadsAvoidedActual")).isEqualTo(losingPages);
 		} finally {
 			repository.shutDown();
 		}
@@ -217,6 +382,38 @@ class LmdbNativeAdjacencyTopKTest {
 					}
 				}
 			}
+			String countOnly = """
+					SELECT ?g (COUNT(?s) AS ?n)
+					{ ?s <urn:p> ?g ; <urn:q> ?v } GROUP BY ?g ORDER BY DESC(?n) LIMIT 2
+					""";
+			var counts = QueryResults.asList(connection.prepareTupleQuery(countOnly).evaluate());
+			assertThat(counts).extracting(row -> row.getValue("g")).containsExactly(x, y);
+			assertThat(counts).extracting(row -> ((Literal) row.getValue("n")).longValue())
+					.containsExactly(4095L * 5 + extraContexts * 2L, 4095L * 2);
+			var sliced = connection.prepareTupleQuery(countOnly.replace("LIMIT 2", "OFFSET 1 LIMIT 1"));
+			assertThat(QueryResults.asList(sliced.evaluate())).containsExactly(counts.get(1));
+			var optional = connection
+					.prepareTupleQuery(countOnly.replace("; <urn:q> ?v", ". OPTIONAL { ?s <urn:q> ?v }"));
+			assertThat(QueryResults.asList(optional.evaluate()))
+					.extracting(row -> ((Literal) row.getValue("n")).longValue())
+					.containsExactly(4095L * 5 + extraContexts * 2L + 2L, 4095L * 2);
+			assertThat(metric(optional.explain(Explanation.Level.Telemetry).toGenericPlanNode(),
+					"adjacencyWeightedCountWorkersActual")).isNull();
+			var direct = connection.prepareTupleQuery(countOnly)
+					.explain(Explanation.Level.Telemetry)
+					.toGenericPlanNode();
+			assertThat(metric(direct, "adjacencyWeightedCountWorkersActual")).isEqualTo(2L);
+			assertThat(metric(direct, "adjacencyWeightedCountGroupsActual")).isEqualTo(2L);
+			assertThat(metric(direct, "adjacencyWeightedCountPagesActual")).isPositive();
+			assertThat(metric(direct, "adjacencyWeightedCountRowsActual")).isGreaterThanOrEqualTo(8192L);
+			for (var other : new String[] { countOnly.replace("COUNT(?s)", "COUNT(DISTINCT ?s)"),
+					countOnly.replace("DESC(?n)", "ASC(?n)") }) {
+				var ordinary = connection.prepareTupleQuery(other).explain(Explanation.Level.Telemetry);
+				assertThat(metric(ordinary.toGenericPlanNode(), "adjacencyWeightedCountWorkersActual")).isNull();
+			}
+			assertThat(metric(direct, "adjacencyExtremaWorkersActual")).isNull();
+			assertThat(metric(direct, "nativeIrParallelExchangeRowsActual")).isNull();
+			assertThat(memory.usedBytes()).isZero();
 			String query = """
 					SELECT ?g (COUNT(?s) AS ?n) (MIN(?s) AS ?min) (MAX(?s) AS ?max) (SAMPLE(?s) AS ?sample)
 					{ ?s <urn:p> ?g ; <urn:q> ?v } GROUP BY ?g ORDER BY DESC(?n) LIMIT 2
@@ -242,6 +439,10 @@ class LmdbNativeAdjacencyTopKTest {
 			try (var competing = memory.openQuery();
 					var pressure = competing.reserveIfAvailable(memory.maxBytes() - (256L << 10))) {
 				assertThat(pressure).isNotNull();
+				var ordinary = connection.prepareTupleQuery(countOnly);
+				assertThat(QueryResults.asList(ordinary.evaluate())).isEqualTo(counts);
+				assertThat(metric(ordinary.explain(Explanation.Level.Telemetry).toGenericPlanNode(),
+						"adjacencyWeightedCountWorkersActual")).isNull();
 				var fallback = connection.prepareTupleQuery(query);
 				assertThat(QueryResults.asList(fallback.evaluate()))
 						.extracting(row -> ((Literal) row.getValue("n")).longValue())
@@ -641,6 +842,11 @@ class LmdbNativeAdjacencyTopKTest {
 					.contains("physical-group-top-k", "spill");
 			assertThat(invocations).hasValue(32);
 			assertThat(memory.usedBytes()).isZero();
+			assertThat(connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toJson())
+					.contains("orderedTopK")
+					.doesNotContain("orderedFullSort");
+			assertThat(invocations).hasValue(64);
+			assertThat(memory.usedBytes()).isZero();
 		} finally {
 			LmdbNativeHashJoin.queryMemoryOverride = previous;
 			FunctionRegistry.getInstance().remove(orderKey);
@@ -726,6 +932,9 @@ class LmdbNativeAdjacencyTopKTest {
 						.containsExactlyInAnyOrder("resource", "count", "sample"));
 			}
 			assertBoundedExecution(trace, "physical-group-top-k", "physical grouped TopK");
+			assertThat(connection.prepareTupleQuery(query + " OFFSET 3 LIMIT 10")
+					.explain(Explanation.Level.Telemetry)
+					.toJson()).contains("orderedTopK").doesNotContain("orderedFullSort");
 		} finally {
 			repository.shutDown();
 			restoreProperty(property, previous);
@@ -793,6 +1002,9 @@ class LmdbNativeAdjacencyTopKTest {
 			assertThat(bounded).allSatisfy(row -> assertThat(((Literal) row.getValue("count")).longValue())
 					.isEqualTo(outgoingDistinct ? 1 : 3));
 			assertBoundedExecution(trace, "adjacency-group-top-k", "adjacency grouped TopK");
+			assertThat(connection.prepareTupleQuery(boundedQuery)
+					.explain(Explanation.Level.Telemetry)
+					.toJson()).contains("orderedTopK").doesNotContain("orderedFullSort");
 		} finally {
 			repository.shutDown();
 			restoreProperty(property, previous);

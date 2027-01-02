@@ -58,6 +58,32 @@ class LmdbAdjacencyOverlaySetReplaceRangeTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
+	void visibleRowUsesOnlyTheRelevantHistory(boolean blocks) {
+		var first = generation(7, new long[] { key(1), key(2) });
+		var middle = generation(8, new long[] { key(3) });
+		var latest = generation(9, new long[] { key(2), key(4) });
+		when(first.rowIndex(key(2), PLANE, PREDICATE)).thenReturn(1);
+		when(first.rowIndex(key(4), PLANE, PREDICATE)).thenReturn(-1);
+		when(middle.rowIndex(key(2), PLANE, PREDICATE)).thenReturn(-1);
+		when(middle.rowIndex(key(4), PLANE, PREDICATE)).thenReturn(-1);
+		when(latest.handleAt(0)).thenReturn(LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE);
+		var versions = overlays(blocks, first, middle, latest);
+		try {
+			int visible = versions.visibleGenerations(8);
+			assertThat(versions.visibleRow(key(1), PLANE, PREDICATE, 0)).isNegative();
+			assertThat(versions.visibleRow(key(1), PLANE, PREDICATE, visible)).isZero();
+			assertThat(versions.visibleRow(key(2), PLANE, PREDICATE, visible)).isEqualTo(1);
+			assertThat(versions.visibleRow(key(3), PLANE, PREDICATE, visible)).isEqualTo(1L << 32);
+			assertThat(versions.visibleRow(key(4), PLANE, PREDICATE, visible)).isNegative();
+			assertThat(versions.visibleRow(key(2), PLANE, PREDICATE, 3)).isEqualTo(2L << 32);
+			verify(middle, never()).rowIndex(key(1), PLANE, PREDICATE);
+		} finally {
+			versions.release();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	void suffixAccountingUsesOnlyLatestRows(boolean blocks) {
 		System.setProperty(BLOCKS, Boolean.toString(blocks));
 		var old = generation(7, new long[] { key(1), key(2), key(3) });

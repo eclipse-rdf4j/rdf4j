@@ -36,6 +36,36 @@ If a compile is pending, disabled, under threshold, fails, or cannot be instanti
 
 The interpreter implements the same `JaninoKernel` bind/fill contract by walking the IR. `kernelInterpreter.enabled` defaults true; `kernelInterpreter.warmup` also defaults true and allows an interpreter route to serve when Janino is pending or unavailable. Interpreter support is explicit: unsupported node kinds, `PARTITIONED_GROUPS` aggregate state, non-pull-safe resumable producers, or unsupported terminals decline. For unordered resumable row pipelines the interpreter can pull on downstream demand; blocking ORDER BY remains materialized. The interpreter is not an all-query generic evaluator and it does not make an unsupported IR shape eligible.
 
+### Unicode masks in incoming scans
+
+For a pure filter on an incoming object, the planner can derive required features from a constant
+needle. For example, `CONTAINS(STR(?o), "AЖ߆")` requires both ordered pairs `AЖ` and `Ж߆`.
+The first pair can be common while the second rules out an entire shard. A dot in a supported
+regex breaks the pair sequence. An expression that changes the text needs its own proof.
+
+1. Test the shard's high-byte and scalar masks for eligible code points, then its 16 KiB
+   mask of adjacent pairs when available. A miss skips at most the remainder of the shard.
+2. On surviving 64-page groups, check the 256-byte scalar hash and the applicable band
+   summaries. The pair mask belongs to the shard. Group boundaries can move after a fold,
+   so shared spans must respect both original and current boundaries.
+3. Within a surviving group, inspect page bands and the slices whose band layout is known.
+   A missing bit rejects only the extent for which the index has complete evidence.
+   A hit can be a hash collision or involve different strings. Surviving rows still need
+   the original filter unless an independent exact membership proof is available.
+
+The probe stores distinct scalar and ordered-pair hashes once. Scalar bands start at U+0400.
+Pairs can include ASCII. For eligible generated incoming projections Janino embeds up to
+64 probe words per site. It combines bits that share a word and tests them with constant
+offsets and masks. The query worker checks the ordered probe words and expression shape
+before accepting the generated test. The generated class borrows arrays for the duration
+of the call. Snapshot identity, dictionary IDs and exact matchers stay with the worker.
+Larger probes can still use the shared page program.
+
+For a positive `FILTER`, an absent branch of `AND` rejects that span. Both branches of
+`OR` must prove absence, so the second branch only needs to check the prefix rejected
+by the first. These rules also preserve errors that would prevent a row passing a filter.
+They cannot establish the projected Boolean value or justify complementing a candidate set.
+
 ## Separately gated lowering seams
 
 The following controls are read at lowering/strategy boundaries. Defaults are from the current source, not a claim that every seam is used by every query.

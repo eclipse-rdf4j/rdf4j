@@ -75,6 +75,10 @@ final class RowState implements LmdbNativeSlotReader {
 	boolean encounterOrderRequired;
 	/** A reducer observes the original scan direction even when it can consume grouped rows. */
 	boolean preserveScanDirection;
+	/** Ordinary scan openers must not silently retry the competing lexical access path. */
+	PatternPlan pricedLexicalPattern;
+	/** Only shared during synchronous proposal pricing, never between candidate opens or worker rows. */
+	LmdbNativeHashJoin.KernelPricing kernelPricing;
 	NativeRowDemand demand = NativeRowDemand.ALL;
 	private long demandRowsConsumed;
 	/** The root result consumer reads this carrier without binding or nesting other operators on it. */
@@ -149,6 +153,9 @@ final class RowState implements LmdbNativeSlotReader {
 		if (source instanceof SyntheticValueSource synthetic && synthetic.executionContext() != null) {
 			this.properties = synthetic.executionContext().properties;
 			this.memoryScope = synthetic.executionContext().memoryScope();
+			if (telemetryTarget != null) {
+				synthetic.executionContext().observeDictionary(telemetryTarget);
+			}
 		} else {
 			this.properties = null;
 			this.memoryScope = new LmdbNativeQueryMemoryScope();

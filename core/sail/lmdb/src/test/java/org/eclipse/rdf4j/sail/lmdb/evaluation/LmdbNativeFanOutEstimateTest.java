@@ -73,6 +73,31 @@ class LmdbNativeFanOutEstimateTest {
 	}
 
 	@Test
+	void staticEstimateSkipsDegreeUntilRuntimeBindingRequiresIt() {
+		NativeSlotLayout layout = new NativeSlotLayout(Map.of("subject", 0, "object", 1), null);
+		layout.freeze(List.of("subject", "object"));
+		FanOutSource source = new FanOutSource(7L, 3D, 5D, OptionalLong.of(11L));
+		RowState row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, UNKNOWN);
+		row.recomputeBoundMask();
+
+		PatternPlan fixed = new PatternPlan(Term.constant(42L), Term.constant(7L), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 100D);
+		assertThat(fixed.estimate(row)).isEqualTo(100D);
+		assertThat(source.degreeCalls).isZero();
+
+		row.slots[0] = 42L;
+		row.recomputeBoundMask();
+		assertThat(pattern(7L, 100D).estimate(row)).isEqualTo(11D);
+		assertThat(source.degreeCalls).isOne();
+
+		PatternPlan unpriced = new PatternPlan(Term.constant(42L), Term.constant(7L), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, Double.NaN);
+		assertThat(unpriced.estimate(row)).isEqualTo(11D);
+		assertThat(source.degreeCalls).isEqualTo(2);
+	}
+
+	@Test
 	void materializedRowPrefersExactAdjacencyDegree() {
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("subject", 0, "object", 1), null);
 		layout.freeze(List.of("subject", "object"));
@@ -126,6 +151,7 @@ class LmdbNativeFanOutEstimateTest {
 		private final double bySubject;
 		private final double byObject;
 		private final OptionalLong exactDegree;
+		private int degreeCalls;
 
 		private final long entries;
 		private double nodeDegreeBySubject = Double.NaN;
@@ -167,6 +193,7 @@ class LmdbNativeFanOutEstimateTest {
 
 		@Override
 		public OptionalLong exactDegree(long predicate, long key, boolean bySubject) {
+			degreeCalls++;
 			return predicate == this.predicate && key == 42L && bySubject ? exactDegree : OptionalLong.empty();
 		}
 

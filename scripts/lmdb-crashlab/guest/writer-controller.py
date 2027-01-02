@@ -93,7 +93,9 @@ def main():
         log.write("guest_writer_controller_start\n")
         java = "/usr/bin/java"
         main_class = "org.eclipse.rdf4j.sail.lmdb.LmdbCrashRecoveryTest$CrashWriterMain"
-        command = [java, "-cp", CP, main_class, "/mnt/crash-data/store", "NONE", "10485760"]
+        probe = Path(__file__).resolve().parents[2] / "java-vector-option.sh"
+        vector = subprocess.check_output(["sh", probe, java], text=True).split()
+        command = [java, *vector, "-cp", CP, main_class, "/mnt/crash-data/store", "NONE", "10485760"]
         log.write("baseline_command=" + json.dumps(command) + "\n")
         baseline = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, text=True, bufsize=1)
@@ -117,7 +119,7 @@ def main():
             record("BASELINE_STORE_CLOSED", exit_code=code)
 
             post_class = "org.eclipse.rdf4j.sail.lmdb.CrashPostBaselineWriterMain"
-            post_command = [java, "-cp", CP, post_class, "/mnt/crash-data/store"]
+            post_command = [java, *vector, "-cp", CP, post_class, "/mnt/crash-data/store"]
             log.write("post_baseline_command=" + json.dumps(post_command) + "\n")
             post = subprocess.Popen(post_command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, text=True, bufsize=1)

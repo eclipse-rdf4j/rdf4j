@@ -21,7 +21,10 @@ import java.util.Arrays;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.GraphScope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
 @Experimental
 final class MultiJoinPlan implements SlotPlan {
@@ -127,7 +130,56 @@ final class MultiJoinPlan implements SlotPlan {
 			}
 			return cursor;
 		}
-		return openChain(derivedPlan(row), children.length, row);
+		OrderedPlan plan = derivedPlan(row);
+		// Only the complete serial chain owns screens. Never reopen one per suffix or partition.
+		boolean screenable = filters.length != 0 && children.length > 1
+				&& !row.encounterOrderRequired && !row.directLmdbSweep && !row.hashedExpressionDomains
+				&& LmdbNativeStructuralPlan.cleanInput(row);
+		return openChain(plan, children.length, row, screenable);
+	}
+
+	// Find the pattern that originally bound this object, even if the filter was scheduled later.
+	// Fully bound VALUES can supply a subject, but cannot certify the filtered object's origin.
+	private static PatternPlan membershipProducer(SlotPlan[] order, int depth, long mask) {
+		if (Long.bitCount(mask) != 1) {
+			return null;
+		}
+		long prefix = 0;
+		for (int i = 0; i <= depth; i++) {
+			if (order[i] instanceof ValuesPlan values && values.bindsAllSlotsEveryRow
+					&& (values.producedMask() & mask) == 0) {
+				prefix |= values.producedMask();
+				continue;
+			}
+			if (!(order[i] instanceof PatternPlan producer)) {
+				return null;
+			}
+			if ((producer.producedMask() & mask) != 0) {
+				if (producer.p.hasSlot() && !producer.p.isConstant()) {
+					// Only a fresh object and predicate from this mandatory, subject-bound occurrence.
+					return producer.o.hasSlot() && mask == (1L << producer.o.slot)
+							&& producer.s.hasSlot() && !producer.s.isConstant() && !producer.o.isConstant()
+							&& (prefix & (1L << producer.s.slot)) != 0 && (prefix & (1L << producer.p.slot)) == 0
+							&& !producer.hasRepeatedSlot() && producer.range == null && !producer.namedContextScope
+							&& !producer.contexts.isFixed() && !producer.c.hasSlot() && !producer.c.isConstant()
+									? producer
+									: null;
+				}
+				if (!LmdbNativeValueRunExtrema.unrestricted(producer) || mask != (1L << producer.o.slot)) {
+					return null;
+				}
+				// Preserve the existing mandatory peer probe before the last join. A missing
+				// position is unknown and the suffix still checks every edge.
+				if (i == depth && i + 2 == order.length && order[i + 1] instanceof PatternPlan peer
+						&& LmdbNativeValueRunExtrema.unrestricted(peer) && producer.o.slot == peer.o.slot
+						&& peer.s.hasSlot() && (prefix & (1L << peer.s.slot)) != 0) {
+					return peer;
+				}
+				return producer.s.hasSlot() && (prefix & (1L << producer.s.slot)) != 0 ? producer : null;
+			}
+			prefix |= producer.producedMask();
+		}
+		return null;
 	}
 
 	@Override
@@ -151,6 +203,125 @@ final class MultiJoinPlan implements SlotPlan {
 	LmdbNativeStrategyProposal<BatchCursor> proposeBatch(RowState row, int capacity, boolean forced) {
 		LmdbNativeStrategyProposal<BatchCursor> mergeJoin = LmdbNativeMergeJoin.propose(this, row, capacity);
 		return mergeJoin != null ? mergeJoin : LmdbNativeHashJoin.propose(this, row, capacity, forced);
+	}
+
+	// A resident estimate may break a close tie for an unrestricted, fixed-graph inner join.
+	// Keep it on this specialization only. Another graph, binding or revision needs a new estimate.
+	record IncomingPair(MultiJoinPlan plan, double steps, double visits) {
+	}
+
+	IncomingPair preferSelectiveIncoming(RowState row) {
+		if (children.length != 2 || filters.length != 1
+				|| !(children[0] instanceof PatternPlan peer)
+				|| !(children[1] instanceof PatternPlan labels)) {
+			return null;
+		}
+		var filter = filters[0];
+		var proof = filter.filter.capabilities();
+		if (proof.fixedPlacement() || proof.requiresCompleteReads() || proof.correlationReads() != filter.mask
+				|| !Double.isFinite(labels.staticEstimate) || !Double.isFinite(peer.staticEstimate)
+				|| peer.staticEstimate <= 0 || labels.staticEstimate < peer.staticEstimate
+				|| labels.staticEstimate - peer.staticEstimate > Math.max(1D, peer.staticEstimate / 64D)
+				|| labels.namedContextScope != peer.namedContextScope
+				|| !sameGraphArm(peer) || !sameGraphArm(labels) || labels.c.constant != peer.c.constant
+				|| labels.c.slot != peer.c.slot || labels.s.slot != peer.s.slot || labels.o.slot == peer.o.slot
+				|| labels.p.constant == peer.p.constant || filter.mask != 1L << labels.o.slot
+				|| !LmdbNativeLexicalCandidates.Start.unrestricted(row) || !LmdbNativeStructuralPlan.cleanInput(row)
+				|| !canReorderForLowering(row, 0) || proof.effects() != EffectClass.PURE) {
+			return null;
+		}
+		var anchors = LmdbNativeLexicalCandidates.anchors(filter.filter, labels.o.slot);
+		var recipe = anchors == null ? null : anchors.soleRecipe();
+		var metadata = recipe == null ? null : row.source.accessMetadata();
+		if (metadata == null || metadata.scope() == null) {
+			return null;
+		}
+		var quote = metadata.residentResidualPosting(labels.p.constant, recipe.needle(),
+				recipe.mode() == LmdbNativeStringMatcher.CaseMode.LOWER);
+		if (quote == null || !LmdbNativeLexicalCandidates.boundedPosting(quote, row)) {
+			return null;
+		}
+		// Match the residual branch of LmdbNativeKernelHooks.pageProgram. A necessary
+		// anchor alone does not give structural masks or a scalar string tree a posting driver.
+		var scalar = filter.filter.scalarBinding();
+		if (row.pageProgram != null || scalar != null && scalar.tree() != null && !scalar.tree().strings().isEmpty()
+				|| LmdbNativePagePredicate.compile(filter.filter, labels.o.slot) != null
+				|| LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(filter.filter),
+						labels.o.slot) != null) {
+			return null;
+		}
+		long rows = labels.population.predicateRows();
+		long objects = row.source.adjacencyKeyDomainCardinality(labels.p.constant, false).orElse(0);
+		long tags = peer.population.predicateRows();
+		long subjects = row.source.adjacencyKeyDomainCardinality(peer.p.constant, true).orElse(0);
+		if (objects <= 0 || subjects <= 0 || rows < objects || tags < subjects
+				|| quote.maximumIds() > objects / 8 || quote.searchSteps() > objects) {
+			return null;
+		}
+		// Even concentrated fan-out must leave substantial headroom over scanning the peer.
+		double visits = quote.maximumIds() * (double) (rows - objects + 1) * (tags - subjects + 1);
+		double steps = (double) quote.searchSteps() + quote.smallListEntries() + quote.minimumReads();
+		if (visits + steps >= Math.min(subjects, peer.staticEstimate) / 8D) {
+			return null;
+		}
+		var early = new MaskedFilter(filter.filter, filter.mask, filter.adaptive, 0);
+		var plan = new MultiJoinPlan(new SlotPlan[] { labels, peer }, new MaskedFilter[] { early });
+		return new IncomingPair(plan, steps, visits);
+	}
+
+	// For two incoming patterns on one filtered object, switching the driver preserves the
+	// joined bag before the final mandatory probe. Cost only the first expansion from
+	// resident directory counts. Neither the estimates nor the resulting order are cached.
+	private static boolean preferIncomingPeer(RowState row, PatternPlan first, PatternPlan peer, PatternPlan tail,
+			LmdbNativeStringMatcher.Recipe recipe) {
+		if (!first.s.hasSlot() || !first.o.hasSlot() || !peer.s.hasSlot() || !peer.o.hasSlot()
+				|| first.o.slot != peer.o.slot || first.s.slot == peer.s.slot || first.p.constant == peer.p.constant
+				|| !tail.s.hasSlot() || tail.s.slot != peer.s.slot || !tail.o.hasSlot()
+				|| (tail.producedMask() & first.producedMask()) != 0) {
+			return false;
+		}
+		var metadata = row.source.accessMetadata();
+		if (metadata == null || metadata.scope() == null) {
+			return false;
+		}
+		boolean lower = recipe.mode() == LmdbNativeStringMatcher.CaseMode.LOWER;
+		long localObjects = row.source.adjacencyKeyDomainCardinality(first.p.constant, false).orElse(0);
+		// Leave the existing bounded reverse lookup in charge when the driver has little excess fan-out.
+		if (localObjects <= 0 || first.population.predicateRows() < localObjects
+				|| first.population.predicateRows()
+						- localObjects < LmdbNativeLexicalCandidates.PageCandidates.MAX_SUBJECTS) {
+			return false;
+		}
+		var local = metadata.residentResidualPosting(first.p.constant, recipe.needle(), lower);
+		var other = metadata.residentResidualPosting(peer.p.constant, recipe.needle(), lower);
+		if (local == null || other == null || !LmdbNativeLexicalCandidates.boundedPosting(other, row)) {
+			return false;
+		}
+		long objects = row.source.adjacencyKeyDomainCardinality(peer.p.constant, false).orElse(0);
+		long rows = peer.population.predicateRows();
+		if (objects <= 0 || rows < objects || other.maximumIds() < 0) {
+			return false;
+		}
+		// Mean fan-out misses hot objects. For k distinct candidates, Cauchy bounds their excess
+		// neighbors by sqrt(k * sum((degree - 1)^2)). Use the incoming peer's resident moment only.
+		var request = new StorageRequest(UNKNOWN, peer.p.constant, UNKNOWN, UNKNOWN, false,
+				GraphScope.QUADS, null, null);
+		long squares = metadata.exactDegreeSquareSum(request).orElse(-1L);
+		if (squares < rows || squares == Long.MAX_VALUE || squares - rows < rows - objects) {
+			return false;
+		}
+		long excessSquares = (squares - rows) - (rows - objects);
+		double candidates = other.maximumIds();
+		double expansion = candidates + Math.sqrt(candidates * excessSquares);
+		return expansion + other.smallListEntries() + other.searchSteps() + other.minimumReads() < local.maximumIds()
+				/ 4D;
+	}
+
+	private static boolean sameGraphArm(PatternPlan pattern) {
+		return pattern.p.isConstant() && !pattern.p.hasSlot() && pattern.s.hasSlot() && !pattern.s.isConstant()
+				&& pattern.o.hasSlot() && !pattern.o.isConstant() && pattern.c.isConstant() && pattern.c.constant > 0
+				&& !pattern.contexts.isFixed() && !pattern.hasRepeatedSlot() && pattern.range == null
+				&& pattern.statementOrder == null;
 	}
 
 	/** The ordered physical children and filter placement for the given entry row, memoized per bound-slot mask. */
@@ -179,6 +350,12 @@ final class MultiJoinPlan implements SlotPlan {
 	 */
 	OrderedPlan derivedPlanForLowering(RowState row, long guaranteedMask) {
 		long initialBoundMask = row.boundMask() | guaranteedMask;
+		if (initialBoundMask == 0 && children.length == 3 && filters.length == 1) {
+			var lexical = lexicalOrder(row);
+			if (lexical != null) {
+				return lexical;
+			}
+		}
 		long loweringOnlyMask = guaranteedMask & ~row.boundMask();
 		OrderedPlan incumbent = derive(initialBoundMask, false);
 		if (children.length < 2 || loweringOnlyMask == 0L && !pricesCorrelatedStar(row, initialBoundMask)
@@ -186,6 +363,63 @@ final class MultiJoinPlan implements SlotPlan {
 			return incumbent;
 		}
 		return costedLoweringOrder(row, initialBoundMask, incumbent);
+	}
+
+	private OrderedPlan lexicalOrder(RowState row) {
+		if (!(children[0] instanceof PatternPlan first) || !(children[1] instanceof PatternPlan second)
+				|| !(children[2] instanceof PatternPlan third) || !first.plainPredicate() || !second.plainPredicate()
+				|| !third.plainPredicate() || !LmdbNativeLexicalCandidates.Start.unrestricted(row)
+				|| !LmdbNativeStructuralPlan.cleanInput(row) || !canReorderForLowering(row, 0)) {
+			return null;
+		}
+		boolean domain = second.o.isConstant();
+		int slot = domain ? third.o.slot : first.o.slot;
+		var filter = filters[0];
+		var proof = filter.filter.capabilities();
+		if (slot < 0 || filter.mask != 1L << slot || proof.correlationReads() != filter.mask
+				|| proof.fixedPlacement() || proof.effects() != EffectClass.PURE || proof.requiresCompleteReads()
+				|| proof.requiresQueryScope()) {
+			return null;
+		}
+		var anchors = LmdbNativeLexicalCandidates.anchors(filter.filter, slot);
+		var recipe = anchors == null ? null : anchors.soleRecipe();
+		if (recipe == null) {
+			return null;
+		}
+		if (domain) {
+			return preferLearnedDomain(row, first, second, third, recipe)
+					? placeFilters(new SlotPlan[] { second, third, first }, 0, 0)
+					: null;
+		}
+		return filter.plannedDepth <= 0 && preferIncomingPeer(row, first, second, third, recipe)
+				? placeFilters(new SlotPlan[] { second, first, third }, 0, 0)
+				: null;
+	}
+
+	// A near tie can put an unrestricted sibling before the constant-object domain. Only a
+	// domain driver can share the learned reverse screen. This quote changes order only:
+	// SubjectRestriction still rechecks the pinned pages, budget and actual expansion.
+	private boolean preferLearnedDomain(RowState row, PatternPlan peer, PatternPlan driver, PatternPlan labels,
+			LmdbNativeStringMatcher.Recipe recipe) {
+		if (!driver.s.hasSlot() || peer.s.slot != driver.s.slot || labels.s.slot != driver.s.slot
+				|| driver.o.hasSlot() || !peer.o.hasSlot() || !labels.o.hasSlot()
+				|| peer.o.slot == labels.o.slot
+				|| !Double.isFinite(peer.staticEstimate) || !Double.isFinite(driver.staticEstimate)
+				|| !Double.isFinite(labels.staticEstimate) || labels.staticEstimate <= 0
+				|| !LmdbNativeLexicalCandidates.SubjectRestriction.largeEnough((int) driver.staticEstimate)
+				|| Math.abs(driver.staticEstimate - peer.staticEstimate) > peer.staticEstimate / 64D
+				|| !LmdbNativeLexicalCandidates.SubjectRestriction.eligible(row)
+				|| !LmdbNativeLexicalCandidates.pairRecipe(recipe)) {
+			return false;
+		}
+		long key = LmdbNativeLexicalCandidates.pairKey(LmdbNativeStructuralFilter.tryCreate(
+				LmdbNativeStructuralPlan.inspect(filters[0].filter), labels.o.slot));
+		if (key == 0) {
+			return false;
+		}
+		var work = row.source.estimatedTrigramWork(labels.p.constant, key);
+		return work.covered() == 1 && work.rejected() > 0 && work.rejected() <= 1
+				&& (1 - work.rejected()) * labels.staticEstimate < driver.staticEstimate / 8D;
 	}
 
 	// At top level only reconsider an unrestricted, correlated edge pair followed by an independent third arm.
@@ -334,18 +568,66 @@ final class MultiJoinPlan implements SlotPlan {
 	 * filters assigned to those depths. {@code upToExclusive == children.length} is the full plan.
 	 */
 	RowCursor openChain(OrderedPlan plan, int upToExclusive, RowState row) throws IOException {
+		return openChain(plan, upToExclusive, row, false);
+	}
+
+	private RowCursor openChain(OrderedPlan plan, int upToExclusive, RowState row, boolean screenable)
+			throws IOException {
 		if (row.runtimePlan != null) {
 			row.runtimePlan.actualOrder(plan.order);
 		}
 		SlotPlan[] ordered = plan.order;
+		FilterCursor.JoinedPosting screen = null;
+		if (screenable && !row.remainingDemand().bounded()) {
+			for (int f = 0; f < filters.length; f++) {
+				if (plan.filterDepth[f] == 1) {
+					screen = FilterCursor.JoinedPosting.prepare(filters[f], plan);
+					if (screen != null && absentRequiredLanguage(plan, row)) {
+						return EmptyCursor.INSTANCE;
+					}
+					break;
+				}
+			}
+		}
 		RowCursor cursor = openFirst(ordered[0], plan.filterDepth, row);
 		long leftProduced = ordered[0].producedMask();
 		for (int i = 1; i < upToExclusive; i++) {
 			cursor = new JoinCursor(cursor, ordered[i], row, leftProduced);
-			cursor = applyFilters(cursor, plan.filterDepth, i, row);
+			cursor = applyFilters(cursor, plan.filterDepth, i, row, screenable ? ordered : null,
+					i == 1 ? screen : null);
 			leftProduced |= ordered[i].producedMask();
 		}
 		return cursor;
+	}
+
+	// JoinedPosting proved that the second pattern introduces the label. Only skip a
+	// mandatory chain of plain patterns and pure filters, before opening any cursor.
+	private boolean absentRequiredLanguage(OrderedPlan plan, RowState row) throws IOException {
+		var labels = (PatternPlan) plan.order[1];
+		LmdbNativePagePredicate.TagEquality required = null;
+		for (var condition : filters) {
+			var proof = condition.filter.capabilities();
+			if (proof.effects() != EffectClass.PURE || !proof.replaySafe() || proof.fixedPlacement()) {
+				return false;
+			}
+			if (condition.mask == (1L << labels.o.slot)
+					&& LmdbNativePagePredicate.requiredLanguage(condition.filter,
+							labels.o.slot) instanceof LmdbNativePagePredicate.TagEquality equality) {
+				required = equality;
+			}
+		}
+		if (required == null) {
+			return false;
+		}
+		for (int i = 2; i < plan.order.length; i++) {
+			if (!(plan.order[i] instanceof PatternPlan pattern) || !pattern.plainPredicate()) {
+				return false;
+			}
+		}
+		try (var lookup = row.source.newProbe(row.cursorCancellation());
+				var view = lookup.adjacency(labels.p.constant, false)) {
+			return view != null && LmdbNativeLexicalCandidates.languageGuard(view, required, row).absent();
+		}
 	}
 
 	/** Only the first scheduled predicate can move into the producer without crossing another filter. */
@@ -414,9 +696,25 @@ final class MultiJoinPlan implements SlotPlan {
 	}
 
 	RowCursor applyFilters(RowCursor cursor, int[] filterDepth, int depth, RowState row) {
+		return applyFilters(cursor, filterDepth, depth, row, null, null);
+	}
+
+	private RowCursor applyFilters(RowCursor cursor, int[] filterDepth, int depth, RowState row, SlotPlan[] order,
+			FilterCursor.JoinedPosting screen) {
 		for (int i = 0; i < filterDepth.length; i++) {
 			if (filterDepth[i] == depth) {
-				cursor = new FilterCursor(cursor, filters[i].filter, row);
+				var filtered = new FilterCursor(cursor, filters[i].filter, row);
+				// Only the first scheduled filter may sample the original join cursor.
+				filtered.joinedPosting = screen;
+				screen = null;
+				if (order != null) {
+					filtered.membershipLabels = membershipProducer(order, depth, filters[i].mask);
+					if (filtered.joinedPosting == null && cursor instanceof JoinCursor join
+							&& !row.remainingDemand().bounded()) {
+						filtered.joinedPosting = FilterCursor.JoinedPosting.boundNeedle(filters[i], join);
+					}
+				}
+				cursor = filtered;
 			}
 		}
 		return cursor;
@@ -1455,6 +1753,8 @@ final class JoinCursor implements FactorizedRowCursor {
 	int patternBatchCapacityRows;
 	int patternBatchRows;
 	int patternBatchPosition;
+	long patternBatchVersion;
+	long nextPostingObject;
 	int patternScalarRows;
 	boolean patternBatchRefused;
 	int patternMark = -1;
@@ -1534,6 +1834,7 @@ final class JoinCursor implements FactorizedRowCursor {
 			// A long run of left rows with empty right sides spins here without emitting; the consumer's per-row
 			// polls never fire then, so this loop needs its own poll point (M0 poll-coverage pattern).
 			LmdbNativeProbeDeadline.poll(++probePollTick);
+			row.cancellation.poll(probePollTick);
 			if (patternRightActive) {
 				if (nextPatternRight()) {
 					if (capturingReplay) {
@@ -1616,7 +1917,10 @@ final class JoinCursor implements FactorizedRowCursor {
 				return null;
 			}
 			if (!pathMemoInitialized) {
-				pathMemo = replaySlots == null ? PathResultMemo.tryCreate((PathPlan) right, row) : null;
+				PathPlan path = (PathPlan) right;
+				pathMemo = replaySlots == null && PathResultMemo.enclosing(path, row) == null
+						? PathResultMemo.tryCreate(path, row)
+						: null;
 				pathMemoInitialized = true;
 			}
 			return ((PathPlan) right).open(row, rightProbe, pathMemo);
@@ -1626,6 +1930,10 @@ final class JoinCursor implements FactorizedRowCursor {
 			if (memoized != null) {
 				return memoized;
 			}
+		}
+		if (!pathMemoInitialized && right instanceof JoinPlan nested && replaySlots == null) {
+			pathMemo = PathResultMemo.forNestedPath(nested, row);
+			pathMemoInitialized = true;
 		}
 		return right.open(row);
 	}
@@ -1647,7 +1955,11 @@ final class JoinCursor implements FactorizedRowCursor {
 			if (patternBatchMemory != null) {
 				long[] patternBatch = patternBatchMemory.values();
 				if (patternBatchPosition >= patternBatchRows) {
+					if (nextPostingObject > 0) {
+						seekPostingObject();
+					}
 					patternBatchRows = patternCursor.fill(patternBatch, patternBatchCapacityRows);
+					patternBatchVersion++;
 					patternBatchPosition = 0;
 					if (patternBatchRows == 0) {
 						return false;
@@ -1669,6 +1981,22 @@ final class JoinCursor implements FactorizedRowCursor {
 			if (bindPattern(quad, 0)) {
 				return true;
 			}
+		}
+	}
+
+	// After rolling back the last quad we can distinguish a bound subject from one
+	// introduced by that quad. Only direct bound rows guarantee unsigned (object,
+	// context) order. A refused seek leaves normal filling in charge.
+	private void seekPostingObject() {
+		long target = nextPostingObject;
+		nextPostingObject = 0;
+		long subject = patternRight.s.lookup(row.slots);
+		var current = patternCursor.current;
+		if (subject > 0 && patternRight.o.lookup(row.slots) == UNKNOWN && current != null
+				&& LmdbNativeValueRunExtrema.unrestricted(patternRight)
+				&& current.bufferedRows() == 0 && "direct".equals(current.getIndexName())
+				&& patternCursor.seekForward(subject, patternRight.p.constant, target, 0)) {
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalPostingSeeksActual", 1);
 		}
 	}
 
@@ -1706,6 +2034,7 @@ final class JoinCursor implements FactorizedRowCursor {
 
 	private void closePatternRight() {
 		patternRightActive = false;
+		nextPostingObject = 0;
 		patternBatchRows = 0;
 		patternBatchPosition = 0;
 		Throwable failure = JoinCleanup.close(this::releasePatternBinding, null);

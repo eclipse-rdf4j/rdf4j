@@ -19,6 +19,14 @@ For installation and usage instructions of the RDF4J Java libaries, see [Program
 
 Building RDF4J from source requires JDK 25 or newer and Maven 3.9.16 or newer.
 
+The RDF4J console, bulk loader, server scripts and container entrypoints enable the optional Java Vector API when
+their runtime provides it. The JVM may print `WARNING: Using incubator modules: jdk.incubator.vector` at startup.
+If you run an application directly, check `java --describe-module jdk.incubator.vector` and add
+`--add-modules=jdk.incubator.vector` before `-jar` or the main class when available.
+Maven test forks use the build JDK's `legal/jdk.incubator.vector` directory to detect support.
+For a different test runtime, use `-Drdf4j.vector.args=` to disable the flag or
+`-Drdf4j.vector.args=--add-modules=jdk.incubator.vector` to request it explicitly.
+
 RDF4J is a multi-module [maven](https://maven.apache.org/index.html) project. It can be compiled, tested, and installed with the [usual maven lifecycle phases](https://maven.apache.org/guides/introduction/introduction-to-the-lifecycle.html) from the command line, for example:
 
 - `mvn verify` - compiles and runs all tests

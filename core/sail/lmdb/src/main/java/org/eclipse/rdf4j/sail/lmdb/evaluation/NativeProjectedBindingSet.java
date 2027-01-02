@@ -44,6 +44,7 @@ import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.impl.SimpleBinding;
 import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
 import org.eclipse.rdf4j.query.impl.WriterBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbIoTrace;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValueResolutionScope;
@@ -278,6 +279,25 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 	/** Returns an independent mutable snapshot when every projected handle was captured before detachment. */
 	public MapBindingSet snapshotIfFullyCaptured() {
 		return source == null && fullyCaptured && captureIndex == null ? snapshotLayout.snapshot(values, size) : null;
+	}
+
+	/** Visit only accepted, untouched ordinary model projections. Never consume the preparation list. */
+	@InternalUseOnly
+	public static void observeAccepted(LmdbIoTrace.ProjectionWindow window, PackedResults packed,
+			Object[] rows, int accepted) {
+		if (packed != null) {
+			if (packed.writer == null && packed.index == 0 && accepted == packed.count) {
+				for (int i = 0; i < accepted; i++) {
+					window.observe(packed.rows[i]);
+				}
+			}
+		} else {
+			for (int i = 0; i < accepted; i++) {
+				if (rows[i] instanceof NativeProjectedBindingSet row && row.fullyCaptured && row.detachedProjection) {
+					window.observe(row.values);
+				}
+			}
+		}
 	}
 
 	/** Returns the ordered roots for preparation, or null when every captured value is already prepared. */
@@ -634,19 +654,25 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 			if (ids[bucket] == id && masks[bucket] == mask && values[bucket] != null) {
 				return values[bucket];
 			}
-			return ids[bucket + 1] == id && masks[bucket + 1] == mask ? values[bucket + 1] : null;
+			int second = bucket + 1;
+			if (ids[second] != id || masks[second] != mask || values[second] == null) {
+				return null;
+			}
+			// A frequent term can alternate with one-off values in the same bucket. Protect it
+			// from the next insertion without writing on misses or first-lane hits.
+			Value value = values[second];
+			place(bucket, id, mask, value);
+			return value;
 		}
 
 		void put(long id, int mask, Value value) {
 			if (++stored > values.length && values.length < MAX_CAPACITY) {
 				grow();
 			}
-			place(id, mask, value);
+			place(bucket(id, mask, shift), id, mask, value);
 		}
 
-		/** Keep the last two distinct insertions in each bucket without writing on a hit. */
-		private void place(long id, int mask, Value value) {
-			int bucket = bucket(id, mask, shift);
+		private void place(int bucket, long id, int mask, Value value) {
 			if (values[bucket] != null && (ids[bucket] != id || masks[bucket] != mask)) {
 				ids[bucket + 1] = ids[bucket];
 				masks[bucket + 1] = masks[bucket];
@@ -667,7 +693,7 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 			for (int i = oldValues.length - 1; i >= 0; i--) {
 				Value value = oldValues[i];
 				if (value != null) {
-					place(oldIds[i], oldMasks[i], value);
+					place(bucket(oldIds[i], oldMasks[i], shift), oldIds[i], oldMasks[i], value);
 				}
 			}
 		}
@@ -1026,10 +1052,17 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 			int physicalRow = physicalRow(row);
 			for (int i = 0; i < columns.length; i++) {
 				long id = id(physicalRow, i);
-				if (isBound(id) && (!ValueIds.isReference(id) || ValueIds.getIdType(id) == ValueIds.T_TRIPLE
-						|| ValueIds.isCoreLiteralReference(id)
-								&& ValueIds.coreDatatypeOfCoreLiteral(id) != CoreDatatype.XSD.STRING)) {
+				if (!isBound(id)) {
+					continue;
+				}
+				if (!ValueIds.isReference(id) || ValueIds.getIdType(id) == ValueIds.T_TRIPLE) {
 					return false;
+				}
+				if (ValueIds.isCoreLiteralReference(id)) {
+					var datatype = ValueIds.coreDatatypeOfCoreLiteral(id);
+					if (datatype != CoreDatatype.XSD.STRING && datatype != CoreDatatype.RDF.LANGSTRING) {
+						return false;
+					}
 				}
 			}
 			return true;

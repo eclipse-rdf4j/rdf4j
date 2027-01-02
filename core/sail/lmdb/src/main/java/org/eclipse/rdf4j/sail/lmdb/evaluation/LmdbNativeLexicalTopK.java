@@ -19,6 +19,8 @@ import java.util.List;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.PageCandidates;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.Union;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
@@ -32,7 +34,10 @@ final class LmdbNativeLexicalTopK {
 	private final AggContext values;
 	private final boolean bySubject;
 	private final boolean iri;
+	private final boolean overlay;
 	private final int rootSlot;
+	private final long predicateId;
+	private PageCandidates candidates;
 	private final LmdbNativeTopKExpression expression;
 	private final LmdbNativeTopKJoin join;
 	private final NativeBooleanFilter filter;
@@ -56,13 +61,15 @@ final class LmdbNativeLexicalTopK {
 
 	private LmdbNativeLexicalTopK(NativeRowsStep step, RowState row, AggContext values, PatternPlan driver,
 			LmdbNativeTopKExpression expression, LmdbNativeTopKJoin join, FilterPlan condition, boolean bySubject,
-			boolean iri) {
+			boolean iri, boolean overlay) {
 		this.step = step;
+		predicateId = driver.p.constant;
 		this.row = row;
 		this.codec = row.source.nativeValueCodec();
 		this.values = values;
 		this.bySubject = bySubject;
 		this.iri = iri;
+		this.overlay = overlay;
 		rootSlot = bySubject ? driver.s.slot : driver.o.slot;
 		this.expression = expression;
 		this.join = join;
@@ -123,7 +130,8 @@ final class LmdbNativeLexicalTopK {
 			}
 			try (var probe = row.source.newProbe(row.cursorCancellation());
 					var view = probe.adjacency(pattern.p.constant, bySubject)) {
-				if (!LmdbNativeDistinctRootCount.eligible(view) || view.pageCount() < 2) {
+				if (!LmdbNativeDistinctRootCount.eligible(view) || view.pageCount() < 2
+						|| bySubject && LmdbNativeValueRunExtrema.excludesSubjectIriOrder(view)) {
 					return null;
 				}
 				// An overlay has no whole-plane proof. Pick a candidate order from its first term.
@@ -136,7 +144,7 @@ final class LmdbNativeLexicalTopK {
 					return null;
 				}
 				return new LmdbNativeLexicalTopK(step, row, values, pattern, expression, join, condition, bySubject,
-						iri)
+						iri, covered < 0)
 								.rank(view, comparator, capacity);
 			}
 		} catch (KernelRuntime.AllocationDeniedException denied) {
@@ -153,18 +161,29 @@ final class LmdbNativeLexicalTopK {
 		try (var reader = row.source.openWorkerDictionaryReader();
 				var dependent = join == null ? null : row.source.newProbe(row.cursorCancellation())) {
 			// Only an unconditional driver can seed an order threshold without probing its join.
-			if ((join == null || iri || view.lexicalPageCount() < 0) && !visit(view, capacity, null, null, null)) {
+			if ((join == null || iri || overlay) && !visit(view, capacity, null, null, null)) {
 				return null;
 			}
 			var metrics = step.explainSortMetrics();
 			try (var sort = step.querySort(row, packed.length, comparator, capacity, metrics)) {
-				boolean reorder = join != null && !iri && expression == null && filter == null
-						&& view.lexicalPageCount() == view.pageCount();
-				try (var memory = reorder ? row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
-						.reserveIfAvailable(PageOrder.BYTES) : null) {
+				// tryRank selects literal order on a base only with complete coverage.
+				boolean complete = !iri && !overlay;
+				// The only supported order expressions are STR and length. STR preserves disjoint
+				// label prefixes, but a length order can reverse them or introduce ties.
+				boolean reorder = join != null && complete && !lengthOrder && filter == null;
+				var group = filter != null && complete
+						? Union.forRanking(filter, rootSlot, row, predicateId)
+						: null;
+				var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+				try (var memory = reorder ? ledger.reserveIfAvailable(PageOrder.BYTES) : null;
+						var mask = group == null ? null
+								: ledger.reserveIfAvailable(PageCandidates.UNION_BYTES)) {
+					candidates = mask == null ? null : group.pageMask(view, row);
 					if (!visit(view, capacity, sort, dependent, memory == null ? null : new PageOrder())) {
 						return null;
 					}
+				} finally {
+					candidates = null;
 				}
 				try (var sorted = sort.sortedRows()) {
 					var result = step.projectSortedRows(sorted, step.sortLayout, capacity, values, step.distinct,
@@ -188,14 +207,16 @@ final class LmdbNativeLexicalTopK {
 			PageOrder order)
 			throws IOException {
 		long count = view.pageCount();
-		boolean overlay = view.lexicalPageCount() < 0;
 		// Validation streams one key at a time. Charge each uncertain key against the
 		// maximum number of roots a bounded sort could avoid visiting on this input.
 		long remaining = overlay && sort == null ? Math.max(0L, view.keyCount() - capacity) : 0;
-		for (long start = 0; start < count; start += LEXICAL_GROUP_PAGES) {
+		for (long start = 0, end; start < count; start = end) {
 			row.cancellation.check();
-			long end = Math.min(count, start + LEXICAL_GROUP_PAGES);
-			if (!iri && end - start == LEXICAL_GROUP_PAGES && view.readLexicalGroup(start, bounds)
+			// Shard cuts can move every later group off the plane-wide grid. A span schedules work only.
+			int span = iri ? LEXICAL_GROUP_PAGES : view.lexicalGroupSpan(start);
+			end = start + Math.min(count - start, span > 0 && span <= LEXICAL_GROUP_PAGES ? span : LEXICAL_GROUP_PAGES);
+			if (!iri && (end - start == LEXICAL_GROUP_PAGES ? view.readLexicalGroup(start, bounds)
+					: view.readLexicalTail(start, (int) (end - start), bounds))
 					&& (outside() || decision(null) < 0)) {
 				if (sort != null) {
 					skippedGroups++;
@@ -408,8 +429,18 @@ final class LmdbNativeLexicalTopK {
 	private void collect(AdjacencyPageCursor pages, NativeSpillSort sort, NativeProbe dependent, boolean all)
 			throws IOException {
 		boolean rootOnly = join == null && neighborIndex < 0 && !step.distinct;
-		for (int i = 0; i < pages.rowCount(); i++) {
+		int count = pages.rowCount();
+		long[] mask = all || candidates == null ? null : candidates.select(pages, count);
+		for (int i = 0; i < count; i++) {
 			row.cancellation.check();
+			if (mask != null) {
+				long remaining = mask[i >>> 6] & (-1L << i);
+				if (remaining == 0) {
+					i |= 63;
+					continue;
+				}
+				i = (i & ~63) + Long.numberOfTrailingZeros(remaining);
+			}
 			long root = pages.rowAt(i);
 			long weight = rootOnly || !all ? pages.rowQuadCount(i) : 0L;
 			if (!all && !accepts(root, weight)) {
