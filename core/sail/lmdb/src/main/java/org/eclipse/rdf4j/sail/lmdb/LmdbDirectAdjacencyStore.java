@@ -15,6 +15,8 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadMXBean;
 import java.lang.ref.WeakReference;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
@@ -289,11 +291,10 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		applier.confirmedRecordHandledOnCommitter(() -> {
 			if (!options.synchronousMaintenance() || options.memoryRefused() || closed
 					|| logicalCommitBatchDepth.get() != 0 || scheduler.isPaused()
-					|| applierState().status() != AdjacencyState.Status.SERVING || !scheduler.helpOnce()) {
+					|| applierState().status() != AdjacencyState.Status.SERVING) {
 				return false;
 			}
-			metrics.recordHelpedUnit();
-			return true;
+			return helpOnWriter(true);
 		});
 		if (options.memoryRefused()) {
 			logger.warn("Direct adjacency stays unavailable: the effective memory cap {} bytes is below the {}-byte "
@@ -408,7 +409,10 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		return storeTxnDirty;
 	}
 
-	/** Test/diagnostic projection of the current publication with the pending tables up to the log head. */
+	LmdbAdjacencyMetrics.WriterTimings writerTimings() {
+		return metrics.writerTimings();
+	}
+
 	long helpedUnitsForTest() {
 		return metrics.helpedUnits();
 	}
@@ -547,6 +551,38 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		throwIfStrictMaintenanceFailed();
 	}
 
+	private static final class WriterCpu {
+		private static final ThreadMXBean CLOCK = ManagementFactory.getThreadMXBean();
+
+		static long now() {
+			return CLOCK.isCurrentThreadCpuTimeSupported() ? CLOCK.getCurrentThreadCpuTime() : -1;
+		}
+	}
+
+	private boolean helpOnWriter(boolean confirming) {
+		long cpu = WriterCpu.now();
+		long started = System.nanoTime();
+		if (!scheduler.helpOnce()) {
+			metrics.recordDeclinedHelp();
+			return false;
+		}
+		long elapsed = System.nanoTime() - started;
+		long endCpu = cpu < 0 ? -1 : WriterCpu.now();
+		metrics.recordHelpedUnit(confirming, Math.max(0L, elapsed), cpu < 0 || endCpu < cpu ? -1 : endCpu - cpu);
+		return true;
+	}
+
+	private boolean awaitOnWriter(long revision, boolean serving) throws InterruptedException {
+		metrics.beginWriterWait();
+		long started = System.nanoTime();
+		try {
+			return serving ? applier.awaitApplied(revision, 1, TimeUnit.SECONDS)
+					: applier.awaitServing(revision, 1, TimeUnit.SECONDS);
+		} finally {
+			metrics.endWriterWait(Math.max(0L, System.nanoTime() - started));
+		}
+	}
+
 	private void awaitRevisionPublication(long revision) {
 		long waitStarted = System.nanoTime();
 		long warnAt = waitStarted + TimeUnit.SECONDS.toNanos(30);
@@ -563,15 +599,14 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 					// The committer applies the next unit itself while the applier thread has none in hand: its own
 					// record is sealed and confirmed by now, and its confirm did not wake the loop thread
 					// (committerAppliesConfirmedRecords), so this saves the wake-up and the hand-back.
-					if (scheduler.helpOnce()) {
-						metrics.recordHelpedUnit();
+					if (helpOnWriter(false)) {
 						continue;
 					}
 					// the loop thread holds a unit or the record is not sealed yet: hand the record to the loop and
 					// wake on the next publish (the revision applied, a gap at or below it, or a state no longer
 					// serving)
 					scheduler.wake();
-					if (applier.awaitApplied(revision, 1, TimeUnit.SECONDS)) {
+					if (awaitOnWriter(revision, true)) {
 						break;
 					}
 				} else if (awaitingStartupBuild(state)) {
@@ -579,7 +614,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 					// log, since nothing applies it from there; the build's pin covers it all the same, so the gap does
 					// not end this wait. Re-checked each second in case the build fails, is deferred, or the startup
 					// housekeeping ends without requesting it.
-					applier.awaitServing(revision, 1, TimeUnit.SECONDS);
+					awaitOnWriter(revision, false);
 				} else {
 					// a populated store's build or a failed index: LMDB stays authoritative, adjacency catches up
 					break;
