@@ -12,7 +12,9 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -50,9 +52,10 @@ class LmdbSnapshotSectionMapTest {
 		var bytes = descriptor.toByteArray();
 		bytes[bytes.length - 1] ^= 1;
 		var gates = new LmdbSnapshotInput.Verification[2];
+		var work = new LmdbSnapshotInput.RestoreWork();
 		try (var arena = Arena.ofShared()) {
 			try (var channel = FileChannel.open(file);
-					var outer = new LmdbSnapshotInput(new ByteArrayInputStream(bytes), channel);
+					var outer = new LmdbSnapshotInput(new ByteArrayInputStream(bytes), channel, null, work);
 					var reader = new LmdbSnapshotSection.Reader(outer, account, 7)) {
 				for (int index = 0; index < gates.length; index++) {
 					int slot = index;
@@ -76,7 +79,9 @@ class LmdbSnapshotSectionMapTest {
 				first.get();
 				second.get();
 			}
+			assertTrue(work.integrity.intact());
 			assertThrows(UncheckedIOException.class, gates[1]::requireVerified);
+			assertFalse(work.integrity.intact());
 			assertThrows(UncheckedIOException.class, gates[1]::requireVerified);
 		}
 		assertEquals(0, account.totalChargedBytes());

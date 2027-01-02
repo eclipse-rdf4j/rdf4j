@@ -191,7 +191,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				var pairs = plane.prefixes.groups == null ? null : plane.prefixes.groups.pairs;
 				out.writeBoolean(pairs != null);
 				if (pairs != null) {
-					LmdbSnapshotCodec.write(out, pairs.bits);
+					pairs.write(out);
 				}
 			}
 			out.writeInt(Math.toIntExact(plane.runPages));
@@ -1680,16 +1680,18 @@ final class LmdbPageSummaries implements AutoCloseable {
 				long words = (long) count * ScalarPairs.WORDS;
 				LmdbSnapshotCodec.check(words <= Integer.MAX_VALUE - 8);
 				var pairs = prefixes == null || prefixes.groups == null ? null
-						: ScalarPairs.create(account, count, null);
+						: ScalarPairs.restore(account, count, in);
 				if (pairs == null) {
 					for (long left = words; left > 0; left--) {
 						in.readLong();
 					}
 				} else {
 					prefixes.groups.pairs = pairs;
-					p.bytes += pairs.charge.bytes();
-					bytes += pairs.charge.bytes();
-					LmdbSnapshotCodec.read(in, pairs.bits);
+					p.bytes += pairs.bytes();
+					bytes += pairs.bytes();
+					if (pairs.mapped == null) {
+						LmdbSnapshotCodec.read(in, pairs.bits);
+					}
 					if (in.declinePostings()) {
 						declineLowercase(pairs.bits, ScalarPairs.WORDS, NativeLexicalProbe.LOWER_PAIR_WORD);
 					}
@@ -1825,6 +1827,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 		static final int WORDS = NativeLexicalProbe.TRIGRAM_WORD + NativeLexicalProbe.TRIGRAM_WORDS;
 		private final LmdbAdjacencySharedCharge charge;
 		private final long[] bits;
+		private final LmdbDescriptorWords mapped;
+		private final int count;
 		private final int[] ends;
 
 		static int hash(int left, int right) {
@@ -1841,16 +1845,66 @@ final class LmdbPageSummaries implements AutoCloseable {
 				return null;
 			}
 			try {
-				return new ScalarPairs(charge, count, domain);
+				return new ScalarPairs(charge, count, domain, null);
 			} catch (RuntimeException | Error failure) {
 				charge.close();
 				throw failure;
 			}
 		}
 
-		private ScalarPairs(Charge charge, int count, KeyDomain domain) {
+		private static ScalarPairs restore(LmdbAdjacencyMemoryAccount account, int count, LmdbSnapshotInput in)
+				throws IOException {
+			var charge = account.tryChargeLexicalMetadata(192L + count * ((long) WORDS * Long.BYTES));
+			if (charge == null) {
+				return null;
+			}
+			LmdbDescriptorWords mapped = null;
+			try {
+				mapped = in.deferWords(count, WORDS, account);
+				return new ScalarPairs(charge, count, null, mapped);
+			} catch (IOException | RuntimeException | Error failure) {
+				charge.close();
+				if (mapped != null) {
+					mapped.close();
+				}
+				throw failure;
+			}
+		}
+
+		private long bytes() {
+			return charge.bytes() + (mapped == null ? 0L : mapped.bytes());
+		}
+
+		private void release() {
+			if (charge.releaseLast() && mapped != null) {
+				mapped.close();
+			}
+		}
+
+		private long[] words(int shard) {
+			return mapped == null ? bits : mapped.row(shard);
+		}
+
+		private int offset(int shard) {
+			return mapped == null ? shard * WORDS : 0;
+		}
+
+		private void write(LmdbSnapshotOutput out) throws IOException {
+			if (mapped == null) {
+				LmdbSnapshotCodec.write(out, bits);
+			} else {
+				for (int shard = 0; shard < count; shard++) {
+					LmdbSnapshotCodec.checkCancelled();
+					LmdbSnapshotCodec.write(out, mapped.row(shard));
+				}
+			}
+		}
+
+		private ScalarPairs(Charge charge, int count, KeyDomain domain, LmdbDescriptorWords mapped) {
 			this.charge = new LmdbAdjacencySharedCharge(charge);
-			bits = new long[count * WORDS];
+			this.count = count;
+			this.mapped = mapped;
+			bits = mapped == null ? new long[count * WORDS] : null;
 			// The coordinator receives finished pages out of order. Restored planes need only
 			// the authoritative fences already held by Prefixes.
 			ends = domain == null ? null : new int[count];
@@ -2006,7 +2060,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 				pending.release();
 			}
 			if (pairs != null) {
-				pairs.charge.close();
+				pairs.release();
 			}
 			charge.close();
 		}
@@ -2059,7 +2113,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			declineLowercase(groups.bits, ScalarGroups.WIDTH, NativeLexicalProbe.LOWER_GROUP_WORD);
 		}
 		plane.prefixes.groups = groups;
-		long retained = groups.charge.bytes() + (groups.pairs == null ? 0 : groups.pairs.charge.bytes());
+		long retained = groups.charge.bytes() + (groups.pairs == null ? 0 : groups.pairs.bytes());
 		plane.bytes += retained;
 		bytes += retained;
 	}
@@ -2234,7 +2288,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 		private long bytes() {
 			return charge.bytes() + (groups == null ? 0
 					: groups.charge.bytes()
-							+ (groups.pairs == null ? 0 : groups.pairs.charge.bytes()));
+							+ (groups.pairs == null ? 0 : groups.pairs.bytes()));
 		}
 
 		private long retain() {
@@ -2265,11 +2319,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 					return ShardResult.SCALAR;
 				}
 			}
-			if (groups != null && groups.pairs != null) {
-				int first = shard * ScalarPairs.WORDS;
+			if (groups != null && groups.pairs != null && 1 + NativeLexicalProbe.scalarCount(probe) < probe.length) {
+				int first = groups.pairs.offset(shard);
+				long[] words = groups.pairs.words(shard);
 				for (int i = 1 + NativeLexicalProbe.scalarCount(probe); i < probe.length; i++) {
 					int bit = probe[i];
-					if ((summaryWord(groups.pairs.bits, first + (bit >>> 6), "shardMaskHeap") & (1L << bit)) == 0) {
+					if ((summaryWord(words, first + (bit >>> 6), "shardMaskHeap") & (1L << bit)) == 0) {
 						int word = bit >>> 6;
 						if (word >= NativeLexicalProbe.TRIGRAM_WORD) {
 							return ShardResult.TRIGRAM;
@@ -2289,8 +2344,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 			int shard = shard(page);
 			int bit = ScalarPairs.hash(left, right);
-			int word = shard * ScalarPairs.WORDS + (bit >>> 6);
-			return (groups.pairs.bits[word] & (1L << bit)) == 0
+			int word = groups.pairs.offset(shard) + (bit >>> 6);
+			return (groups.pairs.words(shard)[word] & (1L << bit)) == 0
 					? (int) Math.min(limit, data[shard * STRIDE] + 1 - page)
 					: 0;
 		}
@@ -2478,7 +2533,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 			// Dense pair words are expensive. Avoid multiplying the original allocation on shard splits.
 			boolean paired = groups != null && groups.pairs != null && provenShard
-					&& count <= groups.pairs.bits.length / ScalarPairs.WORDS;
+					&& count <= groups.pairs.count;
 			out.writeBoolean(provenGroup || paired);
 			if (provenGroup || paired) {
 				for (int group = 0; group < plane.groupCount(); group++) {
@@ -2496,7 +2551,6 @@ final class LmdbPageSummaries implements AutoCloseable {
 
 		private void writeShards(LmdbSnapshotOutput out, Plane plane, KeyDomain domain, boolean paired)
 				throws IOException {
-			long[] words = paired ? origin.groups.pairs.bits : origin.data;
 			int width = paired ? ScalarPairs.WORDS : Prefixes.STRIDE;
 			for (int group = 0; group < plane.groupCount();) {
 				LmdbSnapshotCodec.checkCancelled();
@@ -2504,12 +2558,14 @@ final class LmdbPageSummaries implements AutoCloseable {
 				group = nextShard(plane, domain, group);
 				int end = plane.groupStart(group);
 				int shard = sourceShard(first, end);
+				long[] words = paired && shard >= 0 ? origin.groups.pairs.words(shard) : origin.data;
+				int offset = paired ? origin.groups.pairs.offset(shard) : shard * width;
 				if (!paired) {
 					out.writeLong(end - 1);
 				}
 				// Unknown is the universal set. Never borrow a neighbouring shard's negative proof.
 				for (int j = paired ? 0 : 1; j < width; j++) {
-					out.writeLong(shard < 0 ? -1L : words[shard * width + j]);
+					out.writeLong(shard < 0 ? -1L : words[offset + j]);
 				}
 			}
 		}
@@ -3104,8 +3160,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 				} else {
 					var pairs = origin.groups == null ? null : origin.groups.pairs;
 					int base = shard * Prefixes.STRIDE + 1;
-					long[] bits = pairs == null ? null : pairs.bits;
-					int pairBase = shard * ScalarPairs.WORDS;
+					long[] bits = pairs == null ? null : pairs.words(shard);
+					int pairBase = pairs == null ? 0 : pairs.offset(shard);
 					if (counters != null) {
 						result = compiled.shardResult(origin.data, base, bits, pairBase);
 					} else {

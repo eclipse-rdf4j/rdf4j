@@ -41,9 +41,25 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		return postings != null && !postings.supported();
 	}
 
+	// Shared across primary, posting companion and retry attempts. Deferred mappings must not
+	// retain the restore stream, file channels or its scratch through the failure callback.
+	static final class Integrity implements Runnable {
+		private volatile boolean corrupt;
+
+		@Override
+		public void run() {
+			corrupt = true;
+		}
+
+		boolean intact() {
+			return !corrupt;
+		}
+	}
+
 	// One restore thread per image. Nested sections and companion reads share the same counters.
 	// Count work done, including reverified extents on a routing retry, not live mapped capacity.
 	static final class RestoreWork {
+		Integrity integrity = new Integrity();
 		long deferredCsfBytes;
 		long deferredLexicalBytes;
 		long csfMappedBytes;
@@ -53,6 +69,7 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		long csfVerifyNanos;
 		long lexicalVerifyNanos;
 		long primaryDescriptorVerifiedBytes;
+		long deferredDescriptorBytes;
 		long companionDescriptorVerifiedBytes;
 		long descriptorVerifyNanos;
 		long skippedPayloadBytes;
@@ -93,6 +110,7 @@ public final class LmdbSnapshotInput extends DataInputStream {
 					+ ", mappedVerifyNanos=" + (csfVerifyNanos + lexicalVerifyNanos)
 					+ ", csfVerifyNanos=" + csfVerifyNanos + ", lexicalVerifyNanos=" + lexicalVerifyNanos
 					+ ", primaryDescriptorVerifiedBytes=" + primaryDescriptorVerifiedBytes
+					+ ", deferredDescriptorBytes=" + deferredDescriptorBytes
 					+ ", companionDescriptorVerifiedBytes=" + companionDescriptorVerifiedBytes
 					+ ", descriptorVerifyNanos=" + descriptorVerifyNanos + ", descriptorDecodeNanos="
 					+ descriptorDecodeNanos
@@ -103,7 +121,8 @@ public final class LmdbSnapshotInput extends DataInputStream {
 					+ ", primarySectionBytes=" + primarySectionBytes + ", projectionSectionBytes="
 					+ projectionSectionBytes
 					+ ", lexicalSectionBytes=" + lexicalSectionBytes + ", primaryFramingBytes="
-					+ (primaryDescriptorVerifiedBytes - primarySectionBytes - projectionSectionBytes
+					+ (primaryDescriptorVerifiedBytes + deferredDescriptorBytes - primarySectionBytes
+							- projectionSectionBytes
 							- lexicalSectionBytes)
 					+ ", primaryDecodeNanos=" + primaryDecodeNanos + ", projectionDecodeNanos=" + projectionDecodeNanos
 					+ ", lexicalDecodeNanos=" + lexicalDecodeNanos;
@@ -114,6 +133,14 @@ public final class LmdbSnapshotInput extends DataInputStream {
 
 	long descriptorPosition() {
 		return in instanceof LmdbSnapshotFiles.FrameReader frames ? frames.position() : 0L;
+	}
+
+	LmdbDescriptorWords deferWords(int rows, int width, LmdbAdjacencyMemoryAccount account) throws IOException {
+		if (lazy && sectionDigest == null && lexical == null && !declinePostings()
+				&& in instanceof LmdbSnapshotFiles.FrameReader frames) {
+			return frames.defer(rows, width, account);
+		}
+		return null;
 	}
 
 	private final boolean lazy = lazyVerification();
@@ -134,11 +161,12 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		return lazy && sectionDigest == null && lexical == null;
 	}
 
-	/** Record mapped bytes whose digest will be verified on first access. */
+	/** Record deferred bytes and return the invalidation callback for a failed integrity check. */
 	@InternalUseOnly
-	public void deferredCsfExtent(int bytes) {
+	public Runnable deferredCsfExtent(int bytes) {
 		restore.csfMappedBytes += bytes;
 		restore.deferredCsfBytes += bytes;
+		return restore.integrity;
 	}
 
 	MessageDigest sectionDigest;
@@ -201,6 +229,11 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		private boolean awaitingTrailer;
 		private byte[] section;
 		private IOException failure;
+		private final Integrity integrity;
+
+		Verification(Integrity integrity) {
+			this.integrity = integrity;
+		}
 
 		void requireVerified() {
 			if (!verified) {
@@ -232,6 +265,7 @@ public final class LmdbSnapshotInput extends DataInputStream {
 			} catch (InterruptedIOException cancelled) {
 				throw new UncheckedIOException(cancelled);
 			} catch (IOException corrupt) {
+				integrity.run();
 				failure = corrupt;
 				throw new UncheckedIOException(corrupt);
 			}
@@ -327,7 +361,7 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		long length = extent.byteSize();
 		Verification gate = null;
 		if (defer) {
-			gate = pending == null ? new Verification() : pending;
+			gate = pending == null ? new Verification(restore.integrity) : pending;
 			if (sectionDigest != null) {
 				gate.awaitingTrailer = true;
 				pending = gate;

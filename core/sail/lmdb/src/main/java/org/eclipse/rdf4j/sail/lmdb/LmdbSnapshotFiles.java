@@ -18,6 +18,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.foreign.Arena;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.Channels;
@@ -140,8 +141,13 @@ final class LmdbSnapshotFiles {
 	volatile LmdbSnapshotRouting routing;
 	private final boolean splitRouting = Boolean.getBoolean(LmdbAdjacencyCheckpoint.PREFIX + "splitRouting");
 	private final Path descriptor;
+	private final LmdbSnapshotInput.Integrity integrity = new LmdbSnapshotInput.Integrity();
 	private final Path changes;
 	private final LmdbAdjacencyMemoryAccount account;
+
+	boolean descriptorIntact() {
+		return integrity.intact();
+	}
 
 	// Only the startup reader can authenticate a predecessor. The checkpoint writer owns the links until it
 	// drains. Neither names left by a crash nor a live handover of a new primary grant rollback authority.
@@ -1155,7 +1161,7 @@ final class LmdbSnapshotFiles {
 		}
 	}
 
-	static final class FrameReader extends InputStream {
+	final class FrameReader extends InputStream {
 		private final byte[] frame = new byte[FRAME];
 		private final MessageDigest digest = LmdbSnapshotCodec.sha256();
 		private final FileChannel input;
@@ -1171,6 +1177,7 @@ final class LmdbSnapshotFiles {
 		private FrameReader(FileChannel input, byte[] expected, LmdbSnapshotInput.RestoreWork restore,
 				boolean companion) throws IOException {
 			this.restore = restore;
+			restore.integrity = integrity;
 			this.companion = companion;
 			long started = System.nanoTime();
 			this.input = input;
@@ -1191,6 +1198,55 @@ final class LmdbSnapshotFiles {
 		// Logical position excludes read-ahead into the next section, even in a shared frame.
 		long position() {
 			return size - hashes.capacity() - remaining - (end - offset);
+		}
+
+		// Skip only complete frames inside one fixed-width column. Neighboring control
+		// data is still authenticated by the sequential reader in both boundary frames.
+		LmdbDescriptorWords defer(int rows, int width, LmdbAdjacencyMemoryAccount budget) throws IOException {
+			long start = position();
+			long length = Math.multiplyExact((long) rows, width * Long.BYTES);
+			long limit = size - hashes.capacity();
+			LmdbSnapshotCodec.check(length <= limit - start);
+			long next = start + length;
+			long resume = next / FRAME * FRAME;
+			long unread = limit - remaining;
+			if (companion || resume <= unread) {
+				return null;
+			}
+			long aligned = start / FRAME * FRAME;
+			long endOffset = Math.min(limit, Math.ceilDiv(next, FRAME) * FRAME);
+			int first = Math.toIntExact(aligned / FRAME) * HASH;
+			int last = Math.toIntExact(Math.ceilDiv(endOffset, FRAME)) * HASH;
+			long bytes = endOffset - aligned;
+			long overhead = 1024L + (last - first) * 2L + rows * 32L;
+			var charge = budget.tryCharge(MemoryKind.BASE, budget.mappedPageCharge(bytes) + overhead);
+			if (charge == null) {
+				return null;
+			}
+			Arena arena = null;
+			try {
+				arena = Arena.ofShared();
+				var data = input.map(FileChannel.MapMode.READ_ONLY, aligned, bytes, arena);
+				var words = new LmdbDescriptorWords(arena, data, charge,
+						Arrays.copyOfRange(hashes.array(), first, last),
+						FRAME, Math.toIntExact(start - aligned), rows, width, integrity);
+				input.position(resume);
+				hashes.position(Math.toIntExact(resume / FRAME) * HASH);
+				remaining = limit - resume;
+				offset = end = 0;
+				if (resume != next) {
+					LmdbSnapshotCodec.check(availableFrame());
+					offset = Math.toIntExact(next - resume);
+				}
+				restore.deferredDescriptorBytes += resume - unread;
+				return words;
+			} catch (IOException | RuntimeException | Error failure) {
+				if (arena != null) {
+					arena.close();
+				}
+				charge.close();
+				throw failure;
+			}
 		}
 
 		private boolean availableFrame() throws IOException {

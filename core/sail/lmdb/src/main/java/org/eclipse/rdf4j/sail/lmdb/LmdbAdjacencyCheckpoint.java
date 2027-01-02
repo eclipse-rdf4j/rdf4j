@@ -889,7 +889,8 @@ final class LmdbAdjacencyCheckpoint {
 			return null;
 		}
 		try {
-			if (descriptorDigest == null || !journal.current(finalRevision) || !values.allowsAdjacencyCheckpoint()) {
+			if (descriptorDigest == null || !files.descriptorIntact()
+					|| !journal.current(finalRevision) || !values.allowsAdjacencyCheckpoint()) {
 				return null;
 			}
 			if (!sessionBinding.equals(files.sessionBinding(values.verifiedAdjacencyBinding()))) {

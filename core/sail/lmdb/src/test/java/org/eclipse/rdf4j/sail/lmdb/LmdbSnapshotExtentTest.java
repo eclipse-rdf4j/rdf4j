@@ -15,8 +15,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -117,6 +119,47 @@ class LmdbSnapshotExtentTest {
 				}
 			}
 		}
+	}
+
+	@Test
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", value = "true")
+	void damagedDeferredBodyRevokesCleanPublication(@TempDir Path root) throws Exception {
+		rows = 16384;
+		predicates = 4;
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		var files = new LmdbSnapshotFiles(root, account);
+		byte[] key = new byte[32];
+		byte[] seal;
+		try (var source = LmdbPagedCsfBaseBuilder.build(new Source(), LmdbAdjacencyCoverage.full(), account,
+				1L << 20, 65536)) {
+			seal = files.save(source, key);
+		}
+		var payload = root.resolve("adjacency.snapshot");
+		byte[] bytes = Files.readAllBytes(payload);
+		// Locate the first body using the authenticated routing prefix, independent of page cuts.
+		byte[] descriptor = Files.readAllBytes(root.resolve("adjacency.snapshot.meta"));
+		int body = -1;
+		for (int n = 16 << 10; LmdbSnapshotFiles.HEADER + n < bytes.length && body < 0; n += 16 << 10) {
+			var digest = LmdbSnapshotCodec.sha256();
+			digest.update(bytes, LmdbSnapshotFiles.HEADER, n);
+			byte[] hash = digest.digest();
+			for (int i = 0; i <= descriptor.length - hash.length; i++) {
+				if (Arrays.equals(descriptor, i, i + hash.length, hash, 0, hash.length)) {
+					body = LmdbSnapshotFiles.HEADER + n;
+					break;
+				}
+			}
+		}
+		assertThat(body).isPositive();
+		bytes[body] ^= 1;
+		Files.write(payload, bytes);
+		try (var restored = files.load(seal, key, 7, LmdbAdjacencyCoverage.full(), 1L << 20,
+				LmdbNodePredicateOptions.OUTGOING, new LmdbSnapshotFiles.Work())) {
+			assertThat(files.descriptorIntact()).isTrue();
+			assertThatThrownBy(() -> checkRows(restored)).isInstanceOf(UncheckedIOException.class);
+			assertThat(files.descriptorIntact()).as("corrupt CSF must revoke the checkpoint seal").isFalse();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	@Test

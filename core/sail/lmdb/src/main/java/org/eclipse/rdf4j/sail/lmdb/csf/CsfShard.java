@@ -893,12 +893,12 @@ final class CsfShard {
 	private long pageAddress(int localPage) {
 		long header = routingHeader(localPage);
 		if (reservation instanceof CsfCheckpoint.Region region) {
-			region.requireBody();
+			region.requireBody(header);
 		}
 		return header;
 	}
 
-	// Restore-only root validation reads just the independently authenticated prefix.
+	// Root validation and ownership fences read just the independently authenticated prefix.
 	private long routingHeader(int localPage) {
 		checkPage(localPage);
 		long pageAddress = UnsafeAccess.getLongLE(entry(localPage) + PAGE_ADDRESS_AT, "csfDirectory");
@@ -1334,7 +1334,7 @@ final class CsfShard {
 		// A projected mapped shard's logical size includes a discontiguous suffix. Its last
 		// header is the final owned page even when another shard's directory follows immediately.
 		return Long.compareUnsigned(pageAddress - address, exclusiveNativeBytes) < 0
-				&& (addressBias == 0 || Long.compareUnsigned(pageAddress, pageAddress(pageCount - 1)) <= 0);
+				&& (addressBias == 0 || Long.compareUnsigned(pageAddress, routingHeader(pageCount - 1)) <= 0);
 	}
 
 	private static boolean shouldFlatten(Metrics metrics) {

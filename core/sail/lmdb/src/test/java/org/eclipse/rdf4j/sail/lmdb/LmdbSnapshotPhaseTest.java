@@ -12,8 +12,12 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
+import java.io.InterruptedIOException;
+import java.io.RandomAccessFile;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -114,6 +118,100 @@ class LmdbSnapshotPhaseTest {
 		var match = Pattern.compile(name + "=([0-9]+)").matcher(line);
 		assertThat(match.find()).as("missing %s in %s", name, line).isTrue();
 		return Long.parseLong(match.group(1));
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "1")
+	@SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification", value = "true")
+	@SetSystemProperty(key = PROJECTION, value = "false")
+	void skipUntouchedShardMasksOnRestore(boolean corrupt) throws Exception {
+		var seed = new SailRepository(new LmdbStore(directory, config(false)));
+		try (var db = seed.getConnection()) {
+			db.begin();
+			for (int i = 0; i < 68000; i++) {
+				db.add(RDF.FIRST, RDF.VALUE, db.getValueFactory().createLiteral("helmet-" + i));
+			}
+			db.commit();
+		} finally {
+			seed.shutDown();
+		}
+		for (boolean restore : List.of(false, true)) {
+			if (restore && corrupt) {
+				// Only this plane has masks. Damage an interior frame, away from either end of its column.
+				try (var file = new RandomAccessFile(new File(directory, "adjacency.snapshot.meta"), "rw")) {
+					long offset = 4L << 20;
+					file.seek(offset);
+					int original = file.readUnsignedByte();
+					file.seek(offset);
+					file.writeByte(original ^ 1);
+				}
+			}
+			var store = new LmdbStore(directory, config(true));
+			var repo = new SailRepository(store);
+			LmdbDirectAdjacencyStore direct;
+			try (var db = repo.getConnection()) {
+				assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+				var backing = store.getBackingStore();
+				direct = backing.directAdjacencyStore();
+				assertThat(ApplierStepping.awaitCondition(() -> direct.checkpointIdleForTest()
+						&& Files.isRegularFile(directory.toPath().resolve("adjacency.snapshot.meta")),
+						30, TimeUnit.SECONDS)).isTrue();
+				assertThat(direct.snapshotMetrics().pass3SourceVisits == 0).isEqualTo(restore);
+				try (var view = direct.acquire(backing.getTripleStore().getDataRevision())) {
+					var base = view.base();
+					long ordinal = base.bindPredicate(backing.valueStore().getId(RDF.VALUE));
+					int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+					var facts = base.eager(ordinal, plane);
+					long last = base.keyDomain(ordinal, plane).pageCount() - 1;
+					if (restore) {
+						Thread.currentThread().interrupt();
+						try {
+							assertThatThrownBy(() -> facts.pairGap(last, 'h', 'e', 1))
+									.isInstanceOf(UncheckedIOException.class)
+									.hasCauseInstanceOf(InterruptedIOException.class);
+						} finally {
+							Thread.interrupted();
+						}
+					}
+					for (long page : new long[] { last, 0, last }) {
+						assertThat(facts.pairGap(page, 'h', 'e', 1)).isZero();
+						assertThat(facts.pairGap(page, 'Ж', '߆', 1)).isOne();
+					}
+					if (restore && corrupt) {
+						assertThatThrownBy(() -> {
+							for (long page = 1; page < last; page++) {
+								facts.pairGap(page, 'h', 'e', 1);
+							}
+						}).isInstanceOf(UncheckedIOException.class);
+						assertThatThrownBy(() -> facts.pairGap(last, 'h', 'e', 1))
+								.isInstanceOf(UncheckedIOException.class);
+					} else {
+						assertThat(facts.pairGap(last / 2, 'Ж', '߆', 1)).isOne();
+					}
+				}
+				assertThat(db.size()).isEqualTo(68000);
+			} finally {
+				repo.shutDown();
+			}
+			assertThat(direct.snapshotMetrics().totalChargedBytes).isZero();
+		}
+		String line = messages("Restored LMDB adjacency checkpoint").get(0);
+		long descriptor = Files.size(directory.toPath().resolve("adjacency.snapshot.meta"));
+		assertThat(descriptor - counter(line, "primaryDescriptorVerifiedBytes"))
+				.as("complete descriptor frames left for first demand")
+				.isGreaterThanOrEqualTo(1L << 20)
+				.isEqualTo(counter(line, "deferredDescriptorBytes"));
+		var check = new LmdbStore(directory, config(false));
+		try {
+			check.init();
+			var backing = check.getBackingStore();
+			byte[] digest = backing.valueStore()
+					.verifiedAdjacencyDigest(backing.getTripleStore().trustedTransactionId());
+			assertThat(digest == null).as("never reseal known corruption").isEqualTo(corrupt);
+		} finally {
+			check.shutDown();
+		}
 	}
 
 	@Test
