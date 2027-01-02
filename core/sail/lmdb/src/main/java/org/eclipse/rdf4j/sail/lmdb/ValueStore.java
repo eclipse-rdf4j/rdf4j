@@ -7719,7 +7719,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			}
 			return false;
 		}
-		return worker.readBatch(ids, count, visitor);
+		return worker.readBatch(ids, count, visitor, null, null);
 	}
 
 	private <T> T readData(MemoryStack stack, long txn, long id, ValueDataReader<T> reader,
@@ -14054,9 +14054,22 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			return reader != null;
 		}
 
-		private boolean readBatch(long[] ids, int count, ValueDataReader<Boolean> visitor) throws IOException {
-			long stamp = txnManager.acquireReadBarrier();
-			ownership.lock();
+		private boolean readBatch(long[] ids, int count, ValueDataReader<Boolean> visitor,
+				ReadSnapshot projection, BooleanSupplier cancelled) throws IOException {
+			long stamp;
+			if (projection == null) {
+				stamp = txnManager.acquireReadBarrier();
+				ownership.lock();
+			} else {
+				stamp = txnManager.lockManager().tryReadLock();
+				if (stamp == 0L) {
+					return false;
+				}
+				if (!ownership.tryLock()) {
+					txnManager.lockManager().unlockRead(stamp);
+					return false;
+				}
+			}
 			try {
 				if (reads + count > READS_PER_LEASE) {
 					releaseReader();
@@ -14067,11 +14080,19 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					}
 					return false;
 				}
+				boolean complete = false;
 				try {
-					return withBorrowedReadContext(context, reader.get(), revision, true, (stack, txn) -> {
+					if (projection != null && (!projection.allowsPreparation(cancelled)
+							|| reader.nativeTransactionId() != projection.nativeTransactionId)) {
+						return false;
+					}
+					complete = withBorrowedReadContext(context, reader.get(), revision, true, (stack, txn) -> {
 						// The complete ID batch is already available at this boundary.
 						long ready = trace == null ? 0 : trace.now();
 						for (int i = 0; i < count; i++) {
+							if (projection != null && projection.stopPreparation(cancelled)) {
+								return false;
+							}
 							if (trace != null && i != 0) {
 								trace.count(Event.KnownNext);
 								trace.owner().add(Event.KnownNextNanos, trace.now() - ready);
@@ -14081,11 +14102,16 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 								return false;
 							}
 						}
-						return true;
+						return projection == null || projection.allowsPreparation(cancelled);
 					});
+					return complete;
 				} catch (MissingRetainedValueException missing) {
 					releaseReader();
 					return false;
+				} finally {
+					if (projection != null && !complete && reader != null) {
+						releaseReader();
+					}
 				}
 			} finally {
 				finishRead(stamp);
@@ -14549,6 +14575,41 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 		void beginDemand(LmdbProducerDemand demand) {
 			demand.begin(closed || dictionaryDetached ? null : demandOwner, nativeMapGeneration, nativeTransactionId);
+		}
+
+		/**
+		 * Visit selected committed references on this worker only while its native lease matches the projection.
+		 * Consume borrowed bytes inside the callback. On refusal discard the entire batch, including visited rows. The
+		 * cancellation probe must be nonblocking and must not reenter the store.
+		 */
+		boolean tryPrepareDictionaryBatch(long[] ids, int count, ValueDataReader<Boolean> visitor,
+				BooleanSupplier cancelled) throws IOException {
+			if (count <= 0 || count > 32 || count > ids.length || valueOverlayEnabled || isWriteTransactionOwner()) {
+				return false;
+			}
+			var context = readContext.get();
+			var worker = context.workerDictionaryReader;
+			if (worker == null || context.borrowedTxn != 0L || worker.revision != stableRevision
+					|| !allowsPreparation(cancelled)) {
+				return false;
+			}
+			for (int i = 0; i < count; i++) {
+				long id = ids[i];
+				if (!ValueIds.isReference(id) || ValueIds.getIdType(id) == ValueIds.T_TRIPLE) {
+					return false;
+				}
+			}
+			return worker.readBatch(ids, count, visitor, this, cancelled);
+		}
+
+		private boolean allowsPreparation(BooleanSupplier cancelled) {
+			return !stopPreparation(cancelled) && provesCommittedStatementIds() && isCurrent();
+		}
+
+		private boolean stopPreparation(BooleanSupplier cancelled) {
+			return Thread.currentThread().isInterrupted() || cancelled.getAsBoolean() || isRetiredOrClosed()
+					|| dictionaryDetached || nativeMapGeneration != ValueStore.this.nativeMapGeneration
+					|| txnManager.hasQueuedOrdinaryReaders();
 		}
 
 		// Advisory observation only. Never install shells, allocate positioned revisions or open a transaction.

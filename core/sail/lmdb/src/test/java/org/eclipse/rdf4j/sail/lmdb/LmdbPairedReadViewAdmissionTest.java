@@ -45,6 +45,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.ToIntFunction;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
@@ -567,6 +568,125 @@ class LmdbPairedReadViewAdmissionTest {
 				restoreProperty(budget, previousBudget);
 			}
 		}
+	}
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	@Timeout(value = 60, unit = TimeUnit.SECONDS)
+	void projectedBatchDeclinesNewerLeaseAndCancelledTail(@TempDir File dataDir) throws Exception {
+		var store = new LmdbStore(dataDir, dictionaryConfig().setInlineLiterals(false));
+		var repository = new SailRepository(store);
+		try (var writer = repository.getConnection()) {
+			seedDictionary(writer, store);
+			var backing = store.getBackingStore();
+			var values = backing.valueStore();
+			long id = values.getId(VF.createLiteral("a non-inlined needle label unique to row 0"), false);
+			assertTrue(ValueIds.isReference(id));
+			long[] ids = { id, id, id };
+			var visits = new AtomicInteger();
+			try (var dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT_READ)) {
+				var source = (NativeLmdbQuerySource) dataset;
+				var snapshot = (ValueStore.ReadSnapshot) source.projectedValueSnapshot();
+				assertNotNull(snapshot);
+				try (var worker = source.openWorkerDictionaryReader()) {
+					assertNotNull(worker);
+					assertTrue(projectedBatch(snapshot, ids, visits, () -> false));
+					assertEquals(3, visits.get());
+					visits.set(0);
+					assertFalse(projectedBatch(snapshot, ids, visits, () -> visits.get() == 1));
+					assertEquals(1, visits.get(), "discard partial output and stop before the next record");
+					visits.set(0);
+					assertFalse(projectedBatch(snapshot, ids, visits, () -> true));
+					assertFalse(projectedBatch(snapshot, new long[] { id, ValueIds.createId(ValueIds.T_TRIPLE, 1) },
+							visits, () -> false));
+					assertEquals(0, visits.get());
+				}
+				writer.add(dictionarySubject(DICTIONARY_ROWS), PREDICATE, VF.createLiteral("extra dictionary entry"));
+				try (var worker = source.openWorkerDictionaryReader()) {
+					assertNotNull(worker);
+					assertTrue(values.tryReadDictionaryBatch(ids, ids.length, (address, size) -> true),
+							"ordinary reader can use compatible committed IDs after renewal");
+					assertFalse(projectedBatch(snapshot, ids, visits, () -> false));
+					assertEquals(0, visits.get(), "a new transaction cannot supply the old projection batch");
+				}
+			}
+			try (var fresh = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT_READ)) {
+				var source = (NativeLmdbQuerySource) fresh;
+				var snapshot = (ValueStore.ReadSnapshot) source.projectedValueSnapshot();
+				assertFalse(projectedBatch(snapshot, ids, visits, () -> false));
+				try (var worker = source.openWorkerDictionaryReader()) {
+					assertNotNull(worker);
+					assertTrue(projectedBatch(snapshot, ids, visits, () -> false));
+					assertEquals(3, visits.get());
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	@Timeout(value = 60, unit = TimeUnit.SECONDS)
+	void failedProjectionReleasesNativeLeaseBeforeWorkerClose(@TempDir File dataDir) throws Exception {
+		// Isolate the permit census from background adjacency and lexical readers.
+		var store = new LmdbStore(dataDir,
+				dictionaryConfig().setInlineLiterals(false).setDirectAdjacencyEnabled(false));
+		var repository = new SailRepository(store);
+		try (var writer = repository.getConnection()) {
+			var label = VF.createLiteral("non-inlined value for reader permit accounting");
+			writer.add(dictionarySubject(0), PREDICATE, label);
+			assertTrue(store.awaitIndexRebuild(15, TimeUnit.SECONDS));
+			var backing = store.getBackingStore();
+			var values = backing.valueStore();
+			long id = values.getId(label, false);
+			long[] ids = { id, id };
+			var dictionary = values.getTxnManager();
+			try (var dataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT_READ);
+					var worker = ((NativeLmdbQuerySource) dataset).openWorkerDictionaryReader()) {
+				assertNotNull(worker);
+				var snapshot = (ValueStore.ReadSnapshot) ((NativeLmdbQuerySource) dataset).projectedValueSnapshot();
+				int slots = dictionary.availableReadTxnSlots(TxnManager.POOL_SIZE, 0);
+				var retained = new AtomicReference<TxnManager.Txn>();
+				dictionary.setAdmissionObserverForTest(retained::set);
+				try {
+					var visits = new AtomicInteger();
+					assertFalse(projectedBatch(snapshot, ids, visits, () -> visits.get() == 2));
+					assertEquals(2, visits.get());
+					assertNotNull(retained.get());
+					assertEquals(slots, dictionary.availableReadTxnSlots(TxnManager.POOL_SIZE, 0),
+							"cancelled tail must return the reader permit");
+					assertTrue(retained.get().isIdle() || retained.get().isClosed());
+					retained.set(null);
+					var failure = new IOException("copy failed");
+					assertSame(failure, assertThrows(IOException.class,
+							() -> snapshot.tryPrepareDictionaryBatch(ids, ids.length, (address, size) -> {
+								throw failure;
+							}, () -> false)));
+					assertNotNull(retained.get());
+					assertEquals(slots, dictionary.availableReadTxnSlots(TxnManager.POOL_SIZE, 0),
+							"callback exception must return the reader permit");
+					assertTrue(retained.get().isIdle() || retained.get().isClosed());
+					assertTrue(projectedBatch(snapshot, ids, visits, () -> false));
+					assertEquals(4, visits.get());
+					assertEquals(slots - 1, dictionary.availableReadTxnSlots(TxnManager.POOL_SIZE, 0),
+							"successful worker keeps one lease until release");
+				} finally {
+					dictionary.setAdmissionObserverForTest(null);
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static boolean projectedBatch(ValueStore.ReadSnapshot snapshot, long[] ids, AtomicInteger visits,
+			BooleanSupplier cancelled) throws IOException {
+		return snapshot.tryPrepareDictionaryBatch(ids, ids.length, (address, size) -> {
+			assertTrue(size > 0);
+			visits.incrementAndGet();
+			return true;
+		}, cancelled);
 	}
 
 	@Test
