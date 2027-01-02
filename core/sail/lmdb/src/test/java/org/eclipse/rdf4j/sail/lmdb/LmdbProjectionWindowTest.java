@@ -135,6 +135,12 @@ class LmdbProjectionWindowTest {
 				assertThat(metrics.getOrDefault("ioProducerFirstDemandsActual", 0L)).isPositive()
 						.isLessThanOrEqualTo(metrics.get("ioProducerDistinctIdsActual"));
 				assertThat(metrics.get("ioProducerScopeDeclinesActual")).isZero();
+				assertThat(metrics).containsEntry("ioProducerCacheReadyIdsActual", 0L)
+						.containsEntry("ioProducerCacheAbsentIdsActual", metrics.get("ioProducerBatchIdsActual"))
+						.containsEntry("ioProducerCacheAbsentDemandsActual",
+								metrics.get("ioProducerFirstDemandsActual"))
+						.containsEntry("ioProducerCacheAbsentNanosActual",
+								metrics.get("ioProducerFirstDemandNanosActual"));
 				assertThat(metrics.get("ioProducerFirstDemandsActual") + metrics.get("ioProducerRepeatDemandsActual")
 						+ metrics.get("ioProducerUnmatchedActual"))
 								.isEqualTo(metrics.get("dictionaryGetDataLookupsActual"));
@@ -157,6 +163,75 @@ class LmdbProjectionWindowTest {
 				var metrics = trace.metrics();
 				assertThat(metrics.getOrDefault("ioProducerRowsActual", 0L)
 						+ metrics.getOrDefault("ioProducerScalarRowsActual", 0L)).isEqualTo(2L);
+			}
+			connection.rollback();
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void cacheProbeDeclinesMixedBanksAndStaleMappings() {
+		var demand = new LmdbProducerDemand();
+		var owner = new Object();
+		long id = ValueIds.createId(ValueIds.T_URI, 123);
+		for (int generation = 1; generation <= 3; generation++) {
+			demand.begin(owner, generation, 9);
+			demand.offer(id, ValuePosition.SUBJECT);
+			if (generation == 1) {
+				demand.offer(id, ValuePosition.OBJECT);
+			}
+			demand.classify(owner, generation == 2 ? 1 : generation, 9, (key, bank) -> {
+				assertThat(bank).isEqualTo(ValuePosition.cacheBank(ValuePosition.SUBJECT));
+				return true;
+			});
+			demand.ready(100);
+			demand.demand(owner, generation, 9, id, 110, 120, true);
+		}
+		var metrics = new HashMap<String, Long>();
+		demand.publish(metrics);
+		assertThat(metrics).containsEntry("ioProducerCacheUnknownIdsActual", 2L)
+				.containsEntry("ioProducerCacheReadyIdsActual", 1L)
+				.containsEntry("ioProducerCacheUnknownDemandsActual", 2L)
+				.containsEntry("ioProducerCacheReadyNanosActual", 10L);
+	}
+
+	@Test
+	void projectedCacheReadinessUsesThePositionBank(@TempDir File directory) {
+		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(false)
+				.setValueCacheSize(65536)
+				.setInlineLiterals(false)
+				.setValueOverlayEnabled(false);
+		var repository = new SailRepository(new LmdbStore(directory, config));
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var p = vf.createIRI("urn:observed-read:p");
+			connection.begin();
+			for (int i = 0; i < 128; i++) {
+				connection.add(vf.createIRI("urn:s:" + i), p, vf.createLiteral("label " + i));
+			}
+			connection.commit();
+			connection.begin(IsolationLevels.SNAPSHOT);
+			var query = (SailTupleQuery) connection.prepareTupleQuery(QUERY);
+			query.setLmdbResultCacheRequested(false);
+			for (int pass = 0; pass < 2; pass++) {
+				try (var trace = LmdbIoTrace.open(); var result = query.evaluate()) {
+					int rows = 0;
+					while (result.hasNext()) {
+						var row = result.next();
+						assertThat(row.getValue("value").stringValue())
+								.isEqualTo("label " + row.getValue("s").stringValue().substring(6));
+						rows++;
+					}
+					assertThat(rows).isEqualTo(128);
+					var metrics = trace.metrics();
+					assertThat(metrics.get("ioProducerCacheReadyIdsActual")
+							+ metrics.get("ioProducerCacheAbsentIdsActual")).isEqualTo(256);
+					if (pass == 1) {
+						assertThat(metrics.get("ioProducerCacheReadyIdsActual")).isPositive();
+					}
+				}
 			}
 			connection.rollback();
 		} finally {

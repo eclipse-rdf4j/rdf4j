@@ -30,7 +30,6 @@ import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
-import java.util.function.LongConsumer;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
@@ -558,8 +557,11 @@ public final class LmdbIoTrace implements AutoCloseable {
 		}
 	}
 
-	public synchronized void producerReady() {
+	public synchronized void producerReady(Object snapshot) {
 		if (demand != null && producerThread == Thread.currentThread().threadId()) {
+			if (snapshot instanceof ValueStore.ReadSnapshot read) {
+				read.classifyDemand(demand);
+			}
 			demand.ready(System.nanoTime());
 		}
 	}
@@ -578,17 +580,23 @@ public final class LmdbIoTrace implements AutoCloseable {
 		}
 	}
 
+	@InternalUseOnly
+	@FunctionalInterface
+	public interface ProjectedIdConsumer {
+		void accept(long id, int positionMask);
+	}
+
 	/** Observe selected root output IDs synchronously while the native producer owns the batch. */
-	public synchronized void producerWindow(boolean packed, int rows, Consumer<LongConsumer> visit) {
+	public synchronized void producerWindow(boolean packed, int rows, Consumer<ProjectedIdConsumer> visit) {
 		if (producer == null) {
 			producer = new ProjectionWindow();
 		}
 		try {
 			boolean collect = demand != null && producerThread == Thread.currentThread().threadId();
-			visit.accept(id -> {
+			visit.accept((id, positionMask) -> {
 				producer.reference(id);
 				if (collect) {
-					demand.offer(id);
+					demand.offer(id, positionMask);
 				}
 			});
 			producer.rows = rows;

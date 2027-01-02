@@ -19,6 +19,15 @@ final class LmdbProducerDemand {
 	private static final int MASK = CAPACITY * 2 - 1;
 	private final long[] keys = new long[MASK + 1];
 	private final boolean[] used = new boolean[MASK + 1];
+	private static final byte READY = 1;
+	private static final byte ABSENT = 2;
+	private static final String[] STATES = { "Unknown", "Ready", "Absent" };
+	private final byte[] banks = new byte[MASK + 1];
+	private final byte[] state = new byte[MASK + 1];
+	private final long[] offers = new long[STATES.length];
+	private final long[] demands = new long[STATES.length];
+	private final long[] nanos = new long[STATES.length];
+	private long classificationNanos;
 	private final char[] occupied = new char[CAPACITY];
 	private Object owner;
 	private long generation;
@@ -44,6 +53,8 @@ final class LmdbProducerDemand {
 			int slot = occupied[--size];
 			keys[slot] = 0;
 			used[slot] = false;
+			banks[slot] = 0;
+			state[slot] = 0;
 		}
 		hits = 0;
 	}
@@ -57,6 +68,10 @@ final class LmdbProducerDemand {
 	}
 
 	void offer(long id) {
+		offer(id, ValuePosition.NONE);
+	}
+
+	void offer(long id, int positionMask) {
 		if (owner == null || ready || !ValueIds.isReference(id)) {
 			return;
 		}
@@ -64,14 +79,40 @@ final class LmdbProducerDemand {
 		if (keys[slot] == 0) {
 			if (size == CAPACITY) {
 				clipped++;
+				return;
 			} else {
 				keys[slot] = id;
 				occupied[size++] = (char) slot;
 			}
 		}
+		banks[slot] |= 1 << ValuePosition.cacheBank(positionMask);
+	}
+
+	@FunctionalInterface
+	interface CacheProbe {
+		boolean ready(long id, int bank);
+	}
+
+	void classify(Object store, long map, long txn, CacheProbe probe) {
+		if (ready || owner == null || owner != store || generation != map || transaction != txn) {
+			return;
+		}
+		long start = System.nanoTime();
+		for (int i = 0; i < size; i++) {
+			int slot = occupied[i];
+			// Mixed positions cannot be assigned to one bank at demand time.
+			int mask = banks[slot];
+			if (Integer.bitCount(mask) == 1) {
+				state[slot] = probe.ready(keys[slot], Integer.numberOfTrailingZeros(mask)) ? READY : ABSENT;
+			}
+		}
+		classificationNanos += System.nanoTime() - start;
 	}
 
 	void ready(long now) {
+		for (int i = 0; i < size; i++) {
+			offers[state[occupied[i]]]++;
+		}
 		readyAt = now;
 		ready = owner != null;
 		admitted += size;
@@ -95,6 +136,8 @@ final class LmdbProducerDemand {
 		long wait = Math.max(0, stop - start);
 		long ahead = start - readyAt;
 		first++;
+		demands[state[slot]]++;
+		nanos[state[slot]] += wait;
 		elapsed += wait;
 		lead += ahead;
 		if (hits++ != 0) {
@@ -112,6 +155,13 @@ final class LmdbProducerDemand {
 	}
 
 	void publish(Map<String, Long> metrics) {
+		metrics.merge("ioProducerCacheProbeNanosActual", classificationNanos, Long::sum);
+		for (int i = 0; i < STATES.length; i++) {
+			String prefix = "ioProducerCache" + STATES[i];
+			metrics.merge(prefix + "IdsActual", offers[i], Long::sum);
+			metrics.merge(prefix + "DemandsActual", demands[i], Long::sum);
+			metrics.merge(prefix + "NanosActual", nanos[i], Long::sum);
+		}
 		metrics.merge("ioProducerBatchIdsActual", admitted, Long::sum);
 		metrics.merge("ioProducerClippedOffersActual", clipped, Long::sum);
 		metrics.merge("ioProducerScopeDeclinesActual", declined, Long::sum);

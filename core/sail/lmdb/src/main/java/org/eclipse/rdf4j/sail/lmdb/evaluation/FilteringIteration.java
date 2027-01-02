@@ -5034,7 +5034,8 @@ final class NativeRowsIteration
 		int[] slots = step.projectionLayout.sourceSlots;
 		int[] columns = packedPage == null ? null : packedPage.projectionColumns(slots);
 		producerTrace = trace;
-		trace.producerStart(source.projectedValueSnapshot());
+		Object snapshot = source.projectedValueSnapshot();
+		trace.producerStart(snapshot);
 		while (from < end && !closed && !ownerCloseRequested && !cancellation.cancellationPublished()
 				&& (packedPage == null || packedPage.available())) {
 			int start = from;
@@ -5045,14 +5046,14 @@ final class NativeRowsIteration
 						long id = columns == null ? batch.get(slots[j], batch.selection[i])
 								: packedPage.id(i, columns[j], slots[j]);
 						if (NativeProjectedBindingSet.isBound(id)) {
-							visit.accept(id);
+							visit.accept(id, step.projectionLayout.positionMasks[j]);
 						}
 					}
 				}
 			});
 			from = stop;
 		}
-		trace.producerReady();
+		trace.producerReady(snapshot);
 	}
 
 	private void consumeLimitSlot() {

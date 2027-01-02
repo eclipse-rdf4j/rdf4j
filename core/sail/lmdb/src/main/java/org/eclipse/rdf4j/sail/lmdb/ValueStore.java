@@ -7901,6 +7901,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			return null;
 		}
 		int bank = ValuePosition.cacheBank(expectedRevision.getPositionMask());
+		return cachedValue(id, expectedRevision, bank, arrays);
+	}
+
+	private LmdbValue cachedValue(long id, ValueStoreRevision expectedRevision, int bank, ValueCacheArrays arrays) {
+		if (arrays == null) {
+			return null;
+		}
 		int idx = valueCacheIndex(id, bank);
 		if (idx < 0) {
 			return null;
@@ -14542,6 +14549,17 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 		void beginDemand(LmdbProducerDemand demand) {
 			demand.begin(closed || dictionaryDetached ? null : demandOwner, nativeMapGeneration, nativeTransactionId);
+		}
+
+		// Advisory observation only. Never install shells, allocate positioned revisions or open a transaction.
+		void classifyDemand(LmdbProducerDemand demand) {
+			ValueStoreRevision.Lazy stable = stableRevision;
+			ValueCacheEpoch epoch = valueCaches;
+			if (stable != null && !closed && !dictionaryDetached
+					&& epoch.revision == ValueStore.completedRevision(stable)) {
+				demand.classify(demandOwner, nativeMapGeneration, nativeTransactionId,
+						(id, bank) -> cachedValue(id, stable, bank, epoch.arrays) != null);
+			}
 		}
 
 		long nativeMapGeneration() {
