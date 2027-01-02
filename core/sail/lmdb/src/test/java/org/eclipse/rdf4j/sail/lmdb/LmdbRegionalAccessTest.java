@@ -48,6 +48,15 @@ class LmdbRegionalAccessTest {
 
 	@Test
 	void holdsGlobalPostingAndRequestWeightsFixed(@TempDir File directory) throws Exception {
+		verify(directory, false);
+	}
+
+	@Test
+	void automaticJoinCombinesSparseRangesWithDensePoints(@TempDir File directory) throws Exception {
+		verify(directory, true);
+	}
+
+	private static void verify(File directory, boolean calibrated) throws Exception {
 		var store = new LmdbStore(directory,
 				MappedPostingFixture.config(true).setInlineLiterals(false).setDirectAdjacencyBuildOnStart(false));
 		var repository = new SailRepository(store);
@@ -56,62 +65,23 @@ class LmdbRegionalAccessTest {
 		try (var reader = repository.getConnection(); var reference = oracle.getConnection()) {
 			var direct = store.getBackingStore().directAdjacencyStore();
 			account = direct.memoryAccount();
-			seed(reader);
-			seed(reference);
+			seed(reader, calibrated);
+			seed(reference, calibrated);
 			assertThat(direct.rebuildNowForTest()).isTrue();
 			direct.awaitCompactionForTest();
 			direct.publishedStateForTest().base().awaitLexicalForTest();
 			reader.begin(IsolationLevels.SNAPSHOT);
 			var cuts = inspect(store);
-			for (String panel : List.of("sparse", "dense", "mixed")) {
-				String pick = "?s <urn:pick:" + panel + "> ?tag . ";
-				String query = "SELECT ?s ?o WHERE { " + pick + LABEL + FILTER;
-				int rows = panel.equals("mixed") ? 26 : 24;
-				compare(reader, reference, query, rows, panel, cuts);
-				// Half the twelve common hits pass LANG. The extra hit in the three-object
-				// group passes too. Both tag bindings must survive for every accepted hit.
-				String language = "SELECT ?s ?o WHERE { " + pick + LABEL + "FILTER(LANG(?o) = 'en') " + FILTER;
-				compare(reader, reference, language, panel.equals("mixed") ? 14 : 12, panel + "-lang", cuts);
-				// The same join written in the other order must still expand both tags.
-				compare(reader, reference, "SELECT ?s ?o WHERE { " + LABEL + pick + FILTER,
-						rows, panel + "-reverse", cuts);
-			}
-			// Shuffle both the request positions and the order of groups. Ordering the projected
-			// position exposes a lost duplicate link even when the object-only bag would match.
-			for (String requests : List.of("(<urn:b> 0) (<urn:b> 1) (<urn:a> 2) (<urn:a> 3)",
-					"(<urn:a> 3) (<urn:b> 1) (<urn:a> 2) (<urn:b> 0)")) {
-				String query = "SELECT ?position ?s ?o WHERE { VALUES (?s ?position) { " + requests + " } "
-						+ LABEL + FILTER + " ORDER BY ?position ?o";
-				compare(reader, reference, query, 26, "ordered", cuts);
-			}
-			String edited = "SELECT ?s ?o WHERE { ?s <urn:pick:mixed> ?tag . " + LABEL
-					+ "FILTER(LANG(?o) = 'en') " + FILTER + " ORDER BY ?s ?o";
-			direct.eagerFoldingForTest(false);
-			try (var fresh = repository.getConnection(); var changed = oracle.getConnection()) {
-				reference.begin(IsolationLevels.SNAPSHOT);
-				compare(reader, reference, edited, 14, "ordered", cuts);
-				for (var db : List.of(fresh, changed)) {
-					var vf = db.getValueFactory();
-					var subject = vf.createIRI("urn:b");
-					db.begin();
-					db.remove(subject, RDFS.LABEL, vf.createLiteral("QZX511", "en"));
-					// Existing object, new occurrence. The two new objects have the same lexical form.
-					db.add(subject, RDFS.LABEL, vf.createLiteral("QZX74000", "en"));
-					db.add(subject, RDFS.LABEL, vf.createLiteral("QZX-live", "en"));
-					db.add(subject, RDFS.LABEL, vf.createLiteral("QZX-live", "nb"));
-					db.commit();
+			if (calibrated) {
+				// Both joins request 15,003 distinct labels twice and return the same number
+				// of hits. Only the first join has a long run in the twelve-entry group.
+				for (String panel : List.of("mixed", "dense")) {
+					String pick = "?s <urn:pick:" + panel + "> ?tag . ";
+					String query = "SELECT ?s ?o WHERE { " + pick + LABEL + "FILTER(LANG(?o) = 'en') " + FILTER;
+					compare(reader, reference, query, 14, panel + "-calibrated", cuts);
 				}
-				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
-				assertThat(direct.publishedStateForTest().overlays().generationCount()).isOne();
-				compare(fresh, changed, edited, 16, "ordered", cuts);
-				compare(reader, reference, edited, 14, "ordered", cuts);
-				direct.consolidateNowForTest();
-				var folded = direct.publishedStateForTest();
-				assertThat(folded.baseRevision()).isEqualTo(folded.appliedRevision());
-				assertThat(folded.overlays()).isNull();
-				compare(fresh, changed, edited, 16, "ordered", cuts);
-				compare(reader, reference, edited, 14, "ordered", cuts);
-				reference.rollback();
+			} else {
+				comparePanels(store, repository, oracle, reader, reference, cuts);
 			}
 			reader.rollback();
 		} finally {
@@ -121,7 +91,62 @@ class LmdbRegionalAccessTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
-	private static void seed(RepositoryConnection connection) {
+	private static void comparePanels(LmdbStore store, SailRepository repository, SailRepository oracle,
+			RepositoryConnection reader, RepositoryConnection reference, Cuts cuts) throws Exception {
+		var direct = store.getBackingStore().directAdjacencyStore();
+		for (String panel : List.of("sparse", "dense", "mixed")) {
+			String pick = "?s <urn:pick:" + panel + "> ?tag . ";
+			String query = "SELECT ?s ?o WHERE { " + pick + LABEL + FILTER;
+			int rows = panel.equals("mixed") ? 26 : 24;
+			compare(reader, reference, query, rows, panel, cuts);
+			// Half the twelve common hits pass LANG. The extra hit in the three-object
+			// group passes too. Both tag bindings must survive for every accepted hit.
+			String language = "SELECT ?s ?o WHERE { " + pick + LABEL + "FILTER(LANG(?o) = 'en') " + FILTER;
+			compare(reader, reference, language, panel.equals("mixed") ? 14 : 12, panel + "-lang", cuts);
+			// The same join written in the other order must still expand both tags.
+			compare(reader, reference, "SELECT ?s ?o WHERE { " + LABEL + pick + FILTER,
+					rows, panel + "-reverse", cuts);
+		}
+		// Shuffle both the request positions and the order of groups. Ordering the projected
+		// position exposes a lost duplicate link even when the object-only bag would match.
+		for (String requests : List.of("(<urn:b> 0) (<urn:b> 1) (<urn:a> 2) (<urn:a> 3)",
+				"(<urn:a> 3) (<urn:b> 1) (<urn:a> 2) (<urn:b> 0)")) {
+			String query = "SELECT ?position ?s ?o WHERE { VALUES (?s ?position) { " + requests + " } "
+					+ LABEL + FILTER + " ORDER BY ?position ?o";
+			compare(reader, reference, query, 26, "ordered", cuts);
+		}
+		String edited = "SELECT ?s ?o WHERE { ?s <urn:pick:mixed> ?tag . " + LABEL
+				+ "FILTER(LANG(?o) = 'en') " + FILTER + " ORDER BY ?s ?o";
+		direct.eagerFoldingForTest(false);
+		try (var fresh = repository.getConnection(); var changed = oracle.getConnection()) {
+			reference.begin(IsolationLevels.SNAPSHOT);
+			compare(reader, reference, edited, 14, "ordered", cuts);
+			for (var db : List.of(fresh, changed)) {
+				var vf = db.getValueFactory();
+				var subject = vf.createIRI("urn:b");
+				db.begin();
+				db.remove(subject, RDFS.LABEL, vf.createLiteral("QZX511", "en"));
+				// Existing object, new occurrence. The two new objects have the same lexical form.
+				db.add(subject, RDFS.LABEL, vf.createLiteral("QZX74000", "en"));
+				db.add(subject, RDFS.LABEL, vf.createLiteral("QZX-live", "en"));
+				db.add(subject, RDFS.LABEL, vf.createLiteral("QZX-live", "nb"));
+				db.commit();
+			}
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(direct.publishedStateForTest().overlays().generationCount()).isOne();
+			compare(fresh, changed, edited, 16, "ordered", cuts);
+			compare(reader, reference, edited, 14, "ordered", cuts);
+			direct.consolidateNowForTest();
+			var folded = direct.publishedStateForTest();
+			assertThat(folded.baseRevision()).isEqualTo(folded.appliedRevision());
+			assertThat(folded.overlays()).isNull();
+			compare(fresh, changed, edited, 16, "ordered", cuts);
+			compare(reader, reference, edited, 14, "ordered", cuts);
+			reference.rollback();
+		}
+	}
+
+	private static void seed(RepositoryConnection connection, boolean calibrated) {
 		var vf = SimpleValueFactory.getInstance();
 		var sparse = vf.createIRI("urn:b");
 		var dense = vf.createIRI("urn:dense");
@@ -134,6 +159,11 @@ class LmdbRegionalAccessTest {
 				boolean small = i >= 79000 && i < 79003;
 				boolean large = i >= 84000 && i < 84000 + REQUESTS;
 				var subject = i < REQUESTS ? sparse : small ? tiny : large ? dense : filler;
+				// Give the planner a low average subject fanout without changing the
+				// incoming posting, either requested run or their relative positions.
+				if (calibrated && subject == filler) {
+					subject = vf.createIRI("urn:outside:" + i / 16);
+				}
 				int local = large ? i - 84000 : i;
 				boolean hit = small ? i == 79001
 						: large || i < REQUESTS ? local < 12000 && local % 1000 == 511 : i >= 74000;
@@ -147,6 +177,9 @@ class LmdbRegionalAccessTest {
 			var tag = vf.createIRI("urn:tag:" + suffix);
 			connection.add(sparse, vf.createIRI("urn:pick:sparse"), tag);
 			connection.add(dense, vf.createIRI("urn:pick:dense"), tag);
+			if (calibrated) {
+				connection.add(tiny, vf.createIRI("urn:pick:dense"), tag);
+			}
 			connection.add(sparse, vf.createIRI("urn:pick:mixed"), tag);
 			connection.add(tiny, vf.createIRI("urn:pick:mixed"), tag);
 		}
@@ -231,7 +264,9 @@ class LmdbRegionalAccessTest {
 		try (var oracle = expected.evaluate()) {
 			var truth = QueryResults.asList(oracle);
 			assertThat(truth).hasSize(rows);
-			for (String route : List.of("auto", "nestedLoop")) {
+			boolean calibrated = panel.endsWith("-calibrated");
+			var routes = calibrated ? List.of("nestedLoop", "auto") : List.of("auto", "nestedLoop");
+			for (String route : routes) {
 				long before = LmdbQueryMemoryManager.process().usedBytes();
 				var query = (SailTupleQuery) reader.prepareTupleQuery(text);
 				query.setIncludeInferred(false);
@@ -269,21 +304,40 @@ class LmdbRegionalAccessTest {
 				System.out.printf("regional %s %s %s cuts=%s points=%x ranges=%x reads=%d entries=%d fences=%d "
 						+ "skips=%d gapRows=%d ids=%d%n", panel, route, strategy, cuts, points, ranges, reads,
 						entries, fences, skipped, gapRows, candidates);
-				if (route.equals("nestedLoop")) {
-					assertThat(report.toString()).contains("strategy: nestedLoop");
+				boolean factorized = calibrated && route.equals("auto") && strategy.equals("strategy: factorizedRows");
+				if (factorized) {
+					// The factorized tail evaluates the distinct subjects once and expands both tags.
+					// Its ordered rank window carries a fence across misses instead of skipping a join batch.
+					assertThat(work(root, "nativeFactorizedRowsEngagedActual")).isOne();
+					assertThat(work(root, "lexicalMembershipProbesActual")).isBetween((long) REQUESTS, REQUESTS + 3L);
+					assertThat(work(root, "lexicalDualCarriedMissesActual")).isGreaterThan(REQUESTS - 64L);
+					assertThat(work(root, "nativeRowTermDomainEvaluationsActual"))
+							.as(panel)
+							.isEqualTo(panel.equals("mixed-calibrated") ? 13L : 18L);
+					assertThat(reads + enumerated).isBetween(1L, 64L);
+				} else if (route.equals("nestedLoop") || calibrated) {
+					assertThat(report.toString()).as("%s %s", panel, route).contains("strategy: nestedLoop");
 				}
-				// The automatic choice may instead use a fixed posting scan or an IR residual.
-				// Compare regional work only for a reached bound screen. The forced control must reach it.
-				if (!panel.endsWith("-reverse") && !panel.equals("ordered")
+				// Only the original automatic panels admit a fixed scan or IR residual.
+				if (calibrated || !panel.endsWith("-reverse") && !panel.equals("ordered")
 						&& (route.equals("nestedLoop") || owner != 0 && ranges != 0)) {
 					assertThat(owner).isPositive().isEqualTo(work(root, "lexicalDualOwnerActual"));
 					assertThat(candidates).isZero();
+					if (panel.equals("mixed-calibrated") && factorized) {
+						assertThat(points & cuts.sparse()).as(panel).isNotZero();
+						assertThat(fences).as(panel).isBetween(1L, (long) cuts.sparseEntries() + 3);
+					} else if (panel.equals("mixed-calibrated")) {
+						assertThat(gapRows).as(panel).isGreaterThan(REQUESTS);
+						assertThat(work(root, "lexicalRegionalRangeWinsActual")).as(panel).isPositive();
+					} else if (panel.equals("dense-calibrated")) {
+						assertThat((ranges | points) & cuts.sparse()).as(panel).isZero();
+					}
 					if (panel.equals("sparse") && route.equals("nestedLoop")) {
 						// Reuse the buffered directory check but still verify both copies of the binding.
 						assertThat(work(root, "lexicalBufferedSurvivorsReusedActual")).isPositive();
 					}
 					assertThat(work(root, "lexicalDualAbsentGroupsActual")).isZero();
-					if (!panel.startsWith("dense")) {
+					if (!factorized && !panel.startsWith("dense")) {
 						assertThat(ranges & cuts.sparse()).isNotZero();
 						assertThat(gapRows).isPositive();
 						assertThat(skipped).isGreaterThanOrEqualTo(gapRows);
