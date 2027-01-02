@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.File;
 import java.util.HashSet;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -24,6 +25,70 @@ import org.junit.jupiter.api.io.TempDir;
 
 class LmdbProjectionWindowTest {
 	private static final String QUERY = "SELECT ?s ?value WHERE { ?s <urn:observed-read:p> ?value }";
+
+	@Test
+	void snapshotProducerObservesOnlySelectedProjection(@TempDir File directory) {
+		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(false)
+				.setInlineLiterals(false);
+		var repository = new SailRepository(new LmdbStore(directory, config));
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var p = vf.createIRI("urn:observed-read:p");
+			connection.begin();
+			for (int i = 0; i < 1025; i++) {
+				connection.add(vf.createIRI("urn:s:" + i), p, vf.createLiteral("shared label " + i % 4));
+			}
+			connection.commit();
+			connection.begin(IsolationLevels.SNAPSHOT);
+			var query = (SailTupleQuery) connection.prepareTupleQuery(QUERY + " OFFSET 257 LIMIT 511");
+			query.setLmdbResultCacheRequested(false);
+			try (var trace = LmdbIoTrace.open()) {
+				var subjects = new HashSet<Integer>();
+				try (var result = query.evaluate()) {
+					while (result.hasNext()) {
+						var row = result.next();
+						int id = Integer.parseInt(row.getValue("s").stringValue().substring(6));
+						assertThat(subjects.add(id)).isTrue();
+						assertThat(row.getValue("value").stringValue()).isEqualTo("shared label " + id % 4);
+					}
+				}
+				assertThat(subjects).hasSize(511);
+				var metrics = trace.metrics();
+				assertThat(metrics.getOrDefault("ioProducerRowsActual", 0L)).isEqualTo(511);
+				assertThat(metrics.get("ioProducerReferencesActual")).isEqualTo(1022);
+				assertThat(metrics.get("ioProducerDistinctIdsActual")).isBetween(515L, 1021L);
+				assertThat(metrics.get("ioProducerPeakIdsActual")).isBetween(5L, 132L);
+				assertThat(metrics.get("ioProducerClippedPrefixesActual")).isZero();
+				assertThat(metrics.get("ioProducerPrefixesActual")).isPositive();
+				assertThat(metrics.get("ioProducerPackedPrefixesActual"))
+						.isLessThanOrEqualTo(metrics.get("ioProducerPrefixesActual"));
+				assertThat(metrics).doesNotContainKey("ioProjectionAheadRowsActual");
+			}
+			var single = (SailTupleQuery) connection.prepareTupleQuery(QUERY + " OFFSET 1024 LIMIT 1");
+			single.setLmdbResultCacheRequested(false);
+			try (var trace = LmdbIoTrace.open(); var result = single.evaluate()) {
+				assertThat(result.next().size()).isEqualTo(2);
+				assertThat(result.hasNext()).isFalse();
+				assertThat(trace.metrics()).containsEntry("ioProducerRowsActual", 1L)
+						.containsEntry("ioProducerReferencesActual", 2L);
+			}
+			var distinct = (SailTupleQuery) connection.prepareTupleQuery(
+					"SELECT DISTINCT ?value WHERE { ?s <urn:observed-read:p> ?value } OFFSET 1 LIMIT 2");
+			distinct.setLmdbResultCacheRequested(false);
+			try (var trace = LmdbIoTrace.open(); var result = distinct.evaluate()) {
+				var first = result.next().getValue("value");
+				assertThat(result.next().getValue("value")).isNotEqualTo(first);
+				assertThat(result.hasNext()).isFalse();
+				var metrics = trace.metrics();
+				assertThat(metrics.getOrDefault("ioProducerRowsActual", 0L)
+						+ metrics.getOrDefault("ioProducerScalarRowsActual", 0L)).isEqualTo(2L);
+			}
+			connection.rollback();
+		} finally {
+			repository.shutDown();
+		}
+	}
 
 	@Test
 	void ordinaryProjectionCountsOnlyBufferedFutureRows(@TempDir File directory) {

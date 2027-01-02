@@ -29,6 +29,8 @@ import java.util.SplittableRandom;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
+import java.util.function.LongConsumer;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
@@ -62,6 +64,8 @@ public final class LmdbIoTrace implements AutoCloseable {
 	private final LmdbDictionaryReadTelemetry dictionary = new LmdbDictionaryReadTelemetry();
 	private final int sampleEvery;
 	private ProjectionWindow projection;
+	private ProjectionWindow producer;
+	private long scalarRows;
 	private final Scope installed;
 	private volatile boolean closed;
 	private volatile boolean truncated;
@@ -510,10 +514,35 @@ public final class LmdbIoTrace implements AutoCloseable {
 		totals.forEach((role, counter) -> counter.publish(role, result));
 		synchronized (this) {
 			if (projection != null) {
-				projection.publish(result);
+				projection.publish(result, "ioProjectionAhead", "ColdRoots");
+			}
+			if (producer != null) {
+				producer.publish(result, "ioProducer", "References");
+			}
+			if (scalarRows != 0) {
+				result.put("ioProducerScalarRowsActual", scalarRows);
 			}
 		}
 		return result;
+	}
+
+	/** Root cursor rows with no independently readable selection or packed page. */
+	public synchronized void producerScalar(long rows) {
+		scalarRows += rows;
+	}
+
+	/** Observe selected root output IDs synchronously while the native producer owns the batch. */
+	public synchronized void producerWindow(boolean packed, int rows, Consumer<LongConsumer> visit) {
+		if (producer == null) {
+			producer = new ProjectionWindow();
+		}
+		try {
+			visit.accept(producer::reference);
+			producer.rows = rows;
+			producer.finish(packed);
+		} finally {
+			producer.reset();
+		}
 	}
 
 	static void projectionAhead(PackedResults packed, Object[] rows, int accepted,
@@ -529,12 +558,13 @@ public final class LmdbIoTrace implements AutoCloseable {
 			var window = trace.projection;
 			NativeProjectedBindingSet.observeAccepted(window, packed, rows, accepted);
 			window.finish(packed != null);
+			window.reset();
 		}
 	}
 
 	/**
-	 * Cold root opportunities, not device requests. Count each numeric reference once per accepted prefix, even across
-	 * position masks. Never retain a model, revision, or ID across prefixes.
+	 * Count distinct numeric references within each producer or detached projection prefix. Only the latter checks
+	 * pending decode state. Neither implies a device request. Never retain a model, revision, or ID across prefixes.
 	 */
 	@InternalUseOnly
 	public static final class ProjectionWindow {
@@ -542,9 +572,10 @@ public final class LmdbIoTrace implements AutoCloseable {
 		private final long[] keys = new long[2 * CAPACITY];
 		private final long[] depths = new long[7];
 		private int rows;
+		private long pendingReferences;
 		private int distinct;
 		private boolean clipped;
-		private long prefixes, packedPrefixes, totalRows, coldRoots, totalDistinct, peak, clippedPrefixes;
+		private long prefixes, packedPrefixes, totalRows, references, totalDistinct, peak, clippedPrefixes;
 
 		private ProjectionWindow() {
 		}
@@ -558,11 +589,15 @@ public final class LmdbIoTrace implements AutoCloseable {
 					continue;
 				}
 				var decode = state.pendingDecode();
-				if (decode == null || !ValueIds.isReference(decode.id())) {
-					continue;
+				if (decode != null) {
+					reference(decode.id());
 				}
-				coldRoots++;
-				long id = decode.id();
+			}
+		}
+
+		private void reference(long id) {
+			if (ValueIds.isReference(id)) {
+				pendingReferences++;
 				int slot = (int) ((id * 0x9e3779b97f4a7c15L) >>> 55);
 				while (keys[slot] != 0 && keys[slot] != id) {
 					slot = (slot + 1) & (keys.length - 1);
@@ -583,28 +618,33 @@ public final class LmdbIoTrace implements AutoCloseable {
 				prefixes++;
 				packedPrefixes += packed ? 1 : 0;
 				totalRows += rows;
+				references += pendingReferences;
 				totalDistinct += distinct;
 				peak = Math.max(peak, distinct);
 				clippedPrefixes += clipped ? 1 : 0;
 				for (int i = 0; i < depths.length && (1 << i) <= distinct; i++) {
 					depths[i]++;
 				}
-				Arrays.fill(keys, 0);
-				rows = distinct = 0;
-				clipped = false;
 			}
 		}
 
-		private void publish(Map<String, Long> result) {
-			result.put("ioProjectionAheadPrefixesActual", prefixes);
-			result.put("ioProjectionAheadPackedPrefixesActual", packedPrefixes);
-			result.put("ioProjectionAheadRowsActual", totalRows);
-			result.put("ioProjectionAheadColdRootsActual", coldRoots);
-			result.put("ioProjectionAheadDistinctIdsActual", totalDistinct);
-			result.put("ioProjectionAheadPeakIdsActual", peak);
-			result.put("ioProjectionAheadClippedPrefixesActual", clippedPrefixes);
+		private void reset() {
+			Arrays.fill(keys, 0);
+			pendingReferences = 0;
+			rows = distinct = 0;
+			clipped = false;
+		}
+
+		private void publish(Map<String, Long> result, String prefix, String referenceKind) {
+			result.put(prefix + "PrefixesActual", prefixes);
+			result.put(prefix + "PackedPrefixesActual", packedPrefixes);
+			result.put(prefix + "RowsActual", totalRows);
+			result.put(prefix + referenceKind + "Actual", references);
+			result.put(prefix + "DistinctIdsActual", totalDistinct);
+			result.put(prefix + "PeakIdsActual", peak);
+			result.put(prefix + "ClippedPrefixesActual", clippedPrefixes);
 			for (int i = 0; i < depths.length; i++) {
-				result.put("ioProjectionAheadAtLeast" + (1 << i) + "Actual", depths[i]);
+				result.put(prefix + "AtLeast" + (1 << i) + "Actual", depths[i]);
 			}
 		}
 	}

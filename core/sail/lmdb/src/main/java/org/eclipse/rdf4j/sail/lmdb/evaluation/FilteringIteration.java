@@ -49,6 +49,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.explanation.QueryExplanationContext;
+import org.eclipse.rdf4j.sail.lmdb.LmdbIoTrace;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
@@ -4840,6 +4841,10 @@ final class NativeRowsIteration
 					continue;
 				}
 			}
+			var trace = LmdbIoTrace.current();
+			if (trace != null && step.rootEvaluationScoped) {
+				trace.producerScalar(Math.min(remainingLimit, multiplicity));
+			}
 			repeated = step.emit(row.slots, values, base);
 			remainingMultiplicity = multiplicity - 1;
 			consumeLimitSlot();
@@ -4916,6 +4921,7 @@ final class NativeRowsIteration
 				}
 				return filled;
 			}
+			observeSelectedIds(packedPage.count);
 		}
 		if (packedResults != null && values.lazyProjection) {
 			packedPage.checkTransfer();
@@ -5002,7 +5008,38 @@ final class NativeRowsIteration
 			batch.selectedCount = distinctRows.selectBatch(batch, batch.selection, batch.selectedCount);
 		}
 		batchIndex = 0;
+		observeSelectedIds(batch.selectedCount);
 		return true;
+	}
+
+	// Do not pull another row, reconstruct bindings or borrow a dictionary reader to measure look-ahead.
+	private void observeSelectedIds(int count) {
+		var trace = LmdbIoTrace.current();
+		if (trace == null || !step.rootEvaluationScoped || step.projectionLayout.targets != null
+				|| remainingOffset >= count || remainingLimit <= 0) {
+			return;
+		}
+		int from = (int) remainingOffset;
+		int end = from + (int) Math.min(remainingLimit, count - from);
+		int[] slots = step.projectionLayout.sourceSlots;
+		int[] columns = packedPage == null ? null : packedPage.projectionColumns(slots);
+		while (from < end && !closed && !ownerCloseRequested && !cancellation.cancellationPublished()
+				&& (packedPage == null || packedPage.available())) {
+			int start = from;
+			int stop = start + Math.min(128, end - start);
+			trace.producerWindow(columns != null, stop - start, visit -> {
+				for (int i = start; i < stop; i++) {
+					for (int j = 0; j < slots.length; j++) {
+						long id = columns == null ? batch.get(slots[j], batch.selection[i])
+								: packedPage.id(i, columns[j], slots[j]);
+						if (NativeProjectedBindingSet.isBound(id)) {
+							visit.accept(id);
+						}
+					}
+				}
+			});
+			from = stop;
+		}
 	}
 
 	private void consumeLimitSlot() {
