@@ -3822,10 +3822,18 @@ public interface NativeLmdbQuerySource {
 		return null;
 	}
 
-	/** A whole-domain length sum, a packed raw trigram, or a single ASCII delimiter and its measure. */
+	/** A length sum, a packed raw trigram, an ASCII delimiter and measure, or an exact stored language tag. */
 	@InternalUseOnly
-	record LexicalReduction(long key, NativeAdjacency.CharacterMeasure measure, boolean length) {
+	record LexicalReduction(long key, NativeAdjacency.CharacterMeasure measure, boolean length, String language) {
 		static final LexicalReduction LENGTH = new LexicalReduction(0, null, true);
+
+		public LexicalReduction(long key, NativeAdjacency.CharacterMeasure measure, boolean length) {
+			this(key, measure, length, null);
+		}
+
+		static LexicalReduction language(String tag) {
+			return new LexicalReduction(0, null, false, Objects.requireNonNull(tag));
+		}
 
 		static LexicalReduction character(int point, NativeAdjacency.CharacterMeasure measure) {
 			return new LexicalReduction(point, Objects.requireNonNull(measure), false);

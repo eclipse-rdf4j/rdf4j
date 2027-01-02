@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbLexicalBuildCoordinator.MixedOffer;
 import org.eclipse.rdf4j.sail.lmdb.LmdbTrigramIndex.Alphabet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbTrigramIndex.Sampling;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 
 /** Worker-local during construction. Only complete, immutable quad histograms reach readers. */
 final class LmdbLanguageHistogram implements AutoCloseable {
@@ -329,6 +330,119 @@ final class LmdbLanguageHistogram implements AutoCloseable {
 
 	private static int pageTag(long[] data, int at, int i) {
 		return (int) (data[at + 10 + i / 2] >>> ((1 - i % 2) * Integer.SIZE));
+	}
+
+	// Shared ranges retain their contributions, even when they moved to a different group.
+	// Only the complement needs proof in both generations. Remove all old contributions
+	// before adding any new ones, so a replacement cannot hide an invalid subtraction.
+	LmdbLanguageHistogram replacePages(LmdbAdjacencyMemoryAccount account, LmdbPageSummaries.Plane source,
+			KeyDomain before, LmdbPageSummaries.Plane target, KeyDomain after, long[] ranges, int used) {
+		if (!covers(before.quadsBeforeKey(before.keyCount()))) {
+			return null;
+		}
+		var copy = copyForFold(account);
+		if (copy == null) {
+			return null;
+		}
+		boolean retain = false;
+		try {
+			// New values may change either winner even when every language count stays equal.
+			copy.minimum = copy.maximum = 0;
+			byte[] tag = new byte[2];
+			for (int i = 0; i < used; i++) {
+				if (!copy.applyRange(source, before, ranges[i], tag, true)) {
+					return null;
+				}
+			}
+			for (int i = 0; i < used; i++) {
+				if (!copy.applyRange(target, after, ranges[i], tag, false)) {
+					return null;
+				}
+			}
+			retain = copy.covers(after.quadsBeforeKey(after.keyCount())) && !copy.coveredByPageTags();
+			return retain ? copy : null;
+		} finally {
+			if (!retain) {
+				copy.close();
+			}
+		}
+	}
+
+	private boolean applyRange(LmdbPageSummaries.Plane plane, KeyDomain keys, long range, byte[] tag, boolean remove) {
+		if ((range < 0) != remove) {
+			return true;
+		}
+		long bounds = remove ? ~range : range;
+		int first = (int) (bounds >>> Integer.SIZE);
+		int end = (int) bounds;
+		var cursor = keys.pageCursor(first, end);
+		for (int page = first; page < end; page++) {
+			var block = plane.block(page);
+			if (block == null || block.literalWidth() < LmdbPageSummaries.LITERAL_WORDS) {
+				return false;
+			}
+			int at = block.offset(plane.local(page));
+			long[] words = block.data();
+			if (!block.literal(at) || words[at + 6] >= 0 || words[at + 8] == 0
+					|| cursor.trySkipShardPages(available -> 1) != 1) {
+				return false;
+			}
+			// Directory ranks include only this page's fragment of a continued root.
+			long remaining = cursor.quads();
+			for (int i = 0; i < PAGE_TAGS; i++) {
+				int entry = pageTag(words, at, i);
+				if (entry == 0) {
+					break;
+				}
+				int code = entry & TAG_MASK;
+				int count = entry >>> TAG_BITS;
+				if (code >= 26 * 26 || count == 0 || count == SATURATED || count > remaining) {
+					return false;
+				}
+				tag[0] = (byte) ('a' + code / 26);
+				tag[1] = (byte) ('a' + code % 26);
+				if (remove) {
+					int slot = find(tag, tag.length);
+					if (counts[slot] < count || total < count) {
+						return false;
+					}
+					total -= count;
+					counts[slot] -= count;
+					if (counts[slot] == 0) {
+						removeEmpty(slot);
+					}
+				} else {
+					if (total > Long.MAX_VALUE - count) {
+						return false;
+					}
+					add(tag, tag.length, count);
+					if (total < 0) {
+						return false;
+					}
+				}
+				remaining -= count;
+			}
+			if (remaining != 0) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	// A zero-weight language must disappear from GROUP BY as well as scalar counts.
+	private void removeEmpty(int slot) {
+		keys[slot] = null;
+		size--;
+		int mask = keys.length - 1;
+		for (int next = (slot + 1) & mask; keys[next] != null; next = (next + 1) & mask) {
+			byte[] key = keys[next];
+			long count = counts[next];
+			keys[next] = null;
+			counts[next] = 0;
+			int destination = find(key, key.length);
+			keys[destination] = key;
+			counts[destination] = count;
+		}
 	}
 
 	// Check coverage and the small-population policy before reserving any memory. Only the

@@ -1007,6 +1007,22 @@ final class LmdbNativeLexicalPageBounds {
 		return count > 0 && !casing.format(stored).equals(expected) ? 0 : count;
 	}
 
+	private static BigInteger correctedLanguage(RowState row, long predicate, String expected) {
+		var casing = row.source.queryExecutionPolicy().langTagCase();
+		String stored = casing == LangTagCase.BCP47 ? LangTagCase.LOWERCASE.format(expected) : expected;
+		if (casing == LangTagCase.BCP47 && !casing.format(stored).equals(expected)) {
+			return null;
+		}
+		long hits = row.source.pendingLexicalWeight(predicate, LexicalReduction.language(stored),
+				row.cancellation::check);
+		if (hits < 0) {
+			return null;
+		}
+		row.cancellation.check();
+		LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "predicateCorrectedLanguageCountsActual", 1);
+		return BigInteger.valueOf(hits);
+	}
+
 	static BigInteger count(FilterPlan input, AggregateSpec[] aggregates, RowState row) throws IOException {
 		if (input.arg instanceof LeftJoinPlan) {
 			return joinedCount(input, aggregates, row);
@@ -1041,6 +1057,10 @@ final class LmdbNativeLexicalPageBounds {
 				|| predicate.test() instanceof LmdbNativePagePredicate.Combined both && both.languageUnion())
 						? LmdbNativePagePredicate.languages(input.filter, slot)
 						: null;
+		String exactTag = languages instanceof LmdbNativePagePredicate.TagEquality equality ? equality.tag()
+				: predicate != null && predicate.test() instanceof LmdbNativePagePredicate.Language tag ? tag.tag()
+						: null;
+		boolean correctTag = exactTag != null && !distinct && !bySubject && input.filterMask == 1L << slot;
 		var filter = !bySubject && compound == null && languages == null
 				? LmdbNativeStructuralFilter.tryCreate(LmdbNativeStructuralPlan.inspect(input.filter), slot)
 				: null;
@@ -1080,6 +1100,9 @@ final class LmdbNativeLexicalPageBounds {
 			try (var probe = row.source.newProbe(row.cursorCancellation());
 					var view = probe.adjacency(pattern.p.constant, bySubject)) {
 				if (view == null) {
+					if (correctTag) {
+						return correctedLanguage(row, pattern.p.constant, exactTag);
+					}
 					// Only the original unary expression can certify the result. A folded posting
 					// key or a mandatory fragment alone cannot replace its residual filter.
 					if (!distinct && !bySubject && union == null && operation != null
@@ -1205,6 +1228,12 @@ final class LmdbNativeLexicalPageBounds {
 						hits = countByTag[0];
 					} else {
 						hits = languageCount(view, exact.tag(), casing);
+					}
+					if (hits < 0 && correctTag) {
+						var corrected = correctedLanguage(row, pattern.p.constant, exactTag);
+						if (corrected != null) {
+							return corrected;
+						}
 					}
 					long quads = hits >= 0 ? view.quadCount() : -1;
 					if (hits >= 0 && quads >= hits) {

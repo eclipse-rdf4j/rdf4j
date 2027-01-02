@@ -73,6 +73,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 	long copiedPages;
 	long rebuiltPages;
 	long reweightedRoots;
+	long languageDeltaPages;
 	long incomingFoldReads;
 	long missingPages;
 	private boolean refused;
@@ -87,7 +88,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 	}
 
 	static long directoryBytes(long predicates) {
-		return 136 + predicates * 32;
+		return 144 + predicates * 32;
 	}
 
 	static LmdbPageSummaries create(long predicates, LmdbAdjacencyMemoryAccount account) {
@@ -3147,7 +3148,21 @@ final class LmdbPageSummaries implements AutoCloseable {
 			return pages > 0 && lengthTotal() >= 0;
 		}
 
-		// The cursor supplies the shard boundary. Never use retainedLength for a subrange.
+		// The signed predicate proof covers this exact generation. Its difference from the
+		// physical subtotal belongs to the missing pages collectively, never to an arbitrary
+		// subset. No child mask, dictionary identity or posting coverage follows from it.
+		private long regionLength(int missing, long subtotal) {
+			if (missing == 0) {
+				return subtotal;
+			}
+			if (literals == 0 || known != literals || missing != pages - literals
+					|| sum < 0 || retainedLength < sum || subtotal < 0 || subtotal > sum) {
+				return -1;
+			}
+			return retainedLength - (sum - subtotal);
+		}
+
+		// The cursor supplies the shard boundary. Use only a proven contribution for that interval.
 		// A full block contributes in constant time, even when a preceding shard shifted it.
 		int lengthPrefix(int first, int limit, long[] result) {
 			if (first < 0 || limit <= 0 || first > pages - limit) {
@@ -3159,31 +3174,31 @@ final class LmdbPageSummaries implements AutoCloseable {
 			for (int index = group(first); page < end; index++) {
 				int span = shardLengths == null ? 0 : shardLengths.spans[index];
 				if (span > 0 && page == groupStart(index) && span <= end - page
-						&& shardLengths.sums[index] <= Long.MAX_VALUE - total) {
-					total += shardLengths.sums[index];
+						&& shardLengths.length(index) <= Long.MAX_VALUE - total) {
+					total += shardLengths.length(index);
 					page += span;
 					index += Math.ceilDiv(span, GROUP) - 1;
 					continue;
 				}
 				var block = blocks[index];
-				if (block == null) {
-					break;
-				}
 				int start = groupStart(index);
 				int next = groupStart(index + 1);
-				if (page == start && next <= end && block.literals == next - start
-						&& block.sum >= 0 && block.sum <= Long.MAX_VALUE - total) {
-					total += block.sum;
-					page = next;
-					continue;
+				if (page == start && next <= end) {
+					long length = regionLength(next - start - (block == null ? 0 : block.literals),
+							block == null ? 0 : block.sum);
+					if (length >= 0 && length <= Long.MAX_VALUE - total) {
+						total += length;
+						page = next;
+						continue;
+					}
+				}
+				if (block == null) {
+					break;
 				}
 				int stop = Math.min(end, next);
 				while (page < stop) {
 					int at = block.offset(page - start);
-					if (!block.literal(at)) {
-						break;
-					}
-					long value = block.data()[at + 5];
+					long value = block.literal(at) ? block.data()[at + 5] : regionLength(1, 0);
 					if (value < 0 || value > Long.MAX_VALUE - total) {
 						break;
 					}
@@ -3728,7 +3743,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			if (page != groupStart(index)) {
 				return 0;
 			}
-			if (shardLengths != null && shardLengths.spans[index] > 0) {
+			if (shardLengths != null && shardLengths.spans[index] > 0 && shardLengths.sums[index] >= 0) {
 				return shardLengths.spans[index];
 			}
 			var block = blocks[index];
@@ -3827,6 +3842,12 @@ final class LmdbPageSummaries implements AutoCloseable {
 			spans = new int[groups];
 			sums = new long[groups];
 		}
+
+		// A complemented sum is length-only. Completion must still visit the gaps.
+		long length(int index) {
+			long encoded = sums[index];
+			return encoded < 0 ? ~encoded : encoded;
+		}
 	}
 
 	private void prepareShardLengths(int slot, KeyDomain domain) {
@@ -3885,17 +3906,18 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 			lengths.spans[i] = 0;
 			long sum = 0;
+			int missing = span;
 			int end = i + Math.ceilDiv(span, GROUP);
 			for (int j = i; j < end; j++) {
 				var block = target.blocks[j];
-				if (block == null || block.literals != target.groupSize(j)) {
-					sum = -1;
-					break;
+				if (block != null) {
+					missing -= block.literals;
+					sum = add(sum, block.sum);
 				}
-				sum = add(sum, block.sum);
 			}
+			sum = target.regionLength(missing, sum);
 			if (sum >= 0) {
-				lengths.sums[i] = sum;
+				lengths.sums[i] = missing == 0 ? sum : ~sum;
 				lengths.spans[i] = span;
 				useful = true;
 				reducedLengthShards++;
@@ -4176,6 +4198,11 @@ final class LmdbPageSummaries implements AutoCloseable {
 			boolean firstBatch = false;
 			if (source != null) {
 				var before = previous.keyDomain(ordinal, direction);
+				if (!stable && worker != null && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
+						&& target.pages > GROUP && source.languages != null && source.literals == source.pages) {
+					// The extrema pass needs this scratch only after histogram maintenance.
+					merger.languageRanges = endpoints;
+				}
 				// Only a pinned head dictionary and one non-coalesced revision can certify that a
 				// surviving numeric ID still identifies the same literal.
 				if (!stable && worker != null && !LmdbAdjacencyPlane.isOutgoing(direction)
@@ -4258,7 +4285,6 @@ final class LmdbPageSummaries implements AutoCloseable {
 				});
 			}
 			merger.fill(source == null ? 0 : source.pages, target.pages);
-			sealShardLengths(target);
 			if (worker == null && direction == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT
 					&& source != null && source.groupMasks != null && target.known < target.pages
 					&& changes.containsKey(slot)) {
@@ -4410,11 +4436,20 @@ final class LmdbPageSummaries implements AutoCloseable {
 				incomingFoldReads += dictionary.dictionaryReads() - before;
 			}
 			if (worker != null && !LmdbAdjacencyPlane.isOutgoing(direction)) {
-				// Limit recovery to one metadata block, independent of the size of the old domain.
-				if (target.languages == null && target.pages <= GROUP && target.literals == target.pages
+				// Bound the old and new page contributions together, regardless of predicate size.
+				if (target.languages == null && target.literals == target.pages
 						&& !worker.unavailable() && !worker.stopped()) {
-					long quads = domain.quadsBeforeKey(domain.keyCount());
-					target.languages = LmdbLanguageHistogram.fromPageTags(account, target, quads, endpoints);
+					if (target.pages <= GROUP) {
+						long quads = domain.quadsBeforeKey(domain.keyCount());
+						target.languages = LmdbLanguageHistogram.fromPageTags(account, target, quads, endpoints);
+					} else if (merger.languageRanges != null && merger.languageRangeCount > 0) {
+						target.languages = source.languages.replacePages(account, source,
+								previous.keyDomain(ordinal, direction), target, domain, endpoints,
+								merger.languageRangeCount);
+						if (target.languages != null) {
+							languageDeltaPages += merger.languagePages;
+						}
+					}
 					if (target.languages != null) {
 						target.bytes += target.languages.bytes();
 						bytes += target.languages.bytes();
@@ -4504,6 +4539,8 @@ final class LmdbPageSummaries implements AutoCloseable {
 					bytes += target.foldedWeights.charge.bytes();
 				}
 			}
+			// Recovery can supply a previously refused signed predicate length.
+			sealShardLengths(target);
 			bytes -= sharedMaskBytes(slot, target);
 			missingPages += pages - target.known;
 		}
@@ -5188,6 +5225,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 		private int position;
 		private int oldPosition;
 		private int retainedPages;
+		private long[] languageRanges;
+		private int languageRangeCount;
+		private int languagePages;
 		private KeyDomain before;
 		private boolean keysPreserved;
 		private Plane original;
@@ -5607,7 +5647,22 @@ final class LmdbPageSummaries implements AutoCloseable {
 			}
 		}
 
+		private void languageRange(int start, int end, boolean remove) {
+			if (languageRanges == null || end == start) {
+				return;
+			}
+			if (end < start || end - start > languageRanges.length - languagePages) {
+				languageRanges = null;
+				return;
+			}
+			long range = ((long) start << Integer.SIZE) | end;
+			languageRanges[languageRangeCount++] = remove ? ~range : range;
+			languagePages += end - start;
+		}
+
 		void fill(int oldEnd, int end) {
+			languageRange(oldPosition, oldEnd, true);
+			languageRange(position, end, false);
 			// A weight change cannot supply the facts missing from a lagging fold.
 			// Leave an already unknown page to completion instead of reading it synchronously.
 			if (incomplete != null && before == null && position == oldPosition && oldEnd == end

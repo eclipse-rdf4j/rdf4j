@@ -391,6 +391,32 @@ final class LmdbLexicalAccumulator implements AutoCloseable, ValueStore.ValueDat
 		return true;
 	}
 
+	// Match exactly the stored bytes used by LmdbLanguageHistogram. A directional
+	// or unsupported tag cannot be interpreted as an untagged string.
+	int matchLanguage(long id, String expected) throws IOException {
+		weightsOnly = true;
+		try {
+			if (!prepare(id, false)) {
+				return -1;
+			}
+			int length = languageTagLength();
+			if (length < 0 || length > 63) {
+				return -1;
+			}
+			if (length != expected.length()) {
+				return 0;
+			}
+			for (int i = 0; i < length; i++) {
+				if (tag[i] != expected.charAt(i)) {
+					return 0;
+				}
+			}
+			return 1;
+		} finally {
+			weightsOnly = false;
+		}
+	}
+
 	boolean accumulateLexicalWeights(long id, long weight, LmdbLexicalWeightDelta delta, int predicate, int row)
 			throws IOException {
 		weightsOnly = true;

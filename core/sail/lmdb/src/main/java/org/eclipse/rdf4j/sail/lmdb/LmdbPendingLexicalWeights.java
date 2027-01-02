@@ -12,11 +12,11 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
-import java.util.Arrays;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalReduction;
 
 /** Query-local correction. A pending row identifies a touched key, never its old spelling or its final weight. */
@@ -33,6 +33,12 @@ final class LmdbPendingLexicalWeights {
 		// A learned long-needle or folded key cannot stand in for an exact raw feature.
 		long key = reduction.key();
 		var measure = reduction.measure();
+		if (reduction.language() != null) {
+			if (key != 0 || measure != null || reduction.length() || reduction.language().length() > 63) {
+				return -1;
+			}
+			return language(view, predicate, reduction.language(), direct, store, txn, values, poll);
+		}
 		if (reduction.length() && (measure != null || key != 0) || measure != null && (key < 0 || key >= 128)) {
 			return -1;
 		}
@@ -63,7 +69,8 @@ final class LmdbPendingLexicalWeights {
 		} else if (!facts.canCorrectLexicalWeights()) {
 			return -1;
 		}
-		int limit = view.pendingRows(predicate, predicate);
+		var changes = view.changes(predicate, predicate, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT, MAX_ROWS);
+		int limit = changes.capacity();
 		var overlays = view.state().overlays();
 		if (limit <= 0 || limit > MAX_ROWS || overlays != null && overlays.generationCount() > MAX_ROWS) {
 			return -1;
@@ -78,8 +85,10 @@ final class LmdbPendingLexicalWeights {
 			}
 			long[] ids = new long[limit];
 			long[] weights = new long[limit];
-			int size = view.collectPendingIncomingKeys(predicate, predicate, ids, 0);
-			Arrays.sort(ids, 0, size);
+			int size = changes.orderedKeys(ids, 0);
+			if (size <= 0) {
+				return -1;
+			}
 			long total;
 			// Retained adjacency includes the applied overlay prefix only. Never expose it as a pending view.
 			try (var applied = direct.bindRetainedAdjacency(view, predicate, false, true)) {
@@ -98,9 +107,6 @@ final class LmdbPendingLexicalWeights {
 				}
 				int visits = 0;
 				for (int i = 0; i < size; i++) {
-					if (i > 0 && ids[i] == ids[i - 1]) {
-						continue;
-					}
 					poll.run();
 					long id = ids[i];
 					if (id <= 0) {
@@ -149,6 +155,132 @@ final class LmdbPendingLexicalWeights {
 						// A weighted character sum can exceed the primitive accumulator.
 						return -1;
 					}
+				}
+			}
+		}
+	}
+
+	// An applied overlay need not carry its own histogram. Combine its touched identities
+	// with the pending window once, then compare the immutable base to the pinned transaction.
+	private static long language(LmdbAdjacencyReadView view, long predicate, String expected,
+			LmdbDirectAdjacencyStore direct, TripleStore store, Txn txn, ValueStore values, Runnable poll)
+			throws IOException {
+		if (predicate <= 0 || !view.servesSnapshot() || view.snapshotRevision() != txn.snapshotRevision()
+				|| view.snapshotRevision() < view.state().appliedRevision() || !values.allowsAdjacencyCheckpoint()
+				|| store.statementAccessResiduals(txn, StatementOrder.S, -1, predicate, 1, -1) != 0) {
+			return -1;
+		}
+		int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		var base = view.base();
+		var csf = base.csfBase();
+		long ordinal = base.bindPredicate(predicate);
+		var facts = ordinal < 0 ? null : base.eager(ordinal, plane);
+		if (csf == null || facts == null || facts.languages == null
+				|| !facts.languages.covers(csf.quadCount(ordinal, plane))) {
+			return -1;
+		}
+		var changes = view.changes(predicate, predicate, plane, MAX_ROWS);
+		int pending = changes.capacity();
+		var overlays = view.state().overlays();
+		if (pending < 0 || overlays != null && overlays.generationCount() > MAX_ROWS
+				|| pending == 0 && overlays == null) {
+			return -1;
+		}
+		var account = direct.memoryAccount();
+		long bytes = 16384L + 16L * MAX_ROWS + LmdbLexicalAccumulator.WORKER_BYTES;
+		try (var charge = account.tryCharge(MemoryKind.BUILD_COUNTERS, bytes);
+				var scratch = charge == null ? null : account.tryReserveLexicalScratch(bytes)) {
+			if (scratch == null) {
+				return -1;
+			}
+			long[] ids = new long[MAX_ROWS];
+			int size = 0;
+			int remaining = MAX_ROWS - pending;
+			for (int i = 0; overlays != null && i < overlays.generationCount(); i++) {
+				poll.run();
+				var generation = overlays.generation(i);
+				var range = generation.incomingCorrectionRows(predicate);
+				if (range == null) {
+					continue;
+				}
+				if (range.visits() > remaining) {
+					return -1;
+				}
+				remaining -= range.visits();
+				for (int j = 0; j < range.visits(); j++) {
+					int row = range.rowAt(j);
+					if (generation.rowPlaneAt(row) == plane && generation.rowPredicateAt(row) == predicate) {
+						ids[size++] = generation.rowKeyAt(row);
+					}
+				}
+			}
+			size = changes.orderedKeys(ids, size);
+			if (size <= 0) {
+				return -1;
+			}
+			long[] weights = new long[size];
+			int visits = 0;
+			try (var lookup = new ImmutablePagedQuadCsfIndex.LookupCursor()) {
+				var row = new ImmutablePagedQuadCsfIndex.RowCursor(poll);
+				for (int i = 0; i < size; i++) {
+					poll.run();
+					long id = ids[i];
+					if (id <= 0) {
+						return -1;
+					}
+					long reference = csf.findLocalReference(ordinal, plane, id, lookup);
+					if (reference != 0) {
+						csf.resolve(reference, row);
+						weights[i] = -row.edgeCount();
+					}
+					try (var cursor = store.getTriples(txn, StatementOrder.S, -1, predicate, id, -1, true)) {
+						while (cursor.next() != null) {
+							if (++visits > MAX_VISITS) {
+								return -1;
+							}
+							if ((visits & 63) == 0) {
+								poll.run();
+							}
+							weights[i]++;
+						}
+					}
+				}
+			}
+			// A missing old spelling, even for a deletion, makes the entire correction unknown.
+			// No numerical ID can have been recycled between this base and the guarded lookup.
+			try (var lease = values.tryDeltaSnapshot()) {
+				if (lease == null || lease.availableWorkers() == 0 || !values.allowsAdjacencyCheckpoint()) {
+					return -1;
+				}
+				try (var worker = lease.openWorker(Thread.currentThread()::isInterrupted)) {
+					if (worker == null) {
+						return -1;
+					}
+					long retained = facts.languages.count(expected);
+					long added = 0;
+					for (int i = 0; i < size; i++) {
+						poll.run();
+						if (weights[i] == 0) {
+							continue;
+						}
+						int match = worker.matchLanguage(ids[i], expected);
+						if (match < 0) {
+							return -1;
+						}
+						if (match != 0) {
+							if (weights[i] < 0) {
+								if (-weights[i] > retained) {
+									return -1;
+								}
+								retained += weights[i];
+							} else {
+								added += weights[i];
+							}
+						}
+					}
+					return values.allowsAdjacencyCheckpoint() && retained >= 0 && added <= Long.MAX_VALUE - retained
+							? retained + added
+							: -1;
 				}
 			}
 		}

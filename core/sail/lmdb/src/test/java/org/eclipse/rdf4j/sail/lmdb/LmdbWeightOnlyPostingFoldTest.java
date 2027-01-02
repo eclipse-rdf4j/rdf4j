@@ -628,9 +628,10 @@ class LmdbWeightOnlyPostingFoldTest {
 		assertThat(rows.find(absent)).isEqualTo(NativeAdjacency.NOT_FOUND);
 		assertThat(rows.size(rows.find(common))).isEqualTo(weight);
 		assertThat(rows.size(rows.find(visible))).isOne();
-		// A replacement invalidates the histogram. Membership corrections are still exact
-		// after visibility checks and must not be mistaken for a weighted histogram.
-		assertThat(rows.languageCount("ja")).isEqualTo(visibleLength == 3 ? weight + 1 : -1);
+		// Replacement invalidates the old winner IDs. The weighted page tags still
+		// account for both sides of this edit independently of posting membership.
+		assertThat(rows.languageCount("ja")).isEqualTo(weight + 1);
+		assertThat(rows.languageCount("en")).isEqualTo(262_144);
 		assertThat(rows.keyCount()).isEqualTo(262_146);
 		long japanese = 0;
 		long length = 0;

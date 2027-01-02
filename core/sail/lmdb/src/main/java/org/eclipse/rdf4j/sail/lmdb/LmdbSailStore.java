@@ -18890,7 +18890,8 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public long pendingLexicalWeight(long predicate, LexicalReduction reduction, Runnable poll) {
 			return withNativeSourceRead(() -> {
-				if (!explicit || !hasStatementsInSource() || !directEligible() || adjacencyView.fullyApplied()
+				if (!explicit || !hasStatementsInSource() || !directEligible()
+						|| adjacencyView.fullyApplied() && reduction.language() == null
 						|| !pinnedReadOnlySnapshot()
 						|| directAdjacency.options().mode() != DirectAdjacencyMode.PREFER) {
 					return -1L;
