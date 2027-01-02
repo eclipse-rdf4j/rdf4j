@@ -4837,9 +4837,32 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 
 	OptionalLong keyDomainCardinality(LmdbAdjacencyReadView view, long predicate, boolean bySubject,
 			boolean explicit, boolean pinnedSnapshot) {
+		int direction = plane(bySubject, explicit);
 		LmdbAdjacencyPlaneStatistics statistics = predicateStatistics(view, predicate, pinnedSnapshot);
+		// A writer can overtake the native read transaction before it acquires its adjacency lease.
+		// Prove only the key count across the invisible suffix. A replacement on an existing key
+		// can still change its degree, so no other statistic may borrow this proof.
+		if (statistics == null && pinnedSnapshot && predicate > 0 && view != null && view.servesSnapshot()
+				&& view.snapshotRevision() < view.state().appliedRevision() && !closed
+				&& options.mode() == DirectAdjacencyMode.PREFER && view.base().coverage().covers(predicate)) {
+			var overlays = view.state().overlays();
+			if (overlays == null) {
+				return OptionalLong.empty();
+			}
+			for (int i = overlays.generationCount() - 1; i >= 0; i--) {
+				var generation = overlays.generation(i);
+				if (generation.revision() <= view.snapshotRevision()) {
+					break;
+				}
+				if (generation.firstRevision() <= view.snapshotRevision()
+						|| !generation.preservesRowKeys(direction, predicate)) {
+					return OptionalLong.empty();
+				}
+			}
+			statistics = view.state().planeStatistics();
+		}
 		return statistics == null ? OptionalLong.empty()
-				: OptionalLong.of(statistics.keyCount(predicate, plane(bySubject, explicit)));
+				: OptionalLong.of(statistics.keyCount(predicate, direction));
 	}
 
 	PairCorrection correctedPairCount(LmdbAdjacencyReadView view, long first, long second, Runnable poll) {

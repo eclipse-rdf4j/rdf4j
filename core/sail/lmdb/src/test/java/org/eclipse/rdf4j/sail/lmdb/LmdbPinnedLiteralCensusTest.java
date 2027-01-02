@@ -41,6 +41,67 @@ class LmdbPinnedLiteralCensusTest {
 	private static final String QUERY = "SELECT (COUNT(?o) AS ?count) WHERE { ?s ?p ?o FILTER ISLITERAL(?o) }";
 
 	@Test
+	void historicalStarKeepsOnlyCertifiedDomainCounts(@TempDir File directory) throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var label = vf.createIRI("urn:label");
+		var name = vf.createIRI("urn:name");
+		var seed = new SailRepository(new LmdbStore(directory, LmdbPostingSectionTest.config(false)));
+		try (var c = seed.getConnection()) {
+			c.begin();
+			for (int i = 0; i < ROWS; i++) {
+				var subject = vf.createIRI("urn:s:" + i);
+				c.add(subject, label, vf.createLiteral("value-" + i));
+				c.add(subject, name, vf.createLiteral("name-" + i));
+			}
+			c.commit();
+		} finally {
+			seed.shutDown();
+		}
+		var store = new LmdbStore(directory, LmdbPostingSectionTest.config(true));
+		var repo = new SailRepository(store);
+		try (var writer = repo.getConnection()) {
+			assertThat(store.awaitDirectAdjacencyReady(30, TimeUnit.SECONDS)).isTrue();
+			var backing = store.getBackingStore();
+			var direct = backing.directAdjacencyStore();
+			direct.eagerFoldingForTest(false);
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			long labels = backing.valueStore().getId(label);
+			long names = backing.valueStore().getId(name);
+			// The visible prefix has a new label-only subject. Neither base statistics nor the
+			// latest weights describe the historical reader.
+			writer.add(vf.createIRI("urn:extra"), label, vf.createLiteral("extra"));
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			long revision = direct.publishedStateForTest().appliedRevision();
+			writer.begin();
+			for (int i = 0; i < 4; i++) {
+				var subject = vf.createIRI("urn:s:" + i);
+				writer.remove(subject, label, vf.createLiteral("value-" + i));
+				writer.add(subject, label, vf.createLiteral("replacement-" + i));
+			}
+			writer.commit();
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			writer.add(vf.createIRI("urn:s:1"), label, vf.createLiteral("second"));
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			try (var pin = direct.acquire(revision)) {
+				assertThat(pin.servesSnapshot()).isTrue();
+				assertThat(direct.keyDomainCardinality(pin, names, true, true, true)).hasValue(ROWS);
+				assertThat(direct.keyDomainCardinality(pin, labels, true, true, true)).hasValue(ROWS + 1);
+				assertThat(direct.keyDomainCardinality(pin, labels, false, true, true)).isEmpty();
+				assertThat(direct.exactDegreeSquareSum(pin, labels, true, true, true)).isEmpty();
+				writer.remove(vf.createIRI("urn:extra"), label, vf.createLiteral("extra"));
+				assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+				try (var later = direct.acquire(revision)) {
+					assertThat(direct.keyDomainCardinality(later, labels, true, true, true)).isEmpty();
+					assertThat(direct.keyDomainCardinality(later, names, true, true, true)).hasValue(ROWS);
+				}
+				assertThat(direct.keyDomainCardinality(pin, labels, true, true, true)).hasValue(ROWS + 1);
+			}
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	@Test
 	void literalCountKeepsPlaneWorkAcrossCommits(@TempDir File directory) throws Exception {
 		var vf = SimpleValueFactory.getInstance();
 		var p = vf.createIRI("urn:label");
@@ -89,7 +150,13 @@ class LmdbPinnedLiteralCensusTest {
 			try (var historical = direct.acquire(start + 1);
 					var view = direct.adjacency(historical, predicate, true, true)) {
 				assertThat(view.planeKindWeights(TermKindColumn.NEIGHBOR)).isNull();
-				assertThat(direct.keyDomainCardinality(historical, predicate, true, true, true)).isEmpty();
+				// Removing value-0 leaves the other edge on s:0. The outgoing keys survive,
+				// while the incoming domain loses value-0 and the outgoing degrees change.
+				assertThat(view.keyCount()).isEqualTo(ROWS + 1);
+				assertThat(direct.keyDomainCardinality(historical, predicate, true, true, true)).hasValue(ROWS + 1);
+				assertThat(direct.keyDomainCardinality(historical, predicate, false, true, true)).isEmpty();
+				assertThat(direct.keyDomainCardinality(historical, predicate, true, true, false)).isEmpty();
+				assertThat(direct.exactDegreeSquareSum(historical, predicate, true, true, true)).isEmpty();
 			}
 			try (var pending = delayed.evaluate()) {
 				direct.consolidateNowForTest();
