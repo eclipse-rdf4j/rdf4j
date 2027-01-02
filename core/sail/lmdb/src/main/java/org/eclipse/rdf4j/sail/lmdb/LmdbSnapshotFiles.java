@@ -370,6 +370,11 @@ final class LmdbSnapshotFiles {
 		LmdbRoutingResidency lexical;
 		long descriptorBytes;
 		long payloadBytes;
+		long comparedPayloadBytes;
+		long reusedPayloadBytes;
+		long reusedDescriptorBytes;
+		long comparedDescriptorBytes;
+		long copiedPrefixBytes;
 		Handover handover;
 		LmdbSnapshotRouting preferred;
 	}
@@ -402,11 +407,13 @@ final class LmdbSnapshotFiles {
 			disk.requireAvailable(HEADER);
 			byte[] digest;
 			try (var scratch = LmdbSnapshotCodec.charge(account, MemoryKind.BUILD_COUNTERS, writerScratch(base));
-					var data = body.output();
-					var index = meta.output()) {
-				var buffer = new BufferedOutputStream(disk.output(data), FRAME);
+					var data = body.output(disk);
+					var index = meta.output(disk);
+					var descriptors = new Replacement(meta, disk, work);
+					var replacement = new Replacement(body, disk, work)) {
+				var buffer = new BufferedOutputStream(replacement, FRAME);
 				buffer.write(ByteBuffer.allocate(HEADER).putLong(bytes.marker).array());
-				var frames = new FrameWriter(disk.output(index));
+				var frames = new FrameWriter(descriptors);
 				var output = new LmdbSnapshotOutput(frames, buffer);
 				output.writeLong(metadata.marker);
 				boolean split = metadata == Role.DESCRIPTOR && writesSplit();
@@ -432,10 +439,12 @@ final class LmdbSnapshotFiles {
 				}
 				digest = frames.finish();
 				buffer.flush();
+				replacement.finish();
+				index.truncate(index.position());
 				data.force(true);
 				index.force(true);
 				work.descriptorBytes = index.position();
-				work.payloadBytes = data.position();
+				work.payloadBytes = replacement.length;
 			}
 			LmdbSnapshotCodec.checkCancelled();
 			if (metadata == Role.POSTING_META && predecessor != null && predecessor.parent == configuration) {
@@ -466,7 +475,7 @@ final class LmdbSnapshotFiles {
 
 	private static long writerScratch(LmdbInMemoryAdjacencyIndex base) {
 		// Two I/O buffers, digest directory (including growth), a CSF page, catalogue and root-domain routing.
-		return (12L << 20) + base.predicateCatalog().size() * 1024L;
+		return (12L << 20) + 2L * BLOCK + base.predicateCatalog().size() * 1024L;
 	}
 
 	LmdbInMemoryAdjacencyIndex load(byte[] expected, byte[] configuration, long revision,
@@ -1055,6 +1064,128 @@ final class LmdbSnapshotFiles {
 		}
 	}
 
+	private static final int BLOCK = 16 << 10;
+
+	/**
+	 * Compare the serializer's output at its final offsets. Never patch a published inode. On a cloning volume
+	 * divergent blocks go to the private copy. Elsewhere defer materializing a matching primary prefix until
+	 * divergence, so a descriptor-only replacement can keep its exact payload on every provider. Companions always
+	 * publish a distinct pair because the retained links also participate in reference rollback.
+	 */
+	private static final class Replacement extends OutputStream {
+		private final Staged file;
+		private final Work work;
+		private final OutputStream destination;
+		private final boolean payload;
+		private final byte[] block = new byte[BLOCK];
+		private final FileChannel source;
+		private final long size;
+		private long length;
+		private boolean matching;
+
+		Replacement(Staged file, DiskHeadroom disk, Work work) throws IOException {
+			this.file = file;
+			this.work = work;
+			destination = disk.output(file.channel);
+			payload = file.role == Role.PAYLOAD || file.role == Role.POSTINGS;
+			matching = file.previous != null && file.role == Role.PAYLOAD;
+			size = file.cloned ? file.channel.size() : matching ? Files.size(file.target) : 0;
+			source = file.cloned ? file.channel : matching ? open(file.target) : null;
+		}
+
+		@Override
+		public void write(int value) throws IOException {
+			write(new byte[] { (byte) value }, 0, 1);
+		}
+
+		@Override
+		public void write(byte[] data, int offset, int count) throws IOException {
+			Objects.checkFromIndexSize(offset, count, data.length);
+			if (count == 0) {
+				return;
+			}
+			LmdbSnapshotCodec.checkCancelled();
+			// The same inode, mtime and digest trailer can survive damage to the body.
+			// Compare actual bytes before skipping writes, including on our own clones.
+			while (count > 0) {
+				LmdbSnapshotCodec.checkCancelled();
+				if (!matching && !file.cloned) {
+					destination.write(data, offset, count);
+					length += count;
+					return;
+				}
+				int bytes = Math.min(count, BLOCK);
+				if (length + bytes <= size && equal(data, offset, bytes)) {
+					skip(bytes);
+				} else {
+					materialize();
+					destination.write(data, offset, bytes);
+					length += bytes;
+				}
+				offset += bytes;
+				count -= bytes;
+			}
+		}
+
+		private boolean equal(byte[] data, int offset, int count) throws IOException {
+			source.position(length);
+			read(source, ByteBuffer.wrap(block, 0, count));
+			if (payload) {
+				work.comparedPayloadBytes += count;
+			} else {
+				work.comparedDescriptorBytes += count;
+			}
+			if (file.cloned) {
+				source.position(length);
+			}
+			return Arrays.equals(data, offset, offset + count, block, 0, count);
+		}
+
+		private void skip(int count) throws IOException {
+			length += count;
+			if (file.cloned) {
+				file.channel.position(length);
+				if (payload) {
+					work.reusedPayloadBytes += count;
+				} else {
+					work.reusedDescriptorBytes += count;
+				}
+			}
+		}
+
+		private void materialize() throws IOException {
+			if (matching && !file.cloned) {
+				source.position(0);
+				for (long left = length; left > 0;) {
+					int bytes = (int) Math.min(left, BLOCK);
+					read(source, ByteBuffer.wrap(block, 0, bytes));
+					LmdbSnapshotCodec.checkCancelled();
+					destination.write(block, 0, bytes);
+					work.copiedPrefixBytes += bytes;
+					left -= bytes;
+				}
+			}
+			matching = false;
+		}
+
+		void finish() throws IOException {
+			if (matching && length == size) {
+				file.reuse = true;
+				work.reusedPayloadBytes = length;
+			} else {
+				materialize();
+				file.channel.truncate(length);
+			}
+		}
+
+		@Override
+		public void close() throws IOException {
+			if (source != null && !file.cloned) {
+				source.close();
+			}
+		}
+	}
+
 	private static final class Staged implements AutoCloseable {
 		private final Path target;
 		private final Path temporary;
@@ -1062,6 +1193,8 @@ final class LmdbSnapshotFiles {
 		private Object previous;
 		private Object created;
 		private FileChannel channel;
+		private boolean cloned;
+		private boolean reuse;
 
 		private Staged(Path target, Role role) throws IOException {
 			this.target = target;
@@ -1136,7 +1269,29 @@ final class LmdbSnapshotFiles {
 		}
 
 		private FileChannel output() throws IOException {
+			return output(null);
+		}
+
+		private FileChannel output(DiskHeadroom disk) throws IOException {
 			previous = existingKey(target, false);
+			if (disk != null && previous != null && Platform.get() == Platform.MACOSX
+					&& disk.volume.type().equalsIgnoreCase("apfs")) {
+				try {
+					LmdbSnapshotClone.cloneFile(target, temporary);
+					cloned = true;
+				} catch (IOException | UnsupportedOperationException | IllegalCallerException unavailable) {
+					LmdbSnapshotCodec.checkCancelled();
+					logger.debug("Cannot clone checkpoint {}: {}", target, unavailable.toString());
+				}
+				if (cloned) {
+					created = existingKey(temporary, false);
+					LmdbSnapshotCodec.check(created != null && !previous.equals(created)
+							&& previous.equals(existingKey(target, false)));
+					channel = FileChannel.open(temporary, StandardOpenOption.READ, StandardOpenOption.WRITE, NO_LINKS);
+					LmdbSnapshotCodec.check(created.equals(LmdbSnapshotFileKey.read(temporary)));
+					return channel;
+				}
+			}
 			channel = FileChannel.open(temporary, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, NO_LINKS);
 			created = LmdbSnapshotFileKey.read(temporary);
 			// Make even an interrupted write recognizable before buffering the first complete frame.
@@ -1145,7 +1300,7 @@ final class LmdbSnapshotFiles {
 		}
 
 		private void checkOwnership() throws IOException {
-			LmdbSnapshotCodec.check(created.equals(existingKey(temporary, false))
+			LmdbSnapshotCodec.check(created.equals(existingKey(temporary, reuse))
 					&& Objects.equals(previous, existingKey(target, false)));
 		}
 
@@ -1163,6 +1318,11 @@ final class LmdbSnapshotFiles {
 		}
 
 		private void move() throws IOException {
+			if (reuse) {
+				Files.delete(temporary);
+				created = null;
+				return;
+			}
 			try {
 				Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
 			} catch (AccessDeniedException denied) {
@@ -1222,10 +1382,10 @@ final class LmdbSnapshotFiles {
 		private final byte[] frame = new byte[FRAME];
 		private final ByteArrayOutputStream trailer = new ByteArrayOutputStream();
 		private final MessageDigest digest = LmdbSnapshotCodec.sha256();
-		private final OutputStream output;
+		private final Replacement output;
 		private int used;
 
-		private FrameWriter(OutputStream output) {
+		private FrameWriter(Replacement output) {
 			this.output = output;
 		}
 
@@ -1255,7 +1415,8 @@ final class LmdbSnapshotFiles {
 			LmdbSnapshotCodec.checkCancelled();
 			LmdbSnapshotCodec.check(trailer.size() < MAX_HASH_BYTES);
 			digest.update(frame, 0, used);
-			trailer.writeBytes(digest.digest());
+			byte[] hash = digest.digest();
+			trailer.writeBytes(hash);
 			output.write(frame, 0, used);
 			used = 0;
 		}

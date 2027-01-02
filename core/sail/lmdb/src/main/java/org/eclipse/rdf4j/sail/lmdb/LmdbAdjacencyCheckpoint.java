@@ -747,10 +747,15 @@ final class LmdbAdjacencyCheckpoint {
 				}
 				// The journal binds a typed companion even when it contains ranks without compact postings.
 				repairedTyped = repairedCompact || base.summaries().hasRankTable();
-				written = files.saveRecovered(base, parent);
-				logger.info("Saved LMDB adjacency posting repair for {} at revision {} in {} ms{}, {}",
+				written = files.saveRecovered(base, parent, work);
+				logger.info("Saved LMDB adjacency posting repair for {} at revision {} in {} ms{}, {}, "
+						+ "descriptorBytes={}, payloadBytes={}, reusedDescriptorBytes={}, reusedPayloadBytes={}, "
+						+ "comparedPayloadBytes={}, comparedDescriptorBytes={}, copiedPrefixBytes={}",
 						account.repositoryId(), base.baseRevision(), elapsed(start), base.lexicalDiagnostics(),
-						account.memoryUsageSummary());
+						account.memoryUsageSummary(), work.descriptorBytes, work.payloadBytes,
+						work.reusedDescriptorBytes,
+						work.reusedPayloadBytes, work.comparedPayloadBytes, work.comparedDescriptorBytes,
+						work.copiedPrefixBytes);
 				return;
 			}
 			written = files.saveCurrent(base, configuration, work);
@@ -772,9 +777,12 @@ final class LmdbAdjacencyCheckpoint {
 				}
 			}
 			logger.info("Saved LMDB adjacency checkpoint for {} at revision {} in {} ms: "
-					+ "descriptorBytes={}, payloadBytes={}, statements={}",
+					+ "descriptorBytes={}, payloadBytes={}, statements={}, reusedDescriptorBytes={}, "
+					+ "reusedPayloadBytes={}, comparedPayloadBytes={}, comparedDescriptorBytes={}, "
+					+ "copiedPrefixBytes={}",
 					account.repositoryId(), base.baseRevision(), elapsed(start), work.descriptorBytes,
-					work.payloadBytes, base.statementCount());
+					work.payloadBytes, base.statementCount(), work.reusedDescriptorBytes, work.reusedPayloadBytes,
+					work.comparedPayloadBytes, work.comparedDescriptorBytes, work.copiedPrefixBytes);
 			if (receipts == null) {
 				// Preserve the serving generation's wider coverage until the next open.
 				if (complete) {

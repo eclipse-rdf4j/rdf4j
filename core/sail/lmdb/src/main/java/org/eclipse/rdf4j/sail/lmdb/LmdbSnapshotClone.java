@@ -217,7 +217,7 @@ final class LmdbSnapshotClone {
 		}
 	}
 
-	private static void cloneFile(Path source, Path target) throws IOException {
+	static void cloneFile(Path source, Path target) throws IOException {
 		var linker = Linker.nativeLinker();
 		var clone = linker.downcallHandle(linker.defaultLookup().find("clonefile").orElseThrow(),
 				FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_INT));

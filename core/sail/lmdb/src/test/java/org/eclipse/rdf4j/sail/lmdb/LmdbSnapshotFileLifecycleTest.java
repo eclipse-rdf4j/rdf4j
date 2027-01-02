@@ -144,6 +144,99 @@ class LmdbSnapshotFileLifecycleTest {
 	}
 
 	@Test
+	void changedDescriptorRetainsByteIdenticalPayloadThroughTwoOpens(@TempDir Path root) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		var files = new LmdbSnapshotFiles(root, account);
+		var payload = root.resolve("adjacency.snapshot");
+		var metadata = root.resolve("adjacency.snapshot.meta");
+		var changed = CONFIGURATION.clone();
+		changed[0] = 1;
+		long subject = ValueIds.createId(ValueIds.T_URI, 1);
+		try (var base = build(root, account)) {
+			byte[] original = files.save(base, CONFIGURATION);
+			Object identity = LmdbSnapshotFileKey.read(payload);
+			Object descriptor = LmdbSnapshotFileKey.read(metadata);
+			try (var pinned = files.load(original, CONFIGURATION, 0, LmdbAdjacencyCoverage.full(), 1L << 20,
+					LmdbNodePredicateOptions.DISABLED)) {
+				var work = new LmdbSnapshotFiles.Work();
+				byte[] replacement = files.save(base, changed, work);
+				assertThat(replacement).isNotEqualTo(original);
+				assertThat(LmdbSnapshotFileKey.read(metadata)).isNotEqualTo(descriptor);
+				assertThat(LmdbSnapshotFileKey.read(payload)).isEqualTo(identity);
+				assertThat(work.reusedPayloadBytes).isEqualTo(Files.size(payload));
+				assertThat(work.comparedPayloadBytes).isEqualTo(work.reusedPayloadBytes);
+				assertThat(work.copiedPrefixBytes).isZero();
+				for (int i = 0; i < 2; i++) {
+					var reopened = new LmdbSnapshotFiles(root, account);
+					try (var current = reopened.load(replacement, changed, 0, LmdbAdjacencyCoverage.full(),
+							1L << 20, LmdbNodePredicateOptions.DISABLED)) {
+						assertThat(current.csfBase().findLocalReference(0, 0, subject)).isNotZero();
+						assertThat(pinned.csfBase().findLocalReference(0, 0, subject)).isNotZero();
+					}
+				}
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void replacementRepairsDamageEvenWhenFileIdentityAndTimeAreUnchanged(@TempDir Path root) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		var files = new LmdbSnapshotFiles(root, account);
+		try (var base = build(root, account)) {
+			byte[] digest = files.save(base, CONFIGURATION);
+			for (String name : new String[] { "adjacency.snapshot", "adjacency.snapshot.meta" }) {
+				Path file = root.resolve(name);
+				Object identity = LmdbSnapshotFileKey.read(file);
+				var time = Files.getLastModifiedTime(file);
+				byte[] original = Files.readAllBytes(file);
+				byte[] damaged = original.clone();
+				damaged[original.length / 2] ^= 1;
+				Files.write(file, damaged);
+				Files.setLastModifiedTime(file, time);
+				assertThat(LmdbSnapshotFileKey.read(file)).isEqualTo(identity);
+				assertThat(files.save(base, CONFIGURATION)).isEqualTo(digest);
+				assertThat(Files.readAllBytes(file)).as(name).isEqualTo(original);
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void truncatedSuccessorNeverInheritsAStaleTail(@TempDir Path root) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
+		var files = new LmdbSnapshotFiles(root, account);
+		var payload = root.resolve("adjacency.snapshot");
+		try (var base = build(root, account)) {
+			byte[] digest = files.save(base, CONFIGURATION);
+			byte[] original = Files.readAllBytes(payload);
+			Files.write(payload, new byte[] { 9 }, StandardOpenOption.APPEND);
+			var shorter = new LmdbSnapshotFiles.Work();
+			assertThat(files.save(base, CONFIGURATION, shorter)).isEqualTo(digest);
+			assertThat(shorter.comparedPayloadBytes).isPositive();
+			assertThat(Files.readAllBytes(payload)).isEqualTo(original);
+
+			// Even with the exact same length and timestamp, the successor must exclude damaged bytes.
+			var retained = Files.move(payload, root.resolve("retained"));
+			byte[] changed = original.clone();
+			changed[changed.length - 1] ^= 1;
+			Files.write(payload, changed);
+			Files.setLastModifiedTime(payload, Files.getLastModifiedTime(retained));
+			var replaced = new LmdbSnapshotFiles.Work();
+			assertThat(files.save(base, CONFIGURATION, replaced)).isEqualTo(digest);
+			assertThat(replaced.comparedPayloadBytes).isPositive();
+			assertThat(Files.readAllBytes(payload)).isEqualTo(original);
+			assertThat(Files.readAllBytes(retained)).isEqualTo(original);
+			try (var current = files.load(digest, CONFIGURATION, 0, LmdbAdjacencyCoverage.full(), 1L << 20,
+					LmdbNodePredicateOptions.DISABLED)) {
+				assertThat(current.csfBase().findLocalReference(0, 0, ValueIds.createId(ValueIds.T_URI, 1)))
+						.isNotZero();
+			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void replaceMappedPayloadKeepsBothGenerationsReadable(@TempDir Path root) throws IOException {
 		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
 		var repository = Files.createDirectory(root.resolve("søkeindeks"));
