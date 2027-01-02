@@ -19,6 +19,11 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 /** Allocation-light decoder for one immutable compact CSF page. */
 class CompactCsfPageReader {
 
+	// Bound the unindexed portion of a seek to at most four packed blocks.
+	private static final int MAX_SEEK_SHIFT = 2;
+	private static final int MAX_SEEK_STRIDE = PackedLongVector.BLOCK_SIZE << MAX_SEEK_SHIFT;
+	private static final int NEARBY_FIBERS = 16;
+
 	private long address;
 
 	/** Valid only while the immutable page owner is retained. */
@@ -58,6 +63,10 @@ class CompactCsfPageReader {
 	private int acceleratorState;
 	/** Allocated only after repeated deep neighbor-tail skips have demonstrated a break-even benefit. */
 	private AdaptiveNeighborState adaptiveNeighbor;
+
+	// A seek followed by bounded copies need only decode each delta once on this immutable page.
+	private int decodedFiber = -1;
+	private long decodedNeighbor;
 
 	/*
 	 * The fiber the last ordinal lookup ended in, and the ordinal of its first quad. Reading a row element by element
@@ -132,6 +141,7 @@ class CompactCsfPageReader {
 	}
 
 	private void bind(long address) {
+		decodedFiber = -1;
 		roots = null;
 		if (LmdbRuntimeProperties.hotCountersEnabled()) {
 			DECODES.increment();
@@ -728,6 +738,12 @@ class CompactCsfPageReader {
 
 	int copyRow(int rowIndex, int fromOrdinal, int length, long[] neighborTarget, int neighborOffset,
 			long[] contextTarget, int contextOffset) {
+		return copyRow(rowIndex, fromOrdinal, length, neighborTarget, neighborOffset, contextTarget, contextOffset,
+				null);
+	}
+
+	int copyRow(int rowIndex, int fromOrdinal, int length, long[] neighborTarget, int neighborOffset,
+			long[] contextTarget, int contextOffset, Runnable poll) {
 		checkRow(rowIndex);
 		int rowFiberStart = rowFiberOffset(rowIndex);
 		int rowFiberEnd = rowFiberOffset(rowIndex + 1);
@@ -759,6 +775,9 @@ class CompactCsfPageReader {
 		int ordinal = 0;
 		int out = 0;
 		for (int localFiber = 0; localFiber < rowFibers && out < copied; localFiber++) {
+			if (poll != null && (localFiber & 255) == 0) {
+				poll.run();
+			}
 			if (localFiber > 0) {
 				currentNeighbor += PackedLongVector.nativeGet(neighborTailsAddress(),
 						neighborTailStart + localFiber - 1);
@@ -780,7 +799,11 @@ class CompactCsfPageReader {
 						? UnsafeAccess.getLongLE(address + CompactCsfPageFormat.COMMON_CONTEXT_AT)
 						: PackedLongVector.nativeGet(firstContextsAddress(), fiber);
 			}
-			for (int c = 0; c < contexts && out < copied; c++) {
+			// Only a requested context column needs the delta prefix before the first output.
+			for (int c = contextTarget == null ? contextFrom : 0; c < contexts && out < copied; c++) {
+				if (poll != null && c != 0 && (c & 255) == 0) {
+					poll.run();
+				}
 				if (contextTarget != null && c > 0) {
 					currentContext += PackedLongVector.nativeGet(contextTailsAddress(), contextTailStart + c - 1);
 				}
@@ -808,10 +831,21 @@ class CompactCsfPageReader {
 			long[] neighborTarget, int neighborOffset, long[] contextTarget, int contextOffset) {
 		int firstFiber = rowFiberStart + fromOrdinal;
 		if (neighborTarget != null) {
-			int neighborTailStart = rowFiberStart - rowIndex;
-			long firstNeighbor = PackedLongVector.nativeGet(firstNeighborsAddress(), rowIndex);
-			copyNeighborCumulative(neighborTailStart, fromOrdinal, length, firstNeighbor, neighborTarget,
-					neighborOffset);
+			int tail = firstFiber - rowIndex;
+			if (firstFiber == decodedFiber) {
+				PackedLongVector.nativeCopyCumulative(neighborTailsAddress(), fiberCount - rowCount, tail, 0,
+						length, decodedNeighbor, neighborTarget, neighborOffset);
+			} else if (fromOrdinal > 0 && firstFiber == decodedFiber + 1 && decodedFiber >= 0) {
+				// At a new row the first value is absolute, even if the preceding fiber was just decoded.
+				PackedLongVector.nativeCopyCumulative(neighborTailsAddress(), fiberCount - rowCount, tail - 1, 1,
+						length, decodedNeighbor, neighborTarget, neighborOffset);
+			} else {
+				long firstNeighbor = PackedLongVector.nativeGet(firstNeighborsAddress(), rowIndex);
+				copyNeighborCumulative(rowFiberStart - rowIndex, fromOrdinal, length, firstNeighbor, neighborTarget,
+						neighborOffset);
+			}
+			decodedFiber = firstFiber + length - 1;
+			decodedNeighbor = neighborTarget[neighborOffset + length - 1];
 		}
 		if (contextTarget != null) {
 			if (flag(CompactCsfPageFormat.FLAG_COMMON_CONTEXT)) {
@@ -825,6 +859,125 @@ class CompactCsfPageReader {
 	}
 
 	int lowerBound(int rowIndex, int fromOrdinal, long neighbor, long context) {
+		return lowerBound(rowIndex, fromOrdinal, neighbor, context, null);
+	}
+
+	int lowerBound(int rowIndex, int fromOrdinal, long neighbor, long context, Runnable poll) {
+		return flag(CompactCsfPageFormat.FLAG_CONTEXT_COUNT_ONE)
+				&& flag(CompactCsfPageFormat.FLAG_ROW_QUAD_EQUALS_NEIGHBOR)
+						? singleContextLowerBound(rowIndex, fromOrdinal, neighbor, context, poll)
+						: generalLowerBound(rowIndex, fromOrdinal, neighbor, context, poll);
+	}
+
+	// Each neighbor occupies one quad. Only an equal neighbor can require reading a context.
+	private int singleContextLowerBound(int rowIndex, int fromOrdinal, long neighbor, long context, Runnable poll) {
+		checkRow(rowIndex);
+		int start = rowFiberOffset(rowIndex);
+		int size = rowFiberOffset(rowIndex + 1) - start;
+		if (fromOrdinal < 0 || fromOrdinal > size) {
+			throw new IllegalArgumentException("fromOrdinal out of range");
+		}
+		if (fromOrdinal == size) {
+			return size;
+		}
+		// The page-local checkpoint is usable only in this row and no farther than the clipped start.
+		int cached = decodedFiber - start;
+		boolean resume = cached >= 0 && cached <= fromOrdinal;
+		int first = resume ? cached : 0;
+		long value = resume ? decodedNeighbor : PackedLongVector.nativeGet(firstNeighborsAddress(), rowIndex);
+		int tail = start - rowIndex;
+		if (size - first > MAX_SEEK_STRIDE) {
+			int shift = neighborPrefixShift();
+			// Never trigger adaptive construction on a seek. A ready prefix belongs to this binding.
+			long[] heap = null;
+			if (shift < 0 && adaptiveNeighbor != null && adaptiveNeighbor.ready) {
+				heap = adaptiveNeighbor.prefixes;
+				shift = adaptiveNeighbor.prefixShift;
+			}
+			if (shift >= 0 && shift <= MAX_SEEK_SHIFT) {
+				return seekSingleContext(start, tail, first, size, value, fromOrdinal, neighbor, context, poll,
+						shift, heap);
+			}
+		}
+		return scanSingleContext(start, tail, first, size, value, fromOrdinal, neighbor, context, poll);
+	}
+
+	private int seekSingleContext(int start, int tail, int first, int size, long value, int fromOrdinal,
+			long neighbor, long context, Runnable poll, int shift, long[] heap) {
+		// Preserve short seeks and nearby cursor hits before consulting the page-wide prefixes.
+		if (fromOrdinal < first + NEARBY_FIBERS) {
+			int limit = first + NEARBY_FIBERS;
+			int hit = scanSingleContext(start, tail, first, limit, value, fromOrdinal, neighbor, context, poll);
+			if (hit < limit) {
+				return hit;
+			}
+		}
+		if (poll != null) {
+			poll.run();
+		}
+		long prefix = heap == null ? neighborPrefixAddress() : 0;
+		long tails = neighborTailsAddress();
+		int lanes = fiberCount - rowCount;
+		int stride = PackedLongVector.BLOCK_SIZE << shift;
+		// The prefix omits each row's first neighbor. Only reconstructed keys within this row
+		// are unsigned ordered. Subtract the prefix at the known fiber with wrapping arithmetic.
+		long bias = value - PackedLongVector.nativeExternalPrefixValue(tails, lanes, tail + first,
+				prefix, heap, shift, poll);
+		int low = (tail + fromOrdinal) / stride + 1;
+		int high = (tail + size - 1) / stride;
+		while (low <= high) {
+			int mid = (low + high) >>> 1;
+			int boundary = mid * stride;
+			long key = bias + PackedLongVector.nativeExternalPrefixValue(tails, lanes, boundary,
+					prefix, heap, shift, poll);
+			if (Long.compareUnsigned(key, neighbor) <= 0) {
+				first = boundary - tail;
+				value = key;
+				low = mid + 1;
+			} else {
+				high = mid - 1;
+			}
+		}
+		if (first < fromOrdinal) {
+			first = fromOrdinal;
+			value = bias + PackedLongVector.nativeExternalPrefixValue(tails, lanes, tail + first,
+					prefix, heap, shift, poll);
+		}
+		return scanSingleContext(start, tail, first, size, value, fromOrdinal, neighbor, context, poll);
+	}
+
+	private int scanSingleContext(int start, int tail, int first, int size, long value, int fromOrdinal,
+			long neighbor, long context, Runnable poll) {
+		for (int i = first; i < size; i++) {
+			if (poll != null && (i & 255) == 0) {
+				poll.run();
+			}
+			if (i != first) {
+				value += PackedLongVector.nativeGet(neighborTailsAddress(), tail + i - 1);
+			}
+			if (i < fromOrdinal) {
+				continue;
+			}
+			int cmp = Long.compareUnsigned(value, neighbor);
+			if (cmp < 0) {
+				continue;
+			}
+			if (cmp == 0 && context != 0) {
+				long actual = flag(CompactCsfPageFormat.FLAG_COMMON_CONTEXT)
+						? commonContext()
+						: PackedLongVector.nativeGet(firstContextsAddress(), start + i);
+				if (Long.compareUnsigned(actual, context) < 0) {
+					continue;
+				}
+			}
+			decodedFiber = start + i;
+			decodedNeighbor = value;
+			return i;
+		}
+		return size;
+	}
+
+	private int generalLowerBound(int rowIndex, int fromOrdinal, long neighbor, long context, Runnable poll) {
 		checkRow(rowIndex);
 		int rowFiberStart = rowFiberOffset(rowIndex);
 		int rowFiberEnd = rowFiberOffset(rowIndex + 1);
@@ -834,11 +987,16 @@ class CompactCsfPageReader {
 		if (fromOrdinal < 0 || fromOrdinal > rowQuads) {
 			throw new IllegalArgumentException("fromOrdinal out of range");
 		}
-		int fiberContextStart = contextStart(rowFiberStart);
+		if (fromOrdinal == rowQuads) {
+			return rowQuads;
+		}
 		int neighborTailStart = rowFiberStart - rowIndex;
 		long currentNeighbor = PackedLongVector.nativeGet(firstNeighborsAddress(), rowIndex);
 		int ordinal = 0;
 		for (int localFiber = 0; localFiber < rowFibers; localFiber++) {
+			if (poll != null && (localFiber & 255) == 0) {
+				poll.run();
+			}
 			if (localFiber > 0) {
 				currentNeighbor += PackedLongVector.nativeGet(neighborTailsAddress(),
 						neighborTailStart + localFiber - 1);
@@ -850,18 +1008,23 @@ class CompactCsfPageReader {
 			int neighborCmp = Long.compareUnsigned(currentNeighbor, neighbor);
 			if (neighborCmp < 0 || end <= fromOrdinal) {
 				ordinal = end;
-				fiberContextStart += contexts;
 				continue;
 			}
-			if (neighborCmp > 0) {
+			decodedFiber = fiber;
+			decodedNeighbor = currentNeighbor;
+			// Zero is the unsigned minimum, including when the clip falls inside this fiber.
+			if (neighborCmp > 0 || context == 0) {
 				return Math.max(ordinal, fromOrdinal);
 			}
 			int startContext = Math.max(0, fromOrdinal - ordinal);
 			long currentContext = flag(CompactCsfPageFormat.FLAG_COMMON_CONTEXT)
 					? UnsafeAccess.getLongLE(address + CompactCsfPageFormat.COMMON_CONTEXT_AT)
 					: PackedLongVector.nativeGet(firstContextsAddress(), fiber);
-			int contextTailStart = fiberContextStart - fiber;
+			int contextTailStart = contexts == 1 ? 0 : contextStart(rowFiberStart) + ordinal - fiber;
 			for (int c = 0; c < contexts; c++) {
+				if (poll != null && (c & 255) == 0) {
+					poll.run();
+				}
 				if (c > 0) {
 					currentContext += PackedLongVector.nativeGet(contextTailsAddress(), contextTailStart + c - 1);
 				}
@@ -870,7 +1033,6 @@ class CompactCsfPageReader {
 				}
 			}
 			ordinal = end;
-			fiberContextStart += contexts;
 		}
 		return rowQuads;
 	}
@@ -892,6 +1054,9 @@ class CompactCsfPageReader {
 				return flag(CompactCsfPageFormat.FLAG_COMMON_CONTEXT)
 						? UnsafeAccess.getLongLE(address + CompactCsfPageFormat.COMMON_CONTEXT_AT)
 						: PackedLongVector.nativeGet(firstContextsAddress(), start + targetOrdinal);
+			}
+			if (decodedFiber == start + targetOrdinal) {
+				return decodedNeighbor;
 			}
 			long firstNeighbor = PackedLongVector.nativeGet(firstNeighborsAddress(), rowIndex);
 			return targetOrdinal == 0 ? firstNeighbor
