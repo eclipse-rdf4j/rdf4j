@@ -589,6 +589,86 @@ class LmdbNativeStructuralCountTest {
 		checkBoundaryReaders("Generated");
 	}
 
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "false")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
+	void interpretedSharedPairsKeepPinnedWorkers() {
+		checkPinnedPairs("Interpreted");
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.thresholdRows", value = "0")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
+	void generatedSharedPairsKeepPinnedWorkers() {
+		checkPinnedPairs("Generated");
+	}
+
+	private void checkPinnedPairs(String backend) {
+		var store = (LmdbStore) repository.getSail();
+		try (var writer = repository.getConnection(); var reader = repository.getConnection()) {
+			var vf = writer.getValueFactory();
+			var left = vf.createIRI("urn:ex:left");
+			var right = vf.createIRI("urn:ex:right");
+			var match = vf.createIRI("urn:ex:match");
+			var other = vf.createIRI("urn:ex:other");
+			// Unequal populations rule out a stored equality proof. Only even shared subjects agree on the object.
+			writer.begin();
+			// A smaller 8192/12288 split prices serial execution below two worker starts.
+			int common = 16384;
+			for (int i = 0; i < common + common / 2; i++) {
+				var subject = vf.createIRI("urn:ex:pair" + i);
+				writer.add(subject, right, (i & 1) == 0 ? match : other);
+				if (i < common) {
+					writer.add(subject, left, match);
+				}
+			}
+			writer.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			reader.begin(IsolationLevels.SNAPSHOT);
+			checkPairWorkers(reader, backend, common / 2, false);
+			writer.add(vf.createIRI("urn:ex:pair1"), right, match);
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			checkPairWorkers(reader, backend, common / 2, true);
+			checkPairWorkers(writer, backend, common / 2 + 1, false);
+			// Grow both key domains on the right without adding a matching pair to either snapshot.
+			writer.add(vf.createIRI("urn:ex:extra"), right, vf.createIRI("urn:ex:extraObject"));
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			checkPairWorkers(reader, backend, common / 2, true);
+			checkPairWorkers(writer, backend, common / 2 + 1, false);
+			reader.commit();
+		}
+	}
+
+	private static void checkPairWorkers(SailRepositoryConnection connection, String backend, int expected,
+			boolean olderSnapshot) {
+		for (String route : new String[] { null, LmdbNativeStructuralCount.PARALLEL }) {
+			var query = (SailTupleQuery) connection.prepareTupleQuery(
+					"PREFIX : <urn:ex:> SELECT (COUNT(*) AS ?c) WHERE { ?s :left ?o ; :right ?o }");
+			if (route != null) {
+				query.setForcedLmdbExecutionStrategy(route);
+			}
+			try (var rows = query.evaluate()) {
+				assertThat(((Literal) rows.next().getValue("c")).longValue()).isEqualTo(expected);
+				assertThat(rows.hasNext()).isFalse();
+			}
+			String plan = query.explain(Explanation.Level.Telemetry).toString();
+			assertThat(plan).as("route=%s olderSnapshot=%s", route, olderSnapshot)
+					.contains("strategy: " + LmdbNativeStructuralCount.PARALLEL)
+					.contains("structuralCount" + backend + "WorkersActual=2")
+					.containsPattern("structuralCountWeightedRunKeysActual=[1-9]")
+					.containsPattern("structuralCountWeightedNeighborReadsActual=[1-9]")
+					.doesNotContain("structuralCountFoldedOverlapActual", "structuralCountCorrectedRootsActual");
+			if (olderSnapshot) {
+				assertThat(plan).contains("structuralCountPinnedWorkersActual=2");
+			}
+		}
+	}
+
 	private void checkBoundaryReaders(String backend) {
 		try (var writer = repository.getConnection(); var reader = repository.getConnection()) {
 			var vf = writer.getValueFactory();

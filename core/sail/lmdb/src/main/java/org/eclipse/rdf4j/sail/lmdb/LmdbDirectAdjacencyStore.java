@@ -4810,28 +4810,31 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				&& view.snapshotRevision() < view.state().appliedRevision() && !closed
 				&& options.mode() == DirectAdjacencyMode.PREFER && view.base().coverage().covers(predicate)) {
 			var overlays = view.state().overlays();
-			if (overlays == null) {
+			if (overlays == null || overlays.splitsSnapshot(view.snapshotRevision())) {
 				return OptionalLong.empty();
 			}
+			statistics = view.state().planeStatistics();
 			for (int i = overlays.generationCount() - 1; i >= 0; i--) {
 				var generation = overlays.generation(i);
 				if (generation.revision() <= view.snapshotRevision()) {
 					break;
 				}
-				if (generation.firstRevision() <= view.snapshotRevision()
-						|| !generation.preservesRowKeys(direction, predicate)) {
-					return OptionalLong.empty();
+				if (!generation.preservesRowKeys(direction, predicate)) {
+					// A newer insert or deletion rules out the head count. The base is still exact
+					// if every visible change preserved this predicate's keys in this direction.
+					statistics = overlays.preservesRowKeys(view.snapshotRevision(), direction, predicate)
+							? view.base().planeStatistics()
+							: null;
+					break;
 				}
 			}
-			statistics = view.state().planeStatistics();
 		}
 		return statistics == null ? OptionalLong.empty()
 				: OptionalLong.of(statistics.keyCount(predicate, direction));
 	}
 
 	PairCorrection correctedPairCount(LmdbAdjacencyReadView view, long first, long second, Runnable poll) {
-		if (view == null || view.state() == null
-				|| view.snapshotRevision() != view.state().appliedRevision()) {
+		if (view == null || !view.fullyApplied()) {
 			return null;
 		}
 		long a = completeBasePredicateOrdinal(view, first, false);
@@ -4843,6 +4846,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		}
 		var proofs = base.relationships();
 		long count = proofs.overlap(a, b);
+		if (rows != null && rows.splitsSnapshot(view.snapshotRevision())) {
+			return null;
+		}
 		if (rows == null || !hasApplicableRows(view, plane(false, true), first)
 				&& !hasApplicableRows(view, plane(false, true), second)) {
 			return count < 0 ? null : new PairCorrection(count, 0);
@@ -4852,7 +4858,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		}
 		try (var left = bindRetainedAdjacency(view, first, a, false, true);
 				var right = bindRetainedAdjacency(view, second, b, false, true)) {
-			return proofs.correctedCount(base.csfBase(), a, b, rows, first, second, left, right, account, poll);
+			return proofs.correctedCount(base.csfBase(), a, b, rows, view.snapshotRevision(), first, second, left,
+					right, account, poll);
 		}
 	}
 

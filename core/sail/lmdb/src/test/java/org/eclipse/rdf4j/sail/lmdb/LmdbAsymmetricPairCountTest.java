@@ -182,6 +182,11 @@ class LmdbAsymmetricPairCountTest {
 							.containsPattern("\"structuralCountCorrectedRootsActual\"\\s*:\\s*1001\\b");
 					assertThat(check(connection, "GRAPH ?g { " + body + " }", 1, null))
 							.doesNotContain("structuralCountCorrectedRootsActual");
+					// Acquire the older revision after later replacements reached the same overlay directory.
+					var backing = store.getBackingStore();
+					long first = backing.valueStore().getId(RDF.FIRST);
+					long second = backing.valueStore().getId(RDF.REST);
+					checkHistoricalCorrection(direct, firstHead, first, second, 1001);
 					check(old, body, ROOTS - 1, "structuralCount(serial)");
 					long start = direct.publishedStateForTest().baseRevision();
 					direct.consolidatePrefixNowForTest(1);
@@ -190,14 +195,13 @@ class LmdbAsymmetricPairCountTest {
 					assertThat(partial.overlays()).isNotNull();
 					assertThat(partial.base().relationships().retainedBytes()).isPositive();
 					// The removal and the additions of the first transaction are distinct physical revisions.
+					checkHistoricalCorrection(direct, firstHead, first, second, 1000);
 					assertThat(check(connection, body, ROOTS + 5, "structuralCount(serial)"))
 							.containsPattern("\"structuralCountCorrectedRootsActual\"\\s*:\\s*1001\\b")
 							.doesNotContain("structuralCountRangesActual", "structuralCountEquivalentRelationsActual");
 					direct.consolidatePrefixNowForTest(1);
 					assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(firstHead);
-					var backing = store.getBackingStore();
-					long first = backing.valueStore().getId(RDF.FIRST);
-					long second = backing.valueStore().getId(RDF.REST);
+					checkHistoricalCorrection(direct, firstHead, first, second, 0);
 					try (var pin = direct.acquire(backing.getTripleStore().getDataRevision())) {
 						var overlap = direct.correctedPairCount(pin, first, second, () -> {
 						});
@@ -235,6 +239,19 @@ class LmdbAsymmetricPairCountTest {
 			repository.shutDown();
 		}
 		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	private static void checkHistoricalCorrection(LmdbDirectAdjacencyStore direct, long revision, long first,
+			long second, int roots) {
+		try (var historical = direct.acquire(revision)) {
+			assertThat(historical.fullyApplied()).isTrue();
+			assertThat(historical.snapshotRevision()).isLessThan(historical.state().appliedRevision());
+			var correction = direct.correctedPairCount(historical, first, second, () -> {
+			});
+			assertThat(correction).isNotNull();
+			assertThat(correction.count()).isEqualTo(ROOTS - 1);
+			assertThat(correction.roots()).isEqualTo(roots);
+		}
 	}
 
 	@Test

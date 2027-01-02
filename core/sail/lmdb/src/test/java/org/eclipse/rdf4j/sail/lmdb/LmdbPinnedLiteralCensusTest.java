@@ -67,6 +67,7 @@ class LmdbPinnedLiteralCensusTest {
 			direct.publishedStateForTest().base().awaitLexicalForTest();
 			long labels = backing.valueStore().getId(label);
 			long names = backing.valueStore().getId(name);
+			long baseRevision = direct.publishedStateForTest().baseRevision();
 			// The visible prefix has a new label-only subject. Neither base statistics nor the
 			// latest weights describe the historical reader.
 			writer.add(vf.createIRI("urn:extra"), label, vf.createLiteral("extra"));
@@ -82,6 +83,11 @@ class LmdbPinnedLiteralCensusTest {
 			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 			writer.add(vf.createIRI("urn:s:1"), label, vf.createLiteral("second"));
 			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
+			try (var basePin = direct.acquire(baseRevision)) {
+				assertThat(basePin.fullyApplied()).isTrue();
+				assertThat(direct.keyDomainCardinality(basePin, labels, true, true, true)).hasValue(ROWS);
+				assertThat(direct.keyDomainCardinality(basePin, labels, false, true, true)).hasValue(ROWS);
+			}
 			try (var pin = direct.acquire(revision)) {
 				assertThat(pin.servesSnapshot()).isTrue();
 				assertThat(direct.keyDomainCardinality(pin, names, true, true, true)).hasValue(ROWS);
@@ -148,13 +154,18 @@ class LmdbPinnedLiteralCensusTest {
 			// A new acquisition at an older revision cannot borrow the current head's signed facts.
 			long predicate = store.getBackingStore().valueStore().getId(p);
 			try (var historical = direct.acquire(start + 1);
+					var incoming = direct.adjacency(historical, predicate, false, true);
 					var view = direct.adjacency(historical, predicate, true, true)) {
 				assertThat(view.planeKindWeights(TermKindColumn.NEIGHBOR)).isNull();
 				// Removing value-0 leaves the other edge on s:0. The outgoing keys survive,
 				// while the incoming domain loses value-0 and the outgoing degrees change.
 				assertThat(view.keyCount()).isEqualTo(ROWS + 1);
 				assertThat(direct.keyDomainCardinality(historical, predicate, true, true, true)).hasValue(ROWS + 1);
-				assertThat(direct.keyDomainCardinality(historical, predicate, false, true, true)).isEmpty();
+				// The visible addition reused value-1. All original literal keys and the IRI p
+				// remain on this pin, even though value-0 is absent from the newer head.
+				assertThat(incoming.keyCount()).isEqualTo(ROWS + 1);
+				assertThat(direct.keyDomainCardinality(historical, predicate, false, true, true))
+						.hasValue(incoming.keyCount());
 				assertThat(direct.keyDomainCardinality(historical, predicate, true, true, false)).isEmpty();
 				assertThat(direct.exactDegreeSquareSum(historical, predicate, true, true, true)).isEmpty();
 			}

@@ -47,6 +47,7 @@ final class LmdbRelationshipProofs {
 	private static final long OVERLAP_BYTES = 32L + MAX_OVERLAPS * 16L;
 	private static final int WEIGHTED_OVERLAPS_V1 = -1;
 	private static final int MAX_CORRECTION_ROWS = 512;
+	private static final int MAX_PAIR_ROWS = 4096;
 	private static final int MAX_SEEK_DEGREE = 256;
 	private final int[] representatives;
 	// A new base owns its own totals and never retains the source index.
@@ -96,19 +97,24 @@ final class LmdbRelationshipProofs {
 	// Start from a certified unit relation or a prior fold's weighted overlap. Replace each
 	// changed incoming key just once, even when both predicates changed in several transactions.
 	PairCorrection correctedCount(ImmutablePagedQuadCsfIndex csf, long ordinal, long other,
-			LmdbAdjacencyOverlaySet rows,
+			LmdbAdjacencyOverlaySet rows, long revision,
 			long first, long second, LmdbDirectNativeAdjacency left, LmdbDirectNativeAdjacency right,
 			LmdbAdjacencyMemoryAccount account, Runnable poll) {
-		if (rows.latestRowCount() <= 4096) {
+		int visible = rows.visibleGenerations(revision);
+		boolean current = visible == rows.generationCount();
+		if (current && rows.latestRowCount() <= MAX_PAIR_ROWS) {
 			return correctedCount(csf, ordinal, other, rows, first, second, left, right, poll, null,
 					rows.latestRowCount());
 		}
-		try (var scratch = account.tryCharge(MemoryKind.BUILD_COUNTERS, 4096L + MAX_CORRECTION_ROWS * Long.BYTES)) {
+		// A later generation can replace either side of a historical match. Gather only the visible
+		// keys, including deletions, then let the two pinned adapters resolve their final weights.
+		int capacity = current ? MAX_CORRECTION_ROWS : MAX_PAIR_ROWS;
+		try (var scratch = account.tryCharge(MemoryKind.BUILD_COUNTERS, 4096L + capacity * Long.BYTES)) {
 			if (scratch == null) {
 				return null;
 			}
-			long[] keys = new long[MAX_CORRECTION_ROWS];
-			int size = scopedKeys(rows, first, second, keys, keys.length, poll);
+			long[] keys = new long[capacity];
+			int size = scopedKeys(rows, visible, first, second, keys, keys.length, poll);
 			if (size < 0) {
 				return null;
 			}
@@ -119,14 +125,15 @@ final class LmdbRelationshipProofs {
 
 	// Only gather identities here. Products use the original base and final visible rows, never
 	// intermediate weights. Spans include tombstones and may contain unrelated predicates.
-	private static int scopedKeys(LmdbAdjacencyOverlaySet rows, long first, long second, long[] keys, int limit,
+	private static int scopedKeys(LmdbAdjacencyOverlaySet rows, int visible, long first, long second, long[] keys,
+			int limit,
 			Runnable poll) {
-		if (rows.generationCount() > MAX_CORRECTION_ROWS) {
+		if (visible > MAX_CORRECTION_ROWS) {
 			return -1;
 		}
 		int size = 0;
-		int remaining = MAX_CORRECTION_ROWS;
-		for (int i = 0; i < rows.generationCount(); i++) {
+		int remaining = keys.length;
+		for (int i = 0; i < visible; i++) {
 			poll.run();
 			var generation = rows.generation(i);
 			for (int side = 0; side < 2; side++) {
@@ -141,6 +148,9 @@ final class LmdbRelationshipProofs {
 				}
 				remaining -= visits;
 				for (int j = 0; j < visits; j++) {
+					if (j != 0 && (j & 255) == 0) {
+						poll.run();
+					}
 					int row = range.rowAt(j);
 					if (generation.rowPlaneAt(row) == PLANE_INCOMING_EXPLICIT
 							&& generation.rowPredicateAt(row) == predicate) {
@@ -344,7 +354,7 @@ final class LmdbRelationshipProofs {
 			long[] keys = new long[(int) limit];
 			int size = 0;
 			if (scoped) {
-				size = scopedKeys(rows, first, second, keys, keys.length - pending, poll);
+				size = scopedKeys(rows, rows.generationCount(), first, second, keys, keys.length - pending, poll);
 				if (size < 0) {
 					return null;
 				}
