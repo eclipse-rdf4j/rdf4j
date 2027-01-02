@@ -5915,6 +5915,12 @@ final class LmdbNativePackedFtree {
 				valid = false;
 				return false;
 			}
+			// The buffered branch above exhausted the run or handled a target within the
+			// window. Otherwise every remaining buffered neighbor is strictly smaller.
+			// Start after the copied prefix so CSF can resume its last decoded delta.
+			if (neighborWindow != null && offset >= windowBase && offset < windowEnd) {
+				offset = windowEnd;
+			}
 			long sought = runtime.lowerBound(offset, target);
 			if (sought >= 0L) {
 				offset = sought;

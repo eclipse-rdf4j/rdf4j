@@ -402,6 +402,15 @@ class LmdbNativePackedFtreeTest {
 				assertTrue(run.seekAtLeast(299L));
 				assertEquals(299L, run.value);
 				assertEquals(1, graph.lowerBoundCalls);
+				assertEquals(buffered ? LmdbNativePackedFtree.DistinctRun.WINDOW : 1L, graph.lowerBoundFrom,
+						"the cursor must not decode the already rejected buffered prefix again");
+				run.reset(edge.bind(3L));
+				assertTrue(run.advance());
+				assertTrue(run.seekAtLeast(256L));
+				assertEquals(256L, run.value);
+				assertTrue(run.seekAtLeast(257L));
+				assertEquals(257L, run.value);
+				assertFalse(run.seekAtLeast(-1L));
 			}
 		}
 	}
@@ -989,6 +998,7 @@ class LmdbNativePackedFtreeTest {
 		int contextPayloadReads;
 		long neighborPayloadReads;
 		int lowerBoundCalls;
+		long lowerBoundFrom;
 		int disjointPayloadReads;
 		long failExportKey = -1L;
 		private final Map<AdjacencyKey, Integer> adjacencyOpens = new HashMap<>();
@@ -1197,6 +1207,7 @@ class LmdbNativePackedFtreeTest {
 		@Override
 		public long lowerBound(long runHandle, long fromOffset, long neighbor, long context) {
 			owner.lowerBoundCalls++;
+			owner.lowerBoundFrom = fromOffset;
 			long[] ns = neighbors[index(runHandle)];
 			long[] cs = contexts[index(runHandle)];
 			int low = Math.toIntExact(fromOffset);
