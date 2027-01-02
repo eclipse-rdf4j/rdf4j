@@ -5309,7 +5309,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			if (singlePageRow) {
 				loadPage(firstPageId);
 				return this.copyRow(firstLocalRow, Math.toIntExact(fromOrdinal), copied, neighborTarget, neighborOffset,
-						contextTarget, contextOffset);
+						contextTarget, contextOffset, cancellationPoll);
 			}
 			int output = 0;
 			for (int index = extentIndexOf(fromOrdinal); index < extentCount && output < copied; index++) {
@@ -5321,7 +5321,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				int take = Math.min(copied - output, pageEdges - localFrom);
 				int got = this.copyRow(localRow, localFrom, take, neighborTarget,
 						neighborTarget == null ? 0 : neighborOffset + output, contextTarget,
-						contextTarget == null ? 0 : contextOffset + output);
+						contextTarget == null ? 0 : contextOffset + output, cancellationPoll);
 				if (got != take) {
 					throw new IllegalStateException("CSF page copied " + got + " of " + take);
 				}
@@ -5340,7 +5340,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 			if (singlePageRow) {
 				loadPage(firstPageId);
-				return this.lowerBound(firstLocalRow, Math.toIntExact(fromOrdinal), neighbor, context);
+				return this.lowerBound(firstLocalRow, Math.toIntExact(fromOrdinal), neighbor, context,
+						cancellationPoll);
 			}
 			int start = extentIndexOf(fromOrdinal);
 			if (contiguous) {
@@ -5368,7 +5369,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				long global = extentStart(index);
 				int pageEdges = this.rowQuadCount(localRow);
 				int localFrom = (int) Math.max(0, fromOrdinal - global);
-				int found = this.lowerBound(localRow, localFrom, neighbor, context);
+				int found = this.lowerBound(localRow, localFrom, neighbor, context, cancellationPoll);
 				if (found < pageEdges) {
 					return global + found;
 				}
