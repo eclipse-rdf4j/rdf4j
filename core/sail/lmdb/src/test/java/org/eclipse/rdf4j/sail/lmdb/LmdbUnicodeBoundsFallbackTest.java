@@ -83,12 +83,45 @@ class LmdbUnicodeBoundsFallbackTest {
 			} finally {
 				Thread.interrupted();
 			}
+			// A cold price for an unrelated fingerprint must not decode every posting in the owner.
+			try (var trace = LmdbIoTrace.open()) {
+				assertThat(owner.packedProfile("東1京", null).maximumIds()).isZero();
+				var metrics = trace.metrics();
+				assertThat(metrics.get("ioPostingVerifyDeferredBytesActual")).isEqualTo((long) bytes.length);
+				assertThat(metrics.get("ioPostingDirectoryCallsActual")).isPositive().isLessThan(512L * 32);
+				assertThat(metrics.getOrDefault("ioPostingPayloadCallsActual", 0L)).isLessThan(10_000L);
+			}
+			try (var trace = LmdbIoTrace.open()) {
+				assertThat(owner.packedProfile("東1京", null).maximumIds()).isZero();
+				assertThat(trace.metrics()).doesNotContainKeys("ioPostingDirectoryCallsActual",
+						"ioPostingPayloadCallsActual", "ioPostingVerifyDeferredCallsActual");
+			}
 			try (var pool = Executors.newFixedThreadPool(2)) {
 				var first = pool.submit(() -> owner.packedProfile(NEEDLE, null));
 				var second = pool.submit(() -> owner.packedProfile(NEEDLE, null));
 				assertThat(first.get()).isEqualTo(expected);
 				assertThat(second.get()).isEqualTo(expected);
 			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+		// Under pressure the two fingerprints share a price cell, even across distinct physical prefixes.
+		try (var owner = LmdbLexicalAnchors.regions(account, true);
+				var data = FileChannel.open(file);
+				var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), data)) {
+			owner.readNestedSnapshot(in);
+			try (var pressure = account.tryChargeSearch(account.availableBytes() - SMALL)) {
+				assertThat(pressure).isNotNull();
+				owner.priceRestoredRegions();
+				assertThat(account.availableBytes()).isZero();
+			}
+			assertThat(owner.packedProfile(ALIAS, null).maximumIds()).isEqualTo(3L * 512);
+			try (var trace = LmdbIoTrace.open()) {
+				assertThat(owner.packedProfile(SUFFIX, null).maximumIds()).isEqualTo(3L * 512);
+				assertThat(trace.metrics()).doesNotContainKeys("ioPostingDirectoryCallsActual",
+						"ioPostingPayloadCallsActual");
+			}
+			assertThat(drain(owner, ALIAS)).hasSize(512);
+			assertThat(drain(owner, SUFFIX)).hasSize(1024);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 		bytes[0] ^= 1;

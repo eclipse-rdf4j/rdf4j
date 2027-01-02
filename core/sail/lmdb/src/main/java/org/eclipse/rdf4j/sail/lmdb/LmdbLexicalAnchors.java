@@ -25,6 +25,7 @@ import java.util.TreeMap;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntPredicate;
 import java.util.function.LongConsumer;
@@ -2094,7 +2095,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			// describe work, and neither certifies the number of unique survivors.
 			int events = Math.max(Character.MAX_VALUE, frequency(keys[0]));
 			return new LexicalSegmentEstimate(events,
-					regionBounds.singleWork(groups.size()) + events);
+					regionBounds.singleWork(groups.size(), keys[0]) + events);
 		}
 
 		// A clipped sibling can dominate the intersection price. A complete window with
@@ -2103,7 +2104,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			if (regionBounds == null || runs != null || keys.length < 2) {
 				return null;
 			}
-			long work = regionBounds.singleWork(groups.size());
+			long work = regionBounds.singleWork(groups.size(), keys[0]);
 			int complete = keys.length - (partialLast(keys) ? 1 : 0);
 			for (int i = 0; i < complete; i++) {
 				int count = regionBounds.entries(keys[i] >>> SHIFT);
@@ -2373,9 +2374,12 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 		private static final int SMALL_BUCKETS = BUCKETS >>> 4;
 		private final Charge charge;
 		private final char[] entries;
-		// Reserve the directory with its owner. Only that owner's immutable, pinned chains are
-		// consulted, and the first price request publishes all counts together.
-		private volatile TreeMap<Long, Segment> pending;
+		// Each packed prefix identifies 1024 frequency buckets. The smaller directory folds the
+		// high four bits, so a published prefix there must include all sixteen physical aliases.
+		private static final int PREFIX_SHIFT = 24 - SHIFT;
+		private static final int PREFIX_SIZE = 1 << PREFIX_SHIFT;
+		private final AtomicLongArray ready = new AtomicLongArray(4);
+		private TreeMap<Long, Segment> pending;
 		private long segments;
 		private long lookups;
 		private long events;
@@ -2385,35 +2389,71 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			entries = new char[buckets];
 		}
 
-		// Fold only the price directory. Each cell counts every colliding posting, so
-		// it still bounds any one full fingerprint. Clipped cells never prove a bound.
 		int entries(int bucket) {
-			ensureReady();
-			return entries[bucket & (entries.length - 1)];
-		}
-
-		private void ensureReady() {
+			int cell = bucket & (entries.length - 1);
 			if (pending != null) {
-				populate();
+				int prefix = cell >>> PREFIX_SHIFT;
+				if ((ready.get(prefix >>> 6) & (1L << prefix)) == 0) {
+					populate(prefix);
+				}
 			}
+			return entries[cell];
 		}
 
-		private synchronized void populate() {
-			if (pending == null) {
+		private synchronized void populate(int prefix) {
+			int word = prefix >>> 6;
+			long bit = 1L << prefix;
+			if ((ready.get(word) & bit) != 0) {
 				return;
 			}
-			// Discard any partial prefix, including work from an interrupted first reader.
-			Arrays.fill(entries, (char) 0);
-			segments = lookups = events = 0;
+			// A failed pass can leave partial counts. Only reset this unpublished range. Concurrent
+			// readers of an earlier prefix must keep seeing the complete counts and owner totals.
+			int start = prefix << PREFIX_SHIFT;
+			Arrays.fill(entries, start, start + PREFIX_SIZE, (char) 0);
+			long parts = 0;
+			long steps = 0;
+			long total = 0;
+			int stride = entries.length >>> PREFIX_SHIFT;
 			for (var head : pending.values()) {
 				for (var part = head; part != null; part = part.next) {
 					checkBuild();
-					if (!include(part)) {
-						throw new IllegalStateException("Invalid restored lexical segment");
+					if (!part.sealed) {
+						throw new IllegalStateException("Unsealed restored lexical segment");
+					}
+					parts++;
+					steps += 1 + Integer.SIZE - Integer.numberOfLeadingZeros(part.size);
+					total += part.size;
+					for (int high = prefix; high < 256; high += stride) {
+						includePrefix(part, high);
 					}
 				}
 			}
-			pending = null;
+			if (segments == 0) {
+				segments = parts;
+				lookups = steps;
+				events = total;
+			}
+			ready.set(word, ready.get(word) | bit);
+		}
+
+		private void includePrefix(Segment part, int high) {
+			if (part.ids != null) {
+				// Sealed heap heads are sorted by signed entry, just like the packed prefix directory.
+				int first = part.lowerBound(0, part.size, high << 24);
+				for (int i = first; i < part.size && part.ids[i] >>> 24 == high; i++) {
+					count(part.ids[i] >>> SHIFT);
+				}
+				return;
+			}
+			int index = high ^ 128;
+			int first = index == 0 ? 0 : part.end(index - 1);
+			int limit = part.end(index);
+			if (first > limit || limit > part.size || index == 255 && limit != part.size) {
+				throw new IllegalStateException("Invalid restored lexical segment");
+			}
+			for (int i = first; i < limit; i++) {
+				count((high << PREFIX_SHIFT) | (part.suffix(i) >>> SHIFT));
+			}
 		}
 
 		private void count(int bucket) {
@@ -2450,17 +2490,16 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			return at == part.size;
 		}
 
-		long singleWork(int groups) {
-			ensureReady();
+		long singleWork(int groups, int key) {
+			entries(key >>> SHIFT);
 			return segments + lookups + (long) groups * ((MASK + 1) / Long.SIZE);
 		}
 
 		LexicalPostingProfile profile(int[] keys, int complete, int groups) {
-			ensureReady();
-			int maximum = Character.MAX_VALUE;
+			int maximum = entries(keys[0] >>> SHIFT);
 			long steps = keys.length * lookups + (2L * keys.length - 1) * groups * ((MASK + 1) / Long.SIZE);
 			for (int i = 0; i < complete; ++i) {
-				int count = entries(keys[i] >>> SHIFT);
+				int count = i == 0 ? maximum : entries(keys[i] >>> SHIFT);
 				maximum = Math.min(maximum, count);
 				steps += count == Character.MAX_VALUE ? events : count;
 			}
@@ -2558,6 +2597,9 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 				for (var part = head; part != null; part = part.next) {
 					checkBuild();
 					if (part.slab != null && part.slab.verification != null) {
+						// A run of heap heads may precede the first deferred slab. The first prefix
+						// recomputes the totals over the entire owner, including these heads.
+						regionBounds.segments = regionBounds.lookups = regionBounds.events = 0;
 						regionBounds.pending = groups;
 						return;
 					}
