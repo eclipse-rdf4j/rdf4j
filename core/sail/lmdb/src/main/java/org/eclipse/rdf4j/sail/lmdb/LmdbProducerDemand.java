@@ -15,7 +15,7 @@ import java.util.Map;
 
 /** One worker's bounded observations. No address, transaction handle or value object is retained. */
 final class LmdbProducerDemand {
-	static final int CAPACITY = 32768;
+	private static final int CAPACITY = 32768;
 	private static final int MASK = CAPACITY * 2 - 1;
 	private final long[] keys = new long[MASK + 1];
 	private final boolean[] used = new boolean[MASK + 1];
@@ -109,12 +109,16 @@ final class LmdbProducerDemand {
 		classificationNanos += System.nanoTime() - start;
 	}
 
+	private boolean needsPreparation(int slot) {
+		return state[slot] == ABSENT && ValueIds.getIdType(keys[slot]) != ValueIds.T_TRIPLE;
+	}
+
 	int copyAbsent(long[] ids) {
 		int count = 0;
 		if (ready) {
 			for (int i = 0; i < size; i++) {
 				int slot = occupied[i];
-				if (state[slot] == ABSENT && ValueIds.getIdType(keys[slot]) != ValueIds.T_TRIPLE) {
+				if (needsPreparation(slot)) {
 					ids[count++] = keys[slot];
 				}
 			}
@@ -123,12 +127,22 @@ final class LmdbProducerDemand {
 	}
 
 	void ready(long now) {
+		ready(now, false);
+	}
+
+	int ready(long now, boolean preparing) {
+		int candidates = 0;
 		for (int i = 0; i < size; i++) {
-			offers[state[occupied[i]]]++;
+			int slot = occupied[i];
+			offers[state[slot]]++;
+			if (preparing && needsPreparation(slot)) {
+				candidates++;
+			}
 		}
 		readyAt = now;
 		ready = owner != null;
 		admitted += size;
+		return candidates;
 	}
 
 	void demand(Object store, long map, long txn, long id, long start, long stop, boolean found) {

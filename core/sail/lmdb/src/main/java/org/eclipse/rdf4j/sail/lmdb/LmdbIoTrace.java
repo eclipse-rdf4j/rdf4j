@@ -72,6 +72,8 @@ public final class LmdbIoTrace implements AutoCloseable {
 	private LmdbProducerDemand demand;
 	// Only the diagnostic harness opts in. Ordinary traces remain passive.
 	private boolean prepareProjection;
+	private int preparationIds;
+	private long preparationIdBytes;
 	private final AtomicLong preparedIds = new AtomicLong();
 	private final AtomicLong refusedBatches = new AtomicLong();
 	private static final int SCRATCH = 65536;
@@ -539,6 +541,7 @@ public final class LmdbIoTrace implements AutoCloseable {
 				if (prepareProjection) {
 					result.put("ioPreparedIdsActual", preparedIds.get());
 					result.put("ioPreparationRefusalsActual", refusedBatches.get());
+					result.put("ioPreparationIdBytesActual", preparationIdBytes);
 				}
 				result.put("ioProducerOverlappingActual", overlappingProducers ? 1L : 0L);
 			}
@@ -559,8 +562,11 @@ public final class LmdbIoTrace implements AutoCloseable {
 	}
 
 	/** Upper bound for a copied ID window and up to eight workers, including array and task overhead. */
-	public long projectionPreparationBytes() {
-		return prepareProjection && !closed ? Long.BYTES * LmdbProducerDemand.CAPACITY + 8L * (SCRATCH + 4096) : 0;
+	public synchronized long projectionPreparationBytes() {
+		if (closed || preparationIds == 0 || producerThread != Thread.currentThread().threadId()) {
+			return 0;
+		}
+		return Long.BYTES * preparationIds + 8L * (SCRATCH + 4096);
 	}
 
 	/** Called after admission, under the producer's pin. The caller must drain all workers before advancing. */
@@ -569,10 +575,15 @@ public final class LmdbIoTrace implements AutoCloseable {
 				|| !(snapshot instanceof ValueStore.ReadSnapshot read) || read != producerSnapshot) {
 			return null;
 		}
-		long[] ids = new long[LmdbProducerDemand.CAPACITY];
-		int limit = demand.copyAbsent(ids);
-		if (limit < 128) {
+		int limit = preparationIds;
+		if (limit == 0) {
 			return null;
+		}
+		preparationIds = 0;
+		long[] ids = new long[limit];
+		preparationIdBytes += Long.BYTES * limit;
+		if (demand.copyAbsent(ids) != limit) {
+			throw new IllegalStateException("Selected projection changed after admission");
 		}
 		var next = new AtomicInteger();
 		return cancelled -> {
@@ -638,11 +649,13 @@ public final class LmdbIoTrace implements AutoCloseable {
 			if (snapshot instanceof ValueStore.ReadSnapshot read) {
 				read.classifyDemand(demand);
 			}
-			demand.ready(System.nanoTime());
+			int count = demand.ready(System.nanoTime(), prepareProjection && snapshot == producerSnapshot);
+			preparationIds = count >= 128 ? count : 0;
 		}
 	}
 
 	public synchronized void producerStop() {
+		preparationIds = 0;
 		producerSnapshot = null;
 		producerThread = 0;
 		if (demand != null) {

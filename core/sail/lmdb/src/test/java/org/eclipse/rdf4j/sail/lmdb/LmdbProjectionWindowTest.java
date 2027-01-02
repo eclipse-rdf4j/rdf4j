@@ -120,6 +120,7 @@ class LmdbProjectionWindowTest {
 				try (var trace = LmdbIoTrace.open()) {
 					if (prepare) {
 						trace.enableProjectionPreparation();
+						assertThat(trace.projectionPreparationBytes()).isZero();
 					}
 					var rows = new ArrayList<String>();
 					try (var result = query.evaluate()) {
@@ -136,11 +137,26 @@ class LmdbProjectionWindowTest {
 						assertThat(rows).isEqualTo(expected);
 						assertThat(metrics.getOrDefault("ioPreparedIdsActual", 0L)).isBetween(128L, 1022L);
 						assertThat(metrics).containsEntry("ioPreparationRefusalsActual", 0L);
+						assertThat(metrics).containsEntry("ioPreparationIdBytesActual",
+								Long.BYTES * metrics.get("ioPreparedIdsActual"));
+						assertThat(trace.projectionPreparationBytes()).isZero();
 					} else {
 						expected.addAll(rows);
 						assertThat(metrics).doesNotContainKey("ioPreparedIdsActual");
 					}
 				}
+			}
+			var tiny = (SailTupleQuery) connection.prepareTupleQuery(QUERY + " LIMIT 1");
+			tiny.setLmdbResultCacheRequested(false);
+			try (var trace = LmdbIoTrace.open()) {
+				trace.enableProjectionPreparation();
+				try (var result = tiny.evaluate()) {
+					assertThat(result.next().size()).isEqualTo(2);
+					assertThat(trace.projectionPreparationBytes()).isZero();
+					assertThat(result.hasNext()).isFalse();
+				}
+				assertThat(trace.metrics()).containsEntry("ioPreparationIdBytesActual", 0L)
+						.containsEntry("ioPreparedIdsActual", 0L);
 			}
 			connection.rollback();
 		} finally {
@@ -234,6 +250,33 @@ class LmdbProjectionWindowTest {
 		} finally {
 			repository.shutDown();
 		}
+	}
+
+	@Test
+	void admissionAndCopyUseIdenticalAbsentReferences() {
+		var demand = new LmdbProducerDemand();
+		var owner = new Object();
+		long absent = ValueIds.createId(ValueIds.T_URI, 10);
+		long ready = ValueIds.createId(ValueIds.T_URI, 11);
+		long mixed = ValueIds.createId(ValueIds.T_URI, 12);
+		demand.begin(owner, 1, 2);
+		demand.offer(absent, ValuePosition.SUBJECT);
+		demand.offer(absent, ValuePosition.SUBJECT);
+		demand.offer(ready, ValuePosition.SUBJECT);
+		demand.offer(mixed, ValuePosition.SUBJECT);
+		demand.offer(mixed, ValuePosition.OBJECT);
+		demand.offer(ValueIds.createId(ValueIds.T_TRIPLE, 13), ValuePosition.OBJECT);
+		demand.classify(owner, 1, 2, (id, bank) -> id == ready);
+		int count = demand.ready(100, true);
+		assertThat(count).isOne();
+		long[] ids = new long[count];
+		assertThat(demand.copyAbsent(ids)).isOne();
+		assertThat(ids).containsExactly(absent);
+		demand.begin(owner, 1, 3);
+		demand.offer(absent, ValuePosition.SUBJECT);
+		demand.classify(owner, 1, 2, (id, bank) -> false);
+		assertThat(demand.ready(200, true)).isZero();
+		assertThat(demand.copyAbsent(new long[0])).isZero();
 	}
 
 	@Test
