@@ -507,13 +507,13 @@ class ImmutablePagedQuadCsfIndexTest {
 			}
 			byte[] descriptor = metadata.toByteArray();
 			ByteBuffer fields = ByteBuffer.wrap(descriptor);
-			assertThat(fields.getInt(4)).isEqualTo(Integer.MIN_VALUE);
+			assertThat(fields.getInt(4)).isEqualTo(Integer.MIN_VALUE + 1);
 			int shards = fields.getInt(8);
 			assertThat(shards).isEqualTo(index.shardCount()).isGreaterThan(1);
 			byte[] bytes = Files.readAllBytes(path);
 			int prefix = fields.getInt(16);
 			int digest = descriptor.length - (1 + Math.ceilDiv(bytes.length - prefix, 1 << 20)) * 32;
-			int stride = 16 + 4 + 2 * 32;
+			int stride = 16 + 4 + 32;
 			int table = digest - shards * stride;
 			byte[] truncated = descriptor.clone();
 			ByteBuffer.wrap(truncated).putInt(table, 8);
@@ -525,7 +525,12 @@ class ImmutablePagedQuadCsfIndexTest {
 			assertThat(budget.liveBytes.get()).isZero();
 
 			// Recompute the digest so only structural checks can detect the corrupt directory.
-			int second = fields.getInt(table);
+			int second = fields.getInt(table + 16);
+			int directories = 0;
+			for (int i = 0; i < shards; i++) {
+				directories += fields.getInt(table + stride * i + 16);
+			}
+			int secondHeaders = directories + fields.getInt(table) - second;
 			int directoryBytes = fields.getInt(table + stride + 16);
 			var route = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
 			int pages = route.getInt(second + 8);
@@ -536,7 +541,7 @@ class ImmutablePagedQuadCsfIndexTest {
 			case "offset" -> route.putLong(second + 64, Long.MAX_VALUE);
 			case "radix" -> route.putShort(radix, (short) -1);
 			case "size" -> route.putInt(summaries + 28 * pages, Integer.MAX_VALUE);
-			case "header" -> bytes[second + directoryBytes] ^= 1;
+			case "header" -> bytes[secondHeaders] ^= 1;
 			case "directory" -> bytes[second] ^= 1;
 			case "padding" -> bytes[prefix - 1] ^= 1;
 			case "directoryLength" -> fields.putInt(table + stride + 16, directoryBytes - 8);
@@ -544,8 +549,8 @@ class ImmutablePagedQuadCsfIndexTest {
 			Files.write(path, bytes);
 			var hash = CsfCheckpoint.digest();
 			if (!damage.equals("directory")) {
-				hash.update(bytes, second, fields.getInt(table + stride + 16));
-				System.arraycopy(hash.digest(), 0, descriptor, table + stride + 20, 32);
+				hash.update(bytes, 0, directories + fields.getInt(table + stride + 16) - directoryBytes);
+				System.arraycopy(hash.digest(), 0, descriptor, table - 32, 32);
 			}
 			try (var channel = FileChannel.open(path, StandardOpenOption.READ);
 					var reader = new CsfCheckpoint.Reader(new DataInputStream(new ByteArrayInputStream(descriptor)),

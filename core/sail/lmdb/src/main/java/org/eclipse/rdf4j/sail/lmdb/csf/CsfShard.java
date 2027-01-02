@@ -115,14 +115,15 @@ final class CsfShard {
 			long rowCount, long quadCount, long firstRow, long lastRow, CsfShard[] dependencies, int chainDepth,
 			long retainedPhysicalBytes, ImmutablePagedQuadCsfIndex.MemoryReservation reservation) {
 		this(address, exclusiveNativeBytes, nativeBytes, usedPageBytes, pageCount, rowCount, quadCount, firstRow,
-				lastRow, dependencies, chainDepth, retainedPhysicalBytes, reservation, 0, 0);
+				lastRow, dependencies, chainDepth, retainedPhysicalBytes, reservation, 0, 0, address);
 	}
 
 	private CsfShard(long address, long exclusiveNativeBytes, long nativeBytes, long usedPageBytes, int pageCount,
 			long rowCount, long quadCount, long firstRow, long lastRow, CsfShard[] dependencies, int chainDepth,
-			long retainedPhysicalBytes, ImmutablePagedQuadCsfIndex.MemoryReservation reservation, long low, long high) {
+			long retainedPhysicalBytes, ImmutablePagedQuadCsfIndex.MemoryReservation reservation, long low, long high,
+			long headerBase) {
 		this.address = address;
-		this.addressBias = reservation instanceof CsfCheckpoint.Region ? address : 0;
+		this.addressBias = reservation instanceof CsfCheckpoint.Region ? headerBase : 0;
 		this.exclusiveNativeBytes = exclusiveNativeBytes;
 		this.nativeBytes = nativeBytes;
 		this.usedPageBytes = usedPageBytes;
@@ -579,7 +580,7 @@ final class CsfShard {
 		CsfCheckpoint.check(next <= source.byteSize());
 		var shard = new CsfShard(start, next, next, used, count, UnsafeAccess.getLongLE(start + 16),
 				UnsafeAccess.getLongLE(start + 24), UnsafeAccess.getLongLE(start + 32),
-				UnsafeAccess.getLongLE(start + 40), new CsfShard[0], 1, next, region, low, high);
+				UnsafeAccess.getLongLE(start + 40), new CsfShard[0], 1, next, region, low, high, start);
 		if (domain != null) {
 			domain.retain();
 			shard.roots = domain;
@@ -604,10 +605,10 @@ final class CsfShard {
 		// Set privately while attaching the partition route, before this shard can be observed.
 		long firstRank = -1;
 
-		DeferredRouting(Layout layout, long bodyOffset, MemorySegment route, CsfCheckpoint.RouteProof proof) {
+		DeferredRouting(Layout layout, long bodyOffset, MemorySegment headerArea, CsfCheckpoint.RouteProof proof) {
 			this.layout = layout;
 			this.bodyOffset = bodyOffset;
-			headers = proof == null ? null : route.asSlice(proof.directory(), layout.route - proof.directory());
+			headers = proof == null ? null : headerArea.asSlice(0, layout.route - proof.directory());
 			expected = proof == null ? null : proof.headersHash();
 		}
 	}
@@ -627,13 +628,16 @@ final class CsfShard {
 		int count = UnsafeAccess.getIntLE(start + 8);
 		CsfCheckpoint.check(UnsafeAccess.getIntLE(start) == MAGIC && UnsafeAccess.getIntLE(start + 4) == VERSION
 				&& count > 0 && count <= MAX_PAGES);
-		long bodyOffset = spans.bodyOffset;
+		// Grouped extents keep offsets relative to a conceptual directory immediately before
+		// the headers. Only use this base for page offsets, never for directory loads.
+		long directory = pageAreaOffset(count);
+		long headerBase = spans.headers == null ? start : spans.headers.address() - directory;
+		long bodyOffset = spans.headers == null ? spans.bodyOffset : spans.bodyOffset + directory;
 		boolean indexed = layout != null;
 		boolean defer = indexed && region.deferred();
 		if (layout == null) {
-			layout = inspectLayout(start, count, domain, spans.route.byteSize(), bodyOffset);
+			layout = inspectLayout(start, headerBase, count, domain, spans.route.byteSize(), bodyOffset);
 		} else {
-			long directory = pageAreaOffset(count);
 			CsfCheckpoint.check(proof == null || directory == proof.directory());
 			long pageBytes = (long) layout.route + layout.body - directory - PackedLongVector.READ_TAIL_PADDING;
 			CsfCheckpoint.check(layout.route >= directory + (long) count * CompactCsfPageFormat.HEADER_BYTES
@@ -643,22 +647,32 @@ final class CsfShard {
 					&& layout.omitted >= 0 && (layout.omitted & 7) == 0 && (layout.omitted == 0 || domain != null)
 					&& pageBytes + layout.omitted <= (long) count * NativeSlabAllocator.MAX_PAGE_BYTES);
 		}
-		CsfCheckpoint.check(layout.route <= spans.route.byteSize() && layout.body <= spans.remainingBody);
+		long routeBytes = spans.headers == null ? layout.route : directory;
+		long headerBytes = layout.route - routeBytes;
+		CsfCheckpoint.check(routeBytes <= route.byteSize() && layout.body <= spans.remainingBody
+				&& (spans.headers == null || headerBytes <= spans.headers.byteSize()));
 		if (defer) {
 			checkRadixEndpoints(start, count);
 		}
 		if (indexed && !defer) {
-			CsfCheckpoint.check(layout.equals(inspectLayout(start, count, domain, layout.route, bodyOffset)));
+			CsfCheckpoint
+					.check(layout.equals(inspectLayout(start, headerBase, count, domain, layout.route, bodyOffset)));
 		}
-		spans.route = spans.route.asSlice(layout.route);
-		spans.bodyOffset += layout.body - layout.route;
+		var headers = spans.headers;
+		spans.route = route.asSlice(routeBytes);
+		if (headers != null) {
+			spans.headers = headers.asSlice(headerBytes);
+			spans.bodyOffset += layout.body - headerBytes;
+		} else {
+			spans.bodyOffset += layout.body - layout.route;
+		}
 		spans.remainingBody -= layout.body;
 		long length = (long) layout.route + layout.body;
 		var shard = new CsfShard(start, length, length, layout.used, count, UnsafeAccess.getLongLE(start + 16),
 				UnsafeAccess.getLongLE(start + 24), UnsafeAccess.getLongLE(start + 32),
-				UnsafeAccess.getLongLE(start + 40), new CsfShard[0], 1, length, region, low, high);
+				UnsafeAccess.getLongLE(start + 40), new CsfShard[0], 1, length, region, low, high, headerBase);
 		if (defer) {
-			shard.deferredRouting = new DeferredRouting(layout, bodyOffset, route, proof);
+			shard.deferredRouting = new DeferredRouting(layout, bodyOffset, headers, proof);
 		}
 		if (domain != null) {
 			domain.retain();
@@ -709,7 +723,8 @@ final class CsfShard {
 				&& rows == UnsafeAccess.getIntLE(column + (long) CompactCsfPageFormat.ROW_COUNT_AT * count));
 	}
 
-	private static Layout inspectLayout(long start, int count, CsfRootDomain domain, long limit, long bodyOffset)
+	private static Layout inspectLayout(long start, long headerBase, int count, CsfRootDomain domain, long limit,
+			long bodyOffset)
 			throws IOException {
 		long next = pageAreaOffset(count);
 		CsfCheckpoint.check(next <= limit);
@@ -724,7 +739,7 @@ final class CsfShard {
 			CsfCheckpoint.check(next + CompactCsfPageFormat.HEADER_BYTES <= limit);
 			long offset = UnsafeAccess.getLongLE(start + HEADER_BYTES + (long) page * ENTRY_BYTES + PAGE_ADDRESS_AT);
 			CsfCheckpoint.check(offset == next);
-			long header = start + offset;
+			long header = headerBase + offset;
 			checkPageSummary(start, count, page, header);
 			int removed = CsfPayloadLocator.removedBytes(header);
 			int prefix = CsfPayloadLocator.prefixBytes(header);
@@ -771,13 +786,8 @@ final class CsfShard {
 		return writeRoute(out, body, staging, null, false);
 	}
 
-	int writeRoute(CsfCheckpoint.Sink out, int body, MemorySegment staging, DataOutput layout, boolean shardDigests)
-			throws IOException {
+	int writeDirectory(CsfCheckpoint.Sink out) throws IOException {
 		CsfCheckpoint.checkCancelled();
-		int bodyStart = body;
-		int payloadBytes = 0;
-		int omittedBytes = 0;
-		int start = out.position();
 		int next = Math.toIntExact(pageAreaOffset(pageCount));
 		int cursor = 0;
 		for (int i = 0; i < pageCount; i++) {
@@ -788,7 +798,23 @@ final class CsfShard {
 			next += routePrefix(pageAddress(i));
 		}
 		out.copy(address + cursor, Math.toIntExact(pageAreaOffset(pageCount)) - cursor);
-		byte[] directoryHash = shardDigests ? out.finishPiece() : null;
+		return next;
+	}
+
+	int writeRoute(CsfCheckpoint.Sink out, int body, MemorySegment staging, DataOutput layout, boolean grouped)
+			throws IOException {
+		CsfCheckpoint.checkCancelled();
+		int bodyStart = body;
+		int payloadBytes = 0;
+		int omittedBytes = 0;
+		int start = out.position();
+		int expected = 0;
+		if (grouped) {
+			// The directories were written in one pass. Keep their logical size in each layout.
+			start -= Math.toIntExact(pageAreaOffset(pageCount));
+		} else {
+			expected = writeDirectory(out);
+		}
 		for (int i = 0; i < pageCount; i++) {
 			long header = pageAddress(i);
 			int prefix = CsfPayloadLocator.prefixBytes(header);
@@ -811,15 +837,15 @@ final class CsfShard {
 				omittedBytes += CsfPayloadLocator.removedBytes(header);
 			}
 		}
-		CsfCheckpoint.check(out.position() == start + next);
+		int next = out.position() - start;
+		CsfCheckpoint.check(grouped || next == expected);
 		if (layout != null) {
 			layout.writeInt(next);
 			layout.writeInt(body + PackedLongVector.READ_TAIL_PADDING - bodyStart);
 			layout.writeInt(payloadBytes - omittedBytes);
 			layout.writeInt(omittedBytes);
-			if (shardDigests) {
+			if (grouped) {
 				layout.writeInt(Math.toIntExact(pageAreaOffset(pageCount)));
-				layout.write(directoryHash);
 				layout.write(out.finishPiece());
 			}
 		}
@@ -841,7 +867,7 @@ final class CsfShard {
 	CsfShard relocated(long start, CsfCheckpoint.Region region) {
 		var result = new CsfShard(start, exclusiveNativeBytes, nativeBytes, usedPageBytes, pageCount, rowCount,
 				quadCount, firstRow, lastRow, new CsfShard[0], 1, retainedPhysicalBytes, region, integerLow,
-				integerHigh);
+				integerHigh, start);
 		if (roots != null) {
 			roots.retain();
 			result.roots = roots;
@@ -880,8 +906,9 @@ final class CsfShard {
 		if (pending.headers != null) {
 			((CsfCheckpoint.Region) reservation).verifyHeaders(pending.headers, pending.expected);
 		}
-		CsfCheckpoint.check(pending.layout.equals(inspectLayout(address, pageCount, roots, pending.layout.route,
-				pending.bodyOffset)));
+		CsfCheckpoint
+				.check(pending.layout.equals(inspectLayout(address, addressBias, pageCount, roots, pending.layout.route,
+						pending.bodyOffset)));
 	}
 
 	private void checkRoots(CsfRootDomain route, long precedingRows) throws IOException {
@@ -1543,8 +1570,11 @@ final class CsfShard {
 	private boolean owns(long pageAddress) {
 		// A projected mapped shard's logical size includes a discontiguous suffix. Its last
 		// header is the final owned page even when another shard's directory follows immediately.
-		return Long.compareUnsigned(pageAddress - address, exclusiveNativeBytes) < 0
-				&& (addressBias == 0 || Long.compareUnsigned(pageAddress, routingHeader(pageCount - 1)) <= 0);
+		if (addressBias == 0) {
+			return Long.compareUnsigned(pageAddress - address, exclusiveNativeBytes) < 0;
+		}
+		return Long.compareUnsigned(pageAddress, addressBias + pageAreaOffset(pageCount)) >= 0
+				&& Long.compareUnsigned(pageAddress, routingHeader(pageCount - 1)) <= 0;
 	}
 
 	private static boolean shouldFlatten(Metrics metrics) {

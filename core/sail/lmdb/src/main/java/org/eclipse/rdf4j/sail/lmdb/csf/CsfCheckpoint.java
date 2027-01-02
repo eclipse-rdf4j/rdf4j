@@ -55,8 +55,8 @@ final class CsfCheckpoint {
 	// Neither inline nor separated legacy extents can have zero shards. The verified descriptor
 	// carries a fixed number of SHA-256 leaves derived from the body length, without extra offsets.
 	private static final int RANGED_DIGEST = 0;
-	// After RANGED_DIGEST this cannot be a shard count, even when negated.
-	private static final int SHARD_DIGEST = Integer.MIN_VALUE;
+	// A grouped directory marker cannot fit as a negated shard count in a bounded extent.
+	private static final int GROUPED_DIGEST = Integer.MIN_VALUE + 1;
 	private static final int RANGE_BYTES = 1 << 20;
 	private static final int HASH_BYTES = 32;
 	private static final int TARGET_BYTES = 32 << 20;
@@ -209,13 +209,13 @@ final class CsfCheckpoint {
 			boolean custom = rangeBytes != RANGE_BYTES;
 			boolean indexed = ranged || custom;
 			// Handover receipts still authenticate the entire prefix before replacing a live base.
-			boolean shardDigests = ranged && !custom && handover == null;
+			boolean grouped = ranged && !custom && handover == null;
 			// A positive count after RANGED_DIGEST adds a table of shard bounds. Previous ranged
 			// readers require a negative count and therefore reject it before reading the table.
 			if (splitDigest) {
 				descriptor.writeInt(indexed ? RANGED_DIGEST : SPLIT_DIGEST);
-				if (shardDigests) {
-					descriptor.writeInt(SHARD_DIGEST);
+				if (grouped) {
+					descriptor.writeInt(GROUPED_DIGEST);
 				}
 				if (custom) {
 					// A second zero was never a valid shard count. Old readers fail closed.
@@ -234,6 +234,12 @@ final class CsfCheckpoint {
 					source.shardAt(i).writeSnapshotDescriptor(this);
 				}
 			}
+			if (grouped) {
+				for (int i = first; i < end; i++) {
+					source.shardAt(i).writeDirectory(sink);
+				}
+				descriptor.write(sink.finishPiece());
+			}
 			try (var temporary = Arena.ofConfined()) {
 				var staging = reconstruct ? temporary.allocate(NativeSlabAllocator.MAX_PAGE_BYTES, Long.BYTES) : null;
 				for (int i = first; i < end; i++) {
@@ -241,7 +247,7 @@ final class CsfCheckpoint {
 					if (!indexed) {
 						shard.writeSnapshotDescriptor(this);
 					}
-					body = shard.writeRoute(sink, body, staging, indexed ? descriptor : null, shardDigests);
+					body = shard.writeRoute(sink, body, staging, indexed ? descriptor : null, grouped);
 				}
 			}
 			check(sink.position() == routes);
@@ -340,8 +346,8 @@ final class CsfCheckpoint {
 				if (splitDigest) {
 					encoded = descriptor.readInt();
 				}
-				boolean shardDigests = ranged && encoded == SHARD_DIGEST;
-				if (shardDigests) {
+				boolean grouped = ranged && encoded == GROUPED_DIGEST;
+				if (grouped) {
 					encoded = descriptor.readInt();
 					check(encoded > 0);
 				}
@@ -379,9 +385,9 @@ final class CsfCheckpoint {
 					// One temporary table reference and geometry record, plus the pending shard proof.
 					metadata += 32L + 96L * size;
 				}
-				if (shardDigests) {
-					// Receipt table, both hashes and the retained read-only header slices.
-					metadata += 32L + 256L * size;
+				if (grouped) {
+					// One extent digest, receipt table, header hashes and retained read-only slices.
+					metadata += 80L + 208L * size;
 				}
 				if (ranged) {
 					metadata += 128L + ranges * HASH_BYTES + Long.BYTES * Math.ceilDiv(ranges, Long.SIZE);
@@ -393,11 +399,14 @@ final class CsfCheckpoint {
 						? routing.reserveMappedRouting(bytes, metadata, bytes - prefix)
 						: reserve(budget.mappedPageCharge(bytes), metadata);
 				LmdbSnapshotInput.requireCsfMemory(reservation != null);
-				// Tiny, disjoint directories are consumed by the hash immediately. Loading each one
-				// explicitly also faults in neighboring deferred page headers on page-aligned platforms.
-				try (var region = new Region(reservation, preload && !shardDigests)) {
+				// The digest streams the grouped directories immediately. Avoid preloading deferred headers.
+				try (var region = new Region(reservation, preload && !grouped)) {
 					CsfShard.Layout[] layouts = null;
-					RouteProof[] proofs = shardDigests ? new RouteProof[size] : null;
+					byte[] directoryHash = grouped ? new byte[HASH_BYTES] : null;
+					if (grouped) {
+						descriptor.readFully(directoryHash);
+					}
+					RouteProof[] proofs = grouped ? new RouteProof[size] : null;
 					if (indexed) {
 						layouts = new CsfShard.Layout[size];
 						for (int i = 0; i < size; i++) {
@@ -417,10 +426,10 @@ final class CsfCheckpoint {
 					}
 					MemorySegment extent = splitDigest
 							? region.separated(channel, bytes, prefix, expected, bodyDigest, digest, descriptor,
-									rangeBytes, proofs)
+									rangeBytes, proofs, directoryHash)
 							: region.verified(channel, bytes, expected, digest, descriptor);
 					if (separated) {
-						var spans = new Spans(extent, prefix);
+						var spans = new Spans(extent, prefix, proofs);
 						for (int i = 0; i < size; i++) {
 							shards[first + i] = CsfShard.readSeparated(spans, low[i], high[i], roots[i], region,
 									indexed ? layouts[i] : null, proofs == null ? null : proofs[i]);
@@ -551,20 +560,19 @@ final class CsfCheckpoint {
 		}
 	}
 
-	record RouteProof(int directory, int length, byte[] directoryHash, byte[] headersHash) {
+	record RouteProof(int directory, int length, byte[] headersHash) {
 		static RouteProof read(DataInput input, int length) throws IOException {
 			int directory = input.readInt();
 			check(directory > 0 && directory < length);
-			byte[] directoryHash = new byte[HASH_BYTES];
 			byte[] headersHash = new byte[HASH_BYTES];
-			input.readFully(directoryHash);
 			input.readFully(headersHash);
-			return new RouteProof(directory, length, directoryHash, headersHash);
+			return new RouteProof(directory, length, headersHash);
 		}
 	}
 
 	static final class Spans {
 		MemorySegment route;
+		MemorySegment headers;
 		long bodyOffset;
 		long remainingBody;
 
@@ -574,8 +582,28 @@ final class CsfCheckpoint {
 			remainingBody = map.byteSize() - prefix;
 		}
 
+		Spans(MemorySegment map, int prefix, RouteProof[] proofs) throws IOException {
+			this(map, prefix);
+			if (proofs != null) {
+				int directories = directoryBytes(proofs, prefix);
+				headers = route.asSlice(directories);
+				route = route.asSlice(0, directories);
+				bodyOffset -= directories;
+			}
+		}
+
+		private static int directoryBytes(RouteProof[] proofs, int prefix) throws IOException {
+			int bytes = 0;
+			for (var proof : proofs) {
+				check(proof.directory <= prefix - bytes);
+				bytes += proof.directory;
+			}
+			return bytes;
+		}
+
 		void finish() throws IOException {
-			long tail = route.byteSize() - PackedLongVector.READ_TAIL_PADDING;
+			check(headers == null || route.byteSize() == 0);
+			long tail = (headers == null ? route : headers).byteSize() - PackedLongVector.READ_TAIL_PADDING;
 			check(tail >= 0 && tail < ALIGNMENT && remainingBody < ALIGNMENT);
 		}
 	}
@@ -757,28 +785,30 @@ final class CsfCheckpoint {
 
 		MemorySegment separated(FileChannel channel, int bytes, int prefix, byte[] routeHash,
 				byte[] bodyHash, MessageDigest digest, DataInput descriptor, int rangeBytes) throws IOException {
-			return separated(channel, bytes, prefix, routeHash, bodyHash, digest, descriptor, rangeBytes, null);
+			return separated(channel, bytes, prefix, routeHash, bodyHash, digest, descriptor, rangeBytes, null, null);
 		}
 
 		private MemorySegment separated(FileChannel channel, int bytes, int prefix, byte[] routeHash,
-				byte[] bodyHash, MessageDigest digest, DataInput descriptor, int rangeBytes, RouteProof[] proofs)
+				byte[] bodyHash, MessageDigest digest, DataInput descriptor, int rangeBytes, RouteProof[] proofs,
+				byte[] directoryHash)
 				throws IOException {
 			var extent = map(channel, bytes);
 			boolean eager = descriptor == null
 					|| descriptor instanceof LmdbSnapshotInput input && !input.deferCsfBodies();
 			int offset = 0;
 			if (proofs != null) {
+				offset = Spans.directoryBytes(proofs, prefix);
+				verify(extent.asSlice(0, offset), directoryHash, digest, descriptor, true);
 				for (var proof : proofs) {
-					check(proof.length <= prefix - offset);
-					verify(extent.asSlice(offset, proof.directory), proof.directoryHash, digest, descriptor, true);
 					int headers = proof.length - proof.directory;
+					check(headers <= prefix - offset);
 					if (eager) {
-						verify(extent.asSlice(offset + proof.directory, headers), proof.headersHash, digest, descriptor,
+						verify(extent.asSlice(offset, headers), proof.headersHash, digest, descriptor,
 								true);
 					} else if (descriptor instanceof LmdbSnapshotInput input) {
 						input.deferredCsfRouting(headers);
 					}
-					offset += proof.length;
+					offset += headers;
 				}
 				check(prefix - offset >= PackedLongVector.READ_TAIL_PADDING
 						&& prefix - offset < ALIGNMENT + PackedLongVector.READ_TAIL_PADDING);

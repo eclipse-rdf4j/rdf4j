@@ -300,6 +300,7 @@ class LmdbSnapshotExtentTest {
 			assertThat(eager.restore.deferredProjectionBytes).isZero();
 			assertThat(eager.restore.csfMappedBytes).isEqualTo(total);
 			checkRows(restored);
+			readProjection(restored.nodePredicateIndexOrNull(), 0, rows - 1);
 			assertThat(CsfPageTestAccess.verifiedOnDemandBytes()).isEqualTo(before);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
