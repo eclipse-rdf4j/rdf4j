@@ -245,10 +245,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		this.shards = shards;
 		this.indexReservation = Objects.requireNonNull(indexReservation, "indexReservation");
 		this.partitionRouting = new PartitionRouting[partitionShardStarts.length];
-		this.shardFirstRowOrdinals = new long[shards.length];
-		this.shardFirstQuadOrdinals = new long[shards.length];
-		this.shardFirstPageIds = new int[shards.length];
-		long pages = 0;
+		this.shardFirstRowOrdinals = restored == null ? new long[shards.length] : restored.firstRows;
+		this.shardFirstQuadOrdinals = restored == null ? new long[shards.length] : restored.firstQuads;
+		this.shardFirstPageIds = restored == null ? new int[shards.length] : restored.firstPages;
+		long pages = restored == null ? 0 : restored.pageCount;
 		for (int partition = 0; partition < partitionShardStarts.length; partition++) {
 			int plane = partition % PLANE_COUNT;
 			planeQuads[plane] = Math.addExact(planeQuads[plane], partitionQuadCounts[partition]);
@@ -258,6 +258,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			int end = start + partitionShardCounts[partition];
 			if (end - start > 1) {
 				partitionRouting[partition] = routingForPartition(previous, partition, start, end - start);
+			}
+			if (restored != null) {
+				// Prefixes were built while checking the roots and physical partition totals.
+				continue;
 			}
 			for (int shard = start; shard < end; shard++) {
 				shardFirstRowOrdinals[shard] = rowOrdinal;
@@ -2454,6 +2458,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		writeSnapshot(descriptor, payload, true, null);
 	}
 
+	// Negative in the shard-count slot so a reader without this directory cannot mistake it for a count.
+	private static final int PLANE_DIRECTORY_V1 = 0xc5f10001;
+
 	private void writeSnapshot(DataOutput descriptor, OutputStream payload, boolean direct, Handover handover)
 			throws IOException {
 		int partitions = Math.multiplyExact(predicateCount, PLANE_COUNT);
@@ -2464,17 +2471,46 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			routing = Math.addExact(routing, routingBytes(partitionSize(p)));
 			routes |= routeFor(p) != null;
 		}
-		for (int i = 0; i < shardCount(); i++) {
-			sizing.addShard(shardAt(i).pageCount());
+		boolean splitDigest = LmdbSnapshotInput.splitCsfDigest(descriptor);
+		for (int p = 0; p < partitions; p++) {
+			int start = partitionStart(p);
+			int end = start + partitionSize(p);
+			long rows = 0;
+			long quads = 0;
+			for (int i = start; i < end; i++) {
+				var shard = shardAt(i);
+				sizing.addShard(shard.pageCount());
+				rows = Math.addExact(rows, shard.rowCount());
+				quads = Math.addExact(quads, shard.quadCount());
+			}
+			CsfCheckpoint.check(rows == partitionRows(p) && quads == partitionQuads(p));
 		}
 		descriptor.writeLong(modeledRootJavaBytes(predicateCount, routing, shardCount(), sizing));
 		descriptor.writeInt(predicateCount);
+		if (splitDigest) {
+			descriptor.writeInt(PLANE_DIRECTORY_V1);
+		}
 		descriptor.writeInt(shardCount());
 		descriptor.writeBoolean(routes);
-		boolean splitDigest = LmdbSnapshotInput.splitCsfDigest(descriptor);
+		if (splitDigest) {
+			// Physical ordinals can differ from sorted predicate order after an append.
+			for (int p = 0; p < partitions; p++) {
+				int start = partitionStart(p);
+				int size = partitionSize(p);
+				int end = start + size;
+				int first = start == shardCount() ? pageCount : firstPage(start);
+				int after = end == shardCount() ? pageCount : firstPage(end);
+				descriptor.writeInt(size);
+				descriptor.writeInt(after - first);
+				descriptor.writeLong(partitionRows(p));
+				descriptor.writeLong(partitionQuads(p));
+			}
+		}
 		try (var target = new CsfCheckpoint.Writer(descriptor, payload, direct, splitDigest)) {
 			for (int p = 0; p < partitions; p++) {
-				descriptor.writeInt(partitionSize(p));
+				if (!splitDigest) {
+					descriptor.writeInt(partitionSize(p));
+				}
 				if (routes) {
 					var route = routeFor(p);
 					int shift = Math.toIntExact(routeShift(p, route) >> LOCAL_ROW_BITS);
@@ -2667,6 +2703,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			int predicates = input.readInt();
 			int partitions = Math.multiplyExact(predicates, PLANE_COUNT);
 			int count = input.readInt();
+			boolean indexed = count == PLANE_DIRECTORY_V1;
+			if (indexed) {
+				count = input.readInt();
+			}
 			CsfCheckpoint.check(predicates >= 0 && count >= 0 && bytes >= modeledIndexBytes(predicates, 0, count, 0));
 			source.index = source.reserve(0, bytes);
 			boolean hasRoutes = input.readBoolean();
@@ -2686,11 +2726,15 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			int[] counts = new int[partitions];
 			long[] rows = new long[partitions];
 			long[] quads = new long[partitions];
+			if (indexed) {
+				readPlaneDirectory(input, count, starts, counts, rows, quads);
+			}
 			int total = 0;
 			for (int p = 0; p < partitions; p++) {
-				starts[p] = total;
-				counts[p] = input.readInt();
-				CsfCheckpoint.check(counts[p] >= 0 && counts[p] <= count - total);
+				if (!indexed) {
+					counts[p] = input.readInt();
+					CsfCheckpoint.check(counts[p] >= 0 && counts[p] <= count - total);
+				}
 				total += counts[p];
 				if (reuse) {
 					CsfRootDomain.Route.verifySnapshot(source, source.routes[p]);
@@ -2700,29 +2744,64 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 			CsfCheckpoint.check(total == count);
 			source.shards(count, direct);
+			source.firstRows = new long[count];
+			source.firstQuads = new long[count];
+			source.firstPages = new int[count];
 			var sizing = new PageShardDirectorySizing();
-			long pages = 0;
+			int start = 0;
 			for (int p = 0; p < partitions; p++) {
-				long firstPage = pages;
+				long firstPage = sizing.pageCount;
+				long row = 0;
+				long quad = 0;
 				var route = source.routes == null ? null : source.routes[p];
-				for (int i = starts[p]; i < starts[p] + counts[p]; i++) {
+				for (int i = start; i < start + counts[p]; i++) {
 					var shard = source.shards[i];
-					shard.checkSnapshotRoots(route, rows[p]);
-					rows[p] = Math.addExact(rows[p], shard.rowCount());
-					quads[p] = Math.addExact(quads[p], shard.quadCount());
-					pages = Math.addExact(pages, shard.pageCount());
+					shard.checkSnapshotRoots(route, row);
+					source.firstRows[i] = row;
+					source.firstQuads[i] = quad;
+					source.firstPages[i] = Math.toIntExact(sizing.pageCount);
+					row = Math.addExact(row, shard.rowCount());
+					quad = Math.addExact(quad, shard.quadCount());
 					sizing.addShard(shard.pageCount());
 				}
+				long pages = sizing.pageCount - firstPage;
+				if (indexed) {
+					CsfCheckpoint.check(starts[p] == pages && rows[p] == row && quads[p] == quad);
+				} else {
+					rows[p] = row;
+					quads[p] = quad;
+				}
+				starts[p] = start;
+				start += counts[p];
 				if (route != null) {
-					route.checkPartition(firstPage, pages - firstPage, rows[p]);
+					route.checkPartition(firstPage, pages, row);
 				}
 			}
+			source.pageCount = Math.toIntExact(sizing.pageCount);
 			CsfCheckpoint.check(bytes == modeledRootJavaBytes(predicates, routingBytes(counts), count, sizing));
 			var result = new ImmutablePagedQuadCsfIndex(predicates, starts, counts, rows, quads, source.shards,
 					source.index, null, null, List.of(), source);
 			source.transferred();
 			return result;
 		}
+	}
+
+	private static void readPlaneDirectory(LmdbSnapshotInput input, int count, int[] pages, int[] counts,
+			long[] rows, long[] quads) throws IOException {
+		// Borrow the final shard-start array until the child check consumes each page count.
+		int remaining = MAX_PAGE_ID + 1;
+		for (int p = 0; p < counts.length; p++) {
+			counts[p] = input.readInt();
+			pages[p] = input.readInt();
+			rows[p] = input.readLong();
+			quads[p] = input.readLong();
+			CsfCheckpoint.check(counts[p] >= 0 && counts[p] <= count && pages[p] >= counts[p]
+					&& pages[p] <= remaining && rows[p] >= 0 && quads[p] >= 0);
+			CsfCheckpoint.check(counts[p] != 0 || (pages[p] == 0 && rows[p] == 0 && quads[p] == 0));
+			count -= counts[p];
+			remaining -= pages[p];
+		}
+		CsfCheckpoint.check(count == 0);
 	}
 
 	private int partitionStart(int partition) {

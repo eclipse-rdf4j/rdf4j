@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -45,6 +46,52 @@ class LmdbSnapshotCsfTest {
 	private static final int ROWS = 24;
 	private static final int TOTAL = FRAGMENTS * ROWS;
 	private static final int REMOVED = 4_106;
+
+	@Test
+	@ClearSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "lazyVerification")
+	void indexedPlaneTotalsMustAgreeWithPhysicalShards(@TempDir Path directory) throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(32L << 20);
+		var budget = LmdbAdjacencyCsfMemoryBudget.incremental(account);
+		Path payload = directory.resolve("data");
+		var bytes = new ByteArrayOutputStream();
+		try (var original = fragments(budget);
+				var data = Files.newOutputStream(payload);
+				var out = new LmdbSnapshotOutput(bytes, data)) {
+			original.writeSnapshot(out, data);
+		}
+		byte[] descriptor = bytes.toByteArray();
+		var header = ByteBuffer.wrap(descriptor);
+		header.getLong();
+		assertThat(header.getInt()).isOne();
+		assertThat(header.getInt()).isNegative();
+		assertThat(header.getInt()).isEqualTo(FRAGMENTS);
+		header.get();
+		int first = header.position();
+		assertThat(header.getInt()).isEqualTo(FRAGMENTS);
+		assertThat(header.getInt()).isEqualTo(FRAGMENTS);
+		assertThat(header.getLong()).isEqualTo(TOTAL);
+		assertThat(header.getLong()).isEqualTo(TOTAL);
+		for (int p = 1; p < ImmutablePagedQuadCsfIndex.PLANE_COUNT; p++) {
+			assertThat(header.getLong()).isZero();
+			assertThat(header.getLong()).isZero();
+			assertThat(header.getLong()).isZero();
+		}
+		try (var restored = restore(descriptor, payload, budget)) {
+			assertThat(restored.totalQuadCount(0)).isEqualTo(TOTAL);
+			assertThat(restored.pageCount()).isEqualTo(FRAGMENTS);
+			assertThat(restored.findLocalReference(0, 0, key(TOTAL - 1))).isPositive();
+		}
+		for (int offset : new int[] { 3, 7, 15, 23, 47 }) {
+			byte[] damaged = descriptor.clone();
+			damaged[first + offset] ^= 1;
+			assertThatThrownBy(() -> {
+				try (var ignored = restore(damaged, payload, budget)) {
+					// An inconsistent directory must fail before ownership transfers.
+				}
+			}).isInstanceOf(IOException.class);
+			assertThat(account.totalChargedBytes()).isZero();
+		}
+	}
 
 	@Test
 	void lexicalExtentStaysReadOnlyAfterTheFileCloses(@TempDir Path directory) throws IOException {

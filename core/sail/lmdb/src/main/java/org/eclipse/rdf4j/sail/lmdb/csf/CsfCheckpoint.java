@@ -297,6 +297,10 @@ final class CsfCheckpoint {
 		CsfRootDomain.Route[] routes;
 		long routeClaim;
 		CsfShard[] shards;
+		long[] firstRows;
+		long[] firstQuads;
+		int[] firstPages;
+		int pageCount;
 		ImmutablePagedQuadCsfIndex.MemoryReservation index;
 
 		Reader(DataInput descriptor, FileChannel channel, ImmutablePagedQuadCsfIndex.MemoryBudget budget) {
