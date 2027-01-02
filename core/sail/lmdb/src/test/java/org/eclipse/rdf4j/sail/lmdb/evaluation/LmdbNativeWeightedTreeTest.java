@@ -389,9 +389,15 @@ class LmdbNativeWeightedTreeTest {
 			return n;
 		});
 		when(child.size(anyLong())).thenReturn(3L);
-		try (var parent = new WeightedTreeCursor(view, null); var tail = new WeightedTreeCursor(child, null)) {
+		var work = new WeightedTreeCursor.Work();
+		try (var parent = new WeightedTreeCursor(view, null, work);
+				var tail = new WeightedTreeCursor(child, null, work)) {
 			assertThat(parent.range(0L, -1L)).isTrue();
 			assertThat(parent.sumDegrees(7L, tail, false)).isEqualTo(3072L);
+			assertThat(work.runKeys).isOne();
+			assertThat(work.fiberEntries).isEqualTo(512);
+			assertThat(work.probes).isEqualTo(512);
+			assertThat(work.neighborReads).isZero();
 			verify(runs, never()).neighborAt(anyLong());
 		}
 	}

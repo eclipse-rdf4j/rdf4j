@@ -1059,6 +1059,7 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 		var entries = telemetry && program instanceof LmdbNativeStructuralKernel
 				? new StructuralCountCursor.CountEntries()
 				: null;
+		var weighted = telemetry && program instanceof LmdbNativeWeightedTree ? new WeightedTreeCursor.Work() : null;
 		Throwable failure = null;
 		try (var reader = lexicalWork.isZero() ? null : source.openWorkerDictionaryReader()) {
 			var signal = LmdbNativeProbeDeadline.currentKernelCancellation(cancellation);
@@ -1125,7 +1126,7 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 							if (!LmdbNativeDistinctRootCount.eligible(views[i]) || !views[i].runsNeighborOrdered()) {
 								return null;
 							}
-							edges[i] = new WeightedTreeCursor(views[i], signal);
+							edges[i] = new WeightedTreeCursor(views[i], signal, weighted);
 						}
 						if ((tree.ordered() & (1 << i)) != 0 && !edges[i].range(lower, upper)) {
 							return null;
@@ -1206,6 +1207,15 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 					LmdbNativeExplain.addObservedMetric(target, cuts.length > 2
 							? "structuralCountClippedMixedTagReplaysActual"
 							: "structuralCountMixedTagReplaysActual", entries.mixedTagReplays);
+				}
+				if (weighted != null) {
+					LmdbNativeExplain.addObservedMetric(target, "structuralCountWeightedRunKeysActual",
+							weighted.runKeys);
+					LmdbNativeExplain.addObservedMetric(target, "structuralCountWeightedProbesActual", weighted.probes);
+					LmdbNativeExplain.addObservedMetric(target, "structuralCountWeightedNeighborReadsActual",
+							weighted.neighborReads);
+					LmdbNativeExplain.addObservedMetric(target, "structuralCountWeightedFiberEntriesActual",
+							weighted.fiberEntries);
 				}
 				LmdbNativeExplain.addRuntimeMetric(target, kernel == program
 						? "structuralCountInterpretedWorkersActual"

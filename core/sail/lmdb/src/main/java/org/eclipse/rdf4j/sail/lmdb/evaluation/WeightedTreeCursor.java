@@ -29,6 +29,17 @@ public final class WeightedTreeCursor implements AutoCloseable {
 	private final NativeAdjacency view;
 	private final KernelCancellation signal;
 	private final Runnable cancellationPoll;
+	private final Work work;
+
+	// Shared by the residual tree edges of one worker only. The paired prefix uses its own
+	// page cursors and counters. These are logical cursor reads, not page faults or unique IDs.
+	static final class Work {
+		long runKeys;
+		long probes;
+		long neighborReads;
+		long fiberEntries;
+	}
+
 	private KeyRunCursor roots;
 	private long current;
 	private long handle;
@@ -57,6 +68,11 @@ public final class WeightedTreeCursor implements AutoCloseable {
 	private byte[] degrees;
 
 	WeightedTreeCursor(NativeAdjacency view, KernelCancellation signal) {
+		this(view, signal, null);
+	}
+
+	WeightedTreeCursor(NativeAdjacency view, KernelCancellation signal, Work work) {
+		this.work = work;
 		this.view = view;
 		this.signal = signal;
 		this.cancellationPoll = KernelRuntime.cancellationPoll(signal);
@@ -249,7 +265,11 @@ public final class WeightedTreeCursor implements AutoCloseable {
 
 	long advance() {
 		poll();
-		return current = roots.nextKey();
+		current = roots.nextKey();
+		if (work != null && current != -1L) {
+			work.runKeys++;
+		}
+		return current;
 	}
 
 	// A bulk fill can invalidate the physical row, so expanding and paired edges must use advance().
@@ -257,6 +277,9 @@ public final class WeightedTreeCursor implements AutoCloseable {
 		if (degreeIndex == degreeLimit) {
 			KernelRuntime.checkCancelled(signal);
 			int filled = roots.fillRootCounts(keys, 0, counts, 0, keys.length);
+			if (work != null) {
+				work.runKeys += filled;
+			}
 			// Cancellation can arrive after the last physical poll, even on an empty final fill.
 			KernelRuntime.checkCancelled(signal);
 			degreeLimit = filled;
@@ -312,6 +335,9 @@ public final class WeightedTreeCursor implements AutoCloseable {
 			return size = current == key ? roots.runSize() : 0L;
 		}
 		handle = view.find(key);
+		if (work != null) {
+			work.probes++;
+		}
 		if (handle == NativeAdjacency.NOT_COVERED) {
 			throw new Uncovered();
 		}
@@ -319,6 +345,9 @@ public final class WeightedTreeCursor implements AutoCloseable {
 	}
 
 	private long at(long i) {
+		if (work != null) {
+			work.neighborReads++;
+		}
 		return roots == null ? view.neighborAt(handle, i) : roots.neighborAt(i);
 	}
 
@@ -346,6 +375,9 @@ public final class WeightedTreeCursor implements AutoCloseable {
 		if (n <= 0) {
 			throw new IllegalStateException("Missing weighted root fibers");
 		}
+		if (work != null) {
+			work.fiberEntries += n;
+		}
 		return n;
 	}
 
@@ -367,7 +399,11 @@ public final class WeightedTreeCursor implements AutoCloseable {
 	// neighbor deltas once instead of restarting the prefix sum at every ordinal.
 	private boolean shortRow() {
 		if (!shortReady && offset == 0) {
-			shortReady = roots.copyNeighbors(0, (int) size, keys, 0) == size;
+			int copied = roots.copyNeighbors(0, (int) size, keys, 0);
+			if (work != null && copied > 0) {
+				work.neighborReads += copied;
+			}
+			shortReady = copied == size;
 		}
 		return shortReady;
 	}
@@ -513,6 +549,9 @@ public final class WeightedTreeCursor implements AutoCloseable {
 			sample(input.keys, misses);
 		}
 		view.findBatch(input.keys, 0, misses, input.handles, 0);
+		if (work != null) {
+			work.probes += misses;
+		}
 		for (int i = 0; i < misses; i++) {
 			long run = input.handles[i];
 			if (run == NativeAdjacency.NOT_COVERED) {

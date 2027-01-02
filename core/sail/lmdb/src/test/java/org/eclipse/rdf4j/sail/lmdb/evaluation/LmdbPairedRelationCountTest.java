@@ -188,6 +188,8 @@ class LmdbPairedRelationCountTest {
 					assertThat(different.explain(Explanation.Level.Telemetry).toJson())
 							.containsPattern("\"structuralCountPairedProofRowsActual\"\\s*:\\s*8792\\b")
 							.containsPattern("\"structuralCountPairedSingletonsActual\"\\s*:\\s*7893\\b")
+							.containsPattern("\"structuralCountWeightedRunKeysActual\"\\s*:\\s*0\\b")
+							.containsPattern("\"structuralCountWeightedNeighborReadsActual\"\\s*:\\s*0\\b")
 							.doesNotContain("structuralCountEquivalentRelationsActual");
 					var repeated = check(connection, body, ROOTS + 600, route);
 					assertThat(repeated.explain(Explanation.Level.Telemetry).toString())
@@ -222,6 +224,12 @@ class LmdbPairedRelationCountTest {
 				check(connection, "GRAPH ?g { ?s :a ?o } GRAPH ?h { ?s :b ?o }", 2L * ROOTS, null);
 				for (var route : new String[] { LmdbNativeStructuralCount.SERIAL,
 						LmdbNativeStructuralCount.PARALLEL }) {
+					// Equal roots, unequal multiplicity. The paired prefix cannot consume either input.
+					var weighted = check(connection, "?s :one ?o . ?s :a ?o", 2L * ROOTS, route);
+					assertThat(weighted.explain(Explanation.Level.Telemetry).toJson())
+							.containsPattern("\"structuralCountWeightedRunKeysActual\"\\s*:\\s*16388\\b")
+							.containsPattern("\"structuralCountWeightedNeighborReadsActual\"\\s*:\\s*24582\\b")
+							.containsPattern("\"structuralCountWeightedFiberEntriesActual\"\\s*:\\s*0\\b");
 					// Equal subject and object histograms, but no identical (subject, object) pair.
 					check(connection, "?s :one ?o . ?s :swapped ?o", 0, route);
 					var late = check(connection, "?s :one ?o . ?s :late ?o", ROOTS - 2L, route);
