@@ -76,8 +76,14 @@ public final class LmdbIoTrace implements AutoCloseable {
 	private long preparationIdBytes;
 	private final AtomicLong preparedIds = new AtomicLong();
 	private final AtomicLong refusedBatches = new AtomicLong();
-	private static final int SCRATCH = 65536;
+	private static final int MAX_RECORD = 65536;
+	private static final int BYTES_PER_ID = 256;
 	private static final int CHUNK = 8;
+	private long producerSequence;
+	private volatile ProjectionBatch prepared;
+	private LmdbQueryMemoryManager.Reservation projectionMemory;
+	private long consumedIds;
+	private long consumedBytes;
 
 	private Object producerSnapshot;
 	private long producerThread;
@@ -540,6 +546,8 @@ public final class LmdbIoTrace implements AutoCloseable {
 				demand.publish(result);
 				if (prepareProjection) {
 					result.put("ioPreparedIdsActual", preparedIds.get());
+					result.put("ioPreparedConsumedIdsActual", consumedIds);
+					result.put("ioPreparedConsumedBytesActual", consumedBytes);
 					result.put("ioPreparationRefusalsActual", refusedBatches.get());
 					result.put("ioPreparationIdBytesActual", preparationIdBytes);
 				}
@@ -566,7 +574,8 @@ public final class LmdbIoTrace implements AutoCloseable {
 		if (closed || preparationIds == 0 || producerThread != Thread.currentThread().threadId()) {
 			return 0;
 		}
-		return Long.BYTES * preparationIds + 8L * (SCRATCH + 4096);
+		// ID, record reference, byte array header/padding, and up to four char slots.
+		return (BYTES_PER_ID + 64L) * preparationIds + 8L * 4096;
 	}
 
 	/** Called after admission, under the producer's pin. The caller must drain all workers before advancing. */
@@ -585,8 +594,48 @@ public final class LmdbIoTrace implements AutoCloseable {
 		if (demand.copyAbsent(ids) != limit) {
 			throw new IllegalStateException("Selected projection changed after admission");
 		}
-		var next = new AtomicInteger();
-		return cancelled -> {
+		return new ProjectionBatch(read, ids);
+	}
+
+	// A worker exclusively fills each claimed chunk. The owner publishes only after
+	// all workers have exited successfully. Never retain a borrowed native address.
+	private final class ProjectionBatch implements Predicate<BooleanSupplier> {
+		private final long sequence = producerSequence;
+		private final ValueStore.ReadSnapshot read;
+		private final long[] ids;
+		private final byte[][] records;
+		private final char[] slots;
+		private final AtomicInteger next = new AtomicInteger();
+		private final AtomicInteger remaining;
+
+		ProjectionBatch(ValueStore.ReadSnapshot read, long[] ids) {
+			this.read = read;
+			this.ids = ids;
+			records = new byte[ids.length][];
+			remaining = new AtomicInteger(BYTES_PER_ID * ids.length);
+			// The demand window contains at most 32,768 distinct references.
+			slots = new char[Integer.highestOneBit(ids.length - 1) << 2];
+			for (int i = 0; i < ids.length; i++) {
+				slots[slot(ids[i])] = (char) (i + 1);
+			}
+		}
+
+		private LmdbIoTrace owner() {
+			return LmdbIoTrace.this;
+		}
+
+		private int slot(long id) {
+			int mask = slots.length - 1;
+			int index = (int) ((id * 0x9e3779b97f4a7c15L) >>> 32) & mask;
+			while (slots[index] != 0 && ids[slots[index] - 1] != id) {
+				index = (index + 1) & mask;
+			}
+			return index;
+		}
+
+		@Override
+		public boolean test(BooleanSupplier cancelled) {
+			int limit = ids.length;
 			BooleanSupplier stop = () -> closed || cancelled.getAsBoolean();
 			if (stop.getAsBoolean()) {
 				return false;
@@ -596,18 +645,22 @@ public final class LmdbIoTrace implements AutoCloseable {
 					refusedBatches.incrementAndGet();
 					return false;
 				}
-				byte[] scratch = new byte[SCRATCH];
+				dictionary.observe(reader);
+				int[] position = new int[1];
 				ValueStore.ValueDataReader<Boolean> touch = (address, length) -> {
-					if (length <= 0 || length > scratch.length) {
+					if (length <= 0 || length > MAX_RECORD || remaining.addAndGet(-length) < 0) {
 						return false;
 					}
-					LmdbUtil.copyMemoryToByteArray(address, scratch, length);
+					byte[] owned = new byte[length];
+					LmdbUtil.copyMemoryToByteArray(address, owned, length);
+					records[position[0]++] = owned;
 					return true;
 				};
 				long[] chunk = new long[CHUNK];
 				for (int from; (from = next.getAndAdd(CHUNK)) < limit;) {
 					int count = Math.min(CHUNK, limit - from);
 					System.arraycopy(ids, from, chunk, 0, count);
+					position[0] = from;
 					if (!read.tryPrepareDictionaryBatch(chunk, count, touch, stop)) {
 						refusedBatches.incrementAndGet();
 						return false;
@@ -618,7 +671,41 @@ public final class LmdbIoTrace implements AutoCloseable {
 			} catch (IOException ex) {
 				throw new UncheckedIOException(ex);
 			}
-		};
+		}
+	}
+
+	/** Transfer a completed diagnostic batch and its charge from the evaluation worker coordinator. */
+	@InternalUseOnly
+	public synchronized boolean publishProjection(Predicate<BooleanSupplier> work,
+			LmdbQueryMemoryManager.Reservation memory) {
+		if (closed || prepared != null || memory == null || !(work instanceof ProjectionBatch batch)
+				|| batch.owner() != this || batch.sequence != producerSequence
+				|| producerSnapshot != batch.read || producerThread != Thread.currentThread().threadId()) {
+			return false;
+		}
+		prepared = batch;
+		projectionMemory = memory;
+		return true;
+	}
+
+	boolean hasPreparedProjection() {
+		return prepared != null;
+	}
+
+	synchronized byte[] takePrepared(ValueStore store, long transaction, long id) {
+		if (prepared == null || producerThread != Thread.currentThread().threadId()
+				|| !prepared.read.matchesProjection(store, transaction)) {
+			return null;
+		}
+		int index = prepared.slots[prepared.slot(id)] - 1;
+		if (index < 0 || prepared.records[index] == null) {
+			return null;
+		}
+		byte[] record = prepared.records[index];
+		prepared.records[index] = null;
+		consumedIds++;
+		consumedBytes += record.length;
+		return record;
 	}
 
 	/** Only an already pinned dictionary snapshot can identify the producer's native transaction. */
@@ -655,6 +742,12 @@ public final class LmdbIoTrace implements AutoCloseable {
 	}
 
 	public synchronized void producerStop() {
+		producerSequence++;
+		prepared = null;
+		if (projectionMemory != null) {
+			projectionMemory.close();
+			projectionMemory = null;
+		}
 		preparationIds = 0;
 		producerSnapshot = null;
 		producerThread = 0;

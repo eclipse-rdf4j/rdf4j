@@ -6384,10 +6384,18 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					}
 				}
 			}
+			var trace = LmdbIoTrace.current();
+			if (trace != null && trace.hasPreparedProjection() && txn != writeTxn && !valueOverlayEnabled
+					&& !isWriteTransactionOwner()) {
+				byte[] prepared = trace.takePrepared(this, txn, id);
+				if (prepared != null) {
+					return prepared;
+				}
+			}
 			MDBVal key = MDBVal.calloc(stack);
 			LmdbUtil.setMDBValData(key, id2data(idBuffer(stack), id).flip());
 			MDBVal value = MDBVal.calloc(stack);
-			if (lookupData(txn, key, value, Lookup.GetData, id) != MDB_SUCCESS) {
+			if (lookupData(txn, key, value, Lookup.GetData, id, trace) != MDB_SUCCESS) {
 				return null;
 			}
 			byte[] bytes = new byte[Math.toIntExact(LmdbUtil.mdbValSize(value))];
@@ -7775,11 +7783,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	// The native tree lookup begins before a payload address exists. Its elapsed time is not
 	// attributed to a payload page. Only the subsequent synchronous copy has a known touched span.
 	private int lookupData(long txn, MDBVal key, MDBVal value, Lookup path) {
-		return lookupData(txn, key, value, path, 0);
+		return lookupData(txn, key, value, path, 0, LmdbIoTrace.current());
 	}
 
-	private int lookupData(long txn, MDBVal key, MDBVal value, Lookup path, long id) {
-		var io = LmdbIoTrace.current();
+	private int lookupData(long txn, MDBVal key, MDBVal value, Lookup path, long id, LmdbIoTrace io) {
 		if (io == null) {
 			return mdb_get(txn, dbi, key, value);
 		}
@@ -14594,6 +14601,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 		void beginDemand(LmdbProducerDemand demand) {
 			demand.begin(closed || dictionaryDetached ? null : demandOwner, nativeMapGeneration, nativeTransactionId);
+		}
+
+		boolean matchesProjection(ValueStore store, long transaction) {
+			return store == ValueStore.this && !isRetiredOrClosed() && !dictionaryDetached
+					&& nativeMapGeneration == store.nativeMapGeneration
+					&& nativeTransactionId == mdb_txn_id(transaction)
+					&& txn.isNativeActive() && txn.version() == transactionVersion;
 		}
 
 		/**

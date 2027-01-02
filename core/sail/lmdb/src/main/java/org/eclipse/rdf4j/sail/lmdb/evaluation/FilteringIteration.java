@@ -5058,7 +5058,7 @@ final class NativeRowsIteration
 		if (bytes > 0 && from == end && row != null && (packedPage == null || packedPage.available())) {
 			NativeProjectionWorkers.prepare(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()), bytes,
 					() -> closed || ownerCloseRequested || cancellation.cancellationPublished(),
-					() -> trace.projectionWork(snapshot));
+					() -> trace.projectionWork(snapshot), trace::publishProjection);
 		}
 	}
 

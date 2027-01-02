@@ -16,11 +16,13 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.QueryLedger;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
 
 /** Optional projection work. The caller keeps the source pinned until every submitted reader has exited. */
 final class NativeProjectionWorkers {
@@ -29,6 +31,12 @@ final class NativeProjectionWorkers {
 
 	static boolean prepare(QueryLedger ledger, long bytes, BooleanSupplier cancelled,
 			Supplier<Predicate<BooleanSupplier>> factory) {
+		return prepare(ledger, bytes, cancelled, factory, null);
+	}
+
+	static boolean prepare(QueryLedger ledger, long bytes, BooleanSupplier cancelled,
+			Supplier<Predicate<BooleanSupplier>> factory,
+			BiPredicate<Predicate<BooleanSupplier>, Reservation> publish) {
 		if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
 			return false;
 		}
@@ -37,13 +45,26 @@ final class NativeProjectionWorkers {
 			if (tasks == null) {
 				return false;
 			}
-			try (var memory = ledger.reserveIfAvailable(bytes)) {
-				if (memory == null) {
+			var memory = ledger.reserveIfAvailable(bytes);
+			if (memory == null) {
+				return false;
+			}
+			boolean retained = false;
+			try {
+				var work = factory.get();
+				if (work == null
+						|| !drain(LmdbNativeParallelPipelines.pool(), tasks.grantedWorkers(), cancelled, work)) {
 					return false;
 				}
-				var work = factory.get();
-				return work != null
-						&& drain(LmdbNativeParallelPipelines.pool(), tasks.grantedWorkers(), cancelled, work);
+				if (publish == null) {
+					return true;
+				}
+				retained = publish.test(work, memory);
+				return retained;
+			} finally {
+				if (!retained) {
+					memory.close();
+				}
 			}
 		}
 	}
