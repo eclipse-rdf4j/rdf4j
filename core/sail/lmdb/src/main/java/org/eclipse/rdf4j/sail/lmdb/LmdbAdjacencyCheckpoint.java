@@ -642,14 +642,13 @@ final class LmdbAdjacencyCheckpoint {
 	private LmdbAdjacencyMemoryAccount.Charge plan(WriterPin pin, LmdbSnapshotFiles.Work work, Mapping target) {
 		var csf = pin.base.csfBase();
 		long available = account.availableBytes();
-		// Progressive receipts encode canonical shard offsets only. A split image may still be
-		// exchanged all at once through the ordinary headroom-checked loader.
+		// Split checksums fit in one receipt. Physically separate routing still needs its own pins.
 		if (files.writesSplit() || target == null || available <= target.headroom()
 				|| available - target.headroom() - LmdbSnapshotFiles.mappingScratchBytes() >= pin.base
 						.retainedBytes()) {
 			return null;
 		}
-		long bytes = 4096L + 128L * Math.min(csf.shardCount(), 8192);
+		long bytes = 4096L + 192L * Math.min(csf.shardCount(), 8192);
 		var receipt = account.tryChargeKeepingHeadroom(MemoryKind.BUILD_COUNTERS, bytes, target.headroom());
 		if (receipt != null) {
 			try {

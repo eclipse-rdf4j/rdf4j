@@ -147,7 +147,7 @@ final class CsfCheckpoint {
 					bytes = Math.addExact(bytes, source.shardAt(end++).snapshotBytes());
 				} while (end < count && moreInBand(bytes));
 				if (direct) {
-					writeDirect(source, first, end, bytes);
+					writeDirect(source, first, end, bytes, handover);
 					first = end;
 					continue;
 				}
@@ -162,13 +162,15 @@ final class CsfCheckpoint {
 				byte[] hash = payload.getMessageDigest().digest();
 				descriptor.write(hash);
 				if (handover != null) {
-					handover.record(first, end - first, bytes + pad, hash);
+					handover.record(first, end - first, bytes + pad, 0, hash, null);
 				}
 				first = end;
 			}
 		}
 
-		private void writeDirect(ImmutablePagedQuadCsfIndex source, int first, int end, int used) throws IOException {
+		private void writeDirect(ImmutablePagedQuadCsfIndex source, int first, int end, int used,
+				ImmutablePagedQuadCsfIndex.Handover handover) throws IOException {
+			check(handover == null || splitDigest);
 			int routes = 0;
 			boolean reconstruct = false;
 			for (int i = first; i < end; i++) {
@@ -197,9 +199,11 @@ final class CsfCheckpoint {
 			}
 			check(sink.position() == routes);
 			sink.zeros(prefix - routes);
+			byte[] routeHash = null;
 			if (splitDigest) {
 				sink.flush();
-				descriptor.write(payload.getMessageDigest().digest());
+				routeHash = payload.getMessageDigest().digest();
+				descriptor.write(routeHash);
 			}
 			for (int i = first; i < end; i++) {
 				source.shardAt(i).writeBodies(sink);
@@ -207,7 +211,11 @@ final class CsfCheckpoint {
 			check(sink.position() == body && body <= total);
 			sink.zeros(total - body);
 			sink.flush();
-			descriptor.write(payload.getMessageDigest().digest());
+			byte[] hash = payload.getMessageDigest().digest();
+			descriptor.write(hash);
+			if (handover != null) {
+				handover.record(first, end - first, total, prefix, routeHash, hash);
+			}
 		}
 
 		@Override
@@ -567,12 +575,13 @@ final class CsfCheckpoint {
 			return extent;
 		}
 
-		private MemorySegment separated(FileChannel channel, int bytes, int prefix, byte[] routeHash,
+		MemorySegment separated(FileChannel channel, int bytes, int prefix, byte[] routeHash,
 				byte[] bodyHash, MessageDigest digest, DataInput descriptor) throws IOException {
 			var extent = map(channel, bytes);
 			verify(extent.asSlice(0, prefix), routeHash, digest, descriptor, true);
 			var body = extent.asSlice(prefix);
-			if (descriptor instanceof LmdbSnapshotInput input && !input.deferCsfBodies()) {
+			// A live handover has no input descriptor. Authenticate both ranges before replacing its source.
+			if (descriptor == null || descriptor instanceof LmdbSnapshotInput input && !input.deferCsfBodies()) {
 				verify(body, bodyHash, digest, descriptor, true);
 			} else {
 				pending = new Pending(body, bodyHash);
@@ -580,6 +589,7 @@ final class CsfCheckpoint {
 					input.deferredCsfExtent(bytes - prefix);
 				}
 			}
+			split = true;
 			return extent;
 		}
 

@@ -15,7 +15,17 @@ package org.eclipse.rdf4j.sail.lmdb.csf;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -29,6 +39,7 @@ import java.util.stream.LongStream;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -339,6 +350,64 @@ class ImmutablePagedQuadCsfIndexTest {
 			assertThat(neighbours).containsExactly(rows.get(0).neighbours);
 			assertThat(contexts).containsExactly(rows.get(0).contexts);
 		}
+	}
+
+	@Test
+	@SetSystemProperty(key = SHARD_TARGET_PAGES_PROPERTY, value = "4")
+	void splitHandoverAuthenticatesBothRangesAndReopensLazily(@TempDir Path directory) throws IOException {
+		var budget = new TrackingBudget();
+		var rows = irregularRows(8192);
+		var path = directory.resolve("payload");
+		var metadata = new ByteArrayOutputStream();
+		try (var index = build(1, 0, 0, rows)) {
+			var receipt = new ImmutablePagedQuadCsfIndex.Handover(index, 0);
+			try (var output = Files.newOutputStream(path);
+					var writer = new CsfCheckpoint.Writer(new DataOutputStream(metadata), output, false, true)) {
+				writer.shards(index, receipt);
+			}
+			assertThat(receipt.hasNext()).isTrue();
+			assertThat(index.shardCount()).isGreaterThan(1);
+			var bytes = Files.readAllBytes(path);
+			try (var channel = FileChannel.open(path, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+				channel.truncate(bytes.length - 1);
+				assertThatThrownBy(() -> receipt.advance(index, channel, budget)).isInstanceOf(IOException.class);
+			}
+			assertThat(budget.liveBytes.get()).isZero();
+			for (int offset : new int[] { 0, bytes.length - 1 }) {
+				bytes[offset] ^= 1;
+				Files.write(path, bytes);
+				try (var channel = FileChannel.open(path, StandardOpenOption.READ)) {
+					assertThatThrownBy(() -> receipt.advance(index, channel, budget)).isInstanceOf(IOException.class);
+				}
+				assertThat(receipt.hasNext()).isTrue();
+				assertThat(budget.liveBytes.get()).isZero();
+				bytes[offset] ^= 1;
+			}
+			Files.write(path, bytes);
+			try (var channel = FileChannel.open(path, StandardOpenOption.READ);
+					var mapped = receipt.advance(index, channel, budget)) {
+				assertThat(receipt.hasNext()).isFalse();
+				assertThat(channel.position()).isEqualTo(bytes.length);
+				var cursor = new ImmutablePagedQuadCsfIndex.RowCursor();
+				for (var row : rows) {
+					mapped.resolve(mapped.findLocalReference(0, 0, row.row), cursor);
+					assertThat(cursor.neighborAt(0)).isEqualTo(row.neighbours[0]);
+					assertThat(index.findLocalReference(0, 0, row.row)).isNotZero();
+				}
+			}
+			assertThat(budget.liveBytes.get()).isZero();
+			bytes[bytes.length - 1] ^= 1;
+			Files.write(path, bytes);
+			try (var channel = FileChannel.open(path, StandardOpenOption.READ);
+					var reader = new CsfCheckpoint.Reader(
+							new DataInputStream(new ByteArrayInputStream(metadata.toByteArray())), channel, budget)) {
+				reader.shards(index.shardCount(), false);
+				assertThat(reader.shards[0].pageCount()).isPositive();
+				assertThatThrownBy(() -> reader.shards[0].validatedPageAddress(0))
+						.isInstanceOf(UncheckedIOException.class);
+			}
+		}
+		assertThat(budget.liveBytes.get()).isZero();
 	}
 
 	@Test

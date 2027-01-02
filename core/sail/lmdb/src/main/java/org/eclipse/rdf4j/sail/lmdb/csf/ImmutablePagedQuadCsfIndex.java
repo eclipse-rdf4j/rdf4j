@@ -2467,8 +2467,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		descriptor.writeInt(predicateCount);
 		descriptor.writeInt(shardCount());
 		descriptor.writeBoolean(routes);
-		// Handover receipts describe the original inline geometry and one complete extent hash.
-		boolean splitDigest = handover == null && LmdbSnapshotInput.splitCsfDigest(descriptor);
+		boolean splitDigest = LmdbSnapshotInput.splitCsfDigest(descriptor);
 		try (var target = new CsfCheckpoint.Writer(descriptor, payload, direct, splitDigest)) {
 			for (int p = 0; p < partitions; p++) {
 				descriptor.writeInt(partitionSize(p));
@@ -2485,7 +2484,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	/** Single-use writer receipts tied to this exact physical root and its successive replacements. */
 	@InternalUseOnly
 	public static final class Handover {
-		private record Extent(int first, int size, long offset, int bytes, byte[] digest) {
+		private record Extent(int first, int size, long offset, int bytes, int prefix, byte[] digest,
+				byte[] bodyDigest) {
 		}
 
 		private ImmutablePagedQuadCsfIndex owner;
@@ -2500,9 +2500,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			this.entries = new Extent[Math.min(owner.shardCount(), 8192)];
 		}
 
-		void record(int first, int size, int bytes, byte[] hash) {
+		void record(int first, int size, int bytes, int prefix, byte[] hash, byte[] bodyDigest) {
 			if (count >= 0 && count < entries.length) {
-				entries[count++] = new Extent(first, size, position, bytes, hash);
+				entries[count++] = new Extent(first, size, position, bytes, prefix, hash, bodyDigest);
 				position += bytes;
 			} else {
 				count = -1;
@@ -2530,14 +2530,19 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				CsfCheckpoint.check(reservation != null);
 				try (var region = new CsfCheckpoint.Region(reservation)) {
 					file.position(part.offset);
-					var extent = region.verified(file, part.bytes, part.digest, CsfCheckpoint.digest(), null);
+					CsfCheckpoint.check(part.bytes <= file.size() - part.offset);
+					var extent = part.prefix == 0
+							? region.verified(file, part.bytes, part.digest, CsfCheckpoint.digest(), null)
+							: region.separated(file, part.bytes, part.prefix, part.digest, part.bodyDigest,
+									CsfCheckpoint.digest(), null);
+					var spans = part.prefix == 0 ? null : new CsfCheckpoint.Spans(extent, part.prefix);
 					var replacements = new CsfShard[part.size];
 					try {
 						for (int i = 0; i < part.size; i++) {
 							CsfCheckpoint.checkCancelled();
 							int at = part.first + i;
 							var old = prior.shardAt(at);
-							var shard = old.mappedCopy(extent, region);
+							var shard = spans == null ? old.mappedCopy(extent, region) : old.mappedCopy(spans, region);
 							replacements[i] = shard;
 							CsfCheckpoint.check(old.pageCount() == shard.pageCount()
 									&& old.rowCount() == shard.rowCount()
@@ -2545,9 +2550,15 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 									&& old.lastRow() == shard.lastRow());
 							shard.checkSnapshotRoots(prior.routeFor(prior.directory.at(at).partition),
 									prior.firstRowOrdinal(at));
-							extent = extent.asSlice(shard.exclusiveNativeBytes());
+							if (spans == null) {
+								extent = extent.asSlice(shard.exclusiveNativeBytes());
+							}
 						}
-						CsfCheckpoint.check(extent.byteSize() < 16 << 10);
+						if (spans == null) {
+							CsfCheckpoint.check(extent.byteSize() < 16 << 10);
+						} else {
+							spans.finish();
+						}
 						var changed = prior.directory.mapped(part.first, replacements);
 						owner = new ImmutablePagedQuadCsfIndex(prior.predicateCount, changed, prior.planeQuads,
 								metadata, index);

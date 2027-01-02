@@ -525,6 +525,10 @@ final class CsfShard {
 		return readSnapshot(source, integerLow, integerHigh, reconstructSnapshotRoots() ? null : roots, region);
 	}
 
+	CsfShard mappedCopy(CsfCheckpoint.Spans spans, CsfCheckpoint.Region region) throws IOException {
+		return readSeparated(spans, integerLow, integerHigh, reconstructSnapshotRoots() ? null : roots, region);
+	}
+
 	static CsfShard readSnapshot(MemorySegment source, long low, long high, CsfRootDomain domain,
 			CsfCheckpoint.Region region) throws IOException {
 		CsfCheckpoint.check(source.byteSize() >= HEADER_BYTES);
