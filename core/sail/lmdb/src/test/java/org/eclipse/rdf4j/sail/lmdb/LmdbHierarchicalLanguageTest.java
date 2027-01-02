@@ -72,6 +72,7 @@ class LmdbHierarchicalLanguageTest {
 			long revision = direct.publishedStateForTest().baseRevision();
 			try (var old = direct.acquire(revision)) {
 				var base = old.base();
+				base.awaitLexicalForTest();
 				long ordinal = base.bindPredicate(id);
 				var initial = base.eager(ordinal, IN);
 				assertThat(initial.pages).isGreaterThan(64);
@@ -79,21 +80,20 @@ class LmdbHierarchicalLanguageTest {
 				writer.begin();
 				writer.add(item, label, added);
 				writer.add(other, label, added);
-				writer.commit();
-				fold(direct, revision + 1);
+				commitAndFold(writer, direct, revision + 1);
 				try (var middle = direct.acquire(revision + 1)) {
 					check(writer, middle.base(), ordinal, initial, 2);
 					writer.begin();
 					writer.remove(item, label, added);
 					writer.remove(other, label, added);
-					writer.commit();
-					fold(direct, revision + 2);
+					commitAndFold(writer, direct, revision + 2);
 					try (var latest = direct.acquire(revision + 2)) {
 						check(writer, latest.base(), ordinal, initial, 0);
 						// A regional tag is absent from the two-letter table. Its unaccounted
 						// weight must prevent every scalar count from borrowing that table.
+						writer.begin();
 						writer.add(item, label, vf.createLiteral("regional", "en-gb"));
-						fold(direct, revision + 3);
+						commitAndFold(writer, direct, revision + 3);
 						try (var partial = direct.acquire(revision + 3);
 								var rows = direct.adjacency(partial, id, false, true)) {
 							assertThat(rows.languageCount("en")).isEqualTo(-1);
@@ -118,7 +118,19 @@ class LmdbHierarchicalLanguageTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
-	private static void fold(LmdbDirectAdjacencyStore direct, long revision) throws Exception {
+	private static void commitAndFold(RepositoryConnection writer, LmdbDirectAdjacencyStore direct, long revision)
+			throws Exception {
+		// Changing the hub's outgoing row crosses the shape threshold even with eager
+		// folding disabled. Let the writer release the dictionary before the automatic
+		// fold competes for its lexical worker. This fixture requires admitted page facts.
+		direct.pauseApplierForTest(true);
+		try {
+			writer.commit();
+			assertThat(direct.awaitHeadSealedForTest(30, TimeUnit.SECONDS)).isTrue();
+			assertThat(direct.publishedStateForTest().appliedRevision()).isEqualTo(revision - 1);
+		} finally {
+			direct.pauseApplierForTest(false);
+		}
 		assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS)).isTrue();
 		direct.consolidateNowForTest();
 		assertThat(direct.publishedStateForTest().baseRevision()).isEqualTo(revision);
@@ -128,7 +140,8 @@ class LmdbHierarchicalLanguageTest {
 			LmdbPageSummaries.Plane initial, long french) {
 		var facts = base.eager(ordinal, IN);
 		assertThat((Object) facts.block(0)).isSameAs(initial.block(0));
-		assertThat(facts.languages).isNotNull();
+		assertThat(facts.languages).as("fr=%s pages=%s literals=%s missing=%s reads=%s", french, facts.pages,
+				facts.literals, base.summaries().missingPages, base.summaries().incomingFoldReads).isNotNull();
 		var counts = new HashMap<String, Long>();
 		facts.languages.visit(counts::put);
 		assertThat(counts).isEqualTo(french == 0 ? Map.of("en", (long) ROOTS)
