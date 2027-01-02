@@ -79,16 +79,20 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 	}
 
 	void restoreLiteralRange(long first, long last, long count, int tag) {
-		if (tag < 0 || mixedRoots != 0 || first <= 0 || !ValueIds.isLiteralReference(first)
-				|| ValueIds.encodedCoreDatatypeTag(first) != tag) {
-			return;
-		}
-		int shift = LmdbLexicalPostingBlock.ordinalShift(first);
-		if (last > first && ((first ^ last) & ((1L << shift) - 1)) == 0
-				&& ((last - first) >>> shift) + 1 == count) {
+		if (mixedRoots == 0 && contiguousRange(first, last, count, tag)) {
 			firstLiteral = first;
 			lastLiteral = last;
 		}
+	}
+
+	static boolean contiguousRange(long first, long last, long count, int tag) {
+		if (tag < 0 || first <= 0 || !ValueIds.isLiteralReference(first)
+				|| ValueIds.encodedCoreDatatypeTag(first) != tag) {
+			return false;
+		}
+		int shift = LmdbLexicalPostingBlock.ordinalShift(first);
+		return last > first && ((first ^ last) & ((1L << shift) - 1)) == 0
+				&& ((last - first) >>> shift) + 1 == count;
 	}
 
 	private void includeLiteralRange(long first, long last) {
@@ -110,10 +114,15 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 
 	// Distinct sorted keys of one tag fill this interval exactly only when there are no missing ordinals.
 	long contiguousLiteralBase(long keys, long quads) {
-		return firstLiteral > 0 && mixedRoots == 0 && covers(quads)
-				&& ((lastLiteral - firstLiteral) >>> LmdbLexicalPostingBlock.ordinalShift(firstLiteral)) + 1 == keys
-						? firstLiteral
-						: 0;
+		if (mixedRoots != 0 || !covers(quads)) {
+			return 0;
+		}
+		if (firstLiteral <= 0) {
+			return compact == null ? 0 : compact.deferredLiteralBase(keys);
+		}
+		return ((lastLiteral - firstLiteral) >>> LmdbLexicalPostingBlock.ordinalShift(firstLiteral)) + 1 == keys
+				? firstLiteral
+				: 0;
 	}
 
 	private LmdbCharacterSummary(LmdbAdjacencySharedCharge charge) {

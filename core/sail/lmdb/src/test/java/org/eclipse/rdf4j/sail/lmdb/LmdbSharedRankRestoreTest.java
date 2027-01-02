@@ -59,7 +59,7 @@ class LmdbSharedRankRestoreTest {
 		var deleted = vf.createIRI("urn:deleted");
 		var replaced = vf.createIRI("urn:replaced");
 		var subject = vf.createIRI("urn:s");
-		var hole = vf.createLiteral("gap", "en");
+		var hole = vf.createLiteral("Com gap", "en");
 		var hit = vf.createLiteral("term 2048", "en");
 		var company = vf.createLiteral("Com 21000", "en");
 		var seed = new SailRepository(new LmdbStore(directory,
@@ -150,12 +150,23 @@ class LmdbSharedRankRestoreTest {
 					assertEquals(0, metadata.changes.exceptionCount());
 					assertEquals(0, now.eager(now.bindPredicate(minus), IN).changes.exceptionCount());
 					assertNull(LmdbLiteralPostingLookup.borrow(shorter));
-					assertNull(LmdbLiteralPostingLookup.exclusions(shorter, "com", true, bytes -> true));
+					// A deletion invalidates ordinal reuse but leaves the original physical IDs searchable.
+					var deletedScreen = LmdbLiteralPostingLookup.exclusions(shorter, "com", true, bytes -> true);
+					assertNotNull(deletedScreen);
+					assertTrue(deletedScreen.test(key));
 					assertEquals(ROOTS, now.keyDomain(now.bindPredicate(swap), IN).keyCount());
 					assertEquals(NativeAdjacency.NOT_FOUND, sameSize.find(key));
 					assertEquals(1, sameSize.size(sameSize.find(gap)));
 					assertNull(LmdbLiteralPostingLookup.borrow(sameSize));
-					assertNull(LmdbLiteralPostingLookup.exclusions(sameSize, "com", true, bytes -> true));
+					var swappedScreen = LmdbLiteralPostingLookup.exclusions(sameSize, "com", true, bytes -> true);
+					assertNotNull(swappedScreen);
+					// The replacement did not exist in the lender. Its absence there cannot exclude a hit.
+					assertFalse(swappedScreen.test(gap));
+					for (int i = 20000; i < 28192; i++) {
+						long id = values.getId(vf.createLiteral("Com " + i, "en"));
+						assertFalse(deletedScreen.test(id));
+						assertFalse(swappedScreen.test(id));
+					}
 					assertInstanceOf(LmdbDirectNativeAdjacency.class, changed);
 					var lookup = LmdbLiteralPostingLookup.borrow(changed);
 					assertNotNull(lookup, "complete reweighted borrower pass " + pass);

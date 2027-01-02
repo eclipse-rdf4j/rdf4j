@@ -70,6 +70,8 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	}
 
 	private SavedDomain savedDomain;
+	// Installed only for a complete, uncorrected incoming owner during private restore.
+	private int deferredLiteralTag = -1;
 	private LmdbSnapshotInput.Integrity rankIntegrity;
 	private LmdbAdjacencyMemoryAccount buildAccount;
 	private Slab slab;
@@ -884,9 +886,25 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	}
 
 	void restoreLiteralRange(LmdbCharacterSummary owner, int tag) {
-		if (roots > 1 && (savedDomain == null || verifiedRanks != null)) {
-			owner.restoreLiteralRange(rootId(0), rootId(roots - 1), roots, tag);
+		if (roots > 1 && tag >= 0) {
+			if (savedDomain != null && verifiedRanks == null) {
+				deferredLiteralTag = tag;
+			} else {
+				owner.restoreLiteralRange(rootId(0), rootId(roots - 1), roots, tag);
+			}
 		}
+	}
+
+	long deferredLiteralBase(long keys) {
+		if (deferredLiteralTag < 0 || roots != keys) {
+			return 0;
+		}
+		// rootId verifies the sealed domain before reading endpoints. Do not mutate a shared
+		// character summary or force validation of unrelated owners at startup.
+		long first = rootId(0);
+		return LmdbCharacterSummary.contiguousRange(first, rootId(roots - 1), roots, deferredLiteralTag)
+				? first
+				: 0;
 	}
 
 	private boolean grow() {

@@ -411,8 +411,14 @@ class LmdbValuesDualAccessTest {
 					LongPredicate screen;
 					LongUnaryOperator rank;
 					try (var pin = direct.acquire(revision); var view = direct.adjacency(pin, label, false, true)) {
-						screen = LmdbLiteralPostingLookup.exclusions(view, "e-6", true);
-						rank = LmdbLiteralPostingLookup.borrow(view);
+						// On the second reopen the rank lookup must work before any screen verifies the slab.
+						if (pass == 2) {
+							rank = LmdbLiteralPostingLookup.borrow(view);
+							screen = LmdbLiteralPostingLookup.exclusions(view, "e-6", true);
+						} else {
+							screen = LmdbLiteralPostingLookup.exclusions(view, "e-6", true);
+							rank = LmdbLiteralPostingLookup.borrow(view);
+						}
 						assertThat(screen).as("pass %d", pass).isNotNull();
 						assertThat(rank).as("pass %d", pass).isNotNull();
 						assertThat(rank.applyAsLong(hit)).isEqualTo(view.find(hit));
