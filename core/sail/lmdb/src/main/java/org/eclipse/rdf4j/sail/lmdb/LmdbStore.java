@@ -619,6 +619,12 @@ public class LmdbStore extends AbstractNotifyingSail
 	}
 
 	private void initializeStore(File dataDir) throws SailException {
+		try (var timings = LmdbStartupDiagnostics.timings("open")) {
+			openStore(dataDir);
+		}
+	}
+
+	private void openStore(File dataDir) throws SailException {
 		if (!dataDir.exists()) {
 			boolean success = dataDir.mkdirs();
 			if (!success) {
@@ -634,7 +640,9 @@ public class LmdbStore extends AbstractNotifyingSail
 		}
 
 		// try to lock the directory or fail
+		long opening = LmdbStartupDiagnostics.start();
 		dirLock = new DirectoryLockManager(dataDir).lockOrFail();
+		opening = LmdbStartupDiagnostics.record("directoryLock", opening);
 
 		logger.debug("Data dir is " + dataDir);
 
@@ -652,11 +660,14 @@ public class LmdbStore extends AbstractNotifyingSail
 			if (resetInitialImport) {
 				properties.recreateNativeGeneration();
 			}
+			LmdbStartupDiagnostics.record("storeProperties", opening);
 			preparedBulkSnapshot = resetInitialImport ? null
 					: PreparedBulkStore.read(dataDir.toPath(), properties, config);
 			properties.preparedBulkStore = preparedBulkSnapshot;
 			if (preparedBulkSnapshot == null) {
+				opening = LmdbStartupDiagnostics.start();
 				LegacyStoreDiscovery.discover(dataDir, properties, config);
+				LmdbStartupDiagnostics.record("legacyDiscovery", opening);
 			}
 			format = loadedFormat != null ? loadedFormat : LmdbStoreFormat.resolve(dataDir, properties, config);
 			if (!properties.isLoaded() && !properties.hasNativeGeneration()) {
@@ -667,7 +678,9 @@ public class LmdbStore extends AbstractNotifyingSail
 			}
 
 			boolean useSketchBasedJoinEstimator = shouldUseSketchBasedJoinEstimator();
+			opening = LmdbStartupDiagnostics.start();
 			backingStore = createBackingStore(dataDir, properties, config, useSketchBasedJoinEstimator);
+			LmdbStartupDiagnostics.record("backingStore", opening);
 			if (deferredFiles != null && backingStore.directAdjacencyStore() != null) {
 				backingStore.directAdjacencyStore().inheritPrivateFiles(deferredFiles);
 			}

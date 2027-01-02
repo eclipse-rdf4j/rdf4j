@@ -66,16 +66,75 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.util.lmdb.MDBEnvInfo;
 import org.lwjgl.util.lmdb.MDBStat;
 import org.lwjgl.util.lmdb.MDBVal;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 class LmdbPreparedBulkStoreTest {
 
 	@TempDir
 	Path directory;
+
+	@Test
+	@RestoreSystemProperties
+	void nativeOpeningTimingsSeparateCaptureFromServingHandles() throws Exception {
+		String option = "rdf4j.lmdb.startupTimings";
+		Path target = directory.resolve("private-open-directory");
+		var config = new LmdbStoreConfig();
+		load(target, config, "<urn:private-subject> <urn:p> <urn:o> .\n");
+		Path other = directory.resolve("private-other-generation");
+		load(other, config, "<urn:other> <urn:p> <urn:o> .\n");
+		var logger = (Logger) LoggerFactory.getLogger(LmdbStartupDiagnostics.class);
+		var previous = logger.getLevel();
+		var events = new ListAppender<ILoggingEvent>();
+		events.start();
+		logger.addAppender(events);
+		try {
+			logger.setLevel(Level.INFO);
+			System.setProperty(option, "true");
+			openAndObserve(target, config, 1L, new ArrayList<>());
+			// An intact hint for another native generation reaches capture and then native fallback.
+			Files.write(target.resolve(PreparedBulkStore.FILE_NAME),
+					Files.readAllBytes(other.resolve(PreparedBulkStore.FILE_NAME)));
+			openAndObserve(target, config, 1L, new ArrayList<>());
+			Files.deleteIfExists(target.resolve(PreparedBulkStore.FILE_NAME));
+			openAndObserve(target, config, 1L, new ArrayList<>());
+			System.setProperty(option, "false");
+			openAndObserve(target, config, 1L, new ArrayList<>());
+		} finally {
+			logger.detachAppender(events);
+			logger.setLevel(previous);
+			events.stop();
+		}
+		var reports = events.list.stream()
+				.map(ILoggingEvent::getFormattedMessage)
+				.filter(line -> line.startsWith("LMDB startup timings open "))
+				.toList();
+		assertEquals(3, reports.size());
+		assertFalse(reports.get(0).contains("readCurrentNanos="));
+		assertTrue(reports.get(0).contains("captures=1 "));
+		assertTrue(reports.get(1).contains("readCurrentNanos="));
+		assertTrue(reports.get(1).contains("captures=2 "));
+		assertTrue(reports.get(2).contains("readCurrentNanos="));
+		assertTrue(reports.get(2).contains("captures=1 "));
+		for (String report : reports) {
+			assertFalse(report.contains("private-"));
+			for (String phase : List.of("directoryLock", "readSealed", "captureValuesOpen", "captureTriplesOpen",
+					"captureClose", "valuesOpen", "valuesClean", "allocatorProof", "allocator", "termIndexes",
+					"triplesOpen", "tripleHandles", "namespaces", "statistics", "total")) {
+				assertTrue(report.matches(".* " + phase + "Nanos=[0-9]+( .*|$)"), report);
+			}
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })

@@ -739,7 +739,9 @@ class TripleStore implements Closeable {
 			if (noReadahead) {
 				flags |= MDB_NORDAHEAD;
 			}
+			long opening = LmdbStartupDiagnostics.start();
 			E(mdb_env_open(env, this.dir.getAbsolutePath(), flags, 0664));
+			opening = LmdbStartupDiagnostics.record("triplesOpen", opening);
 			environmentLifecycle.afterOpen(env);
 			// Open the unnamed main database and contexts database in one serialized setup transaction. The main DBI is
 			// retained for page-estimator read scopes; opening it again while readers are active mutates LMDB's shared
@@ -775,6 +777,7 @@ class TripleStore implements Closeable {
 			mainDbi = databaseHandles.mainDbi();
 			contextsDbi = databaseHandles.contextsDbi();
 			namespacesDbi = databaseHandles.namespacesDbi();
+			LmdbStartupDiagnostics.record("tripleHandles", opening);
 
 			txnManager = new TxnManager(env, Mode.RESET, LmdbSailStore.MapResizeKind.TRIPLE_STORE);
 			txnManager.setReaderRetirementListener(this::signalIndexRebuild);
@@ -790,6 +793,7 @@ class TripleStore implements Closeable {
 		}
 
 		try {
+			long opening = LmdbStartupDiagnostics.start();
 			String indexSpecStr = config.getTripleIndexes();
 			Set<String> effectiveIndexSpecs;
 			int initializationAttempts = 0;
@@ -831,7 +835,9 @@ class TripleStore implements Closeable {
 					growMapForIndexInitialization();
 				}
 			}
+			opening = LmdbStartupDiagnostics.record("tripleIndexes", opening);
 			initializePageAndMapSize(config.getTripleDBSize());
+			opening = LmdbStartupDiagnostics.record("triplesMapSize", opening);
 
 			Set<String> requestedIndexSpecs = TripleIndex.parseIndexSpecList(indexSpecStr);
 			queryGeneration = new IndexGeneration(indexes);
@@ -858,7 +864,9 @@ class TripleStore implements Closeable {
 			valueEnvironmentGeneration = valueStore == null ? 0L : valueStore.environmentGeneration();
 			// Bulk metrics begin after opening/configuring the environment, as in the loader-only driver.
 			bulkMapGrowthCount = 0L;
+			opening = LmdbStartupDiagnostics.record("tripleIndexSetup", opening);
 			recoverBackupBoundary();
+			LmdbStartupDiagnostics.record("backupRecovery", opening);
 		} catch (IOException e) {
 			cleanupAfterInitializationFailure(e);
 			throw e;

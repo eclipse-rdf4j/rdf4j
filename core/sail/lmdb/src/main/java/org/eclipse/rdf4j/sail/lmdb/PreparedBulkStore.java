@@ -220,8 +220,17 @@ final class PreparedBulkStore {
 	}
 
 	static Snapshot read(Path directory, StoreProperties properties, LmdbStoreConfig config) {
+		long started = LmdbStartupDiagnostics.start();
 		Snapshot sealed = readSealed(directory, properties, config);
-		return sealed != null ? sealed : readCurrent(directory, properties, config);
+		started = LmdbStartupDiagnostics.record("readSealed", started);
+		if (sealed != null) {
+			return sealed;
+		}
+		try {
+			return readCurrent(directory, properties, config);
+		} finally {
+			LmdbStartupDiagnostics.record("readCurrent", started);
+		}
 	}
 
 	/** Publication callbacks must preserve this exact certificate; native-only trust cannot replace a changed seal. */
@@ -374,6 +383,7 @@ final class PreparedBulkStore {
 
 	private static Captured capture(Path directory, StoreProperties properties, LmdbStoreConfig config)
 			throws IOException {
+		long started = LmdbStartupDiagnostics.start();
 		if (!supportsPreparedFormat(properties)) {
 			throw new IOException("Prepared LmdbStore generation requires a supported persisted modern format");
 		}
@@ -383,13 +393,17 @@ final class PreparedBulkStore {
 		long valuesTxn = 0L;
 		long triplesTxn = 0L;
 		try (MemoryStack stack = MemoryStack.stackPush()) {
+			long step = LmdbStartupDiagnostics.record("captureSetup", started);
 			valuesEnv = openEnvironment(stack, directory.resolve("values"));
+			step = LmdbStartupDiagnostics.record("captureValuesOpen", step);
 			triplesEnv = openEnvironment(stack, directory.resolve("triples"));
+			step = LmdbStartupDiagnostics.record("captureTriplesOpen", step);
 			PointerBuffer pointer = stack.mallocPointer(1);
 			E(mdb_txn_begin(valuesEnv, NULL, MDB_RDONLY, pointer));
 			valuesTxn = pointer.get(0);
 			E(mdb_txn_begin(triplesEnv, NULL, MDB_RDONLY, pointer));
 			triplesTxn = pointer.get(0);
+			step = LmdbStartupDiagnostics.record("captureTransactions", step);
 			validateGenerationPair(stack, valuesTxn, triplesTxn);
 			long valueTransaction = mdb_txn_id(valuesTxn);
 			long tripleTransaction = mdb_txn_id(triplesTxn);
@@ -404,7 +418,9 @@ final class PreparedBulkStore {
 			if (binding != null && ByteBuffer.wrap(binding).getLong() != tripleTransaction) {
 				throw new IOException("Native triple transaction changed after clean ValueStore completion");
 			}
+			step = LmdbStartupDiagnostics.record("captureClean", step);
 			LegacyStoreDiscovery.validateCurrentMetadata(stack, valuesTxn, triplesTxn, properties);
+			step = LmdbStartupDiagnostics.record("captureMetadata", step);
 			byte[] generation = readGeneration(stack, valuesTxn, "gc_meta");
 			String identity = generation == null ? "" : HexFormat.of().formatHex(generation);
 			Environment values = environment(stack, valuesEnv, valueTransaction, identity);
@@ -415,8 +431,10 @@ final class PreparedBulkStore {
 			// free_ids is a legitimate reusable pool and carries no outstanding reclamation obligation.
 			Snapshot snapshot = new Snapshot(values, triples, propertiesFingerprint(properties),
 					config.getMapGrowthThreshold(), config.useValueHashCache(), pendingUnused, pendingRetired);
+			LmdbStartupDiagnostics.record("captureState", step);
 			return new Captured(snapshot, binding != null);
 		} finally {
+			long closing = LmdbStartupDiagnostics.start();
 			if (triplesTxn != 0L) {
 				mdb_txn_abort(triplesTxn);
 			}
@@ -429,14 +447,19 @@ final class PreparedBulkStore {
 			if (valuesEnv != 0L) {
 				mdb_env_close(valuesEnv);
 			}
+			LmdbStartupDiagnostics.record("captureClose", closing);
+			LmdbStartupDiagnostics.record("capture", started);
 		}
 	}
 
 	private static long openEnvironment(MemoryStack stack, Path directory) throws IOException {
 		PointerBuffer pointer = stack.mallocPointer(1);
+		long started = LmdbStartupDiagnostics.start();
 		E(mdb_env_create(pointer));
 		long environment = pointer.get(0);
 		try {
+			// The first call may also initialize the LWJGL binding and load its native library.
+			LmdbStartupDiagnostics.record("captureEnvCreate", started);
 			E(mdb_env_set_maxdbs(environment, 128));
 			E(mdb_env_open(environment, directory.toString(), MDB_RDONLY | MDB_NOTLS, 0664));
 			return environment;

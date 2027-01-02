@@ -519,6 +519,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 						startupBinding = copyValue(metadataValue);
 					}
 				}
+				long proofStart = LmdbStartupDiagnostics.start();
 				metadataKey.mv_data(stack.bytes(ReferenceCountProof.KEY));
 				if (E(mdb_get(txn, metadataHandle.get(0), metadataKey, metadataValue)) == MDB_SUCCESS) {
 					trustedAllocationNextId = ReferenceCountProof.trustedNextId(metadataValue.mv_data(),
@@ -540,6 +541,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 								referenceCountGeneration, nativeTransactionId);
 					}
 				}
+				LmdbStartupDiagnostics.record("allocatorProof", proofStart);
 			} else if (metadataRc != MDB_NOTFOUND) {
 				E(metadataRc);
 			}
@@ -1571,10 +1573,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 		refCountIntegrityEstablished = startupMarkerStatus != null
 				&& (startupMarkerStatus.valid() || startupMarkerStatus.emptyStore());
+		long startupStep = LmdbStartupDiagnostics.start();
 		beginStartupInitialization();
 		try {
+			LmdbStartupDiagnostics.record("valuesBegin", startupStep);
 			initializeIdsAndTermIndexes(config);
+			startupStep = LmdbStartupDiagnostics.start();
 			commit();
+			LmdbStartupDiagnostics.record("valuesCommit", startupStep);
 			// commitCompressedValueTransaction records the native transaction that actually consumed the startup
 			// writer.
 			// Do not replace that identity with a later environment read: another native writer may have committed in
@@ -1609,7 +1615,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			// The owning store already checked both native generation identities and this exact clean marker.
 			refCountIntegrityEstablished = true;
 		} else {
+			long recovery = LmdbStartupDiagnostics.start();
 			establishRefCountIntegrity();
+			LmdbStartupDiagnostics.record("referenceRecovery", recovery);
 		}
 		valueStoreInitializationComplete = true;
 	}
@@ -2057,6 +2065,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	private void initializeIdsAndTermIndexes(LmdbStoreConfig config) throws IOException {
+		long startupStep = LmdbStartupDiagnostics.start();
 		// A supported transaction proof includes the allocator's exact high-water mark.
 		if (!format.isLegacy()) {
 			nextId = allocations.maximum();
@@ -2114,7 +2123,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			throw new IOException(
 					"Cannot prove a safe ValueStore allocation high-water mark within reference capacity");
 		}
+		startupStep = LmdbStartupDiagnostics.record("allocator", startupStep);
 		initializeTermIndexes(config);
+		LmdbStartupDiagnostics.record("termIndexes", startupStep);
 	}
 
 	private void cleanupAfterFailedConstruction(Throwable failure) {
@@ -3299,7 +3310,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		if (noReadahead) {
 			flags |= MDB_NORDAHEAD;
 		}
+		long opening = LmdbStartupDiagnostics.start();
 		E(mdb_env_open(env, dir.getAbsolutePath(), flags, 0664));
+		opening = LmdbStartupDiagnostics.record("valuesOpen", opening);
 
 		// Probe the existing environment before any MDB_CREATE/open-writer operation. This keeps a missing or stale
 		// marker from being accidentally endorsed by auxiliary database bootstrap.
@@ -3312,11 +3325,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			env = 0L;
 			throw failure;
 		}
+		opening = LmdbStartupDiagnostics.record("valuesClean", opening);
 		startupMarkerStatus = markerStatus;
 		cleanupStartupTransactionId = markerStatus.nativeTransactionId();
 		refCountRecoveryRequired = !markerStatus.emptyStore() && !markerStatus.valid();
 		refCountIntegrityEstablished = false;
 		openHashFileQuietly();
+		opening = LmdbStartupDiagnostics.record("valuesHashFile", opening);
 		txnManager = new TxnManager(env, Mode.RESET, LmdbSailStore.MapResizeKind.VALUE_STORE);
 
 		// Open an existing main database without a writer. A clean marker is tied to the transaction observed above, so
@@ -3339,6 +3354,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 
 		// End the discovery reader before a remap can invalidate its native mapping.
+		opening = LmdbStartupDiagnostics.record("valueHandles", opening);
 		InitialMapState initial = readTransaction(env, (stack, txn) -> {
 			MDBStat stat = MDBStat.malloc(stack);
 			E(mdb_stat(txn, dbi, stat));
@@ -3363,6 +3379,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 
 		txnManager.reset();
+		LmdbStartupDiagnostics.record("valuesMapSize", opening);
 		if (newNativeGeneration && !format.isLegacy()) {
 			authorNativeFormatFence(markerStatus);
 		}

@@ -7524,11 +7524,13 @@ class LmdbSailStore implements SailStore {
 			this.sketchBasedJoinEstimator = sketchBasedJoinEstimatorEnabled
 					? new SketchBasedJoinEstimator(new GuardedEstimatorStatementSource(), sketchEstimatorConfig(config))
 					: null;
+			long opening = LmdbStartupDiagnostics.start();
 			var valueStore = valueStoreFactory == null
 					? new ValueStore(new File(dataDir, "values"), properties, config, false,
 							duringValueOverlayWarmupScanForTest, format, true)
 					: valueStoreFactory.create(new File(dataDir, "values"), properties, config);
 			this.valueStore = valueStore;
+			LmdbStartupDiagnostics.record("valuesStore", opening);
 			if (temporaryOverflow) {
 				valueStore.enableSpillPayloadSharing();
 			}
@@ -7539,7 +7541,9 @@ class LmdbSailStore implements SailStore {
 			valueStore.setMapGrowthAttemptSupplier(
 					() -> beginMapGrowthAttemptForCurrentWriter(MapResizeKind.VALUE_STORE));
 			valueStore.setMapGrowthRequestListener(this::requestMapGrowthForCurrentWriter);
+			opening = LmdbStartupDiagnostics.start();
 			tripleStore = tripleStoreFactory.create(new File(dataDir, "triples"), properties, config, valueStore);
+			LmdbStartupDiagnostics.record("triplesStore", opening);
 			tripleStore.setMapGrowthAttemptSupplier(
 					() -> beginMapGrowthAttemptForCurrentWriter(MapResizeKind.TRIPLE_STORE));
 			tripleStore.setMapGrowthRequestListener(this::requestMapGrowthForCurrentWriter);
@@ -7553,8 +7557,10 @@ class LmdbSailStore implements SailStore {
 					&& tripleStore.trustedTransactionId() != properties.verifiedTripleTransactionId) {
 				throw new IOException("Clean native triple generation changed during startup");
 			}
+			opening = LmdbStartupDiagnostics.start();
 			namespaceStore = new NamespaceStore(dataDir, tripleStore);
 			publishedNamespaces = namespaceStore.initialSnapshot();
+			opening = LmdbStartupDiagnostics.record("namespaces", opening);
 			statementPatternCardinalitySource = new LmdbStatementPatternCardinalitySource(valueStore, tripleStore);
 			mayHaveInferred = tripleStore.hasTriples(false);
 			forceSyncInitialRunImport = config.getForceSync();
@@ -7562,6 +7568,7 @@ class LmdbSailStore implements SailStore {
 					&& tripleStore.isEmpty() && valueStore.canStartFreshValueSession();
 			// Installation is bounded. Durable queues are retained until post-ready maintenance can prove liveness.
 			valueStore.completeStoreInitialization(tripleStore::filterUsedIdsBounded);
+			opening = LmdbStartupDiagnostics.record("valueRecovery", opening);
 			AsyncValueRetirementCoordinator.removeUnpublishedSpool(dataDir.toPath());
 			boolean disposableCleanup = asyncValueCleanup && temporaryOverflow;
 			retirementCoordinator = disposableCleanup ? new ValueRetirementCoordinator.Disposable()
@@ -7587,15 +7594,18 @@ class LmdbSailStore implements SailStore {
 					retirementCoordinator = asyncValueCleanupCoordinator;
 				}
 			}
+			opening = LmdbStartupDiagnostics.record("retirementSetup", opening);
 			LmdbDirectAdjacencyOptions directAdjacencyOptions = LmdbDirectAdjacencyOptions.resolve(config);
 			directAdjacency = directAdjacencyOptions.mode() != DirectAdjacencyMode.DISABLED
 					? new LmdbDirectAdjacencyStore(tripleStore, valueStore, storeTxnStarted, storeTxnDirty,
 							directAdjacencyOptions, temporaryOverflow || temporaryDataDir ? null : dataDir.toPath())
 					: null;
 			if (directAdjacency != null) {
+				opening = LmdbStartupDiagnostics.record("adjacencySetup", opening);
 				// install the complete commit collector before any build snapshot can be acquired (plan 27)
 				tripleStore.setDirectAdjacencyCommitHooks(directAdjacency.commitListener(),
 						directAdjacency.newCommitDelta());
+				LmdbStartupDiagnostics.record("commitHooks", opening);
 			}
 			preparedImportBudget = new AlignedWriteBudget(calculatePreparedImportStatementLimit(
 					Runtime.getRuntime().maxMemory(), tripleStore.secondaryIndexCount()));
@@ -7603,10 +7613,13 @@ class LmdbSailStore implements SailStore {
 			postReadyInitialization = () -> initializePostReadyMaintenance(config, statsFactory,
 					directAdjacencyOptions.buildOnStart());
 			valueStore.setStartupValueOverlayScheduling(valueOverlayStartupScheduling);
+			opening = LmdbStartupDiagnostics.start();
 			logLmdbStats(Level.INFO, "on startup");
+			opening = LmdbStartupDiagnostics.record("statistics", opening);
 			if (!temporaryOverflow) {
 				backupJournalState = LmdbBackupJournalState.open(dataDir.toPath(), backupPublicationEnabled,
 						getCurrentCommittedTxnId(), () -> PostCommitBackupPublisher.resetForNewGeneration(this));
+				LmdbStartupDiagnostics.record("backupJournal", opening);
 			}
 			if (backupPublicationEnabled) {
 				// Direct SailSource users need the same durable chain as owning LmdbStore connections.
@@ -7641,7 +7654,7 @@ class LmdbSailStore implements SailStore {
 			directAdjacency.setStartupScheduling(adjacencyStartupScheduling);
 		}
 		Thread worker = Thread.ofPlatform().daemon().name("LmdbStore-PostReady").unstarted(() -> {
-			try {
+			try (var timings = LmdbStartupDiagnostics.timings("postReady")) {
 				if (!initialImportClosing && postReadyInitialization != null) {
 					postReadyInitialization.run();
 				}
@@ -7661,20 +7674,27 @@ class LmdbSailStore implements SailStore {
 
 	private void initializePostReadyMaintenance(LmdbStoreConfig config, FilterSelectivityStatsFactory statsFactory,
 			boolean buildAdjacency) {
+		long startupStep = LmdbStartupDiagnostics.start();
 		tripleStore.startBackgroundIndexRebuild();
 		valueStore.startIndexRebuildAfterStoreInitialization();
+		LmdbStartupDiagnostics.record("indexScheduling", startupStep);
 		if (initialImportClosing) {
 			return;
 		}
 		try {
 			// Publish the bounded retirement batch before optional caches capture their value generation.
 			if (!asyncValueCleanup && !initialImportClosing && valueStore.isValueReclamationEnabled()) {
+				startupStep = LmdbStartupDiagnostics.start();
 				recoverRetiredValueIds(tripleStore.getTxnManager().minPinnedSnapshotRevision(), false);
+				startupStep = LmdbStartupDiagnostics.record("retirementRecovery", startupStep);
 				reclaimPersistedUnusedIdsAfterInitialization();
+				LmdbStartupDiagnostics.record("unusedRecovery", startupStep);
 			}
 			try {
 				if (directAdjacency != null && buildAdjacency) {
+					startupStep = LmdbStartupDiagnostics.start();
 					directAdjacency.triggerBuild();
+					LmdbStartupDiagnostics.record("checkpointScheduling", startupStep);
 				}
 			} finally {
 				adjacencyStartupScheduling.complete(null);
