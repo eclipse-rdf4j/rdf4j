@@ -47,7 +47,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 	// Restored summary words live on the heap even when their posting slabs are mapped.
 	// Keep short-circuit order so a rejected high byte never charges the second mask.
 	private static long summaryWord(long[] words, int index, String role) {
-		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.begin() : 0;
+		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.beginScalar(0) : 0;
 		long result = words[index];
 		LmdbIoTrace.end(role, start, Long.BYTES);
 		return result;
@@ -2188,7 +2188,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 			} else {
 				return 0;
 			}
-			long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.begin() : 0;
+			long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.beginScalar(0) : 0;
 			int absent = (slices[page] & 255)
 					| ((slices[pages + (page >>> 1)] >>> ((page & 1) * 4)) & 15) << 8;
 			LmdbIoTrace.end("pageMaskHeap", start, 2);

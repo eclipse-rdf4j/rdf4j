@@ -1513,7 +1513,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	}
 
 	private int rankAt(int index) {
-		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.begin() : 0;
+		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.beginScalar(0) : 0;
 		if (packed == null) {
 			int rank = entries[index] & ordinalMask;
 			LmdbIoTrace.end("compactRanksHeap", start, Integer.BYTES);

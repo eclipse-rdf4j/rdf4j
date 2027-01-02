@@ -28,6 +28,58 @@ import org.junit.jupiter.api.io.TempDir;
 
 class LmdbIoOverlapTest {
 	@Test
+	void repetitiveAccessDoesNotAlwaysSampleTheSameSlot() {
+		try (var trace = LmdbIoTrace.open(16)) {
+			for (int i = 0; i < 4096; i++) {
+				LmdbIoTrace.end(i % 16 == 0 ? "directory" : "body", LmdbIoTrace.beginScalar(0), 4);
+			}
+			assertEquals(256, trace.samples().size());
+			assertTrue(trace.samples().stream().anyMatch(sample -> sample.role().equals("body")));
+			assertTrue(trace.samples().stream().anyMatch(sample -> sample.role().equals("directory")));
+		}
+	}
+
+	@Test
+	void sparseScalarTimingKeepsExactCountsAcrossWorkers() throws Exception {
+		try (var pool = Executors.newSingleThreadExecutor(); var trace = LmdbIoTrace.open(4)) {
+			for (int i = 0; i < 8; i++) {
+				LmdbIoTrace.end("word", LmdbIoTrace.beginScalar(0), 8);
+			}
+			pool.submit(() -> {
+				try (var scope = trace.attach()) {
+					LmdbIoTrace.end("word", LmdbIoTrace.beginScalar(0), 8);
+					LmdbIoTrace.end("rare", LmdbIoTrace.beginScalar(0), 2);
+					LmdbIoTrace.end("lookup", LmdbIoTrace.begin(), 1);
+				}
+			}).get();
+			var metrics = trace.metrics();
+			assertEquals(9L, metrics.get("ioWordCallsActual"));
+			assertEquals(72L, metrics.get("ioWordBytesActual"));
+			assertEquals(3L, metrics.get("ioWordTimedCallsActual"));
+			assertEquals(3, trace.samples().size());
+			assertEquals(trace.samples().stream().mapToLong(LmdbIoTrace.Sample::elapsedNanos).sum(),
+					metrics.get("ioWordSampledNanosActual"));
+			assertNull(metrics.get("ioWordNanosActual"));
+			assertEquals(0L, metrics.get("ioRareTimedCallsActual"));
+			assertEquals(2L, metrics.get("ioRareBytesActual"));
+			assertNull(metrics.get("ioRareSampledNanosActual"));
+			assertEquals(1L, metrics.get("ioLookupTimedCallsActual"));
+			assertTrue(metrics.containsKey("ioLookupNanosActual"));
+		}
+	}
+
+	@Test
+	void unsampledScopeStillTimesEveryScalar() {
+		try (var trace = LmdbIoTrace.open()) {
+			LmdbIoTrace.end("word", LmdbIoTrace.beginScalar(0), 8);
+			assertEquals(1L, trace.metrics().get("ioWordTimedCallsActual"));
+			assertTrue(trace.metrics().containsKey("ioWordNanosActual"));
+			assertTrue(trace.samples().isEmpty());
+		}
+		assertEquals(0L, LmdbIoTrace.beginScalar(0));
+	}
+
+	@Test
 	void attributesOnlyLiveMappedOffsets(@TempDir Path dir) throws Exception {
 		try (var channel = FileChannel.open(dir.resolve("mapped"), StandardOpenOption.CREATE_NEW,
 				StandardOpenOption.READ, StandardOpenOption.WRITE);

@@ -290,21 +290,21 @@ final class LmdbLexicalPostingBlock {
 	// Even on restore these offsets are reconstructed into anonymous native slabs.
 	// Count actual word refills, not decoded IDs or hits in the reader's cached word.
 	private long readLong(int index) {
-		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.begin() : 0;
+		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.beginScalar(0) : 0;
 		long value = offsets.getAtIndex(ValueLayout.JAVA_LONG, index);
 		LmdbIoTrace.end("postingPayloadNative", start, Long.BYTES);
 		return value;
 	}
 
 	private int readInt(int index) {
-		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.begin() : 0;
+		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.beginScalar(0) : 0;
 		int value = offsets.getAtIndex(ValueLayout.JAVA_INT, index);
 		LmdbIoTrace.end("postingPayloadNative", start, Integer.BYTES);
 		return value;
 	}
 
 	private char readChar(int index) {
-		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.begin() : 0;
+		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.beginScalar(0) : 0;
 		char value = offsets.getAtIndex(ValueLayout.JAVA_CHAR, index);
 		LmdbIoTrace.end("postingPayloadNative", start, Character.BYTES);
 		return value;
@@ -621,7 +621,7 @@ final class LmdbLexicalPostingBlock {
 					: Integer.toUnsignedLong(readInt(index));
 			return base + (offset << shift);
 		}
-		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.begin() : 0;
+		long start = LmdbIoTrace.SCALARS ? LmdbIoTrace.beginScalar(0) : 0;
 		long value = full != null ? full[index]
 				: base + ((narrow != null ? narrow[index] : Integer.toUnsignedLong(wide[index])) << shift);
 		LmdbIoTrace.end("postingPayloadHeap", start, width);

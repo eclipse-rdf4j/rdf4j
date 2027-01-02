@@ -3707,7 +3707,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 
 	// Start only after verifiedData has discharged the section's verification gate.
 	private static int read24(MemorySegment data, long offset) {
-		long start = LmdbIoTrace.begin(data.address() + offset);
+		long start = LmdbIoTrace.beginScalar(data.address() + offset);
 		int value = data.get(Segment.ENTRY, offset) & 0xffffff;
 		if (start != 0) {
 			payloadRead(data, offset, start, Integer.BYTES);
@@ -3825,7 +3825,7 @@ final class LmdbLexicalAnchors implements AutoCloseable {
 			if (slab != null) {
 				var data = slab.verifiedData();
 				int at = offset + 2 * prefix;
-				long start = LmdbIoTrace.begin(data.address() + at);
+				long start = LmdbIoTrace.beginScalar(data.address() + at);
 				int value = data.get(END, at) & 0xffff;
 				if (start != 0) {
 					if (data.isMapped()) {

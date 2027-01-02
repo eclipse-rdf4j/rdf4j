@@ -84,11 +84,16 @@ class LmdbUnicodeBoundsFallbackTest {
 				Thread.interrupted();
 			}
 			// A cold price for an unrelated fingerprint must not decode every posting in the owner.
-			try (var trace = LmdbIoTrace.open()) {
+			try (var trace = LmdbIoTrace.open(16)) {
 				assertThat(owner.packedProfile("東1京", null).maximumIds()).isZero();
 				var metrics = trace.metrics();
 				assertThat(metrics.get("ioPostingVerifyDeferredBytesActual")).isEqualTo((long) bytes.length);
 				assertThat(metrics.get("ioPostingDirectoryCallsActual")).isPositive().isLessThan(512L * 32);
+				long calls = metrics.get("ioPostingDirectoryCallsActual");
+				assertThat(metrics.get("ioPostingDirectoryBytesActual")).isEqualTo(calls * Short.BYTES);
+				assertThat(metrics.get("ioPostingDirectoryTimedCallsActual")).isPositive().isLessThan(calls);
+				assertThat(metrics).containsKeys("ioPostingDirectorySampledNanosActual",
+						"ioPostingVerifyDeferredNanosActual").doesNotContainKey("ioPostingDirectoryNanosActual");
 				assertThat(metrics.getOrDefault("ioPostingPayloadCallsActual", 0L)).isLessThan(10_000L);
 			}
 			try (var trace = LmdbIoTrace.open()) {

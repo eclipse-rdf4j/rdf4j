@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.SplittableRandom;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -43,6 +44,7 @@ public final class LmdbIoTrace implements AutoCloseable {
 	private static final int MAX_WORKERS = 64;
 	private static final int MAX_ROLES = 64;
 	private static final int MAX_EVENTS = 2048;
+	private static final long COUNT_ONLY = Long.MIN_VALUE;
 	private static final AtomicInteger ACTIVE = new AtomicInteger();
 	private static final AtomicLong IDS = new AtomicLong();
 	private static final ThreadLocal<LmdbIoTrace> BOUND = new ThreadLocal<>();
@@ -100,7 +102,11 @@ public final class LmdbIoTrace implements AutoCloseable {
 		return open(0);
 	}
 
-	/** Explicit diagnostic scope. A zero interval disables event sampling and residency probes. */
+	/**
+	 * Sample the first access per worker, then one reproducible position per subsequent block. Zero disables events and
+	 * residency probes but retains full timing. With sampling enabled, scalars outside the sample contribute only calls
+	 * and bytes. Other operations are always timed.
+	 */
 	public static LmdbIoTrace open(int sampleEvery) {
 		return new LmdbIoTrace(sampleEvery, true);
 	}
@@ -180,14 +186,26 @@ public final class LmdbIoTrace implements AutoCloseable {
 	}
 
 	public static long begin(long address) {
+		return begin(address, false);
+	}
+
+	/** Internal scalar hook shared with CSF. A sampled scope still counts every load and byte. */
+	public static long beginScalar(long address) {
+		return begin(address, true);
+	}
+
+	private static long begin(long address, boolean scalar) {
 		var trace = current();
 		if (trace == null) {
 			return 0;
 		}
 		if (trace.sampleEvery > 0) {
 			var lane = trace.lane();
-			if (lane != null && lane.sequence++ % trace.sampleEvery == 0) {
+			if (lane != null && lane.takeSample()) {
 				return lane.sample(address);
+			}
+			if (scalar) {
+				return COUNT_ONLY;
 			}
 		}
 		return System.nanoTime();
@@ -201,7 +219,7 @@ public final class LmdbIoTrace implements AutoCloseable {
 		if (start == 0) {
 			return;
 		}
-		long elapsed = System.nanoTime() - start;
+		long elapsed = start == COUNT_ONLY ? 0 : System.nanoTime() - start;
 		var trace = current();
 		if (trace != null) {
 			var lane = trace.lane();
@@ -225,7 +243,9 @@ public final class LmdbIoTrace implements AutoCloseable {
 		final long thread = Thread.currentThread().threadId();
 		final Map<String, Stats> stats = new HashMap<>();
 		final List<Sample> events = new ArrayList<>();
-		long sequence;
+		final SplittableRandom sampling;
+		int position;
+		int selected;
 		long registryVersion;
 		Region cached;
 		long sampledStart;
@@ -237,6 +257,20 @@ public final class LmdbIoTrace implements AutoCloseable {
 		Lane(LmdbIoTrace owner, int worker) {
 			this.owner = owner;
 			this.worker = worker;
+			sampling = owner.sampleEvery > 1 ? new SplittableRandom(worker) : null;
+		}
+
+		boolean takeSample() {
+			if (sampling == null) {
+				return true;
+			}
+			boolean take = position++ == selected;
+			if (position == owner.sampleEvery) {
+				position = 0;
+				// Fixed strides alias with repeated directory/payload access patterns.
+				selected = sampling.nextInt(owner.sampleEvery);
+			}
+			return take;
 		}
 
 		Region find(long address, long bytes) {
@@ -276,6 +310,12 @@ public final class LmdbIoTrace implements AutoCloseable {
 			}
 			counter.calls++;
 			counter.bytes += bytes;
+			if (start == COUNT_ONLY) {
+				// Never infer adjacency between observations separated by an unclassified load.
+				counter.previousGeneration = 0;
+				return;
+			}
+			counter.timed++;
 			counter.nanos += duration;
 			counter.max = Math.max(counter.max, duration);
 			counter.buckets[Long.SIZE - Long.numberOfLeadingZeros(duration)]++;
@@ -359,6 +399,7 @@ public final class LmdbIoTrace implements AutoCloseable {
 	}
 
 	private static final class Stats {
+		long timed;
 		long calls, bytes, nanos, max, mapped, unclassified, spans, same, next, back, jumps, residencySamples, resident;
 		long previousGeneration, previousPage;
 		final long[] buckets = new long[Long.SIZE + 1];
@@ -385,6 +426,7 @@ public final class LmdbIoTrace implements AutoCloseable {
 
 		void combine(Stats other) {
 			calls += other.calls;
+			timed += other.timed;
 			bytes += other.bytes;
 			nanos += other.nanos;
 			max = Math.max(max, other.max);
@@ -403,7 +445,7 @@ public final class LmdbIoTrace implements AutoCloseable {
 		}
 
 		long upper(double fraction) {
-			long remaining = (long) Math.ceil(fraction * calls);
+			long remaining = (long) Math.ceil(fraction * timed);
 			for (int i = 0; i < Long.SIZE - 1; i++) {
 				remaining -= buckets[i];
 				if (remaining <= 0) {
@@ -417,6 +459,13 @@ public final class LmdbIoTrace implements AutoCloseable {
 			String prefix = "io" + Character.toUpperCase(role.charAt(0)) + role.substring(1);
 			result.put(prefix + "CallsActual", calls);
 			result.put(prefix + "BytesActual", bytes);
+			result.put(prefix + "TimedCallsActual", timed);
+			if (timed == 0) {
+				return;
+			}
+			if (timed != calls) {
+				prefix += "Sampled";
+			}
 			result.put(prefix + "NanosActual", nanos);
 			result.put(prefix + "MaxNanosActual", max);
 			result.put(prefix + "P50UpperNanosActual", upper(.5));

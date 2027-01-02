@@ -88,7 +88,7 @@ final class UnsafeAccess {
 	}
 
 	static byte getByte(long address) {
-		long start = SCALARS ? LmdbIoTrace.begin(address) : 0;
+		long start = SCALARS ? LmdbIoTrace.beginScalar(address) : 0;
 		byte value = UNSAFE.getByte(address);
 		if (start != 0) {
 			LmdbIoTrace.mapped("csfPayload", start, address, Byte.BYTES);
@@ -114,7 +114,7 @@ final class UnsafeAccess {
 	}
 
 	private static short getShortLE(long address, String role) {
-		long start = role == null ? 0 : LmdbIoTrace.begin(address);
+		long start = role == null ? 0 : LmdbIoTrace.beginScalar(address);
 		short value = UNSAFE.getShort(address);
 		if (start != 0) {
 			LmdbIoTrace.mapped(role, start, address, Short.BYTES);
@@ -159,7 +159,7 @@ final class UnsafeAccess {
 	}
 
 	static int getIntLE(long address, String role) {
-		long start = role == null ? 0 : LmdbIoTrace.begin(address);
+		long start = role == null ? 0 : LmdbIoTrace.beginScalar(address);
 		int value = UNSAFE.getInt(address);
 		if (start != 0) {
 			LmdbIoTrace.mapped(role, start, address, Integer.BYTES);
@@ -180,7 +180,7 @@ final class UnsafeAccess {
 	}
 
 	static long getLongLE(long address, String role) {
-		long start = role == null ? 0 : LmdbIoTrace.begin(address);
+		long start = role == null ? 0 : LmdbIoTrace.beginScalar(address);
 		long value = UNSAFE.getLong(address);
 		if (start != 0) {
 			LmdbIoTrace.mapped(role, start, address, Long.BYTES);

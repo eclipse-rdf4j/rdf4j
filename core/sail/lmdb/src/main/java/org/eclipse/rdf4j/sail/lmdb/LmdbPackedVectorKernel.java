@@ -44,7 +44,7 @@ final class LmdbPackedVectorKernel {
 	private static IntVector decode(byte[] heap, MemorySegment slab, int index) {
 		// The slab has a single leading padding byte. Heap offsets start at byte zero.
 		long start = LmdbIoTrace.SCALARS
-				? LmdbIoTrace.begin(heap == null && slab.isMapped() ? slab.address() + 1L + 3L * index : 0)
+				? LmdbIoTrace.beginScalar(heap == null && slab.isMapped() ? slab.address() + 1L + 3L * index : 0)
 				: 0;
 		ByteVector bytes = heap != null ? ByteVector.fromArray(ByteVector.SPECIES_128, heap, 3 * index)
 				: ByteVector.fromMemorySegment(ByteVector.SPECIES_128, slab, 1L + 3L * index, ByteOrder.LITTLE_ENDIAN);
