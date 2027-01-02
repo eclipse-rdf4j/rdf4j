@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIOException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.IOException;
@@ -26,6 +27,8 @@ import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -36,6 +39,34 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 @SetSystemProperty(key = LmdbAdjacencyCheckpoint.PREFIX + "enabled", value = "true")
 @SetSystemProperty(key = "rdf4j.lmdb.adjacency.lexicalWorkers", value = "1")
 class LmdbPortableCheckpointTest {
+	@Test
+	@EnabledOnOs(OS.MAC)
+	void ordinaryCopiesOfClonesRetainNativeProofAcrossMoves(@TempDir Path directory) throws Exception {
+		Path source = directory.resolve("source");
+		add(source, "initial");
+		open(source, false, "initial");
+		Path clone = directory.resolve("clone");
+		LmdbSnapshotClone.copy(source, clone);
+		Path first = copy(clone, directory.resolve("first"));
+		assertThatIOException().isThrownBy(() -> LmdbSnapshotClone.binding(first));
+		open(first, true, "initial");
+		Path second = copy(first, directory.resolve("second"));
+		Path moved = Files.move(second, directory.resolve("moved"));
+		open(moved, true, "initial");
+		open(moved, true, "initial");
+		assertThat(Files.mismatch(clone.resolve("snapshot.clone"), moved.resolve("snapshot.clone"))).isEqualTo(-1L);
+		openAndAdd(first, "alpha");
+		openAndAdd(moved, "bravo");
+		openAfterEdit(first, "alpha");
+		openAfterEdit(moved, "bravo");
+		Path mixed = copy(first, directory.resolve("mixed"));
+		Files.copy(moved.resolve("triples/data.mdb"), mixed.resolve("triples/data.mdb"),
+				StandardCopyOption.REPLACE_EXISTING);
+		rejectMixed(mixed);
+		open(clone, true, "initial");
+		open(source, true, "initial");
+	}
+
 	@Test
 	void ordinaryCopyRestoresTwiceWithoutReceipt(@TempDir Path directory) throws Exception {
 		Path source = directory.resolve("source");
@@ -179,6 +210,19 @@ class LmdbPortableCheckpointTest {
 	}
 
 	private static Heads open(Path directory, boolean strict, String... keys) throws Exception {
+		return open(directory, strict, null, false, keys);
+	}
+
+	private static void openAndAdd(Path directory, String key) throws Exception {
+		open(directory, true, key, false, "initial");
+	}
+
+	private static void openAfterEdit(Path directory, String key) throws Exception {
+		open(directory, true, null, true, "initial", key);
+	}
+
+	private static Heads open(Path directory, boolean strict, String addition, boolean edited, String... keys)
+			throws Exception {
 		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireRestore", Boolean.toString(strict));
 		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "requireExistingPostings", Boolean.toString(strict));
 		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
@@ -203,7 +247,10 @@ class LmdbPortableCheckpointTest {
 			if (strict) {
 				assertThat(direct.snapshotMetrics().pass3SourceVisits).isZero();
 				assertThat(base.lexicalDiagnostics()).contains("lexical=restored")
-						.doesNotContain("+replay", "postingRepairReads=");
+						.doesNotContain("postingRepairReads=");
+				if (!edited) {
+					assertThat(base.lexicalDiagnostics()).doesNotContain("+replay");
+				}
 			}
 			assertThat(ApplierStepping.awaitCondition(() -> direct.checkpointIdleForTest()
 					&& Files.isRegularFile(directory.resolve("adjacency.snapshot")), 30, TimeUnit.SECONDS)).isTrue();
@@ -212,6 +259,9 @@ class LmdbPortableCheckpointTest {
 			for (String key : keys) {
 				assertThat(connection.hasStatement(factory.createIRI("urn:" + key), RDF.VALUE,
 						factory.createLiteral(key, "en"), false)).isTrue();
+			}
+			if (addition != null) {
+				connection.add(factory.createIRI("urn:" + addition), RDF.VALUE, factory.createLiteral(addition, "en"));
 			}
 		} finally {
 			repository.shutDown();

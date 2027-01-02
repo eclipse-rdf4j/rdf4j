@@ -138,7 +138,13 @@ class LmdbSnapshotCloneTest {
 		Path right = dir.resolve("right");
 		seed(source);
 		LmdbSnapshotClone.copy(source, left);
-		LmdbSnapshotClone.copy(source, right);
+		// A complete relocation may retain a receipt from the same source. An unrelated writer must fail.
+		Path other = source;
+		if (role.equals("snapshot.clone")) {
+			other = dir.resolve("other");
+			seed(other);
+		}
+		LmdbSnapshotClone.copy(other, right);
 		assertThatIOException().isThrownBy(() -> LmdbSnapshotClone.copy(left, dir.resolve("nested")));
 		Files.move(right.resolve(role), left.resolve(role), StandardCopyOption.REPLACE_EXISTING);
 		assertThatIOException().isThrownBy(() -> LmdbSnapshotClone.binding(left));
@@ -157,6 +163,8 @@ class LmdbSnapshotCloneTest {
 		bytes[bytes.length - 1] ^= 1;
 		Files.write(receipt, bytes);
 		assertThatIOException().isThrownBy(() -> LmdbSnapshotClone.binding(target));
+		var verified = LmdbSnapshotClone.binding(source);
+		assertThatIOException().isThrownBy(() -> LmdbSnapshotClone.binding(target, verified));
 		Files.delete(receipt);
 		assertThat(LmdbSnapshotClone.binding(target)).isNotEqualTo(LmdbSnapshotClone.binding(source));
 		// With no receipt the independently paired native CLEAN record authorizes the ordinary copy.

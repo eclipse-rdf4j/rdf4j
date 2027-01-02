@@ -133,8 +133,8 @@ final class LmdbAdjacencyCheckpoint {
 		this.projection = projection;
 		// Validate any special-copy receipt even when the native pair already proves portability.
 		// The writer binding decodes the sealed descriptor. It cannot identify an open file.
-		this.sessionBinding = files.sessionBinding();
 		var verified = values.verifiedAdjacencyBinding();
+		this.sessionBinding = files.sessionBinding(verified);
 		this.writerBinding = verified == null ? sessionBinding : verified;
 		this.configuration = files.bindFiles(LmdbSnapshotFiles.configuration(values.cleanupStoreIdentity(), projection),
 				writerBinding);
@@ -892,7 +892,7 @@ final class LmdbAdjacencyCheckpoint {
 			if (descriptorDigest == null || !journal.current(finalRevision) || !values.allowsAdjacencyCheckpoint()) {
 				return null;
 			}
-			if (!sessionBinding.equals(files.sessionBinding())) {
+			if (!sessionBinding.equals(files.sessionBinding(values.verifiedAdjacencyBinding()))) {
 				return null;
 			}
 			var current = files.bindFiles(LmdbSnapshotFiles.configuration(values.cleanupStoreIdentity(), projection),

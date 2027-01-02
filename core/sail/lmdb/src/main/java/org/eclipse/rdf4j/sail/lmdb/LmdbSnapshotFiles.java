@@ -180,11 +180,11 @@ final class LmdbSnapshotFiles {
 	}
 
 	Configuration bindFiles(Configuration configuration) throws IOException {
-		return bindFiles(configuration, sessionBinding());
+		return bindFiles(configuration, sessionBinding(null));
 	}
 
-	LmdbSnapshotClone.Pair sessionBinding() throws IOException {
-		return LmdbSnapshotClone.binding(payload.getParent());
+	LmdbSnapshotClone.Pair sessionBinding(LmdbSnapshotClone.Pair verified) throws IOException {
+		return LmdbSnapshotClone.binding(payload.getParent(), verified);
 	}
 
 	Configuration bindFiles(Configuration configuration, LmdbSnapshotClone.Pair pair) {

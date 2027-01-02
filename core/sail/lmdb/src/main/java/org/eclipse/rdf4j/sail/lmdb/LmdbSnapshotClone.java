@@ -88,23 +88,46 @@ final class LmdbSnapshotClone {
 	}
 
 	static Pair binding(Path root) throws IOException {
+		return binding(root, null);
+	}
+
+	static Pair binding(Path root, Pair verified) throws IOException {
 		var actual = new Pair(LmdbSnapshotFileKey.read(root.resolve(TRIPLES)).toString(),
 				LmdbSnapshotFileKey.read(root.resolve(VALUES)).toString());
 		Path path = root.resolve(RECEIPT);
 		if (Files.notExists(path, NOFOLLOW_LINKS)) {
 			return actual;
 		}
-		require(Files.isRegularFile(path, NOFOLLOW_LINKS) && Files.getFileStore(root).type().equalsIgnoreCase("apfs"));
+		require(Files.isRegularFile(path, NOFOLLOW_LINKS));
 		try (var input = Files.newInputStream(path, NOFOLLOW_LINKS)) {
 			byte[] data = input.readNBytes(1025);
 			require(data.length <= 1024);
 			var fields = new DataInputStream(new ByteArrayInputStream(data));
 			require(fields.readLong() == MAGIC);
 			var original = new Pair(fields.readUTF(), fields.readUTF());
-			require(!original.triples.equals(original.values) && !original.triples.equals(actual.triples)
-					&& !original.values.equals(actual.values)
-					&& Arrays.equals(data, receipt(root, original.triples, original.values)));
-			return original;
+			String directory = fields.readUTF();
+			String triples = fields.readUTF();
+			String values = fields.readUTF();
+			require(fields.available() == 32 && !directory.isEmpty() && !triples.isEmpty() && !values.isEmpty()
+					&& !original.triples.isEmpty() && !original.values.isEmpty()
+					&& !original.triples.equals(original.values) && !triples.equals(values));
+			var digest = LmdbSnapshotCodec.sha256();
+			digest.update(data, 0, data.length - 32);
+			require(Arrays.equals(fields.readNBytes(32), digest.digest()));
+			if (Files.getFileStore(root).type().equalsIgnoreCase("apfs")) {
+				boolean sameDirectory = directory.equals(identity(root));
+				boolean sameTriples = triples.equals(identity(root.resolve(TRIPLES)));
+				boolean sameValues = values.equals(identity(root.resolve(VALUES)));
+				if (sameDirectory && sameTriples && sameValues) {
+					require(!original.triples.equals(actual.triples) && !original.values.equals(actual.values));
+					return verified == null ? original : actual;
+				}
+				require(!sameDirectory && !sameTriples && !sameValues);
+			}
+			// A whole-store copy can carry an obsolete APFS receipt. Only native CLEAN can authenticate
+			// its descriptor inputs. Track the actual files for this session, never the receipt's old keys.
+			require(original.equals(verified));
+			return actual;
 		}
 	}
 
