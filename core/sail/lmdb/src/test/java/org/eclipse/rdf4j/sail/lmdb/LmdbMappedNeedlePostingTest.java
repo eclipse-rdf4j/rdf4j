@@ -24,6 +24,7 @@ import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -70,13 +71,57 @@ class LmdbMappedNeedlePostingTest {
 					assertEquals(broad ? 0 : 1, candidates, filter.formatted(prefix));
 					assertTrue(work(plan, broad ? "lexicalCountPagesActual" : "predicatePostingCountsActual") > 0,
 							plan::toString);
+					if (broad) {
+						long ambiguous = work(plan, "lexicalPagesAmbiguousActual");
+						assertTrue(ambiguous > 0, plan::toString);
+						var repeat = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+						assertEquals(ambiguous, work(repeat, "lexicalMembershipPagesActual"), filter);
+						assertEquals(0, work(repeat, "nativeRowTermDomainEvaluationsActual"), filter);
+					}
 					try (var result = query.evaluate()) {
 						assertEquals(broad ? "2" : "1", result.next().getValue("n").stringValue());
 					}
 				}
 			}
+			var direct = store.getBackingStore().directAdjacencyStore();
+			assertTrue(direct.awaitApplierIdleForTest(30, TimeUnit.SECONDS));
+			direct.eagerFoldingForTest(false);
+			long revision = direct.publishedStateForTest().baseRevision();
+			reader.begin(IsolationLevels.SNAPSHOT);
+			assertPrefixCount(reader, 2);
+			try (var writer = repo.getConnection()) {
+				var predicate = VF.createIRI("urn:label");
+				writer.begin();
+				writer.add(VF.createIRI("urn:third"), predicate, labels.getFirst());
+				writer.commit();
+				assertTrue(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS));
+				assertPrefixCount(writer, 3);
+				writer.begin();
+				writer.remove(VF.createIRI("urn:s:1"), predicate, labels.get(1));
+				writer.add(VF.createIRI("urn:s:1"), predicate, VF.createLiteral("Com-new"));
+				writer.commit();
+				assertTrue(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS));
+				assertEquals(revision, direct.publishedStateForTest().baseRevision());
+				assertPrefixCount(writer, 4);
+				assertPrefixCount(reader, 2);
+				direct.consolidateNowForTest();
+				assertEquals(revision + 2, direct.publishedStateForTest().baseRevision());
+				assertPrefixCount(writer, 4);
+				assertPrefixCount(reader, 2);
+			}
+			reader.rollback();
 		} finally {
 			repo.shutDown();
+		}
+	}
+
+	private static void assertPrefixCount(RepositoryConnection reader, int expected) {
+		var query = (SailTupleQuery) reader.prepareTupleQuery(
+				"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:label> ?o FILTER REGEX(?o, '^Com') }");
+		query.setIncludeInferred(false);
+		query.setLmdbResultCacheRequested(false);
+		try (var result = query.evaluate()) {
+			assertEquals(Integer.toString(expected), result.next().getValue("n").stringValue());
 		}
 	}
 

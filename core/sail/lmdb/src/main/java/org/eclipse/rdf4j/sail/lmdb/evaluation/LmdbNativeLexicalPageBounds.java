@@ -1224,6 +1224,12 @@ final class LmdbNativeLexicalPageBounds {
 					}
 					if (operation != null) {
 						program.scan(operation, input.filter);
+						// Cache exact positions, never weights or the weaker posting condition.
+						// The query workspace covers one reusable 1,024-row page mask.
+						long key = operation.membershipKey(filter.str());
+						if (key != 0 && input.filterMask == 1L << slot) {
+							program.membership(key, new long[16]);
+						}
 					}
 					boolean skipPages = operation != null || program.hasGroupExclusion();
 					long ordinal = 0, total = 0;
@@ -1330,6 +1336,7 @@ final class LmdbNativeLexicalPageBounds {
 							try {
 								long key = pages.rowAt(i);
 								boolean accepted = row.bind(slot, key) && input.filter.acceptRun(row, weight);
+								program.observeRootFilter(i, accepted);
 								program.observeFilter(key, accepted);
 								if (accepted) {
 									total = Math.addExact(total, weight);
