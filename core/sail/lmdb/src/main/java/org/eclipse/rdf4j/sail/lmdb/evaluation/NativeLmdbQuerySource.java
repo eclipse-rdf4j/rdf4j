@@ -3957,6 +3957,12 @@ public interface NativeLmdbQuerySource {
 			return OptionalLong.empty();
 		}
 
+		/** Exact unrestricted explicit object totals including context multiplicity, or null if uncertified. */
+		@InternalUseOnly
+		default NativeAdjacency.CalendarTotals calendarTotals(long predicate) {
+			return null;
+		}
+
 		/** Exact number of (predicate, object ID) pairs in this snapshot's incoming plane, if cached. */
 		@InternalUseOnly
 		default OptionalLong incomingPairCount() {

@@ -68,6 +68,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPosti
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingTrial;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalSegmentEstimate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor.TermKindColumn;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CalendarTotals;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.OrderedIntegerDomain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.PairCorrection;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.TrigramWork;
@@ -5090,6 +5091,19 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		}
 		return LmdbAdjacencyDegreeSynopsis.repair(base.get(), view.state().overlays(), predicate, plane,
 				statistics.keyCount(predicate, plane), statistics.quadCount(predicate, plane), account);
+	}
+
+	CalendarTotals calendarTotals(LmdbAdjacencyReadView view, long predicate, boolean pinnedSnapshot) {
+		if (valueStore == null || !offersCompleteProbe(view, predicate, pinnedSnapshot)) {
+			return null;
+		}
+		// The same visibility proof as the incoming cursor, without binding its root domains.
+		var statistics = LmdbObjectSummaryAdjacency.visibleStatistics(view, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+		var totals = LmdbObjectSummaryAdjacency.calendarTotals(valueStore.getFormat(), statistics, predicate);
+		if (totals != null) {
+			metrics.recordHit();
+		}
+		return totals;
 	}
 
 	boolean offersCompleteProbe(LmdbAdjacencyReadView view, long predicate, boolean pinnedSnapshot) {

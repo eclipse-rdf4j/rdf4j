@@ -172,6 +172,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.IndexDescrip
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingProfile;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalPostingTrial;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.LexicalSegmentEstimate;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency.CalendarTotals;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.ProjectedValueAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.SnapshotScope;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.StorageRequest;
@@ -15398,6 +15399,12 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public CalendarTotals calendarTotals(long predicate) {
+			var view = scope() == null || !explicit || !hasStatementsInSource() ? null : exactAdjacencyView(false);
+			return view == null ? null : directAdjacency.calendarTotals(view, predicate, pinnedReadOnlySnapshot(view));
+		}
+
+		@Override
 		public OptionalLong incomingPairCount() {
 			return scope() == null ? OptionalLong.empty()
 					: directAdjacency.incomingPairCount(exactAdjacencyView(false), explicit);
@@ -18680,6 +18687,14 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public OptionalLong largestIncomingPredicate() {
 			return largestIncomingPredicate(0);
+		}
+
+		@Override
+		public CalendarTotals calendarTotals(long predicate) {
+			return withNativeSourceRead(
+					() -> snapshotScope != null && explicit && hasStatementsInSource() && directEligible()
+							? directAdjacency.calendarTotals(adjacencyView, predicate, pinnedReadOnlySnapshot())
+							: null);
 		}
 
 		@Override

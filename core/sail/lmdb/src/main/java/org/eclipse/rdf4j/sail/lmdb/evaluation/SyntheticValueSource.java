@@ -1122,6 +1122,11 @@ class SyntheticValueSource implements NativeLmdbQuerySource, NativeLmdbQuerySour
 	}
 
 	@Override
+	public NativeAdjacency.CalendarTotals calendarTotals(long predicate) {
+		return synthetic(predicate) ? null : backingAccessMetadata().calendarTotals(predicate);
+	}
+
+	@Override
 	public OptionalLong incomingPairCount() {
 		return backingAccessMetadata().incomingPairCount();
 	}

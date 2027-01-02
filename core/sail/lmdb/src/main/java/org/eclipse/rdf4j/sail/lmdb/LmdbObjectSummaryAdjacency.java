@@ -98,6 +98,10 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 	}
 
 	private boolean currentInlineFormat() {
+		return currentInlineFormat(format);
+	}
+
+	private static boolean currentInlineFormat(LmdbStoreFormat format) {
 		return format != null && format.inlinesLiterals() && format.getVersion() == LmdbStoreFormat.CURRENT_VERSION;
 	}
 
@@ -145,8 +149,12 @@ abstract class LmdbObjectSummaryAdjacency implements NativeLmdbQuerySource.Nativ
 
 	@Override
 	public CalendarTotals calendarTotals() {
-		var statistics = objectStatistics();
-		return statistics == null || !currentInlineFormat() ? null : statistics.calendarTotals(summaryPredicate());
+		return calendarTotals(format, objectStatistics(), summaryPredicate());
+	}
+
+	static CalendarTotals calendarTotals(LmdbStoreFormat format, LmdbAdjacencyPlaneStatistics statistics,
+			long predicate) {
+		return statistics == null || !currentInlineFormat(format) ? null : statistics.calendarTotals(predicate);
 	}
 
 	@Override

@@ -232,6 +232,62 @@ class LmdbNativeCalendarParityTest {
 		}
 	}
 
+	@ParameterizedTest
+	@CsvSource({ "1", "8193" })
+	@SetSystemProperty(key = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages", value = "4")
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.synchronousMaintenance", value = "false")
+	void calendarMetadataAvoidsKernelViewsAcrossUnrelatedShards(int unrelated, @TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repo = new SailRepository(store);
+		var old = VF.createLiteral("2024-01-01T00:01:00+14:00", XSD.DATETIME);
+		var next = VF.createLiteral("2023-12-31T23:59:59-10:00", XSD.DATETIME);
+		var other = VF.createIRI("urn:calendar:other");
+		String query = "SELECT (SUM(DAY(?o)) AS ?n) WHERE { ?s <urn:calendar:value> ?o }";
+		String restricted = "SELECT (SUM(DAY(?o)) AS ?n) WHERE { GRAPH <urn:g> { ?s <urn:calendar:value> ?o } }";
+		try (var actual = repo.getConnection(); var pinned = repo.getConnection()) {
+			actual.begin();
+			actual.add(FIRST, PREDICATE, old);
+			actual.add(SECOND, PREDICATE, next);
+			for (int i = 0; i < unrelated; i++) {
+				actual.add(FIRST, other, VF.createLiteral(i));
+			}
+			actual.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			AdjacencyEngagementTestAccess.eagerFolding(store, false);
+			long before = AdjacencyEngagementTestAccess.kernelViewsServed();
+			assertThat(result(actual, query).getValue("n").stringValue()).isEqualTo("32");
+			assertThat(AdjacencyEngagementTestAccess.kernelViewsServed()).isEqualTo(before);
+			assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+					.contains("calendarMetadataActual=1", "nativeExecutionPath=adjacencyCalendarSummary");
+			pinned.begin(IsolationLevels.SNAPSHOT);
+			var original = result(pinned, query);
+			AdjacencyEngagementTestAccess.pauseApplier(store, true);
+			try {
+				actual.add(FIRST, PREDICATE, next, VF.createIRI("urn:g"));
+				assertThat(result(actual, query).getValue("n").stringValue()).isEqualTo("63");
+				assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+						.doesNotContain("calendarMetadataActual=");
+			} finally {
+				AdjacencyEngagementTestAccess.pauseApplier(store, false);
+			}
+			AdjacencyEngagementTestAccess.awaitAppliedHead(store);
+			assertThat(result(actual, query).getValue("n").stringValue()).isEqualTo("63");
+			assertThat(actual.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+					.contains("calendarMetadataActual=1");
+			assertThat(result(actual, restricted).getValue("n").stringValue()).isEqualTo("31");
+			assertThat(actual.prepareTupleQuery(restricted).explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("calendarMetadataActual=");
+			assertThat(result(pinned, query)).isEqualTo(original);
+			pinned.commit();
+		} finally {
+			repo.shutDown();
+		}
+	}
+
 	@Test
 	void localFieldTotalsFollowVisibleWeightsAndTimezonePresence(@TempDir File directory) {
 		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc")

@@ -231,16 +231,22 @@ final class LmdbNativeLexicalPageBounds {
 				return null;
 			}
 			row.cancellation.check();
-			try (var probe = row.source.newProbe(row.cursorCancellation());
-					var view = probe.adjacency(pattern.p.constant, false)) {
-				var totals = view == null ? null : view.calendarTotals();
-				if (totals == null) {
-					return null;
+			var metadata = row.source.accessMetadata();
+			var totals = metadata == null ? null : metadata.calendarTotals(pattern.p.constant);
+			if (totals == null) {
+				try (var probe = row.source.newProbe(row.cursorCancellation());
+						var view = probe.adjacency(pattern.p.constant, false)) {
+					totals = view == null ? null : view.calendarTotals();
 				}
-				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "calendarSummariesActual", 1);
-				return new ExtensionTotal(zone ? BigInteger.valueOf(totals.withTimezone())
-						: year ? totals.years() : month ? totals.months() : totals.days(), "adjacencyCalendarSummary");
+			} else {
+				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "calendarMetadataActual", 1);
 			}
+			if (totals == null) {
+				return null;
+			}
+			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "calendarSummariesActual", 1);
+			return new ExtensionTotal(zone ? BigInteger.valueOf(totals.withTimezone())
+					: year ? totals.years() : month ? totals.months() : totals.days(), "adjacencyCalendarSummary");
 		}
 	}
 
