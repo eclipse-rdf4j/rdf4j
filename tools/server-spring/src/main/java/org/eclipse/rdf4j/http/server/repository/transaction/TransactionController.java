@@ -46,6 +46,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.apache.commons.io.IOUtils;
 import org.eclipse.rdf4j.common.io.IOUtil;
@@ -108,6 +109,7 @@ import org.eclipse.rdf4j.rio.helpers.RDFInputDecompressionLimitException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.DisposableBean;
+import org.springframework.beans.factory.InitializingBean;
 import org.springframework.context.ApplicationContextException;
 import org.springframework.web.servlet.ModelAndView;
 import org.springframework.web.servlet.View;
@@ -121,13 +123,23 @@ import jakarta.servlet.http.HttpServletResponse;
  *
  * @author Jeen Broekstra
  */
-public class TransactionController extends AbstractController implements DisposableBean {
+public class TransactionController extends AbstractController implements InitializingBean, DisposableBean {
 
 	private final Logger logger = LoggerFactory.getLogger(this.getClass());
 	private final QueryCircuitBreaker queryCircuitBreaker = QueryCircuitBreaker.getInstance();
 
+	/** Whether this controller keeps the cleanup of expired transactions running. */
+	private final AtomicBoolean holdsScheduler = new AtomicBoolean();
+
 	public TransactionController() throws ApplicationContextException {
 		setSupportedMethods(METHOD_POST, "PUT", "DELETE");
+	}
+
+	@Override
+	public void afterPropertiesSet() {
+		if (holdsScheduler.compareAndSet(false, true)) {
+			ActiveTransactionRegistry.INSTANCE.acquireScheduler();
+		}
 	}
 
 	@Override
@@ -144,102 +156,101 @@ public class TransactionController extends AbstractController implements Disposa
 					"could not determine transaction id from path info " + request.getPathInfo());
 		}
 
-		Transaction transaction = ActiveTransactionRegistry.INSTANCE.getTransaction(transactionId);
-
-		if (transaction == null) {
-			logger.warn("could not find transaction for transaction id {}", transactionId);
-			throw new ClientHTTPException(SC_BAD_REQUEST,
-					"unable to find registered transaction for transaction id '" + transactionId + "'");
-		}
-
-		// if no action is specified in the request, it's a rollback (since it's
-		// the only txn operation that does not require the action parameter).
-		final String actionParam = request.getParameter(Protocol.ACTION_PARAM_NAME);
-		final Action action = actionParam != null ? Action.valueOf(actionParam) : Action.ROLLBACK;
-		switch (action) {
-		case QUERY:
-			// TODO SES-2238 note that we allow POST requests for backward
-			// compatibility reasons with earlier
-			// 2.8.x releases, even though according to the protocol spec only
-			// PUT is allowed.
-			if ("PUT".equals(reqMethod) || METHOD_POST.equals(reqMethod)) {
-				logger.info("{} txn query request", reqMethod);
-				result = processQuery(transaction, request, response);
-				logger.info("{} txn query request finished", reqMethod);
-			} else {
-				throw new ClientHTTPException(HttpServletResponse.SC_METHOD_NOT_ALLOWED,
-						"Method not allowed: " + reqMethod);
-			}
-			break;
-		case GET:
-			if ("PUT".equals(reqMethod) || METHOD_POST.equals(reqMethod)) {
-				logger.info("{} txn get/export statements request", reqMethod);
-				result = getExportStatementsResult(transaction, request, response);
-				logger.info("{} txn get/export statements request finished", reqMethod);
-			} else {
-				throw new ClientHTTPException(HttpServletResponse.SC_METHOD_NOT_ALLOWED,
-						"Method not allowed: " + reqMethod);
-			}
-			break;
-		case SIZE:
-			if ("PUT".equals(reqMethod) || METHOD_POST.equals(reqMethod)) {
-				logger.info("{} txn size request", reqMethod);
-				result = getSize(transaction, request, response);
-				logger.info("{} txn size request finished", reqMethod);
-			} else {
-				throw new ClientHTTPException(HttpServletResponse.SC_METHOD_NOT_ALLOWED,
-						"Method not allowed: " + reqMethod);
-			}
-			break;
-		case GET_NAMESPACE:
-		case GET_NAMESPACES:
-		case SET_NAMESPACE:
-		case REMOVE_NAMESPACE:
-		case CLEAR_NAMESPACES:
-			if ("PUT".equals(reqMethod) || METHOD_POST.equals(reqMethod)) {
-				result = processNamespaceOperation(transaction, action, request, response);
-			} else {
-				throw new ClientHTTPException(HttpServletResponse.SC_METHOD_NOT_ALLOWED,
-						"Method not allowed: " + reqMethod);
-			}
-			break;
-		case PING:
-			String text = Long.toString(ActiveTransactionRegistry.INSTANCE.getTimeout(TimeUnit.MILLISECONDS));
-			Map<String, String> model = Collections.singletonMap(SimpleResponseView.CONTENT_KEY, text);
-			result = new ModelAndView(SimpleResponseView.getInstance(), model);
-			break;
-		default:
-			// TODO Action.ROLLBACK check is for backward compatibility with
-			// older 2.8.x releases only. It's not in the protocol spec.
-			if ("DELETE".equals(reqMethod)
-					|| (action.equals(Action.ROLLBACK) && ("PUT".equals(reqMethod) || METHOD_POST.equals(reqMethod)))) {
-				logger.info("transaction rollback");
-				try {
-					transaction.rollback();
-				} finally {
-					try {
-						transaction.close();
-					} finally {
-						ActiveTransactionRegistry.INSTANCE.deregister(transaction);
-					}
+		Transaction transaction = ActiveTransactionRegistry.INSTANCE.beginRequest(transactionId);
+		try {
+			// if no action is specified in the request, it's a rollback (since it's
+			// the only txn operation that does not require the action parameter).
+			final String actionParam = request.getParameter(Protocol.ACTION_PARAM_NAME);
+			final Action action = actionParam != null ? Action.valueOf(actionParam) : Action.ROLLBACK;
+			switch (action) {
+			case QUERY:
+				// TODO SES-2238 note that we allow POST requests for backward
+				// compatibility reasons with earlier
+				// 2.8.x releases, even though according to the protocol spec only
+				// PUT is allowed.
+				if ("PUT".equals(reqMethod) || METHOD_POST.equals(reqMethod)) {
+					logger.info("{} txn query request", reqMethod);
+					result = processQuery(transaction, request, response);
+					logger.info("{} txn query request finished", reqMethod);
+				} else {
+					throw new ClientHTTPException(HttpServletResponse.SC_METHOD_NOT_ALLOWED,
+							"Method not allowed: " + reqMethod);
 				}
-				result = new ModelAndView(EmptySuccessView.getInstance());
-				logger.info("transaction rollback request finished.");
-			} else if ("PUT".equals(reqMethod) || METHOD_POST.equals(reqMethod)) {
-				// TODO filter for appropriate PUT operations
-				logger.info("{} txn operation", reqMethod);
-				result = processModificationOperation(transaction, action, request, response);
-				logger.info("PUT txn operation request finished.");
-			} else {
-				throw new ClientHTTPException(HttpServletResponse.SC_METHOD_NOT_ALLOWED,
-						"Method not allowed: " + reqMethod);
+				break;
+			case GET:
+				if ("PUT".equals(reqMethod) || METHOD_POST.equals(reqMethod)) {
+					logger.info("{} txn get/export statements request", reqMethod);
+					result = getExportStatementsResult(transaction, request, response);
+					logger.info("{} txn get/export statements request finished", reqMethod);
+				} else {
+					throw new ClientHTTPException(HttpServletResponse.SC_METHOD_NOT_ALLOWED,
+							"Method not allowed: " + reqMethod);
+				}
+				break;
+			case SIZE:
+				if ("PUT".equals(reqMethod) || METHOD_POST.equals(reqMethod)) {
+					logger.info("{} txn size request", reqMethod);
+					result = getSize(transaction, request, response);
+					logger.info("{} txn size request finished", reqMethod);
+				} else {
+					throw new ClientHTTPException(HttpServletResponse.SC_METHOD_NOT_ALLOWED,
+							"Method not allowed: " + reqMethod);
+				}
+				break;
+			case GET_NAMESPACE:
+			case GET_NAMESPACES:
+			case SET_NAMESPACE:
+			case REMOVE_NAMESPACE:
+			case CLEAR_NAMESPACES:
+				if ("PUT".equals(reqMethod) || METHOD_POST.equals(reqMethod)) {
+					result = processNamespaceOperation(transaction, action, request, response);
+				} else {
+					throw new ClientHTTPException(HttpServletResponse.SC_METHOD_NOT_ALLOWED,
+							"Method not allowed: " + reqMethod);
+				}
+				break;
+			case PING:
+				String text = Long.toString(ActiveTransactionRegistry.INSTANCE.getTimeout(TimeUnit.MILLISECONDS));
+				Map<String, String> model = Collections.singletonMap(SimpleResponseView.CONTENT_KEY, text);
+				result = new ModelAndView(SimpleResponseView.getInstance(), model);
+				break;
+			default:
+				// TODO Action.ROLLBACK check is for backward compatibility with
+				// older 2.8.x releases only. It's not in the protocol spec.
+				if ("DELETE".equals(reqMethod)
+						|| (action.equals(Action.ROLLBACK)
+								&& ("PUT".equals(reqMethod) || METHOD_POST.equals(reqMethod)))) {
+					logger.info("transaction rollback");
+					try {
+						transaction.rollback();
+					} finally {
+						try {
+							transaction.close();
+						} finally {
+							ActiveTransactionRegistry.INSTANCE.deregister(transaction);
+						}
+					}
+					result = new ModelAndView(EmptySuccessView.getInstance());
+					logger.info("transaction rollback request finished.");
+				} else if ("PUT".equals(reqMethod) || METHOD_POST.equals(reqMethod)) {
+					// TODO filter for appropriate PUT operations
+					logger.info("{} txn operation", reqMethod);
+					result = processModificationOperation(transaction, action, request, response);
+					logger.info("PUT txn operation request finished.");
+				} else {
+					throw new ClientHTTPException(HttpServletResponse.SC_METHOD_NOT_ALLOWED,
+							"Method not allowed: " + reqMethod);
+				}
+				break;
 			}
-			break;
+
+			if (!(transaction.isClosed() || transaction.isComplete())) {
+				ActiveTransactionRegistry.INSTANCE.active(transaction);
+			}
+			return result;
+		} finally {
+			transaction.endRequest();
 		}
-		if (!(transaction.isClosed() || transaction.isComplete())) {
-			ActiveTransactionRegistry.INSTANCE.active(transaction);
-		}
-		return result;
 	}
 
 	private ModelAndView processNamespaceOperation(Transaction transaction, Action action, HttpServletRequest request,
@@ -982,7 +993,9 @@ public class TransactionController extends AbstractController implements Disposa
 	@Override
 	public void destroy()
 			throws Exception {
-		ActiveTransactionRegistry.INSTANCE.destroyScheduler();
+		if (holdsScheduler.compareAndSet(true, false)) {
+			ActiveTransactionRegistry.INSTANCE.destroyScheduler();
+		}
 	}
 
 }

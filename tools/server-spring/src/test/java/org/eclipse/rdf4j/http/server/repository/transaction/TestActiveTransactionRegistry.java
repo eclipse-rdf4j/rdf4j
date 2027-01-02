@@ -18,6 +18,8 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -27,6 +29,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.eclipse.rdf4j.http.protocol.Protocol;
 import org.eclipse.rdf4j.repository.Repository;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.RepositoryException;
@@ -37,6 +40,8 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 import org.mockito.invocation.InvocationOnMock;
 import org.mockito.stubbing.Answer;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
 
 import com.google.common.base.Ticker;
 
@@ -310,6 +315,220 @@ public class TestActiveTransactionRegistry {
 		assertEquals(0, ActiveTransactionRegistry.parseOperationTimeout("0"));
 		assertEquals(0, ActiveTransactionRegistry.parseOperationTimeout("-5"));
 		assertEquals(0, ActiveTransactionRegistry.parseOperationTimeout("soon"));
+	}
+
+	@Test
+	public void reportsAnExpiredTransactionAsNotRegisteredBeforeTheCleanupRan() throws Exception {
+		Transaction txn = new Transaction(repository);
+		registry.register(txn);
+		try {
+			ticker.advance(registry.getTimeout(TimeUnit.NANOSECONDS) + 1, TimeUnit.NANOSECONDS);
+
+			assertThrows(RepositoryException.class, () -> registry.getTransaction(txn.getID()));
+			assertTrue(txn.isClosed(), "the expired transaction was not closed");
+		} finally {
+			txn.close();
+		}
+	}
+
+	@Test
+	public void rejectsAClosedTransactionBeforeItIsDeregistered() throws Exception {
+		Transaction txn = new Transaction(repository);
+		registry.register(txn);
+		try {
+			// DELETE closes the transaction before removing its registration.
+			txn.close();
+
+			assertThrows(RepositoryException.class, () -> registry.beginRequest(txn.getID()));
+			assertFalse(txn.hasRequestsInProgress(), "a rejected request must not acquire a pin");
+		} finally {
+			registry.deregister(txn);
+		}
+	}
+
+	@Test
+	public void lateRequestRefreshDoesNotRestoreADeregisteredTransaction() throws Exception {
+		Transaction txn = new Transaction(repository);
+		registry.register(txn);
+		assertSame(txn, registry.beginRequest(txn.getID()));
+		try {
+			// An overlapping DELETE can finish after the first request checked the open flag.
+			registry.deregister(txn);
+			registry.active(txn);
+
+			// Test registry membership, not just lookup rejecting a closed transaction.
+			assertThrows(RepositoryException.class, () -> registry.deregister(txn));
+		} finally {
+			txn.endRequest();
+			txn.close();
+		}
+	}
+
+	@Test
+	public void unknownTransactionDoesNotCleanUpUnrelatedIdleTransactions() throws Exception {
+		stopCleanup();
+		Transaction idle = new Transaction(repository);
+		registry.register(idle);
+		try {
+			ticker.advance(registry.getTimeout(TimeUnit.NANOSECONDS) + 1, TimeUnit.NANOSECONDS);
+
+			assertThrows(RepositoryException.class, () -> registry.getTransaction(UUID.randomUUID()));
+			assertFalse(idle.isClosed(), "an unrelated miss should not run the expiry sweep");
+		} finally {
+			registry.cleanUpSecondaryCache();
+			idle.close();
+		}
+	}
+
+	@Test
+	public void lookupCrossingTheIdleDeadlineNeverReturnsAClosedTransaction() throws Exception {
+		// Start just before expiry and move across the deadline at successive clock reads. Either the
+		// lookup refreshes a live entry, or it reports an expired one. It must never hand back a closed one.
+		for (int step = 1; step <= 16; step++) {
+			registry.setTicker(ticker);
+			Transaction txn = new Transaction(repository);
+			registry.register(txn);
+			try {
+				ticker.advance(registry.getTimeout(TimeUnit.NANOSECONDS) - 1, TimeUnit.NANOSECONDS);
+				int deadline = step;
+				registry.setTicker(new Ticker() {
+					private int reads;
+
+					@Override
+					public long read() {
+						if (++reads == deadline) {
+							ticker.advance(2, TimeUnit.NANOSECONDS);
+						}
+						return ticker.read();
+					}
+				});
+				try {
+					assertSame(txn, registry.getTransaction(txn.getID()));
+					assertFalse(txn.isClosed(), "lookup returned a closed transaction at clock read " + step);
+				} catch (RepositoryException expired) {
+					assertTrue(txn.isClosed(), "an expired lookup left the transaction open");
+				}
+			} finally {
+				registry.setTicker(ticker);
+				if (!txn.isClosed()) {
+					registry.deregister(txn);
+				}
+				txn.close();
+			}
+		}
+	}
+
+	@Test
+	public void keepsTransactionOpenWhileTheRequestForItIsStillBeingHandled() throws Exception {
+		// the operation outlasts the timeout, and nothing looks at the transaction while it runs
+		Mockito.doAnswer(invocation -> {
+			ticker.advance(registry.getTimeout(TimeUnit.NANOSECONDS) + 1, TimeUnit.NANOSECONDS);
+			return null;
+		}).when(connection).prepare();
+		Transaction txn = new Transaction(repository);
+		registry.register(txn);
+		MockHttpServletRequest request = new MockHttpServletRequest("PUT", "/transactions/" + txn.getID());
+		request.setPathInfo("repository/transactions/" + txn.getID());
+		request.setParameter(Protocol.ACTION_PARAM_NAME, "PREPARE");
+		TransactionController controller = new TransactionController();
+		try {
+			controller.handleRequestInternal(request, new MockHttpServletResponse());
+
+			assertFalse(txn.isClosed(), "the transaction was closed while its request was being handled");
+			assertSame(txn, registry.getTransaction(txn.getID()));
+
+			// it is idle once the request has been answered
+			expireIdleTransactions();
+			assertTrue(txn.isClosed(), "the transaction was not closed after it was left idle");
+		} finally {
+			controller.destroy();
+			txn.close();
+		}
+	}
+
+	@Test
+	public void constructingAControllerDoesNotStartTheCleanup() throws Exception {
+		stopCleanup();
+
+		new TransactionController();
+
+		assertTrue(cleanupThread().isEmpty(), "a controller that was never initialised holds the cleanup");
+	}
+
+	@Test
+	public void destroyingAControllerTwiceDoesNotReleaseAnotherOne() throws Exception {
+		stopCleanup();
+		TransactionController first = initializedController();
+		TransactionController second = initializedController();
+		try {
+			first.destroy();
+			first.destroy();
+
+			assertCleanupKeepsRunning();
+		} finally {
+			second.destroy();
+		}
+	}
+
+	@Test
+	public void startsTheCleanupAgainForAControllerCreatedAfterAllWereDestroyed() throws Exception {
+		stopCleanup();
+
+		TransactionController controller = new TransactionController();
+		try {
+			controller.afterPropertiesSet();
+
+			assertTrue(cleanupThread().isPresent(), "expired transactions are no longer cleaned up");
+		} finally {
+			controller.destroy();
+		}
+	}
+
+	@Test
+	public void keepsCleaningUpUntilTheLastControllerIsDestroyed() throws Exception {
+		stopCleanup();
+		TransactionController first = initializedController();
+		TransactionController second = initializedController();
+
+		first.destroy();
+		Thread cleanup = assertCleanupKeepsRunning();
+
+		second.destroy();
+		cleanup.join(TimeUnit.SECONDS.toMillis(10));
+		assertFalse(cleanup.isAlive(), "the cleanup thread outlived the last controller");
+	}
+
+	private static TransactionController initializedController() {
+		TransactionController controller = new TransactionController();
+		controller.afterPropertiesSet();
+		return controller;
+	}
+
+	/** Stops the cleanup scheduler that the registry starts with, which no controller holds. */
+	private void stopCleanup() throws InterruptedException {
+		Optional<Thread> cleanup = cleanupThread();
+		registry.destroyScheduler();
+		if (cleanup.isPresent()) {
+			cleanup.get().join(TimeUnit.SECONDS.toMillis(10));
+		}
+		assertTrue(cleanupThread().isEmpty(), "the cleanup thread did not stop");
+	}
+
+	/** Asserts that the cleanup thread is running and, given time to end if it was shut down, stays so. */
+	private static Thread assertCleanupKeepsRunning() throws InterruptedException {
+		Optional<Thread> cleanup = cleanupThread();
+		assertTrue(cleanup.isPresent(), "the cleanup was stopped while a controller still needs it");
+		cleanup.get().join(200);
+		assertTrue(cleanup.get().isAlive(), "the cleanup was stopped while a controller still needs it");
+		return cleanup.get();
+	}
+
+	private static Optional<Thread> cleanupThread() {
+		return Thread.getAllStackTraces()
+				.keySet()
+				.stream()
+				.filter(thread -> thread.getName().equals("rdf4j-cleanup-stn-scheduler") && thread.isAlive())
+				.findAny();
 	}
 
 	/** An operation timeout that an operation in flight reaches at the given expiry of its transaction. */

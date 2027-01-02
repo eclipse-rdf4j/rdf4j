@@ -15,7 +15,6 @@ import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.http.protocol.Protocol;
@@ -97,10 +96,12 @@ public enum ActiveTransactionRegistry {
 
 	/**
 	 * a scheduler that routinely cleanup the secondary cache there is no other way to remove stale transactions from
-	 * there if remote clients are gone
+	 * there if remote clients are gone. Null while stopped.
 	 */
-	private final ScheduledExecutorService cleaupSecondaryCacheScheduler;
-	private ScheduledFuture<?> cleanupTask;
+	private ScheduledExecutorService cleanupScheduler;
+
+	/** How many callers of {@link #acquireScheduler()} have not yet called {@link #destroyScheduler()}. */
+	private int schedulerUsers;
 
 	private Cache<UUID, Transaction> getSecondaryCache() {
 		return secondaryCache;
@@ -141,16 +142,17 @@ public enum ActiveTransactionRegistry {
 						final Transaction entry = notification.getValue();
 						logger.debug("expired transaction to be removed {}", transactionId);
 						synchronized (primaryCache) {
-							if (entry.hasActiveOperations() && !exceedsOperationTimeout(entry)) {
+							boolean inUse = entry.hasActiveOperations() || entry.hasRequestsInProgress();
+							if (inUse && !exceedsOperationTimeout(entry)) {
 								// A client waiting for an operation to return, such as a long commit, does not
 								// ping. Closing the transaction now would interrupt that operation.
 								getSecondaryCache().put(transactionId, entry);
-								logger.debug("kept expired transaction {} with an operation in flight", transactionId);
+								logger.debug("kept expired transaction {} that is in use", transactionId);
 							} else {
 								if (entry.hasActiveOperations()) {
 									warnOfOperationTimeout(entry);
 								}
-								// no operation active, or one that has been for too long: decommission this entry
+								// not in use, or with an operation in flight for too long: decommission this entry
 								primaryCache.invalidate(transactionId);
 								logger.debug("deregistered expired transaction {}", transactionId);
 								try {
@@ -166,19 +168,7 @@ public enum ActiveTransactionRegistry {
 				.expireAfterAccess(timeout, TimeUnit.SECONDS)
 				.ticker(clock)
 				.build();
-		cleaupSecondaryCacheScheduler = Executors.newSingleThreadScheduledExecutor((
-
-				Runnable runnable) -> {
-			Thread thread = Executors.defaultThreadFactory().newThread(runnable);
-			thread.setName("rdf4j-cleanup-stn-scheduler");
-			thread.setDaemon(true);
-			return thread;
-		});
-
-		// timeout + 10% to force cleanup
-		cleanupTask = cleaupSecondaryCacheScheduler.schedule(() -> {
-			cleanUpSecondaryCache();
-		}, timeout + timeout / 10, TimeUnit.SECONDS);
+		startScheduler();
 		logger.debug("secondary cache expire time {} seconds", timeout);
 	}
 
@@ -187,18 +177,47 @@ public enum ActiveTransactionRegistry {
 			logger.debug("performing secondary cache cleanup. {}", getSecondaryCache().size());
 			getSecondaryCache().cleanUp();
 		}
-		cleanupTask = cleaupSecondaryCacheScheduler.schedule(() -> {
-			cleanUpSecondaryCache();
-		}, timeout + timeout / 10, TimeUnit.SECONDS);
 	}
 
-	// stops the secondary cache cleanup scheduler. invoked by TransactionController.destroy()
-	public void destroyScheduler() {
-		if (cleanupTask != null)
-			cleanupTask.cancel(false);
-		cleanupTask = null;
-		cleaupSecondaryCacheScheduler.shutdownNow();
-		logger.debug("ActiveTransactionCache destroy invoked!");
+	/**
+	 * Keeps the cleanup of expired transactions running until the matching call of {@link #destroyScheduler()}, and
+	 * starts it if it was stopped. The registry is shared by everything in the JVM, so each user has to say when it
+	 * starts and stops needing the cleanup.
+	 */
+	synchronized void acquireScheduler() {
+		schedulerUsers++;
+		startScheduler();
+	}
+
+	/**
+	 * Releases the cleanup scheduler, and stops it if nothing else holds it. Invoked by
+	 * TransactionController.destroy().
+	 */
+	public synchronized void destroyScheduler() {
+		if (schedulerUsers > 0) {
+			schedulerUsers--;
+		}
+		if (schedulerUsers == 0 && cleanupScheduler != null) {
+			cleanupScheduler.shutdownNow();
+			cleanupScheduler = null;
+			logger.debug("ActiveTransactionCache destroy invoked!");
+		}
+	}
+
+	private synchronized void startScheduler() {
+		if (cleanupScheduler != null) {
+			return;
+		}
+		cleanupScheduler = Executors.newSingleThreadScheduledExecutor((Runnable runnable) -> {
+			Thread thread = Executors.defaultThreadFactory().newThread(runnable);
+			thread.setName("rdf4j-cleanup-stn-scheduler");
+			thread.setDaemon(true);
+			return thread;
+		});
+
+		// timeout + 10% to force cleanup
+		long interval = Math.max(1, timeout + timeout / 10);
+		cleanupScheduler.scheduleWithFixedDelay(this::cleanUpSecondaryCache, interval, interval, TimeUnit.SECONDS);
 	}
 
 	public long getTimeout(TimeUnit unit) {
@@ -270,27 +289,38 @@ public enum ActiveTransactionRegistry {
 	public Transaction getTransaction(UUID id) {
 		synchronized (primaryCache) {
 			Transaction entry = primaryCache.getIfPresent(id);
-			if (entry == null) {
+			// A live secondary hit checks and refreshes expiry at the same instant. Unknown IDs need no maintenance.
+			if (entry != null && secondaryCache.getIfPresent(id) == null) {
+				// The read may already have delivered the expiry notification. Otherwise let the listener
+				// decide whether to retain a busy transaction or close an idle one before handing it out.
+				if (primaryCache.getIfPresent(id) == entry) {
+					secondaryCache.cleanUp();
+				}
+				entry = primaryCache.getIfPresent(id);
+			}
+			if (entry == null || entry.isClosed()) {
 				throw new RepositoryException("transaction with id " + id.toString() + " not registered.");
 			}
-			updateSecondaryCache(entry);
 			return entry;
 		}
 	}
 
+	/** Pin the transaction before cleanup can run between lookup and the start of request handling. */
+	Transaction beginRequest(UUID id) {
+		synchronized (primaryCache) {
+			Transaction transaction = getTransaction(id);
+			transaction.beginRequest();
+			return transaction;
+		}
+	}
+
 	/**
-	 * Resets transaction timeout. If transaction has already timed-out, reinsert the transaction.
-	 *
-	 * @param txn
+	 * Refreshes a registered, open transaction. A request finishing after deregistration must not register it again.
 	 */
 	public void active(Transaction txn) {
 		synchronized (primaryCache) {
-			updateSecondaryCache(txn);
-			Transaction existingTxn = primaryCache.getIfPresent(txn.getID());
-			if (existingTxn == null) {
-				// reinstate transaction that timed-out too soon
-				primaryCache.put(txn.getID(), txn);
-				logger.debug("reinstated transaction {} ", txn.getID());
+			if (primaryCache.getIfPresent(txn.getID()) == txn && !txn.isClosed()) {
+				updateSecondaryCache(txn);
 			}
 		}
 	}
