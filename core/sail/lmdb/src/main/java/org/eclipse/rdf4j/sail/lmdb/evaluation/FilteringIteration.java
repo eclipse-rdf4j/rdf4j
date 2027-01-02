@@ -4621,6 +4621,7 @@ final class NativeRowsIteration
 	TerminalPackedPage packedPage;
 	boolean packedReady;
 	private PackedResults packedResults;
+	private LmdbIoTrace producerTrace;
 	BindingSet next;
 	BindingSet repeated;
 
@@ -4910,6 +4911,7 @@ final class NativeRowsIteration
 	private int advancePackedRow() throws IOException {
 		// The iteration checked the query on entry. Refills can start new work and need their own checks.
 		if (batchIndex == packedPage.count) {
+			stopProducerTrace();
 			cancellation.check();
 			int filled = packedPage.refill(step.distinct ? 0 : remainingOffset);
 			cancellation.check();
@@ -4993,6 +4995,7 @@ final class NativeRowsIteration
 	}
 
 	private boolean fillBatch() throws IOException {
+		stopProducerTrace();
 		int filled;
 		try (var dictionaryReader = step.dictionaryInput ? row.source.openWorkerDictionaryReader() : null) {
 			filled = unorderedInput.fill();
@@ -5012,6 +5015,13 @@ final class NativeRowsIteration
 		return true;
 	}
 
+	private void stopProducerTrace() {
+		if (producerTrace != null) {
+			producerTrace.producerStop();
+			producerTrace = null;
+		}
+	}
+
 	// Do not pull another row, reconstruct bindings or borrow a dictionary reader to measure look-ahead.
 	private void observeSelectedIds(int count) {
 		var trace = LmdbIoTrace.current();
@@ -5023,6 +5033,8 @@ final class NativeRowsIteration
 		int end = from + (int) Math.min(remainingLimit, count - from);
 		int[] slots = step.projectionLayout.sourceSlots;
 		int[] columns = packedPage == null ? null : packedPage.projectionColumns(slots);
+		producerTrace = trace;
+		trace.producerStart(source.projectedValueSnapshot());
 		while (from < end && !closed && !ownerCloseRequested && !cancellation.cancellationPublished()
 				&& (packedPage == null || packedPage.available())) {
 			int start = from;
@@ -5040,6 +5052,7 @@ final class NativeRowsIteration
 			});
 			from = stop;
 		}
+		trace.producerReady();
 	}
 
 	private void consumeLimitSlot() {
@@ -5181,6 +5194,7 @@ final class NativeRowsIteration
 	}
 
 	private Throwable closeResources(boolean completed, Throwable primary) {
+		stopProducerTrace();
 		NativeUnorderedInput activeInput = unorderedInput;
 		unorderedInput = null;
 		packedPage = null;

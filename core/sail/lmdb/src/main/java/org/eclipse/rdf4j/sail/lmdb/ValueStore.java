@@ -1234,6 +1234,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private final boolean forceSync;
 	private final boolean noReadahead;
 	private final DictionaryReadAhead.Coordinator dictionaryHints = new DictionaryReadAhead.Coordinator();
+	// Identity only. A diagnostic must not retain a store or its snapshot.
+	private final Object demandOwner = new Object();
 	private final boolean autoGrow;
 	private final MapGrowthPolicy growthPolicy;
 	private volatile LmdbSailStore.MapGrowthAttemptSupplier mapGrowthAttemptSupplier;
@@ -6385,7 +6387,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			MDBVal key = MDBVal.calloc(stack);
 			LmdbUtil.setMDBValData(key, id2data(idBuffer(stack), id).flip());
 			MDBVal value = MDBVal.calloc(stack);
-			if (lookupData(txn, key, value, Lookup.GetData) != MDB_SUCCESS) {
+			if (lookupData(txn, key, value, Lookup.GetData, id) != MDB_SUCCESS) {
 				return null;
 			}
 			byte[] bytes = new byte[Math.toIntExact(LmdbUtil.mdbValSize(value))];
@@ -7773,6 +7775,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	// The native tree lookup begins before a payload address exists. Its elapsed time is not
 	// attributed to a payload page. Only the subsequent synchronous copy has a known touched span.
 	private int lookupData(long txn, MDBVal key, MDBVal value, Lookup path) {
+		return lookupData(txn, key, value, path, 0);
+	}
+
+	private int lookupData(long txn, MDBVal key, MDBVal value, Lookup path, long id) {
 		var io = LmdbIoTrace.current();
 		if (io == null) {
 			return mdb_get(txn, dbi, key, value);
@@ -7789,8 +7795,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			long stop = trace.now();
 			LmdbIoTrace.end("dictionaryLookup", timed, 0);
 			trace.finishLookup(path, timed != 0 ? timed : start, found, stop);
-			if (found && txn != writeTxn) {
-				trace.ordinary(dictionaryHints, nativeMapGeneration, mdb_txn_id(txn),
+			boolean reader = txn != writeTxn;
+			long transaction = reader && (found || path == Lookup.GetData) ? mdb_txn_id(txn) : 0;
+			if (path == Lookup.GetData && reader) {
+				io.producerDemand(demandOwner, nativeMapGeneration, transaction, id, timed != 0 ? timed : start, stop,
+						found);
+			}
+			if (found && reader) {
+				trace.ordinary(dictionaryHints, nativeMapGeneration, transaction,
 						Thread.currentThread().threadId())
 						.demandOther(LmdbUtil.mdbValDataAddress(value), LmdbUtil.mdbValSize(value), start);
 			}
@@ -14526,6 +14538,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 		boolean dictionaryDetached() {
 			return dictionaryDetached;
+		}
+
+		void beginDemand(LmdbProducerDemand demand) {
+			demand.begin(closed || dictionaryDetached ? null : demandOwner, nativeMapGeneration, nativeTransactionId);
 		}
 
 		long nativeMapGeneration() {

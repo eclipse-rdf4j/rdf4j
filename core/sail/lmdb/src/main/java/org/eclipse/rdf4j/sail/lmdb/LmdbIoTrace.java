@@ -65,6 +65,9 @@ public final class LmdbIoTrace implements AutoCloseable {
 	private final int sampleEvery;
 	private ProjectionWindow projection;
 	private ProjectionWindow producer;
+	private LmdbProducerDemand demand;
+	private long producerThread;
+	private boolean overlappingProducers;
 	private long scalarRows;
 	private final Scope installed;
 	private volatile boolean closed;
@@ -519,6 +522,10 @@ public final class LmdbIoTrace implements AutoCloseable {
 			if (producer != null) {
 				producer.publish(result, "ioProducer", "References");
 			}
+			if (demand != null) {
+				demand.publish(result);
+				result.put("ioProducerOverlappingActual", overlappingProducers ? 1L : 0L);
+			}
 			if (scalarRows != 0) {
 				result.put("ioProducerScalarRowsActual", scalarRows);
 			}
@@ -531,13 +538,59 @@ public final class LmdbIoTrace implements AutoCloseable {
 		scalarRows += rows;
 	}
 
+	/** Only an already pinned dictionary snapshot can identify the producer's native transaction. */
+	public synchronized void producerStart(Object snapshot) {
+		if (closed || overlappingProducers) {
+			return;
+		}
+		if (producerThread != 0) {
+			// A nested or concurrent root makes demand attribution ambiguous for the rest of this trace.
+			overlappingProducers = true;
+			producerStop();
+			return;
+		}
+		producerThread = Thread.currentThread().threadId();
+		if (snapshot instanceof ValueStore.ReadSnapshot read) {
+			if (demand == null) {
+				demand = new LmdbProducerDemand();
+			}
+			read.beginDemand(demand);
+		}
+	}
+
+	public synchronized void producerReady() {
+		if (demand != null && producerThread == Thread.currentThread().threadId()) {
+			demand.ready(System.nanoTime());
+		}
+	}
+
+	public synchronized void producerStop() {
+		producerThread = 0;
+		if (demand != null) {
+			demand.clear();
+		}
+	}
+
+	synchronized void producerDemand(Object store, long map, long txn, long id, long start, long stop, boolean found) {
+		if (demand != null) {
+			demand.demand(producerThread == Thread.currentThread().threadId() ? store : null,
+					map, txn, id, start, stop, found);
+		}
+	}
+
 	/** Observe selected root output IDs synchronously while the native producer owns the batch. */
 	public synchronized void producerWindow(boolean packed, int rows, Consumer<LongConsumer> visit) {
 		if (producer == null) {
 			producer = new ProjectionWindow();
 		}
 		try {
-			visit.accept(producer::reference);
+			boolean collect = demand != null && producerThread == Thread.currentThread().threadId();
+			visit.accept(id -> {
+				producer.reference(id);
+				if (collect) {
+					demand.offer(id);
+				}
+			});
 			producer.rows = rows;
 			producer.finish(packed);
 		} finally {
@@ -662,6 +715,7 @@ public final class LmdbIoTrace implements AutoCloseable {
 	@Override
 	public synchronized void close() {
 		if (!closed) {
+			producerStop();
 			closed = true;
 			if (installed != null) {
 				installed.close();

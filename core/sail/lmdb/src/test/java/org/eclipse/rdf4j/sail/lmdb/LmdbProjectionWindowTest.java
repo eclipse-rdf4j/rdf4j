@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.util.HashMap;
 import java.util.HashSet;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
@@ -27,9 +28,74 @@ class LmdbProjectionWindowTest {
 	private static final String QUERY = "SELECT ?s ?value WHERE { ?s <urn:observed-read:p> ?value }";
 
 	@Test
+	void demandRequiresSameOwnerMappingAndTransaction() {
+		var demand = new LmdbProducerDemand();
+		var owner = new Object();
+		long id = ValueIds.createId(ValueIds.T_URI, 123);
+		demand.begin(owner, 4, 9);
+		demand.offer(id);
+		demand.offer(id);
+		demand.ready(100);
+		demand.demand(new Object(), 4, 9, id, 100, 120, true);
+		demand.demand(owner, 5, 9, id, 100, 120, true);
+		demand.demand(owner, 4, 10, id, 100, 120, true);
+		demand.demand(owner, 4, 9, id, 99, 120, true);
+		demand.demand(owner, 4, 9, id, 100, 120, false);
+		demand.demand(owner, 4, 9, id, 100_100, 100_150, true);
+		demand.demand(owner, 4, 9, id, 400_100, 400_150, true);
+		demand.begin(owner, 4, 10);
+		demand.ready(10);
+		demand.demand(owner, 4, 10, id, 100, 120, true);
+		demand.clear();
+		demand.demand(owner, 4, 10, id, 100, 120, true);
+		var metrics = new HashMap<String, Long>();
+		demand.publish(metrics);
+		assertThat(metrics).containsEntry("ioProducerBatchIdsActual", 1L)
+				.containsEntry("ioProducerScopeDeclinesActual", 5L)
+				.containsEntry("ioProducerUnmatchedActual", 2L)
+				.containsEntry("ioProducerFirstDemandsActual", 1L)
+				.containsEntry("ioProducerRepeatDemandsActual", 1L)
+				.containsEntry("ioProducerLead100usActual", 1L)
+				.containsEntry("ioProducerLead1msActual", 0L)
+				.containsEntry("ioProducerFirstDemandNanosActual", 50L);
+	}
+
+	@Test
+	void clippedDemandTableResetsAcrossBatches() {
+		var demand = new LmdbProducerDemand();
+		var owner = new Object();
+		long first = ValueIds.createId(ValueIds.T_URI, 1);
+		long last = ValueIds.createId(ValueIds.T_URI, 32769);
+		demand.begin(owner, 1, 1);
+		for (int i = 1; i <= 32769; i++) {
+			demand.offer(ValueIds.createId(ValueIds.T_URI, i));
+		}
+		demand.ready(0);
+		demand.demand(owner, 1, 1, first, 1, 3, true);
+		demand.demand(owner, 1, 1, last, 4, 8, true);
+		demand.begin(owner, 1, 1);
+		demand.offer(first);
+		demand.offer(last);
+		demand.ready(10);
+		demand.demand(owner, 1, 1, first, 20, 30, true);
+		demand.demand(owner, 1, 1, last, 1_000_010, 1_000_060, true);
+		var metrics = new HashMap<String, Long>();
+		demand.publish(metrics);
+		assertThat(metrics).containsEntry("ioProducerBatchIdsActual", 32770L)
+				.containsEntry("ioProducerClippedOffersActual", 1L)
+				.containsEntry("ioProducerUnmatchedActual", 1L)
+				.containsEntry("ioProducerFirstDemandsActual", 3L)
+				.containsEntry("ioProducerPeakBatchDemandsActual", 2L)
+				.containsEntry("ioProducerLaterDemandNanosActual", 50L)
+				.containsEntry("ioProducerDemandWithLead1msNanosActual", 50L);
+	}
+
+	@Test
 	void snapshotProducerObservesOnlySelectedProjection(@TempDir File directory) {
 		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(false)
+				.setValueCacheSize(0)
+				.setValueOverlayEnabled(false)
 				.setInlineLiterals(false);
 		var repository = new SailRepository(new LmdbStore(directory, config));
 		try (var connection = repository.getConnection()) {
@@ -55,6 +121,8 @@ class LmdbProjectionWindowTest {
 				}
 				assertThat(subjects).hasSize(511);
 				var metrics = trace.metrics();
+				trace.dictionary().finish(metrics::put);
+				assertThat(metrics).containsEntry("ioProducerOverlappingActual", 0L);
 				assertThat(metrics.getOrDefault("ioProducerRowsActual", 0L)).isEqualTo(511);
 				assertThat(metrics.get("ioProducerReferencesActual")).isEqualTo(1022);
 				assertThat(metrics.get("ioProducerDistinctIdsActual")).isBetween(515L, 1021L);
@@ -64,6 +132,12 @@ class LmdbProjectionWindowTest {
 				assertThat(metrics.get("ioProducerPackedPrefixesActual"))
 						.isLessThanOrEqualTo(metrics.get("ioProducerPrefixesActual"));
 				assertThat(metrics).doesNotContainKey("ioProjectionAheadRowsActual");
+				assertThat(metrics.getOrDefault("ioProducerFirstDemandsActual", 0L)).isPositive()
+						.isLessThanOrEqualTo(metrics.get("ioProducerDistinctIdsActual"));
+				assertThat(metrics.get("ioProducerScopeDeclinesActual")).isZero();
+				assertThat(metrics.get("ioProducerFirstDemandsActual") + metrics.get("ioProducerRepeatDemandsActual")
+						+ metrics.get("ioProducerUnmatchedActual"))
+								.isEqualTo(metrics.get("dictionaryGetDataLookupsActual"));
 			}
 			var single = (SailTupleQuery) connection.prepareTupleQuery(QUERY + " OFFSET 1024 LIMIT 1");
 			single.setLmdbResultCacheRequested(false);
