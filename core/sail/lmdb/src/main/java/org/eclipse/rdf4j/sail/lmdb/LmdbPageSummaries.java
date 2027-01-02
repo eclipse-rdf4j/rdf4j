@@ -1141,6 +1141,10 @@ final class LmdbPageSummaries implements AutoCloseable {
 	// Stage each owner once. Keep the primary proofs on any failure.
 	void readRecovered(LmdbSnapshotInput in, LmdbInMemoryAdjacencyIndex base, LmdbSnapshotFiles.Work work,
 			byte[] compactStamp) throws IOException {
+		// Count only complete companion reads, matching the enclosing decoder clock in loadRecovered.
+		long regularNanos = 0;
+		long compactNanos = 0;
+		long rankNanos = 0;
 		boolean typed = compactStamp != null;
 		long staging = typed ? 160L + 19L * planes.length : 32L + 8L * planes.length;
 		try (var charge = LmdbSnapshotCodec.restoreCharge(account, MemoryKind.BUILD_COUNTERS, staging);
@@ -1191,11 +1195,13 @@ final class LmdbPageSummaries implements AutoCloseable {
 							last = slot;
 							continue;
 						}
+						long started = in.restore.decodeClock();
 						in.postings.readOptional(section -> {
 							compact[at] = LmdbCompactLiteralPostings.readSnapshot(section, account, domain,
 									plane.changes, capture, at);
 							return true;
 						});
+						compactNanos += in.restore.decodeClock() - started;
 						if (compact[slot] == null) {
 							work.refusedCompact = true;
 							last = slot;
@@ -1212,7 +1218,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 							last = slot;
 							continue;
 						}
+						long started = in.restore.decodeClock();
 						in.postings.read(section -> pending[at] = LmdbTrigramIndex.readSnapshot(section, account));
+						regularNanos += in.restore.decodeClock() - started;
 						size = pending[at].bytes();
 					}
 					LmdbSnapshotCodec.check(size > 0 && total <= Long.MAX_VALUE - size);
@@ -1281,6 +1289,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 					}
 				}
 				if (typed && next == RANK_TABLE_V1) {
+					long started = in.restore.decodeClock();
 					// Only incoming explicit slots have rank data. A reader without room for the
 					// optional directory still verifies every frame and installs the posting owners.
 					rankDirectory = account.tryChargeSearchDirectory(32L + 8L * (planes.length / 4));
@@ -1331,6 +1340,7 @@ final class LmdbPageSummaries implements AutoCloseable {
 							total += size;
 						}
 					}
+					rankNanos = in.restore.decodeClock() - started;
 				}
 				LmdbSnapshotCodec.check(next == -1 && last >= 0 && in.read() == -1
 						&& in.payload().position() == in.payload().size());
@@ -1443,6 +1453,9 @@ final class LmdbPageSummaries implements AutoCloseable {
 				}
 			}
 		}
+		in.restore.companionRegularDecodeNanos += regularNanos;
+		in.restore.companionCompactDecodeNanos += compactNanos;
+		in.restore.companionRankDecodeNanos += rankNanos;
 	}
 
 	static LmdbPageSummaries readSnapshot(LmdbSnapshotInput in, LmdbInMemoryAdjacencyIndex base,

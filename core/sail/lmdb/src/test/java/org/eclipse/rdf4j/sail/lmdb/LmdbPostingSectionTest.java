@@ -2597,9 +2597,29 @@ class LmdbPostingSectionTest {
 					work);
 					var dictionary = values.tryLexicalBuildSnapshot()) {
 				assertTrue(files.loadRecovered(parent, companion, restored, work, account));
+				assertEquals(0, work.restore.companionRegularDecodeNanos);
+				assertTrue(work.restore.companionCompactDecodeNanos > 0);
+				assertTrue(work.restore.companionRankDecodeNanos > 0);
 				var status = LmdbPostingRepair.rebuild(restored, dictionary, account, () -> true);
 				assertTrue(status.startsWith("ready, postingRepairKeys=" + (2 * (N + 1)) + ","), status);
 				companion = files.saveRecovered(restored, parent);
+			}
+			// Before invalidating the new companion's stamp, exercise all three decoder families together.
+			var mixed = new LmdbSnapshotFiles.Work();
+			mixed.allowPostingRefusal = true;
+			try (var restored = files.load(parent, lineage, 0, LmdbAdjacencyCoverage.full(), 1L << 20, projection,
+					mixed)) {
+				var timing = mixed.restore;
+				long primary = timing.descriptorDecodeNanos;
+				assertTrue(files.loadRecovered(parent, companion, restored, mixed, account));
+				assertEquals(primary + timing.companionDecodeNanos, timing.descriptorDecodeNanos);
+				assertTrue(timing.companionRegularDecodeNanos > 0);
+				assertTrue(timing.companionCompactDecodeNanos > 0);
+				assertTrue(timing.companionRankDecodeNanos > 0);
+				long remainder = timing.companionDecodeNanos - timing.companionRegularDecodeNanos
+						- timing.companionCompactDecodeNanos - timing.companionRankDecodeNanos;
+				assertTrue(remainder >= 0);
+				assertTrue(timing.toString().contains("companionOtherDecodeNanos=" + remainder + ","));
 			}
 			byte[] reference = files.saveReference(differentPostings(side, companion, true));
 			assertFalse(Arrays.equals(reference, new byte[32]));

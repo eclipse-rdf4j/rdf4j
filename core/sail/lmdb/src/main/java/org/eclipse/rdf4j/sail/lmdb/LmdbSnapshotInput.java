@@ -129,6 +129,9 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		long projectionDecodeNanos;
 		long lexicalDecodeNanos;
 		long companionDecodeNanos;
+		long companionRegularDecodeNanos;
+		long companionCompactDecodeNanos;
+		long companionRankDecodeNanos;
 
 		void verifiedFrame(boolean companion, int bytes, long start) {
 			descriptorVerifyNanos += System.nanoTime() - start;
@@ -148,6 +151,9 @@ public final class LmdbSnapshotInput extends DataInputStream {
 
 		@Override
 		public String toString() {
+			// Includes staging, skipped sections, correction tables and final ownership transfer.
+			long companionOtherDecodeNanos = companionDecodeNanos - companionRegularDecodeNanos
+					- companionCompactDecodeNanos - companionRankDecodeNanos;
 			return "csfMappedBytes=" + csfMappedBytes + ", lexicalMappedBytes=" + lexicalMappedBytes
 					+ ", deferredCsfBytes=" + deferredCsfBytes + ", deferredLexicalBytes=" + deferredLexicalBytes
 					+ ", deferredProjectionBytes=" + deferredProjectionBytes
@@ -180,6 +186,10 @@ public final class LmdbSnapshotInput extends DataInputStream {
 					+ ", primaryDecodeNanos=" + primaryDecodeNanos + ", projectionDecodeNanos=" + projectionDecodeNanos
 					+ ", lexicalDecodeNanos=" + lexicalDecodeNanos
 					+ ", companionDecodeNanos=" + companionDecodeNanos
+					+ ", companionRegularDecodeNanos=" + companionRegularDecodeNanos
+					+ ", companionCompactDecodeNanos=" + companionCompactDecodeNanos
+					+ ", companionRankDecodeNanos=" + companionRankDecodeNanos
+					+ ", companionOtherDecodeNanos=" + companionOtherDecodeNanos
 					+ ", deferredCsfRoutingBytes=" + deferredCsfRoutingBytes;
 		}
 	}
