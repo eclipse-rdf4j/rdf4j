@@ -33,6 +33,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.RestoreSystemProperties;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
@@ -178,9 +179,11 @@ class LmdbSnapshotExtentTest {
 		}
 	}
 
-	@Test
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
 	@RestoreSystemProperties
-	void damagedProjectionCannotEscapeThroughRetainedReader(@TempDir Path root) throws Exception {
+	void damagedProjectionCannotEscapeThroughRetainedReader(boolean split, @TempDir Path root) throws Exception {
+		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "splitRouting", Boolean.toString(split));
 		rows = 16384;
 		predicates = 4;
 		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
@@ -222,9 +225,11 @@ class LmdbSnapshotExtentTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
-	@Test
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
 	@RestoreSystemProperties
-	void primarySplitDigestAccountsForExactlyOnePayloadAcrossModes(@TempDir Path root) throws Exception {
+	void primarySplitDigestAccountsForExactlyOnePayloadAcrossModes(boolean split, @TempDir Path root) throws Exception {
+		System.setProperty(LmdbAdjacencyCheckpoint.PREFIX + "splitRouting", Boolean.toString(split));
 		rows = 16384;
 		predicates = 4;
 		var account = new LmdbAdjacencyMemoryAccount(256L << 20);
@@ -249,6 +254,7 @@ class LmdbSnapshotExtentTest {
 			assertThat(work.restore.csfMappedBytes).isEqualTo(total);
 			assertThat(work.restore.deferredCsfBytes).isBetween(1L, total - 1);
 			assertThat(work.restore.deferredProjectionBytes).isBetween(1L, work.restore.deferredCsfBytes - 1);
+			assertThat(work.restore.deferredCsfRoutingBytes).isPositive();
 			long traced;
 			try (var trace = LmdbIoTrace.open()) {
 				checkRows(restored);

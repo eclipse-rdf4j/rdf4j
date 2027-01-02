@@ -393,7 +393,9 @@ final class CsfCheckpoint {
 						? routing.reserveMappedRouting(bytes, metadata, bytes - prefix)
 						: reserve(budget.mappedPageCharge(bytes), metadata);
 				LmdbSnapshotInput.requireCsfMemory(reservation != null);
-				try (var region = new Region(reservation, preload)) {
+				// Tiny, disjoint directories are consumed by the hash immediately. Loading each one
+				// explicitly also faults in neighboring deferred page headers on page-aligned platforms.
+				try (var region = new Region(reservation, preload && !shardDigests)) {
 					CsfShard.Layout[] layouts = null;
 					RouteProof[] proofs = shardDigests ? new RouteProof[size] : null;
 					if (indexed) {

@@ -250,7 +250,8 @@ final class LmdbSnapshotCodec {
 		if (projection == null) {
 			out.writeByte(0);
 		} else {
-			boolean indexed = !direct && LmdbSnapshotInput.lazyVerification();
+			// Placement of the routing directory is independent of the projection's integrity units.
+			boolean indexed = LmdbSnapshotInput.lazyVerification();
 			out.writeByte(indexed ? 3 : 2);
 			out.postings.writeProjection(indexed,
 					section -> projection.writeSnapshot(section, section.projectionPayload(), direct));
@@ -319,7 +320,7 @@ final class LmdbSnapshotCodec {
 					long projectionClock = in.restore.decodeClock();
 					in.restore.primarySectionBytes += projectionStart - primaryStart;
 					in.restore.primaryDecodeNanos += projectionClock - primaryClock;
-					if ((tag == 2 || tag == 3 && !direct) && in.postings != null) {
+					if ((tag == 2 || tag == 3) && in.postings != null) {
 						var decoded = new LmdbNodePredicateIndex[1];
 						try {
 							in.postings.readProjection(tag == 3, section -> {
