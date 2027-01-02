@@ -67,7 +67,22 @@ class LmdbRegionalDirectoryCostTest {
 		assertThat(price.canSampleRegion(4096, 319999, 320000)).isFalse();
 		assertThat(price.canSampleRegion(4096, -1, 320000)).isFalse();
 		assertThat(price.canSampleRegion(4096, 1, 0)).isFalse();
-		assertThat(DirectoryCost.MEMBERSHIP.canSampleRegion(4096, 250000, 320000)).isFalse();
+		var bound = DirectoryCost.MEMBERSHIP;
+		assertThat(bound.canSampleRegion(4096, 250000, 320000)).isFalse();
+		assertThat(bound.preferPoints(4096, 300000, 320000)).isFalse();
+		assertThat(bound.canSampleRegion(4096, 300000, 320000)).isTrue();
+		assertThat(bound.canSampleRegion(64, 300000, 320000)).isFalse();
+		assertThat(bound.canSampleRegion(4096, 319999, 320000)).isFalse();
+	}
+
+	@Test
+	void observedRunCostCanChangeTheQuoteButNeverCertifyAbsence() {
+		var price = DirectoryCost.MEMBERSHIP;
+		assertThat(price.choose(4096, 880, 1000, 120, false)).isEqualTo(DirectoryCost.Choice.RESIDUAL);
+		assertThat(price.choose(4096, 880, 1000, 120, true)).isEqualTo(DirectoryCost.Choice.LOCAL_TRIAL);
+		assertThat(price.choose(4096, 880, 1000, 134, true)).isEqualTo(DirectoryCost.Choice.POINTS);
+		assertThat(price.choose(4096, -1, 1000, 134, true)).isEqualTo(DirectoryCost.Choice.RESIDUAL);
+		assertThat(price.choose(4096, 0, 1000, Double.NaN, true)).isEqualTo(DirectoryCost.Choice.RESIDUAL);
 	}
 
 	@Test

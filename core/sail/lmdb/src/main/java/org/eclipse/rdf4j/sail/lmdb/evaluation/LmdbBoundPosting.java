@@ -18,6 +18,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbLiteralPostingLookup;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.BoundDomains;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelBindings.DomainRequest;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLexicalCandidates.MembershipFilter.RegionalAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStringMatcher.CaseMode;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
@@ -40,6 +41,7 @@ final class LmdbBoundPosting implements AutoCloseable {
 	private int postingHint;
 	private final int slot;
 	private final Directory directory;
+	private final RegionalAccess regional;
 	private int survivors;
 	private int skip;
 
@@ -48,6 +50,7 @@ final class LmdbBoundPosting implements AutoCloseable {
 
 	private LmdbBoundPosting(Reservation memory, long[] ids, int slot, Directory directory) {
 		this.directory = directory;
+		this.regional = directory == null ? null : new RegionalAccess(slot);
 		this.memory = memory;
 		this.ids = ids;
 		this.slot = slot;
@@ -105,10 +108,10 @@ final class LmdbBoundPosting implements AutoCloseable {
 			var ids = LmdbNativeLexicalCandidates.PostingFilter.observedRows(pattern.p.constant, plan.filter,
 					pattern.o.slot, row, demand == Demand.FULL ? (int) rows : MISS_PREFIX);
 			if (ids == null) {
-				if (demand != Demand.WITNESS) {
+				if (demand == Demand.FIRST) {
 					return null;
 				}
-				var bound = directory(plan, row, pattern, memory);
+				var bound = directory(plan, row, pattern, memory, demand == Demand.FULL ? (int) rows : MISS_PREFIX);
 				retained = bound != null;
 				return bound;
 			}
@@ -127,10 +130,11 @@ final class LmdbBoundPosting implements AutoCloseable {
 
 	// A failed prefix can justify bound probes even when a full list would cost more than
 	// those rows. Retain the same snapshot through the final check, including a late witness.
-	private static LmdbBoundPosting directory(FilterPlan plan, RowState row, PatternPlan pattern, Reservation memory)
+	private static LmdbBoundPosting directory(FilterPlan plan, RowState row, PatternPlan pattern, Reservation memory,
+			int requests)
 			throws IOException {
 		var recipe = LmdbNativeLexicalCandidates.MembershipFilter.witnessDirectory(row, pattern.p.constant,
-				plan.filter, pattern.o.slot, MISS_PREFIX);
+				plan.filter, pattern.o.slot, requests);
 		if (recipe == null) {
 			return null;
 		}
@@ -164,6 +168,9 @@ final class LmdbBoundPosting implements AutoCloseable {
 	}
 
 	private boolean keep(long id) {
+		if (directory != null) {
+			return !rejects(id);
+		}
 		if (id <= 0) {
 			return true;
 		}
@@ -177,6 +184,10 @@ final class LmdbBoundPosting implements AutoCloseable {
 		if (directory == null) {
 			return !keep(id);
 		}
+		return rejects(id);
+	}
+
+	private boolean rejects(long id) {
 		// A globally selective posting can cover this entire subject. After a long run of survivors,
 		// sample once per block until a proven miss. Skipped probes always run the original FILTER.
 		if (skip > 0) {
@@ -193,12 +204,33 @@ final class LmdbBoundPosting implements AutoCloseable {
 		return false;
 	}
 
+	// Switch only at the next unresolved position. A refused range leaves the point
+	// route intact. A confirmed survivor must still pass the original filter.
+	private int advance(RowState row, NativeBatch batch, BoundDomains domain, int from, int end) {
+		if (regional == null || skip > 0) {
+			return from;
+		}
+		int stop = regional.advance(row, directory.excludes, null, batch, domain, from, end);
+		if (stop > from) {
+			survivors = 0;
+		}
+		return stop;
+	}
+
 	void screen(NativeBatch batch, RowState row) {
+		if (regional != null) {
+			regional.reset();
+		}
 		int kept = 0;
 		for (int i = 0; i < batch.selectedCount; i++) {
 			row.cancellation.poll(i);
+			int stop = advance(row, batch, null, i, batch.selectedCount);
+			if (stop > i) {
+				i = stop - 1;
+				continue;
+			}
 			int index = batch.selection[i];
-			if (keep(batch.get(slot, index))) {
+			if (stop < 0 || keep(batch.get(slot, index))) {
 				batch.selection[kept++] = index;
 			}
 		}
@@ -219,13 +251,21 @@ final class LmdbBoundPosting implements AutoCloseable {
 		if (!memory.tryGrowIfAvailable(256L + (long) capacity * Long.BYTES)) {
 			return input;
 		}
+		if (regional != null) {
+			regional.reset();
+		}
 		long[] reduced = new long[capacity];
 		int kept = 0;
 		int first = -1;
 		for (int i = 0; i < input.length(0); i++) {
 			row.cancellation.poll(i);
+			int stop = advance(row, null, input, i, input.length(0));
+			if (stop > i) {
+				i = stop - 1;
+				continue;
+			}
 			long value = input.valueAt(0, i);
-			if (keep(value)) {
+			if (stop < 0 || keep(value)) {
 				if (kept == 0) {
 					first = i;
 				}

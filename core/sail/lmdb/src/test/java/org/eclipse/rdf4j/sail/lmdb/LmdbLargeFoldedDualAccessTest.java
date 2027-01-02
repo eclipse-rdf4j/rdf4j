@@ -106,6 +106,33 @@ class LmdbLargeFoldedDualAccessTest {
 	}
 
 	@Test
+	void shortPhysicalPairIntersectsWithoutDroppingTheDriverOnRefusal() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var index = LmdbTrigramIndex.createWorker(account,
+				new LmdbTrigramIndex.Sampling(LmdbLexicalAnchors.ALL).fixedFolded(true), ROOTS,
+				LmdbTrigramIndex.Alphabet.of(""), false)) {
+			for (int i = 0; i < 513; i++) {
+				var text = (i == 512 ? "barn" : i % 2 == 0 ? "bar" : "arn").toCharArray();
+				index.add(id(i), text, text.length, 1);
+			}
+			index.sealWorker();
+			index.finishPublication();
+			int[] reservations = { 0 };
+			var single = index.boundExclusions("barn", true, bytes -> ++reservations[0] == 1);
+			var both = index.boundExclusions("barn", true, bytes -> true);
+			assertNotNull(single);
+			assertTrue(both instanceof LmdbTrigramIndex.PhysicalPair);
+			assertFalse(single.test(id(0)));
+			for (int i = 0; i < 512; i++) {
+				assertTrue(both.test(id(i)));
+			}
+			assertFalse(single.test(id(512)));
+			assertFalse(both.test(id(512)));
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void threeNecessaryWindowsRetainSelectivePeerAfterRedundantPrefix() {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
 		try (var index = LmdbTrigramIndex.createWorker(account,

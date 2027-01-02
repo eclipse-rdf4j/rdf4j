@@ -502,20 +502,46 @@ final class LmdbNativeLexicalCandidates {
 				return requests > 0 && open + requests * point < requests * residual;
 			}
 
-			boolean preferPoints(int requests, long candidates, long keys) {
-				return candidates >= 0 && candidates < keys && canOpen(requests)
-						&& open + requests * point < requests * residual * (1D - (double) candidates / keys);
+			enum Choice {
+				RESIDUAL,
+				POINTS,
+				LOCAL_TRIAL
 			}
 
-			// VALUES consumers sample actual distinct inputs and retire an ineffective
-			// screen after SAMPLE probes. Require room for a full follow-up window
-			// and price that initial vote even if the first requests all survive.
-			boolean canSampleRegion(int requests, long candidates, long keys) {
-				if (this != VALUES || requests < SAMPLE + EXCLUSION_SAMPLE || candidates < 0 || candidates >= keys) {
-					return false;
+			// Shared by joined batches and borrowed IR domains. An observation prices
+			// dictionary run transitions, never eligibility or the number of true matches.
+			double residualWork(NativeLmdbQuerySource source, long predicate, int requests) {
+				if (requests <= 0) {
+					return residual;
 				}
-				double avoided = (requests - SAMPLE) * residual * (1D - (double) candidates / keys);
-				return open + SAMPLE * point + requests * scan < avoided;
+				var pages = LmdbNativeFilteredScanQuote.pageWork(source, predicate, requests, requests);
+				return residual + LmdbNativeStaticPrior.DEFAULT.expected(pages) / requests;
+			}
+
+			Choice choose(int requests, long candidates, long keys, double verification, boolean trial) {
+				if (requests <= 0 || candidates < 0 || candidates >= keys
+						|| !Double.isFinite(verification) || verification <= 0) {
+					return Choice.RESIDUAL;
+				}
+				double avoided = verification * (1D - (double) candidates / keys);
+				if (open + requests * point < requests * avoided) {
+					return Choice.POINTS;
+				}
+				// Only consumers that can stop probing after a bounded sample can pay
+				// for a local trial. Charge the first vote and remaining boundary checks.
+				if (trial && requests >= SAMPLE + EXCLUSION_SAMPLE
+						&& open + SAMPLE * point + requests * scan < (requests - SAMPLE) * avoided) {
+					return Choice.LOCAL_TRIAL;
+				}
+				return Choice.RESIDUAL;
+			}
+
+			boolean preferPoints(int requests, long candidates, long keys) {
+				return choose(requests, candidates, keys, residual, false) == Choice.POINTS;
+			}
+
+			boolean canSampleRegion(int requests, long candidates, long keys) {
+				return choose(requests, candidates, keys, residual, true) == Choice.LOCAL_TRIAL;
 			}
 
 			// The first point lookup is common to both paths. Count one boundary
@@ -609,11 +635,13 @@ final class LmdbNativeLexicalCandidates {
 			if (keys <= 0 || profile.maximumIds() < 0) {
 				return declineDirectory(row, "lexicalDirectoryUnknownDeclinesActual");
 			}
-			if (!cost.preferPoints(probes, profile.maximumIds(), keys)) {
-				if (!profile.independentDriver() || row.remainingDemand().bounded()
-						|| !cost.canSampleRegion(probes, profile.maximumIds(), keys)) {
-					return declineDirectory(row, "lexicalDirectoryPriceDeclinesActual");
-				}
+			var choice = cost.choose(probes, profile.maximumIds(), keys,
+					cost.residualWork(row.source, predicate, probes),
+					profile.independentDriver() && !row.remainingDemand().bounded());
+			if (choice == DirectoryCost.Choice.RESIDUAL) {
+				return declineDirectory(row, "lexicalDirectoryPriceDeclinesActual");
+			}
+			if (choice == DirectoryCost.Choice.LOCAL_TRIAL) {
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalDirectoryRegionalTrialsActual", 1);
 			}
 			LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "lexicalDirectoryOffersActual", 1);
@@ -759,7 +787,7 @@ final class LmdbNativeLexicalCandidates {
 
 		private RegionalAccess regionalAccess(JoinCursor join) {
 			if (regional == null) {
-				regional = new RegionalAccess();
+				regional = new RegionalAccess(slot);
 			}
 			regional.nextProbe = join == null ? 0
 					: DirectoryCost.MEMBERSHIP.resumeProbe(regional.fill,
@@ -771,7 +799,19 @@ final class LmdbNativeLexicalCandidates {
 			return regional;
 		}
 
-		private final class RegionalAccess implements IntToLongFunction, Runnable {
+		static final class RegionalAccess implements IntToLongFunction, Runnable {
+			private final int slot;
+			private BoundDomains domain;
+
+			RegionalAccess(int slot) {
+				this.slot = slot;
+			}
+
+			void reset() {
+				nextProbe = 0;
+				losses = 0;
+			}
+
 			private int nextProbe;
 			private int losses;
 			private long fill;
@@ -781,6 +821,9 @@ final class LmdbNativeLexicalCandidates {
 
 			@Override
 			public long applyAsLong(int i) {
+				if (domain != null) {
+					return domain.valueAt(0, i);
+				}
 				return quads != null ? quads[(i << 2) + TripleIndex.OBJ_IDX]
 						: selection.get(slot, selection.selection[i]);
 			}
@@ -792,13 +835,15 @@ final class LmdbNativeLexicalCandidates {
 
 			// A refusal consumes nothing. An isolated miss consumes only that row.
 			// The first possible match still needs the original expression.
-			int advance(RowState row, long[] buffer, NativeBatch batch, int from, int end) {
+			int advance(RowState row, LongPredicate exclusions, long[] buffer, NativeBatch batch,
+					BoundDomains input, int from, int end) {
 				if (from < nextProbe || end - from < SAMPLE) {
 					return from;
 				}
 				current = row;
 				quads = buffer;
 				selection = batch;
+				domain = input;
 				try {
 					int stop = LmdbLiteralPostingLookup.skipSelected(exclusions, this, from, end, this);
 					nextProbe = DirectoryCost.MEMBERSHIP.nextRangeProbe(from, stop, end, losses);
@@ -814,6 +859,7 @@ final class LmdbNativeLexicalCandidates {
 					current = null;
 					quads = null;
 					selection = null;
+					domain = null;
 				}
 			}
 		}
@@ -832,7 +878,7 @@ final class LmdbNativeLexicalCandidates {
 			var access = exclusions != null && end - start >= SAMPLE ? regionalAccess(join) : null;
 			while (next < end) {
 				if (access != null) {
-					int stop = access.advance(join.row, batch, null, next, end);
+					int stop = access.advance(join.row, exclusions, batch, null, null, next, end);
 					if (stop < 0) {
 						break;
 					}
@@ -1002,7 +1048,7 @@ final class LmdbNativeLexicalCandidates {
 			for (int i = 0; i < batch.selectedCount; i++) {
 				row.cancellation.poll(i);
 				int stop = access == null || exclusions == null ? i
-						: access.advance(row, null, batch, i, batch.selectedCount);
+						: access.advance(row, exclusions, null, batch, null, i, batch.selectedCount);
 				if (stop > i) {
 					samples += stop - i;
 					if (stop - i >= SAMPLE) {
@@ -1244,7 +1290,7 @@ final class LmdbNativeLexicalCandidates {
 			if (posting == null || posting.profile.maximumIds() > copyLimit) {
 				return null;
 			}
-			double residual = LmdbNativeStaticPrior.DEFAULT.coefficient(Feature.INTERPRETED_ROW)
+			double residual = MembershipFilter.DirectoryCost.MEMBERSHIP.residualWork(row.source, predicate, probes)
 					+ LmdbNativeStaticPrior.DEFAULT.expected(NativeScalarCosts.additionalFilter(filter));
 			return sharedCost(posting, probes, probes, residual, false) < probes * residual
 					? copyShared(posting, predicate, row)

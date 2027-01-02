@@ -76,6 +76,49 @@ class LmdbSubjectBoundPostingWorkTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
+	@Test
+	void largeGlobalPostingScreensBoundDomainsWithoutMaterializingTheList(@TempDir File directory)
+			throws Exception {
+		var store = new LmdbStore(directory,
+				MappedPostingFixture.config(true).setInlineLiterals(false).setDirectAdjacencyBuildOnStart(false));
+		var repo = new SailRepository(store);
+		LmdbAdjacencyMemoryAccount account;
+		try (var writer = repo.getConnection()) {
+			var direct = store.getBackingStore().directAdjacencyStore();
+			account = direct.memoryAccount();
+			writer.begin();
+			for (int i = 0; i < 32768; i++) {
+				writer.add(SUBJECT, LABEL, VF.createLiteral("unrelated-" + i, "en"));
+			}
+			for (int i = 0; i < 8192; i++) {
+				writer.add(OTHER, LABEL, VF.createLiteral("ford-" + i, "en"));
+			}
+			writer.add(SUBJECT, LABEL, VF.createLiteral("ford-local", "en"));
+			writer.commit();
+			assertThat(direct.rebuildNowForTest()).isTrue();
+			direct.awaitCompactionForTest();
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			for (String route : List.of("irAggregate", "irAggregateInterpreted")) {
+				var query = (SailTupleQuery) writer.prepareTupleQuery(COUNT.replace("ford", "for"));
+				query.setBinding("s", SUBJECT);
+				query.setIncludeInferred(false);
+				query.setLmdbResultCacheRequested(false);
+				query.setForcedLmdbExecutionStrategy(route);
+				try (var rows = query.evaluate()) {
+					assertThat(rows.next().getValue("n").stringValue()).as(route).isEqualTo("1");
+					assertThat(rows.hasNext()).isFalse();
+				}
+				var root = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				assertThat(work(root, "lexicalPostingRejectsActual")).as(route).isEqualTo(32768);
+				assertThat(work(root, "lexicalCandidateScansActual")).as(route).isZero();
+				assertThat(work(root, "nativeIrValueFilterEvaluationsActual")).as(route).isOne();
+			}
+		} finally {
+			repo.shutDown();
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	private static void populate(RepositoryConnection db) {
 		db.begin();
 		for (int i = 0; i < 65_536; i++) {

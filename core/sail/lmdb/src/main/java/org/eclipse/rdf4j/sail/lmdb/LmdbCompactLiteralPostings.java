@@ -258,7 +258,14 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	// Zero retains a possible match. Minus one rejects just this ID. Otherwise the low
 	// 63 bits certify [rank, fence) before overlay exceptions. The sign bit
 	// marks a directory rejection for telemetry only.
+	record RegionalPair(GapScreen first, GapScreen second) {
+	}
+
 	interface GapScreen extends LongPredicate {
+		default RegionalPair split(LongPredicate reserve) {
+			return null;
+		}
+
 		long gap(long id, boolean range);
 
 		default void checkBinding() {
@@ -301,6 +308,29 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		if (driver == null) {
 			return null;
 		}
+		return screen(driver, directory, allowWholeFeature);
+	}
+
+	// A page consumer can intersect both lists without repeating window selection, walking the
+	// predicate or constructing a second membership index. Preserve the complete group mask on
+	// each side. A missing slice proves absence only before the caller clips visible corrections.
+	private RegionalPair splitLists(Probe driver, Slices directory, LongPredicate reserve) {
+		if (driver.size == 0 || driver.groups == 0 || driver.peerFeature < 0 && driver.peerSize == 0) {
+			return null;
+		}
+		int peer = driver.peerFeature;
+		int start = peer < 0 ? driver.peer : (int) packed[peer];
+		int size = peer < 0 ? driver.peerSize : (peer + 1 == features ? used : (int) packed[peer + 1]) - start;
+		if (start == driver.start || size == roots || !reserve.test(LmdbPostingGroupIntersection.BYTES + 1024L)) {
+			return null;
+		}
+		var left = new Probe(driver.start, driver.size, 0, 0, 0, driver.feature, -1, -1,
+				driver.groups, driver.size, driver.size);
+		var right = new Probe(start, size, 0, 0, 0, peer, -1, -1, driver.groups, size, size);
+		return new RegionalPair(screen(left, directory, false), screen(right, directory, false));
+	}
+
+	private GapScreen screen(Probe driver, Slices directory, boolean allowWholeFeature) {
 		int shift = strideShift();
 		var telemetry = LmdbRuntimeProperties.active().postingTelemetry;
 		// A single bound probe retains the complete driver, even with group cuts. A corrected
@@ -317,6 +347,11 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			private int successor;
 			private int previousGroup = -1;
 			private int localFeature;
+
+			@Override
+			public RegionalPair split(LongPredicate reserve) {
+				return splitLists(driver, directory, reserve);
+			}
 
 			// Presence was intersected over every mandatory gram. Compare resident
 			// slice lengths once per group run, without reading either list to price it.

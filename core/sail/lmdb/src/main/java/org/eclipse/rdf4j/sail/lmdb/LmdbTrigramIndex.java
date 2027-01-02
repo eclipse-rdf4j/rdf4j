@@ -1915,14 +1915,21 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		}
 		var windows = new SmallWindows(needle);
 		int best = -1;
+		int peer = -1;
 		int size = Integer.MAX_VALUE;
+		int peerSize = Integer.MAX_VALUE;
 		for (int position; (position = windows.next()) >= 0;) {
 			if (windows.size == 0) {
 				return null;
 			}
 			if (windows.size < size) {
+				peer = best;
+				peerSize = size;
 				best = position;
 				size = windows.size;
+			} else if (position != best && windows.size < peerSize) {
+				peer = position;
+				peerSize = windows.size;
 			}
 		}
 		if (local && digits != null && needle.length() >= digitWidth) {
@@ -1938,6 +1945,15 @@ final class LmdbTrigramIndex implements AutoCloseable {
 		if (!local) {
 			return null;
 		}
+		var first = shortScreen(best, size, reserve);
+		if (first == null || peer < 0 || peerSize > 4L * size) {
+			return first;
+		}
+		var second = shortScreen(peer, peerSize, reserve);
+		return second == null ? first : new PhysicalPair(first, second);
+	}
+
+	private PhysicalScreen shortScreen(int best, int size, LongPredicate reserve) {
 		var block = blocks[best >>> SHIFT];
 		int slot = best & (WIDTH - 1);
 		var list = block.postings[slot];
@@ -2118,15 +2134,18 @@ final class LmdbTrigramIndex implements AutoCloseable {
 	private static PhysicalScreen splicedExclusions(Posting driver, LongPredicate reserve) {
 		int count = 0;
 		long directory = 0;
+		boolean disjoint = true;
 		for (var part = driver; part != null; part = part.older) {
-			if (++count > 32 || !part.ordered()) {
+			if (++count > 32) {
 				return null;
 			}
 			directory += directoryBytes(part);
 			var older = part.older;
-			if (older != null && Long.compareUnsigned(older.id(older.size - 1), part.firstLocalId()) >= 0) {
-				return null;
-			}
+			disjoint &= part.ordered() && (older == null
+					|| Long.compareUnsigned(older.id(older.size - 1), part.firstLocalId()) < 0);
+		}
+		if (!disjoint) {
+			return unionScreens(driver, count, reserve);
 		}
 		if (!reserve.test(256L + 256L * count + directory)) {
 			return null;
@@ -2150,6 +2169,42 @@ final class LmdbTrigramIndex implements AutoCloseable {
 				}
 			}
 			return probes[low].excludedUntil(id, range);
+		};
+	}
+
+	// Worker chains may overlap after parallel construction. Each component must
+	// exclude the key and the shortest gap wins. A refusal abandons the whole
+	// union before any candidate can be removed.
+	private static PhysicalScreen unionScreens(Posting driver, int count, LongPredicate reserve) {
+		if (!reserve.test(128L + (long) count * Long.BYTES)) {
+			return null;
+		}
+		var parts = new PhysicalScreen[count];
+		for (var part = driver; part != null; part = part.older) {
+			LmdbLexicalIdSort.checkpoint();
+			if (part.ordered()) {
+				if (!reserve.test(256L + directoryBytes(part))) {
+					return null;
+				}
+				parts[--count] = segmentExclusions(part);
+			} else {
+				var tail = unorderedSuffix(part, reserve);
+				if (tail == null) {
+					return null;
+				}
+				parts[--count] = tail;
+			}
+		}
+		return (id, range) -> {
+			long limit = range ? Long.MAX_VALUE : -1;
+			for (var part : parts) {
+				long stop = part.excludedUntil(id, range);
+				if (stop == 0) {
+					return 0;
+				}
+				limit = Math.min(limit, stop);
+			}
+			return limit;
 		};
 	}
 

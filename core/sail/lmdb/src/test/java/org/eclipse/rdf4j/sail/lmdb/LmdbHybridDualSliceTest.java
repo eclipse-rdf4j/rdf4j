@@ -310,6 +310,37 @@ class LmdbHybridDualSliceTest {
 	}
 
 	@Test
+	void regionalCompactIntersectionPreservesUnknownsAndRepeatedWindows() {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		try (var base = CsfFragmentTestSupport.buildFragments(1,
+				List.of(b -> compactRows(b, 0, 1024), b -> compactRows(b, 1024, 1280)),
+				(nativeBytes, javaBytes) -> () -> {
+				}); var owner = LmdbCompactLiteralPostings.create(account, 1280)) {
+			for (int i = 0; i < 1280; i++) {
+				String text = i % 17 == 0 ? "barn" : i % 2 == 0 ? "bar" : "arn";
+				assertTrue(owner.add(compactId(i), text.toCharArray(), text.length()));
+			}
+			assertTrue(owner.seal());
+			var keys = base.keyDomain(0, PLANE_INCOMING_EXPLICIT);
+			owner.indexGroups(keys);
+			for (boolean lower : List.of(true, false)) {
+				var screen = owner.exclusions("barn", lower);
+				assertTrue(screen.split(bytes -> false) == null);
+				var pair = screen.split(bytes -> true);
+				for (int i = 0; i < 1280; i++) {
+					long id = compactId(i);
+					assertEquals(i % 17 != 0, pair.first().test(id) || pair.second().test(id));
+				}
+				// A key outside the original owner cannot be excluded on either side.
+				assertFalse(pair.first().test(compactId(1281)));
+				assertFalse(pair.second().test(compactId(1281)));
+				assertTrue(owner.exclusions("bar", lower).split(bytes -> true) == null);
+			}
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
+	@Test
 	void complementaryMissCarriesOnlyToTheNextPeerInTheSameGroup() {
 		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
 		var terms = new String[1665];

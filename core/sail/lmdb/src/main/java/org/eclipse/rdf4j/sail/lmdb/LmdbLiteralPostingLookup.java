@@ -39,17 +39,17 @@ public final class LmdbLiteralPostingLookup {
 
 	/** The pinned query owns any accepted directory growth until its membership screen closes. */
 	public static LongPredicate exclusions(NativeAdjacency view, String needle, boolean lower, LongPredicate reserve) {
-		return exclusions(view, needle, lower, reserve, false);
+		return exclusions(view, needle, lower, reserve, false, null);
 	}
 
 	/** The join can fund a rank window over preserved keys even when visible weights have changed. */
 	public static LongPredicate joinedExclusions(NativeAdjacency view, String needle, boolean lower,
 			LongPredicate reserve) {
-		return exclusions(view, needle, lower, reserve, true);
+		return exclusions(view, needle, lower, reserve, true, null);
 	}
 
 	private static LongPredicate exclusions(NativeAdjacency view, String needle, boolean lower,
-			LongPredicate reserve, boolean joined) {
+			LongPredicate reserve, boolean joined, Runnable checkpoint) {
 		if (!(view instanceof LmdbObjectSummaryAdjacency local)
 				|| local.plane != LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
 			return null;
@@ -158,19 +158,33 @@ public final class LmdbLiteralPostingLookup {
 				&& facts.pages == keys.pageCount()
 				&& (changes != null || facts.known == facts.pages && facts.literals == facts.pages)
 				&& (touched != null || local.lexicalKeys() == keys || joined && physicalKeys && reserve.test(128L))) {
-			return owner.compactPostings().buffered(new LmdbCompactLiteralPostings.GapScreen() {
-				@Override
-				public long gap(long id, boolean range) {
-					return checked.reject(id, range);
+			var compact = owner.compactPostings();
+			if (checkpoint != null) {
+				var sides = ((LmdbCompactLiteralPostings.GapScreen) screen).split(reserve);
+				if (sides != null) {
+					var first = buffered(compact, checked.withScreen(sides.first()), reserve);
+					var second = buffered(compact, checked.withScreen(sides.second()), reserve);
+					return new Regional(checked, null, LmdbPostingGroupIntersection.pages(first, second, checkpoint));
 				}
-
-				@Override
-				public void checkBinding() {
-					checked.checkBinding();
-				}
-			}, reserve, changes, touched);
+			}
+			return buffered(compact, checked, reserve);
 		}
 		return checked;
+	}
+
+	private static LongPredicate buffered(LmdbCompactLiteralPostings compact, ScopedScreen checked,
+			LongPredicate reserve) {
+		return compact.buffered(new LmdbCompactLiteralPostings.GapScreen() {
+			@Override
+			public long gap(long id, boolean range) {
+				return checked.reject(id, range);
+			}
+
+			@Override
+			public void checkBinding() {
+				checked.checkBinding();
+			}
+		}, reserve, checked.changes, checked.touched);
 	}
 
 	// Apply exactly the same scope and correction rules to point and batch access.
@@ -294,9 +308,9 @@ public final class LmdbLiteralPostingLookup {
 		if (!reserve.test(1024)) {
 			return null;
 		}
-		var screen = exclusions(view, needle, lower, reserve);
-		if (screen == null) {
-			return null;
+		var screen = exclusions(view, needle, lower, reserve, false, checkpoint);
+		if (screen == null || screen instanceof Regional) {
+			return screen;
 		}
 		if (screen instanceof ScopedScreen scoped && scoped.screen instanceof LmdbTrigramIndex.PhysicalPair pair
 				&& reserve.test(LmdbPostingGroupIntersection.BYTES)) {
