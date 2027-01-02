@@ -1330,16 +1330,21 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			charge.adjustTo(retained);
 		}
 		int out = 1;
+		int groups = 1;
 		for (int i = 1; i < used; i++) {
 			if ((i & 4095) == 0 && Thread.currentThread().isInterrupted()) {
 				return interruptedSeal();
 			}
-			if (entries[i] != entries[out - 1]) {
+			int difference = entries[i] ^ entries[out - 1];
+			if (difference != 0) {
+				if ((difference & ~ordinalMask) != 0) {
+					groups++;
+				}
 				entries[out++] = entries[i];
 			}
 		}
 		used = out;
-		packRanks(null);
+		packRanks(null, groups);
 		if (Thread.currentThread().isInterrupted()) {
 			return interruptedSeal();
 		}
@@ -1447,25 +1452,13 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 	}
 
 	// Optional before publication. A refusal leaves the complete sorted posting intact.
-	private void packRanks(LmdbAdjacencyMemoryAccount restoring) {
+	private void packRanks(LmdbAdjacencyMemoryAccount restoring, int groups) {
 		int width = Integer.SIZE - Integer.numberOfLeadingZeros(roots - 1);
 		long words = ((long) used * width + 63) >>> 6;
-		int groups = 0;
-		int previous = -1;
-		for (int i = 0; i < used; i++) {
-			if ((i & 4095) == 0 && Thread.currentThread().isInterrupted()) {
-				return;
-			}
-			int feature = entries[i] & ~ordinalMask;
-			if (feature != previous) {
-				previous = feature;
-				groups++;
-				if (32 + (words + groups) * Long.BYTES >= (long) used * Integer.BYTES) {
-					return;
-				}
-			}
-		}
 		long growth = 32 + (words + groups) * Long.BYTES;
+		if (growth >= (long) used * Integer.BYTES) {
+			return;
+		}
 		try (var scratch = restoring == null ? null : restoring.tryReserveLexicalScratch(growth)) {
 			long before = charge.bytes();
 			if ((restoring != null && scratch == null) || !charge.tryGrowSearchHeap(growth)) {
@@ -1474,7 +1467,7 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 			try {
 				long[] target = new long[Math.toIntExact(words + groups)];
 				int group = 0;
-				previous = -1;
+				int previous = -1;
 				for (int i = 0; i < used; i++) {
 					if ((i & 4095) == 0 && Thread.currentThread().isInterrupted()) {
 						return;
@@ -1857,32 +1850,39 @@ final class LmdbCompactLiteralPostings implements AutoCloseable {
 		}
 		LmdbSnapshotCodec.admit(restored != null);
 		try {
+			// Allocation is exact for restored owners. Read straight into the unpublished columns,
+			// preserving the section reader's boundary checks even for unaligned corrections.
+			in.readWords(restored.ids);
 			for (int i = 0; i < roots; i++) {
 				if ((i & 255) == 0) {
 					LmdbSnapshotCodec.checkCancelled();
 				}
-				long id = in.readLong();
+				long id = restored.ids[i];
 				LmdbSnapshotCodec.check(supported(id) && (i == 0 || restored.ids[i - 1] < id)
 						&& (!correction || pair || changes.keyAt(i) == id));
 				restored.dictionaryBacked |= ValueIds.isLiteralReference(id);
-				restored.ids[restored.roots++] = id;
 			}
+			restored.roots = roots;
 			var ranks = capture == null || changes == null ? null
 					: capture.restore(slot, restored, domain.keyCount(), changes);
 			LmdbSnapshotCodec
 					.check(restored.dictionaryBacked && (correction || restored.matchesDomain(domain, changes, ranks)));
+			in.readInts(restored.entries);
 			int previous = -1;
+			int groups = 0;
 			for (int i = 0; i < events; i++) {
 				if ((i & 4095) == 0) {
 					LmdbSnapshotCodec.checkCancelled();
 				}
-				int entry = in.readInt();
+				int entry = restored.entries[i];
 				LmdbSnapshotCodec.check(entry > previous && (entry & ordinalMask) < roots);
-				restored.entries[i] = entry;
+				if (((entry ^ previous) & ~ordinalMask) != 0) {
+					groups++;
+				}
 				previous = entry;
 			}
 			restored.used = events;
-			restored.packRanks(account);
+			restored.packRanks(account, groups);
 			LmdbSnapshotCodec.checkCancelled();
 			restored.sealed = true;
 			return restored;

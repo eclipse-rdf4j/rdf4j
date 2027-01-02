@@ -36,6 +36,34 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbSnapshotSectionMapTest {
+	@Test
+	void partialColumnLeavesBothNeighborsAndFollowingFieldIntact() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		var descriptor = new ByteArrayOutputStream();
+		try (var out = new LmdbSnapshotOutput(descriptor, new ByteArrayOutputStream());
+				var writer = new LmdbSnapshotSection.Writer(out, account, 7)) {
+			writer.writePostings(section -> {
+				section.write(new byte[65533]);
+				section.writeLong(Long.MIN_VALUE);
+				section.writeLong(77);
+				section.writeLong(100);
+			});
+		}
+		try (var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), null);
+				var reader = new LmdbSnapshotSection.Reader(in, account, 7)) {
+			reader.read(section -> {
+				section.skipNBytes(65533);
+				long[] words = { 1, 2, 3, 4 };
+				assertThrows(IndexOutOfBoundsException.class, () -> section.readWords(words, 2, 3));
+				section.readWords(words, 1, 2);
+				assertArrayEquals(new long[] { 1, Long.MIN_VALUE, 77, 4 }, words);
+				assertEquals(100, section.readLong());
+			});
+			assertEquals(1, in.restore.bulkDescriptorWords);
+		}
+		assertEquals(0, account.totalChargedBytes());
+	}
+
 	@ParameterizedTest
 	@ValueSource(ints = { 0, 1, 2, 3, 4, 5, 6, 7 })
 	void postingDirectoriesCrossChunksWithoutConsumingTheNextOwner(int prefix) throws IOException {

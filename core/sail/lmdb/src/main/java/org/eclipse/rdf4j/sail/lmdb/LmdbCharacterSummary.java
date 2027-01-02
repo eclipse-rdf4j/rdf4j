@@ -172,9 +172,7 @@ sealed class LmdbCharacterSummary implements AutoCloseable {
 			result.firstLiteral = -1;
 			result.length = in.readLong();
 			result.mixedRoots = in.readInt();
-			for (int i = 0; i < ADDITIVE; i++) {
-				result.sums[i] = in.readLong();
-			}
+			in.readWords(result.sums, 0, ADDITIVE);
 			if (in.readBoolean()) {
 				LmdbSnapshotCodec.check(in.postings != null);
 				if (in.declinePostings()) {

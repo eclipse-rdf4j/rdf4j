@@ -1646,18 +1646,20 @@ final class LmdbPageSummaries implements AutoCloseable {
 		if (count != 0) {
 			LmdbSnapshotCodec.check(!LmdbAdjacencyPlane.isOutgoing(slot % 4));
 			var prefixes = allocatePrefixes(p, count);
+			if (prefixes != null) {
+				in.readWords(prefixes.data);
+			}
 			long last = -1;
 			for (int i = 0; i < count; i++) {
-				long end = in.readLong();
+				if ((i & 4095) == 0) {
+					LmdbSnapshotCodec.checkCancelled();
+				}
+				long end = prefixes == null ? in.readLong() : prefixes.data[i * Prefixes.STRIDE];
 				LmdbSnapshotCodec.check(end > last && end < pages);
 				last = end;
-				if (prefixes != null) {
-					prefixes.data[i * Prefixes.STRIDE] = end;
-				}
-				for (int j = 1; j < Prefixes.STRIDE; j++) {
-					long word = in.readLong();
-					if (prefixes != null) {
-						prefixes.data[i * Prefixes.STRIDE + j] = word;
+				if (prefixes == null) {
+					for (int j = 1; j < Prefixes.STRIDE; j++) {
+						in.readLong();
 					}
 				}
 			}

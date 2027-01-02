@@ -25,6 +25,7 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -217,8 +218,8 @@ public final class LmdbSnapshotInput extends DataInputStream {
 
 		abstract boolean ensureAvailable() throws IOException;
 
-		final int copyWords(long[] target, int at) throws IOException {
-			int count = ensureAvailable() ? Math.min(target.length - at, (end - offset) / Long.BYTES) : 0;
+		final int copyWords(long[] target, int at, int limit) throws IOException {
+			int count = ensureAvailable() ? Math.min(limit - at, (end - offset) / Long.BYTES) : 0;
 			if (count > 0) {
 				MemorySegment.copy(data, WORD, offset, target, at, count);
 				offset += count * Long.BYTES;
@@ -247,6 +248,9 @@ public final class LmdbSnapshotInput extends DataInputStream {
 					continue;
 				}
 			}
+			if ((at & 4095) == 0) {
+				LmdbSnapshotCodec.checkCancelled();
+			}
 			target[at++] = readInt();
 		}
 	}
@@ -254,11 +258,17 @@ public final class LmdbSnapshotInput extends DataInputStream {
 	/** Read a complete descriptor column, including CSF membership and page-start bitmaps. */
 	@InternalUseOnly
 	public void readWords(long[] target) throws IOException {
-		int at = 0;
+		readWords(target, 0, target.length);
+	}
+
+	void readWords(long[] target, int offset, int length) throws IOException {
+		Objects.checkFromIndexSize(offset, length, target.length);
+		int limit = offset + length;
+		int at = offset;
 		if (in instanceof BufferedDescriptor frames) {
-			while (at < target.length) {
+			while (at < limit) {
 				LmdbSnapshotCodec.checkCancelled();
-				int count = frames.copyWords(target, at);
+				int count = frames.copyWords(target, at, limit);
 				if (count == 0) {
 					target[at++] = readLong();
 				} else {
@@ -267,8 +277,8 @@ public final class LmdbSnapshotInput extends DataInputStream {
 				}
 			}
 		} else {
-			while (at < target.length) {
-				if ((at & 16383) == 0) {
+			while (at < limit) {
+				if (((at - offset) & 16383) == 0) {
 					LmdbSnapshotCodec.checkCancelled();
 				}
 				target[at++] = readLong();

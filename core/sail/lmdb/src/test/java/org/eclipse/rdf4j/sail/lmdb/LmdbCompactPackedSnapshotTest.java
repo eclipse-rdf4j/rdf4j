@@ -225,6 +225,39 @@ class LmdbCompactPackedSnapshotTest {
 	}
 
 	@Test
+	void bulkRestoreValidatesSplitColumnsAndPreservesFollowingOwner() throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(128L << 20);
+		byte[] canonical = canonicalBytes();
+		var descriptor = new ByteArrayOutputStream();
+		try (var out = new LmdbSnapshotOutput(descriptor, new ByteArrayOutputStream());
+				var writer = new LmdbSnapshotSection.Writer(out, account, 7)) {
+			writer.writePostings(section -> {
+				section.writeByte(1);
+				section.write(canonical);
+			});
+			writer.writePostings(section -> section.writeInt(42));
+		}
+		try (var index = indexFixture();
+				var in = new LmdbSnapshotInput(new ByteArrayInputStream(descriptor.toByteArray()), null);
+				var reader = new LmdbSnapshotSection.Reader(in, account, 7)) {
+			reader.read(section -> {
+				assertEquals(1, section.readUnsignedByte());
+				try (var owner = LmdbCompactLiteralPostings.readSnapshot(section, account, index.keyDomain(0, 1),
+						null)) {
+					assertThat(snapshot(owner)).isEqualTo(canonical);
+					assertThat(owner.bytes()).isLessThan(FLAT);
+				}
+			});
+			// A single element can straddle each 64 KiB section boundary.
+			assertThat(in.restore.bulkDescriptorWords).isBetween(ROOTS - 10L, (long) ROOTS);
+			assertThat(in.restore.bulkDescriptorInts).isBetween(ROOTS - 5L, (long) ROOTS);
+			reader.read(section -> assertEquals(42, section.readInt()));
+			assertEquals(-1, in.read());
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
 	void canonicalEntriesSurvivePackingAndRefusedConversion() throws IOException {
 		byte[] canonical = canonicalBytes();
 		var build = new LmdbAdjacencyMemoryAccount(64L << 20);

@@ -21,12 +21,17 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.KeyDomain;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestReporter;
+import org.junit.jupiter.api.io.TempDir;
 
 class LmdbScalarShardSnapshotTest {
 	// Same high byte, last 12-bit slice and last group slice. Only the shard hash separates these.
@@ -99,6 +104,82 @@ class LmdbScalarShardSnapshotTest {
 		byte[] current = image();
 		assertThat(write(false)).containsExactly(current);
 		assertThat(restore(current, LIMIT, true, true)).isGreaterThan(1024);
+	}
+
+	@Test
+	void verifiedShardColumnUsesBulkWordsOnlyWhenAdmitted(@TempDir Path root) throws IOException {
+		long full = restore(image(), LIMIT, true, true);
+		for (long budget : new long[] { full, full - 1 }) {
+			var work = new LmdbSnapshotInput.RestoreWork();
+			assertThat(readFrame(root, image(), budget, work)).isEqualTo(budget == full ? 32 : 0);
+			// Both page blocks are mandatory. Each admitted shard adds its end and 68 scalar mask words.
+			assertThat(work.bulkDescriptorWords).isEqualTo(64 * 12 + (budget == full ? 2 * 69 : 0));
+			assertThatIOException().isThrownBy(() -> readFrame(root, image(63, 63), budget,
+					new LmdbSnapshotInput.RestoreWork())).withMessageContaining("incompatible");
+			assertThatIOException().isThrownBy(() -> readFrame(root, image(31, 62), budget,
+					new LmdbSnapshotInput.RestoreWork())).withMessageContaining("incompatible");
+		}
+	}
+
+	private static int readFrame(Path root, byte[] bytes, long budget, LmdbSnapshotInput.RestoreWork work)
+			throws IOException {
+		var account = new LmdbAdjacencyMemoryAccount(budget);
+		var files = new LmdbSnapshotFiles(root, account);
+		var frame = root.resolve("descriptor");
+		var expected = writeFrame(frame, bytes);
+		try (var channel = FileChannel.open(frame);
+				var input = new LmdbSnapshotInput(files.new FrameReader(channel, expected, work, false, account),
+						null, null, work);
+				var table = LmdbPageSummaries.readSnapshot(input, base(), account)) {
+			assertThat(input.read()).isEqualTo(-1);
+			assertThat(table.plane(1).prefixGap(0, LEFT, 64)).isZero();
+			assertThat(table.plane(1).prefixGap(32, RIGHT, 32)).isZero();
+			return table.plane(1).prefixGap(0, RIGHT, 64);
+		} finally {
+			assertThat(account.totalChargedBytes()).isZero();
+			assertThat(account.highWaterBytes()).isLessThanOrEqualTo(budget);
+		}
+	}
+
+	private static byte[] writeFrame(Path frame, byte[] bytes) throws IOException {
+		var digest = LmdbSnapshotCodec.sha256();
+		var hash = digest.digest(bytes);
+		Files.write(frame, ByteBuffer.allocate(bytes.length + hash.length).put(bytes).put(hash).array());
+		return digest.digest(hash);
+	}
+
+	@Test
+	void verifiedCharacterColumnStopsBeforeLearnedTail(@TempDir Path root) throws IOException {
+		int additive = 128 * 5;
+		var bytes = ByteBuffer.allocate(20 + additive * Long.BYTES + 1 + Long.BYTES);
+		bytes.putLong(1000).putLong(2000).putInt(0);
+		for (int i = 0; i < additive; i++) {
+			bytes.putLong(i + 1);
+		}
+		bytes.put((byte) 0).putLong(12345);
+		var frame = root.resolve("descriptor");
+		var expected = writeFrame(frame, bytes.array());
+		var account = new LmdbAdjacencyMemoryAccount(LIMIT);
+		var files = new LmdbSnapshotFiles(root, account);
+		var work = new LmdbSnapshotInput.RestoreWork();
+		try (var channel = FileChannel.open(frame);
+				var input = new LmdbSnapshotInput(files.new FrameReader(channel, expected, work, false, account),
+						null, null, work);
+				var summary = LmdbCharacterSummary.readSnapshot(input, account)) {
+			assertThat(work.bulkDescriptorWords).isEqualTo(additive);
+			assertThat(input.readLong()).isEqualTo(12345);
+			assertThat(input.read()).isEqualTo(-1);
+			assertThat(summary.trigram(7)).isEqualTo(-1);
+			summary.learnTrigram(7, 5);
+			assertThat(summary.trigram(7)).isEqualTo(5);
+			var copy = new ByteArrayOutputStream();
+			try (var out = new LmdbSnapshotOutput(copy, OutputStream.nullOutputStream())) {
+				summary.writeSnapshot(out);
+				out.writeLong(12345);
+			}
+			assertThat(copy.toByteArray()).containsExactly(bytes.array());
+		}
+		assertThat(account.totalChargedBytes()).isZero();
 	}
 
 	@Test
@@ -216,6 +297,10 @@ class LmdbScalarShardSnapshotTest {
 
 	// Independent descriptor with two short literal groups, two shards and a plane alias.
 	private static byte[] image() throws IOException {
+		return image(31, 63);
+	}
+
+	private static byte[] image(long firstEnd, long lastEnd) throws IOException {
 		var bytes = new ByteArrayOutputStream();
 		try (var out = new DataOutputStream(bytes)) {
 			out.writeLong(0);
@@ -241,7 +326,7 @@ class LmdbScalarShardSnapshotTest {
 			}
 			out.writeInt(2);
 			for (int point : new int[] { LEFT, RIGHT }) {
-				out.writeLong(point == LEFT ? 31 : 63);
+				out.writeLong(point == LEFT ? firstEnd : lastEnd);
 				out.writeLong(128);
 				out.writeLong(0);
 				out.writeLong(0);
