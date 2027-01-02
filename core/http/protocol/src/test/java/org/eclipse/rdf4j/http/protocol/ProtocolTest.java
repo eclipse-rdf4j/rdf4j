@@ -19,6 +19,7 @@ import static org.eclipse.rdf4j.http.protocol.Protocol.PROTOCOL;
 import static org.eclipse.rdf4j.http.protocol.Protocol.REPOSITORIES;
 import static org.eclipse.rdf4j.http.protocol.Protocol.getConfigLocation;
 import static org.eclipse.rdf4j.http.protocol.Protocol.getContextsLocation;
+import static org.eclipse.rdf4j.http.protocol.Protocol.getNamespacePrefixLocation;
 import static org.eclipse.rdf4j.http.protocol.Protocol.getNamespacesLocation;
 import static org.eclipse.rdf4j.http.protocol.Protocol.getProtocolLocation;
 import static org.eclipse.rdf4j.http.protocol.Protocol.getRepositoriesLocation;
@@ -27,9 +28,15 @@ import static org.eclipse.rdf4j.http.protocol.Protocol.getRepositoryID;
 import static org.eclipse.rdf4j.http.protocol.Protocol.getRepositoryLocation;
 import static org.eclipse.rdf4j.http.protocol.Protocol.getServerLocation;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.fail;
+
+import java.net.URI;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
@@ -106,6 +113,23 @@ public class ProtocolTest {
 	public void testGetNamespacesLocation() {
 		String result = getNamespacesLocation(repositoryLocation);
 		assertEquals(result, repositoryLocation + "/" + NAMESPACES);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "..", "../statements", "../../../repositories/other/statements", "sub/prefix",
+			"prefix?action=DELETE", "prefix#fragment", "prefix with space", "préfixe" })
+	public void aNamespacePrefixAddressesOnlyItsOwnNamespaceResource(String prefix) {
+		URI location = URI.create(getNamespacePrefixLocation(repositoryLocation, prefix));
+		String namespacesPath = URI.create(getNamespacesLocation(repositoryLocation)).getRawPath() + "/";
+
+		assertNull(location.getRawQuery(), "prefix added a query string: " + location);
+		assertNull(location.getRawFragment(), "prefix added a fragment: " + location);
+		assertEquals(location, location.normalize(), "prefix added a dot segment: " + location);
+		assertEquals(namespacesPath, location.getRawPath().substring(0, namespacesPath.length()));
+
+		String segment = location.getRawPath().substring(namespacesPath.length());
+		assertFalse(segment.contains("/"), "prefix added a path segment: " + location);
+		assertEquals(prefix, URLDecoder.decode(segment, StandardCharsets.UTF_8));
 	}
 
 	@Test
