@@ -4333,6 +4333,11 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		private volatile ObservedScanBuffer<T> observedScanBuffer;
 		/** The number of observed read activations of this iteration that are currently open on the calling thread. */
 		private int openObservedReads;
+		// Capture the iteration only. Replay can replace its delegate between calls. A repository pull,
+		// when present, belongs to one call and must never be retained by the iteration.
+		private final ReadOperation<Boolean> checkAvailable = availabilityOperation(true);
+		private final ReadOperation<Boolean> checkRepositoryAvailable = availabilityOperation(false);
+		private final ReadOperation<T> takeNext = nextOperation(null);
 		/** The activation that {@link #pullRepositoryRow()} opens for each row; only its pull thread touches it. */
 		private ObservedRead repositoryRead;
 		/** The activation reused by calls that have this result to themselves; see {@link #exclusiveObservedRead()}. */
@@ -4392,16 +4397,8 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 					return true;
 				}
 				SourcePull pull = repositorySourcePull();
-				boolean hasNext = trackedCall(() -> {
-					if (rowPrefetched) {
-						return true;
-					}
-					boolean available = currentDelegate().hasNext();
-					if (available && pull == null && openObservedReads > 0) {
-						prefetchRow();
-					}
-					return available;
-				}, pull == null ? null : pull.claimAvailability(), null);
+				boolean hasNext = pull == null ? trackedCall(checkAvailable, null, null)
+						: trackedCall(checkRepositoryAvailable, pull.claimAvailability(), null);
 				if (!hasNext) {
 					close();
 				}
@@ -4443,8 +4440,8 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 					protectRawRow(row);
 					return row;
 				}
-				return trackedCall(() -> rowPrefetched ? takePrefetchedRow() : pullAndProtectRow(pull), null,
-						pull == null ? null : pull.takeRead());
+				return pull == null ? trackedCall(takeNext, null, null)
+						: trackedCall(nextOperation(pull), null, pull.takeRead());
 			} catch (NoSuchElementException failure) {
 				close();
 				throw failure;
@@ -4453,6 +4450,23 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				throw queryResult ? new QueryEvaluationException("Unable to read from an LMDB iteration", failure)
 						: failure;
 			}
+		}
+
+		private ReadOperation<Boolean> availabilityOperation(boolean allowPrefetch) {
+			return () -> {
+				if (rowPrefetched) {
+					return true;
+				}
+				boolean available = currentDelegate().hasNext();
+				if (available && allowPrefetch && openObservedReads > 0) {
+					prefetchRow();
+				}
+				return available;
+			};
+		}
+
+		private ReadOperation<T> nextOperation(SourcePull pull) {
+			return () -> rowPrefetched ? takePrefetchedRow() : pullAndProtectRow(pull);
 		}
 
 		private ReadThreadRegistration directPullThread(QueryValueCaptureIteration capture) {
