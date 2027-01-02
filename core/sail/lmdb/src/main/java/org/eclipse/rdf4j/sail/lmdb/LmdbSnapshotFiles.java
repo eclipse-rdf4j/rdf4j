@@ -366,6 +366,7 @@ final class LmdbSnapshotFiles {
 		boolean refusedCompact;
 		boolean refusedRanks;
 		boolean freshParent;
+		boolean freshPrimary;
 		boolean omittedFoldedOwner;
 		LmdbRoutingResidency lexical;
 		long descriptorBytes;
@@ -1088,7 +1089,7 @@ final class LmdbSnapshotFiles {
 			this.work = work;
 			destination = disk.output(file.channel);
 			payload = file.role == Role.PAYLOAD || file.role == Role.POSTINGS;
-			matching = file.previous != null && file.role == Role.PAYLOAD;
+			matching = !work.freshPrimary && file.previous != null && file.role == Role.PAYLOAD;
 			size = file.cloned ? file.channel.size() : matching ? Files.size(file.target) : 0;
 			source = file.cloned ? file.channel : matching ? open(file.target) : null;
 		}

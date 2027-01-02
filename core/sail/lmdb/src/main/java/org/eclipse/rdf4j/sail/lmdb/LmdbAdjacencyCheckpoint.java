@@ -522,12 +522,15 @@ final class LmdbAdjacencyCheckpoint {
 		if (journal != null && (journal.size() == 0 || journal.size() < maxBytes / 2)) {
 			return null;
 		}
+		// Capture lineage before discard clears the previous seal. Recycled dictionary
+		// IDs can yield identical physical rows in an unrelated generation.
+		boolean freshPrimary = descriptorDigest == null;
 		discard();
 		started = true;
 		lastStart = now;
 		var pending = new LmdbSnapshotJournal(account, confirmed, maxBytes);
 		journal = pending;
-		return () -> schedule(base, pending, null);
+		return () -> schedule(base, pending, null, freshPrimary);
 	}
 
 	// Revision zero is local to this open. The native pair may already contain earlier commits.
@@ -542,11 +545,12 @@ final class LmdbAdjacencyCheckpoint {
 	synchronized void recoveredPostings(LmdbInMemoryAdjacencyIndex base) {
 		// Repair can serve this reader, but must not replace ranks it could not afford to load.
 		if (needsPostings(base) && (recovered == null || !recovered.refusedRanks)) {
-			schedule(base, journal, descriptorDigest);
+			schedule(base, journal, descriptorDigest, false);
 		}
 	}
 
-	private synchronized void schedule(LmdbInMemoryAdjacencyIndex base, LmdbSnapshotJournal pending, byte[] parent) {
+	private synchronized void schedule(LmdbInMemoryAdjacencyIndex base, LmdbSnapshotJournal pending, byte[] parent,
+			boolean freshPrimary) {
 		if (stopping || !files.descriptorIntact() || pending != journal || writer != null
 				|| Thread.currentThread().isInterrupted() || !base.tryRetain()) {
 			return;
@@ -556,7 +560,7 @@ final class LmdbAdjacencyCheckpoint {
 			writer = Thread.ofPlatform()
 					.daemon()
 					.name("lmdb-adjacency-checkpoint")
-					.start(() -> save(base, pending, parent, preserveCompact));
+					.start(() -> save(base, pending, parent, preserveCompact, freshPrimary));
 		} catch (RuntimeException | Error failure) {
 			base.close();
 			discard();
@@ -728,7 +732,7 @@ final class LmdbAdjacencyCheckpoint {
 	}
 
 	private void save(LmdbInMemoryAdjacencyIndex base, LmdbSnapshotJournal pending, byte[] parent,
-			boolean preserveCompact) {
+			boolean preserveCompact, boolean freshPrimary) {
 		long start = System.nanoTime();
 		byte[] written = null;
 		byte[] compact = null;
@@ -758,6 +762,7 @@ final class LmdbAdjacencyCheckpoint {
 						work.copiedPrefixBytes);
 				return;
 			}
+			work.freshPrimary = freshPrimary;
 			written = files.saveCurrent(base, configuration, work);
 			boolean complete = true;
 			if (base.summaries() != null
@@ -878,7 +883,7 @@ final class LmdbAdjacencyCheckpoint {
 				|| recovered != null && recovered.refusedRanks || !values.allowsAdjacencyCheckpoint()) {
 			throw new IllegalStateException("Expected a complete restored checkpoint without pending changes");
 		}
-		schedule(base, journal, null);
+		schedule(base, journal, null, false);
 		if (writer == null) {
 			throw new IllegalStateException("Could not pin the restored checkpoint");
 		}
