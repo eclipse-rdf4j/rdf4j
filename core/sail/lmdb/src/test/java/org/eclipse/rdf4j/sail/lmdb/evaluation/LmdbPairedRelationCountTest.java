@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -36,6 +37,45 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 class LmdbPairedRelationCountTest {
 	private static final int ROOTS = 8194;
 	private static final String PREFIX = "PREFIX : <urn:pair:> SELECT (COUNT(*) AS ?n) WHERE { ";
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "2")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "2")
+	void skipsGapsBetweenSparsePairedRoots(@TempDir File directory) {
+		var store = new LmdbStore(directory, new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var sparse = vf.createIRI("urn:pair:sparse");
+			var dense = vf.createIRI("urn:pair:dense");
+			connection.begin();
+			for (int i = 0; i < ROOTS; i++) {
+				var s = vf.createIRI("urn:pair:s" + i);
+				var o = vf.createIRI("urn:pair:o" + i);
+				connection.add(s, dense, o);
+				if (i % 2048 == 0) {
+					connection.add(s, sparse, o);
+				}
+			}
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			for (String body : List.of("?s :sparse ?o . ?s :dense ?o", "?s :dense ?o . ?s :sparse ?o")) {
+				var query = check(connection, body, 5, LmdbNativeStructuralCount.SERIAL);
+				String plan = query.explain(Explanation.Level.Telemetry).toJson();
+				var keys = Pattern.compile("\"structuralCountWeightedRunKeysActual\"\\s*:\\s*(\\d+)")
+						.matcher(plan);
+				assertThat(keys.find()).as(plan).isTrue();
+				assertThat(Long.parseLong(keys.group(1))).isBetween(10L, 5L * (256 + 2));
+				assertThat(plan).containsPattern("\"structuralCountWeightedSeeksActual\"\\s*:\\s*[1-5]\\b");
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
 
 	@Test
 	@ResourceLock(Resources.SYSTEM_PROPERTIES)
@@ -228,6 +268,7 @@ class LmdbPairedRelationCountTest {
 					var weighted = check(connection, "?s :one ?o . ?s :a ?o", 2L * ROOTS, route);
 					assertThat(weighted.explain(Explanation.Level.Telemetry).toJson())
 							.containsPattern("\"structuralCountWeightedRunKeysActual\"\\s*:\\s*16388\\b")
+							.containsPattern("\"structuralCountWeightedSeeksActual\"\\s*:\\s*0\\b")
 							.containsPattern("\"structuralCountWeightedNeighborReadsActual\"\\s*:\\s*24582\\b")
 							.containsPattern("\"structuralCountWeightedFiberEntriesActual\"\\s*:\\s*0\\b");
 					// Equal subject and object histograms, but no identical (subject, object) pair.

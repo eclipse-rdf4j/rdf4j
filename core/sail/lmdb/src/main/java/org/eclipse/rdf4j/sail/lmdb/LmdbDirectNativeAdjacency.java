@@ -26,6 +26,7 @@ import java.util.function.LongPredicate;
 import java.util.function.LongUnaryOperator;
 import java.util.function.ToIntFunction;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.Charge;
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
@@ -1063,6 +1064,12 @@ final class LmdbDirectNativeAdjacency extends LmdbObjectSummaryAdjacency {
 		}
 		return LmdbAdjacencyRunCodec.copy(contexts, runCursor, runOffset, copied, neighborTarget, neighborOffset,
 				contextTarget, contextOffset);
+	}
+
+	@Override
+	@InternalUseOnly
+	public boolean supportsKeyWindowSeek() {
+		return true;
 	}
 
 	@Override

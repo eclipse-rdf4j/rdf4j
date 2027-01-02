@@ -1209,6 +1209,7 @@ record LmdbNativeStructuralCount(List<LmdbNativeStructuralPlan.Leaf> leaves, Jan
 							: "structuralCountMixedTagReplaysActual", entries.mixedTagReplays);
 				}
 				if (weighted != null) {
+					LmdbNativeExplain.addObservedMetric(target, "structuralCountWeightedSeeksActual", weighted.seeks);
 					LmdbNativeExplain.addObservedMetric(target, "structuralCountWeightedRunKeysActual",
 							weighted.runKeys);
 					LmdbNativeExplain.addObservedMetric(target, "structuralCountWeightedProbesActual", weighted.probes);

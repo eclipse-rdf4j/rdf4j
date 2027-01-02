@@ -35,12 +35,14 @@ public final class WeightedTreeCursor implements AutoCloseable {
 	// page cursors and counters. These are logical cursor reads, not page faults or unique IDs.
 	static final class Work {
 		long runKeys;
+		long seeks;
 		long probes;
 		long neighborReads;
 		long fiberEntries;
 	}
 
 	private KeyRunCursor roots;
+	private long rangeEnd;
 	private long current;
 	private long handle;
 	private long size;
@@ -82,6 +84,7 @@ public final class WeightedTreeCursor implements AutoCloseable {
 		close();
 		long from = lower == 0L ? 0L : view.lowerBoundKeyOrdinal(lower);
 		long to = upper == -1L ? view.keyCount() : view.lowerBoundKeyOrdinal(upper);
+		rangeEnd = to;
 		roots = cancellationPoll == null ? view.openKeyRunCursor(from, to)
 				: view.openKeyRunCursor(from, to, cancellationPoll);
 		current = 0;
@@ -329,8 +332,8 @@ public final class WeightedTreeCursor implements AutoCloseable {
 			batch.index = batch.limit = 0;
 		}
 		if (roots != null) {
-			while (Long.compareUnsigned(current, key) < 0) {
-				advance();
+			if (Long.compareUnsigned(current, key) < 0 && Long.compareUnsigned(advance(), key) < 0) {
+				catchUp(key);
 			}
 			return size = current == key ? roots.runSize() : 0L;
 		}
@@ -342,6 +345,39 @@ public final class WeightedTreeCursor implements AutoCloseable {
 			throw new Uncovered();
 		}
 		return size = handle == NativeAdjacency.NOT_FOUND ? 0L : view.size(handle);
+	}
+
+	// Only an ordered follower can lag behind its requested root. Keep dense merges
+	// sequential. After one polling interval of misses, skip to the visible lower
+	// bound, preserving the exclusive worker cut and any successor for the next bind.
+	private void catchUp(long key) {
+		for (int i = 1; i < 256; i++) {
+			if (Long.compareUnsigned(advance(), key) >= 0) {
+				return;
+			}
+		}
+		if (view.supportsKeyWindowSeek()) {
+			KernelRuntime.checkCancelled(signal);
+			long from = view.lowerBoundKeyOrdinal(key);
+			if (work != null) {
+				work.seeks++;
+			}
+			if (from >= rangeEnd) {
+				current = -1L;
+				return;
+			}
+			close();
+			roots = cancellationPoll == null ? view.openKeyRunCursor(from, rangeEnd)
+					: view.openKeyRunCursor(from, rangeEnd, cancellationPoll);
+			if (roots == null) {
+				throw new Uncovered();
+			}
+			advance();
+			return;
+		}
+		while (Long.compareUnsigned(current, key) < 0) {
+			advance();
+		}
 	}
 
 	private long at(long i) {

@@ -477,6 +477,12 @@ public final class LmdbDecodedNativeAdjacency extends LmdbObjectSummaryAdjacency
 	}
 
 	@Override
+	@InternalUseOnly
+	public boolean supportsKeyWindowSeek() {
+		return true;
+	}
+
+	@Override
 	public long lowerBoundKeyOrdinal(long key) {
 		return keys.lowerBoundOrdinal(key);
 	}

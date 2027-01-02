@@ -337,6 +337,69 @@ class LmdbNativeWeightedTreeTest {
 	}
 
 	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void orderedGapKeepsUnsignedSuccessorAndWorkerCut(boolean seekable) {
+		var view = mock(NativeAdjacency.class);
+		var initial = mock(NativeAdjacency.KeyRunCursor.class);
+		var resumed = mock(NativeAdjacency.KeyRunCursor.class);
+		long missing = Long.MIN_VALUE;
+		long hit = missing + 2;
+		long cut = missing + 2048;
+		when(view.supportsKeyWindowSeek()).thenReturn(seekable);
+		when(view.lowerBoundKeyOrdinal(cut)).thenReturn(2048L);
+		when(view.lowerBoundKeyOrdinal(missing)).thenReturn(1024L);
+		when(view.openKeyRunCursor(0L, 2048L)).thenReturn(initial);
+		when(view.openKeyRunCursor(1024L, 2048L)).thenReturn(resumed);
+		var index = new AtomicInteger();
+		when(initial.nextKey()).thenAnswer(call -> {
+			int i = index.getAndIncrement();
+			return i == 2048 ? -1L : i < 1024 ? i + 1L : hit + i - 1024;
+		});
+		var suffix = new AtomicInteger();
+		when(resumed.nextKey()).thenAnswer(call -> hit + suffix.getAndIncrement());
+		when(initial.runSize()).thenReturn(3L);
+		when(resumed.runSize()).thenReturn(3L);
+		var work = new WeightedTreeCursor.Work();
+		try (var cursor = new WeightedTreeCursor(view, null, work)) {
+			assertThat(cursor.range(0, cut)).isTrue();
+			assertThat(cursor.bind(missing)).isZero();
+			assertThat(cursor.bind(hit)).isEqualTo(3);
+			assertThat(cursor.bind(hit)).isEqualTo(3);
+			assertThat(cursor.bind(cut)).isZero();
+			assertThat(cursor.bind(cut + 1)).isZero();
+			assertThat(work.seeks).isEqualTo(seekable ? 2 : 0);
+			assertThat(work.runKeys).isEqualTo(seekable ? 513 : 2048);
+		}
+		verify(initial).close();
+		verify(resumed, times(seekable ? 1 : 0)).close();
+		verify(view, times(seekable ? 1 : 0)).lowerBoundKeyOrdinal(missing);
+	}
+
+	@Test
+	void cancelledGapDoesNotOpenTheNextWindow() {
+		var signal = KernelCancellation.forOrdinaryExecution(null, null, null);
+		var view = mock(NativeAdjacency.class);
+		var initial = mock(NativeAdjacency.KeyRunCursor.class);
+		when(view.supportsKeyWindowSeek()).thenReturn(true);
+		when(view.keyCount()).thenReturn(4096L);
+		when(view.openKeyRunCursor(eq(0L), eq(4096L), any(Runnable.class))).thenReturn(initial);
+		var index = new AtomicInteger();
+		when(initial.nextKey()).thenAnswer(call -> {
+			int key = index.incrementAndGet();
+			if (key == 256) {
+				signal.cancel();
+			}
+			return (long) key;
+		});
+		try (var cursor = new WeightedTreeCursor(view, signal)) {
+			assertThat(cursor.range(0, -1)).isTrue();
+			assertThatThrownBy(() -> cursor.bind(4096)).isInstanceOf(KernelCancelledException.class);
+		}
+		verify(view, never()).lowerBoundKeyOrdinal(anyLong());
+		verify(initial).close();
+	}
+
+	@ParameterizedTest
 	@ValueSource(ints = { -1, 0, 1 })
 	void degreeDriverObservesCancellationWithinAndAfterTheLastFill(int returned) {
 		var signal = KernelCancellation.forOrdinaryExecution(null, null, null);

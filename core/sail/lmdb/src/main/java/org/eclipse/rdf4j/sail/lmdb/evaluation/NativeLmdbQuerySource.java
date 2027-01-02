@@ -3560,6 +3560,15 @@ public interface NativeLmdbQuerySource {
 			return estimatedWorkBeforeKey(ordinal);
 		}
 
+		/**
+		 * Whether lower bounds and clipped key-run cursors can reposition within this snapshot without scanning the
+		 * prefix. The default window implementation advances from the start.
+		 */
+		@InternalUseOnly
+		default boolean supportsKeyWindowSeek() {
+			return false;
+		}
+
 		/** The key at the given ordinal; only valid when {@link #supportsKeyEnumeration()} is true. */
 		default long keyAt(long keyOrdinal) {
 			throw new UnsupportedOperationException("key enumeration is not supported by this adjacency view");
