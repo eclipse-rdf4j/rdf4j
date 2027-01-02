@@ -1323,7 +1323,7 @@ final class LmdbNativeLexicalPageBounds {
 							}
 							continue;
 						}
-						long weightFromLabels = program.reducedWeight(ordinal - 1, pages);
+						long weightFromLabels = program.directCountWeight(ordinal - 1, pages);
 						if (weightFromLabels >= 0) {
 							total = Math.addExact(total, weightFromLabels);
 							program.finishPage();

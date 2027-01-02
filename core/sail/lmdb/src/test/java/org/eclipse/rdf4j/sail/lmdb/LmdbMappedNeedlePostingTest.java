@@ -47,6 +47,41 @@ class LmdbMappedNeedlePostingTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 
 	@Test
+	void weightedRunsAvoidReopeningAdjacencyForPrefixCounts(@TempDir File directory) throws Exception {
+		var store = new LmdbStore(directory, MappedPostingFixture.config(true).setDirectAdjacencyBuildOnStart(false));
+		var repo = new SailRepository(store);
+		try (var reader = repo.getConnection()) {
+			var predicate = VF.createIRI("urn:label");
+			reader.begin();
+			for (int i = 0; i < SIZE; i++) {
+				var label = VF.createLiteral((i == 0 ? "Com" : i == 1 ? "A" : "xCom") + "-label-" + i);
+				reader.add(VF.createIRI("urn:s:" + i), predicate, label);
+				if (i == 0) {
+					reader.add(VF.createIRI("urn:extra"), predicate, label);
+				}
+			}
+			reader.commit();
+			var direct = store.getBackingStore().directAdjacencyStore();
+			assertTrue(direct.rebuildNowForTest());
+			direct.awaitCompactionForTest();
+			direct.publishedStateForTest().base().awaitLexicalForTest();
+			var query = (SailTupleQuery) reader.prepareTupleQuery(
+					"SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:label> ?o FILTER REGEX(?o, '^Com') }");
+			query.setIncludeInferred(false);
+			query.setLmdbResultCacheRequested(false);
+			var first = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			long runs = work(first, "lexicalScanPagesActual");
+			assertTrue(runs > 0, first::toString);
+			var repeat = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertEquals(runs, work(repeat, "lexicalScanPagesActual"));
+			assertEquals(0, work(repeat, "lexicalMembershipPagesActual"));
+			assertPrefixCount(reader, 2);
+		} finally {
+			repo.shutDown();
+		}
+	}
+
+	@Test
 	void prefixCountsComparePostingWorkWithPageProofs(@TempDir File directory) throws Exception {
 		var labels = new ArrayList<Literal>(SIZE);
 		for (int i = 0; i < SIZE; i++) {

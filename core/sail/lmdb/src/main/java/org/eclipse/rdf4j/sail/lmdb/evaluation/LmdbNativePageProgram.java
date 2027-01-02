@@ -923,6 +923,16 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 
 	@Override
 	public long reducedWeight(long pageOrdinal, AdjacencyPageCursor page) {
+		return reducedWeight(pageOrdinal, page, false);
+	}
+
+	// Direct counts can use complete weighted runs without reading mapped row degrees.
+	// Reserve position learning for the pages which would otherwise resolve each term.
+	long directCountWeight(long pageOrdinal, AdjacencyPageCursor page) {
+		return reducedWeight(pageOrdinal, page, mask != null && scan != null);
+	}
+
+	private long reducedWeight(long pageOrdinal, AdjacencyPageCursor page, boolean runsFirst) {
 		if (negative != null) {
 			return negative.weight(pageOrdinal, page);
 		}
@@ -931,11 +941,25 @@ final class LmdbNativePageProgram implements KernelHooks.PageProgram {
 			languagePages++;
 			return languageWeight;
 		}
+		if (runsFirst) {
+			long weight = view.reduceLexicalRuns(pageOrdinal, scan);
+			if (weight >= 0) {
+				scannedPages++;
+				learning = null;
+				scanFilter.recordPageOutcome(true, weight);
+				scanFilter.recordPageOutcome(false, page.quadCount() - weight);
+				return weight;
+			}
+		}
 		boolean folded = foldedRecipe != null && mask != null && page.rowCount() > 0
 				&& page.rowCount() <= mask.length * Long.SIZE;
 		boolean exactKey = !rowOnly || trigram != 0 && (folded || reduceCandidates);
 		int hits = mask == null || scanFilter == null || !exactKey ? -1
-				: loadMatches(pageOrdinal, page.rowCount(), false);
+				: loadMatches(pageOrdinal, page.rowCount(), runsFirst);
+		if (runsFirst && hits < 0) {
+			// No dictionary batch on direct counts. The scalar loop fills the pending mask.
+			return -1;
+		}
 		if (hits >= 0) {
 			int rows = page.rowCount();
 			long quads = page.quadCount();
