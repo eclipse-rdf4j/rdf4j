@@ -44,6 +44,7 @@ import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.impl.SimpleBinding;
 import org.eclipse.rdf4j.query.impl.Utf8BindingSet;
 import org.eclipse.rdf4j.query.impl.WriterBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbIoTrace;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRuntimeProperties;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValueResolutionScope;
@@ -278,6 +279,25 @@ public final class NativeProjectedBindingSet extends AbstractBindingSet implemen
 	/** Returns an independent mutable snapshot when every projected handle was captured before detachment. */
 	public MapBindingSet snapshotIfFullyCaptured() {
 		return source == null && fullyCaptured && captureIndex == null ? snapshotLayout.snapshot(values, size) : null;
+	}
+
+	/** Visit only accepted, untouched ordinary model projections. Never consume the preparation list. */
+	@InternalUseOnly
+	public static void observeAccepted(LmdbIoTrace.ProjectionWindow window, PackedResults packed,
+			Object[] rows, int accepted) {
+		if (packed != null) {
+			if (packed.writer == null && packed.index == 0 && accepted == packed.count) {
+				for (int i = 0; i < accepted; i++) {
+					window.observe(packed.rows[i]);
+				}
+			}
+		} else {
+			for (int i = 0; i < accepted; i++) {
+				if (rows[i] instanceof NativeProjectedBindingSet row && row.fullyCaptured && row.detachedProjection) {
+					window.observe(row.values);
+				}
+			}
+		}
 	}
 
 	/** Returns the ordered roots for preparation, or null when every captured value is already prepared. */

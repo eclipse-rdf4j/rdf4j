@@ -4679,6 +4679,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 						if (buffered.failure != null && mustStopBufferedRead(buffered.failure)) {
 							throw buffered.failure;
 						}
+						LmdbIoTrace.projectionAhead(packed, null, accepted, capture.scratch);
 						return;
 					}
 				}
@@ -4744,6 +4745,9 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				}
 				// The rows were copied before; this covers the dictionary reads that captured them.
 				read.validatePull();
+				if (capture.utf8 == null) {
+					LmdbIoTrace.projectionAhead(null, rows, buffered.ready, capture.scratch);
+				}
 			}
 		}
 

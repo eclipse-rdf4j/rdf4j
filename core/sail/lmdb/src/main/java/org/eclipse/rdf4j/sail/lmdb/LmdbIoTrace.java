@@ -21,6 +21,7 @@ import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadMXBean;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -30,7 +31,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeProjectedBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeProjectedBindingSet.PackedResults;
 import org.lwjgl.system.Platform;
 
 /**
@@ -57,6 +61,7 @@ public final class LmdbIoTrace implements AutoCloseable {
 	private final List<Lane> lanes = new ArrayList<>();
 	private final LmdbDictionaryReadTelemetry dictionary = new LmdbDictionaryReadTelemetry();
 	private final int sampleEvery;
+	private ProjectionWindow projection;
 	private final Scope installed;
 	private volatile boolean closed;
 	private volatile boolean truncated;
@@ -503,7 +508,105 @@ public final class LmdbIoTrace implements AutoCloseable {
 		result.put("ioSamplesLostActual", lost);
 		result.put("ioTruncatedActual", truncated || lost > 0 ? 1L : 0L);
 		totals.forEach((role, counter) -> counter.publish(role, result));
+		synchronized (this) {
+			if (projection != null) {
+				projection.publish(result);
+			}
+		}
 		return result;
+	}
+
+	static void projectionAhead(PackedResults packed, Object[] rows, int accepted,
+			NativeProjectedBindingSet.CaptureScratch scratch) {
+		var trace = current();
+		if (trace == null || accepted <= 0 || scratch.capturedAheadIsStale()) {
+			return;
+		}
+		synchronized (trace) {
+			if (trace.projection == null) {
+				trace.projection = new ProjectionWindow();
+			}
+			var window = trace.projection;
+			NativeProjectedBindingSet.observeAccepted(window, packed, rows, accepted);
+			window.finish(packed != null);
+		}
+	}
+
+	/**
+	 * Cold root opportunities, not device requests. Count each numeric reference once per accepted prefix, even across
+	 * position masks. Never retain a model, revision, or ID across prefixes.
+	 */
+	@InternalUseOnly
+	public static final class ProjectionWindow {
+		private static final int CAPACITY = 256;
+		private final long[] keys = new long[2 * CAPACITY];
+		private final long[] depths = new long[7];
+		private int rows;
+		private int distinct;
+		private boolean clipped;
+		private long prefixes, packedPrefixes, totalRows, coldRoots, totalDistinct, peak, clippedPrefixes;
+
+		private ProjectionWindow() {
+		}
+
+		/** Called only from the native projection bridge while its accepted rows are still owned by the pull. */
+		public void observe(Value[] values) {
+			rows++;
+			for (Value value : values) {
+				var state = PreparedLmdbValue.nonTripleState(value);
+				if (state == null) {
+					continue;
+				}
+				var decode = state.pendingDecode();
+				if (decode == null || !ValueIds.isReference(decode.id())) {
+					continue;
+				}
+				coldRoots++;
+				long id = decode.id();
+				int slot = (int) ((id * 0x9e3779b97f4a7c15L) >>> 55);
+				while (keys[slot] != 0 && keys[slot] != id) {
+					slot = (slot + 1) & (keys.length - 1);
+				}
+				if (keys[slot] == 0) {
+					if (distinct == CAPACITY) {
+						clipped = true;
+					} else {
+						keys[slot] = id;
+						distinct++;
+					}
+				}
+			}
+		}
+
+		private void finish(boolean packed) {
+			if (rows > 0) {
+				prefixes++;
+				packedPrefixes += packed ? 1 : 0;
+				totalRows += rows;
+				totalDistinct += distinct;
+				peak = Math.max(peak, distinct);
+				clippedPrefixes += clipped ? 1 : 0;
+				for (int i = 0; i < depths.length && (1 << i) <= distinct; i++) {
+					depths[i]++;
+				}
+				Arrays.fill(keys, 0);
+				rows = distinct = 0;
+				clipped = false;
+			}
+		}
+
+		private void publish(Map<String, Long> result) {
+			result.put("ioProjectionAheadPrefixesActual", prefixes);
+			result.put("ioProjectionAheadPackedPrefixesActual", packedPrefixes);
+			result.put("ioProjectionAheadRowsActual", totalRows);
+			result.put("ioProjectionAheadColdRootsActual", coldRoots);
+			result.put("ioProjectionAheadDistinctIdsActual", totalDistinct);
+			result.put("ioProjectionAheadPeakIdsActual", peak);
+			result.put("ioProjectionAheadClippedPrefixesActual", clippedPrefixes);
+			for (int i = 0; i < depths.length; i++) {
+				result.put("ioProjectionAheadAtLeast" + (1 << i) + "Actual", depths[i]);
+			}
+		}
 	}
 
 	public long originNanos() {
