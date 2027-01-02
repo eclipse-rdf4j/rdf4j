@@ -260,6 +260,8 @@ final class LmdbSnapshotCodec {
 	static LmdbInMemoryAdjacencyIndex read(LmdbSnapshotInput in, long revision, LmdbAdjacencyCoverage coverage,
 			LmdbAdjacencyMemoryAccount account, long regionBytes, LmdbNodePredicateOptions projection,
 			LmdbSnapshotRouting.Attempt routing, boolean split) throws IOException {
+		long primaryStart = in.descriptorPosition();
+		long primaryClock = in.restore.decodeClock();
 		int encoded = in.readInt();
 		boolean direct = encoded < 0;
 		check(split == direct);
@@ -307,6 +309,10 @@ final class LmdbSnapshotCodec {
 					owner = new LmdbAdjacencySharedCharge(dictionary, arena);
 					arena = null;
 					int tag = in.readUnsignedByte();
+					long projectionStart = in.descriptorPosition();
+					long projectionClock = in.restore.decodeClock();
+					in.restore.primarySectionBytes += projectionStart - primaryStart;
+					in.restore.primaryDecodeNanos += projectionClock - primaryClock;
 					if (tag == 2 && in.postings != null) {
 						var decoded = new LmdbNodePredicateIndex[1];
 						try {
@@ -322,6 +328,10 @@ final class LmdbSnapshotCodec {
 					} else {
 						check(tag == 0);
 					}
+					long projectionEnd = in.descriptorPosition();
+					long projectionDone = in.restore.decodeClock();
+					in.restore.projectionSectionBytes += projectionEnd - projectionStart;
+					in.restore.projectionDecodeNanos += projectionDone - projectionClock;
 					if (routing != null && projection.enabled()) {
 						// A skipped projection is still authenticated, but a later heap rebuild cannot guarantee
 						// its routing pages. Decline this attempt before transferring the primary.
@@ -342,6 +352,10 @@ final class LmdbSnapshotCodec {
 					boolean success = false;
 					try {
 						var overlaps = result.relationships().readDeferred(in, csf);
+						long lexicalStart = in.descriptorPosition();
+						long lexicalClock = in.restore.decodeClock();
+						in.restore.primarySectionBytes += lexicalStart - projectionEnd;
+						in.restore.primaryDecodeNanos += lexicalClock - projectionDone;
 						if (in.readBoolean()) {
 							// Keep the plane directory's heap promise live while nested posting allocations
 							// consult the shared lexical reserve. The table owns its own adjacency charges.
@@ -352,6 +366,8 @@ final class LmdbSnapshotCodec {
 								throw new LexicalHeapRefusedException();
 							}
 						}
+						in.restore.lexicalSectionBytes += in.descriptorPosition() - lexicalStart;
+						in.restore.lexicalDecodeNanos += in.restore.decodeClock() - lexicalClock;
 						check(in.read() == -1 && in.payload().position() == in.payload().size());
 						if (overlaps != null) {
 							overlaps.admit(account);

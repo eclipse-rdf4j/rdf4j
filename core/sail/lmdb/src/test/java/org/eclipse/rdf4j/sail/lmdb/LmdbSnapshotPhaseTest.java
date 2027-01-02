@@ -17,6 +17,7 @@ import java.io.File;
 import java.nio.file.Files;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -90,13 +91,29 @@ class LmdbSnapshotPhaseTest {
 		open(0, projection, false);
 		assertThat(messages("Restored LMDB adjacency checkpoint")).singleElement()
 				.satisfies(line -> assertThat(line)
+						.containsPattern(
+								"primaryDecodeNanos=[0-9]+, projectionDecodeNanos=[0-9]+, lexicalDecodeNanos=[0-9]+")
 						.contains("descriptorBytes=" + descriptor + ",", "payloadBytes=" + payload + ",",
 								"projection=" + (projection ? "restored" : "absent") + ",", "lexical=restored,",
 								"lexicalPages=2/2,", "replayBytes=0,")
 						.containsPattern("imageNanos=[0-9]+, replayNanos=0, synopsisNanos=[0-9]+"));
+		String restored = messages("Restored LMDB adjacency checkpoint").get(0);
+		long primary = counter(restored, "primarySectionBytes");
+		long nodes = counter(restored, "projectionSectionBytes");
+		long lexical = counter(restored, "lexicalSectionBytes");
+		assertThat(primary).isPositive();
+		assertThat(nodes > 0).isEqualTo(projection);
+		assertThat(lexical).isPositive();
+		assertThat(primary + nodes + lexical + counter(restored, "primaryFramingBytes")).isEqualTo(descriptor);
 		assertThat(messages("Saved LMDB adjacency checkpoint")).singleElement()
 				.satisfies(line -> assertThat(line)
 						.contains("descriptorBytes=" + descriptor + ",", "payloadBytes=" + payload + ","));
+	}
+
+	private static long counter(String line, String name) {
+		var match = Pattern.compile(name + "=([0-9]+)").matcher(line);
+		assertThat(match.find()).as("missing %s in %s", name, line).isTrue();
+		return Long.parseLong(match.group(1));
 	}
 
 	@Test

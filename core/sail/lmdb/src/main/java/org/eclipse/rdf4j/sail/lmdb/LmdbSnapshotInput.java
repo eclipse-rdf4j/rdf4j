@@ -62,6 +62,12 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		long stalePrimaryPostingPayloadBytes;
 		long skippedPayloadVerifyNanos;
 		long descriptorDecodeNanos;
+		long primarySectionBytes;
+		long projectionSectionBytes;
+		long lexicalSectionBytes;
+		long primaryDecodeNanos;
+		long projectionDecodeNanos;
+		long lexicalDecodeNanos;
 
 		void verifiedFrame(boolean companion, int bytes, long start) {
 			descriptorVerifyNanos += System.nanoTime() - start;
@@ -93,11 +99,23 @@ public final class LmdbSnapshotInput extends DataInputStream {
 					+ ", skippedPayloadBytes=" + skippedPayloadBytes + ", skippedPayloadVerifyNanos="
 					+ skippedPayloadVerifyNanos
 					+ ", stalePrimaryPostingDescriptorBytes=" + stalePrimaryPostingDescriptorBytes
-					+ ", stalePrimaryPostingPayloadBytes=" + stalePrimaryPostingPayloadBytes;
+					+ ", stalePrimaryPostingPayloadBytes=" + stalePrimaryPostingPayloadBytes
+					+ ", primarySectionBytes=" + primarySectionBytes + ", projectionSectionBytes="
+					+ projectionSectionBytes
+					+ ", lexicalSectionBytes=" + lexicalSectionBytes + ", primaryFramingBytes="
+					+ (primaryDescriptorVerifiedBytes - primarySectionBytes - projectionSectionBytes
+							- lexicalSectionBytes)
+					+ ", primaryDecodeNanos=" + primaryDecodeNanos + ", projectionDecodeNanos=" + projectionDecodeNanos
+					+ ", lexicalDecodeNanos=" + lexicalDecodeNanos;
 		}
 	}
 
 	final RestoreWork restore;
+
+	long descriptorPosition() {
+		return in instanceof LmdbSnapshotFiles.FrameReader frames ? frames.position() : 0L;
+	}
+
 	private final boolean lazy = lazyVerification();
 
 	static boolean lazyVerification() {

@@ -1155,7 +1155,7 @@ final class LmdbSnapshotFiles {
 		}
 	}
 
-	private static final class FrameReader extends InputStream {
+	static final class FrameReader extends InputStream {
 		private final byte[] frame = new byte[FRAME];
 		private final MessageDigest digest = LmdbSnapshotCodec.sha256();
 		private final FileChannel input;
@@ -1186,6 +1186,11 @@ final class LmdbSnapshotFiles {
 			LmdbSnapshotCodec.check(MessageDigest.isEqual(expected, digest.digest(hashes.array())));
 			input.position(0);
 			restore.verifiedFrame(companion, hashes.capacity(), started);
+		}
+
+		// Logical position excludes read-ahead into the next section, even in a shared frame.
+		long position() {
+			return size - hashes.capacity() - remaining - (end - offset);
 		}
 
 		private boolean availableFrame() throws IOException {
