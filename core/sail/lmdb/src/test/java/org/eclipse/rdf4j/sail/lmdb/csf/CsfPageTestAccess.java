@@ -21,6 +21,10 @@ public final class CsfPageTestAccess {
 		return CsfCheckpoint.Region.VERIFIED_ON_DEMAND_BYTES.get();
 	}
 
+	public static long verifiedRoutingBytes() {
+		return CsfCheckpoint.Region.VERIFIED_ROUTING_BYTES.get();
+	}
+
 	public static long decodes() {
 		return CompactCsfPageReader.DECODES.sum();
 	}

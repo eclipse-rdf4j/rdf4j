@@ -55,6 +55,8 @@ final class CsfCheckpoint {
 	// Neither inline nor separated legacy extents can have zero shards. The verified descriptor
 	// carries a fixed number of SHA-256 leaves derived from the body length, without extra offsets.
 	private static final int RANGED_DIGEST = 0;
+	// After RANGED_DIGEST this cannot be a shard count, even when negated.
+	private static final int SHARD_DIGEST = Integer.MIN_VALUE;
 	private static final int RANGE_BYTES = 1 << 20;
 	private static final int HASH_BYTES = 32;
 	private static final int TARGET_BYTES = 32 << 20;
@@ -206,10 +208,15 @@ final class CsfCheckpoint {
 			boolean ranged = splitDigest && total - prefix > rangeBytes;
 			boolean custom = rangeBytes != RANGE_BYTES;
 			boolean indexed = ranged || custom;
+			// Handover receipts still authenticate the entire prefix before replacing a live base.
+			boolean shardDigests = ranged && !custom && handover == null;
 			// A positive count after RANGED_DIGEST adds a table of shard bounds. Previous ranged
 			// readers require a negative count and therefore reject it before reading the table.
 			if (splitDigest) {
 				descriptor.writeInt(indexed ? RANGED_DIGEST : SPLIT_DIGEST);
+				if (shardDigests) {
+					descriptor.writeInt(SHARD_DIGEST);
+				}
 				if (custom) {
 					// A second zero was never a valid shard count. Old readers fail closed.
 					descriptor.writeInt(0);
@@ -234,7 +241,7 @@ final class CsfCheckpoint {
 					if (!indexed) {
 						shard.writeSnapshotDescriptor(this);
 					}
-					body = shard.writeRoute(sink, body, staging, indexed ? descriptor : null);
+					body = shard.writeRoute(sink, body, staging, indexed ? descriptor : null, shardDigests);
 				}
 			}
 			check(sink.position() == routes);
@@ -242,6 +249,7 @@ final class CsfCheckpoint {
 			byte[] routeHash = null;
 			if (splitDigest) {
 				sink.flush();
+				// With per-shard receipts only the final alignment and read padding remain here.
 				routeHash = payload.getMessageDigest().digest();
 				descriptor.write(routeHash);
 				if (ranged) {
@@ -332,6 +340,11 @@ final class CsfCheckpoint {
 				if (splitDigest) {
 					encoded = descriptor.readInt();
 				}
+				boolean shardDigests = ranged && encoded == SHARD_DIGEST;
+				if (shardDigests) {
+					encoded = descriptor.readInt();
+					check(encoded > 0);
+				}
 				int rangeBytes = RANGE_BYTES;
 				if (ranged && encoded == 0) {
 					rangeBytes = descriptor.readInt();
@@ -366,6 +379,10 @@ final class CsfCheckpoint {
 					// One temporary table reference and geometry record, plus the pending shard proof.
 					metadata += 32L + 96L * size;
 				}
+				if (shardDigests) {
+					// Receipt table, both hashes and the retained read-only header slices.
+					metadata += 32L + 256L * size;
+				}
 				if (ranged) {
 					metadata += 128L + ranges * HASH_BYTES + Long.BYTES * Math.ceilDiv(ranges, Long.SIZE);
 				}
@@ -378,11 +395,15 @@ final class CsfCheckpoint {
 				LmdbSnapshotInput.requireCsfMemory(reservation != null);
 				try (var region = new Region(reservation, preload)) {
 					CsfShard.Layout[] layouts = null;
+					RouteProof[] proofs = shardDigests ? new RouteProof[size] : null;
 					if (indexed) {
 						layouts = new CsfShard.Layout[size];
 						for (int i = 0; i < size; i++) {
 							layouts[i] = new CsfShard.Layout(descriptor.readInt(), descriptor.readInt(),
 									descriptor.readInt(), descriptor.readInt());
+							if (proofs != null) {
+								proofs[i] = RouteProof.read(descriptor, layouts[i].route());
+							}
 						}
 					}
 					byte[] expected = new byte[HASH_BYTES];
@@ -394,13 +415,13 @@ final class CsfCheckpoint {
 					}
 					MemorySegment extent = splitDigest
 							? region.separated(channel, bytes, prefix, expected, bodyDigest, digest, descriptor,
-									rangeBytes)
+									rangeBytes, proofs)
 							: region.verified(channel, bytes, expected, digest, descriptor);
 					if (separated) {
 						var spans = new Spans(extent, prefix);
 						for (int i = 0; i < size; i++) {
 							shards[first + i] = CsfShard.readSeparated(spans, low[i], high[i], roots[i], region,
-									indexed ? layouts[i] : null);
+									indexed ? layouts[i] : null, proofs == null ? null : proofs[i]);
 						}
 						spans.finish();
 						region.split = true;
@@ -528,6 +549,18 @@ final class CsfCheckpoint {
 		}
 	}
 
+	record RouteProof(int directory, int length, byte[] directoryHash, byte[] headersHash) {
+		static RouteProof read(DataInput input, int length) throws IOException {
+			int directory = input.readInt();
+			check(directory > 0 && directory < length);
+			byte[] directoryHash = new byte[HASH_BYTES];
+			byte[] headersHash = new byte[HASH_BYTES];
+			input.readFully(directoryHash);
+			input.readFully(headersHash);
+			return new RouteProof(directory, length, directoryHash, headersHash);
+		}
+	}
+
 	static final class Spans {
 		MemorySegment route;
 		long bodyOffset;
@@ -558,6 +591,11 @@ final class CsfCheckpoint {
 		private int nextBoundary;
 		private int rangeBytes;
 		private int end;
+
+		byte[] finishPiece() throws IOException {
+			flush();
+			return payload.getMessageDigest().digest();
+		}
 
 		void startRanges(DataOutput descriptor, int total, int rangeBytes) {
 			this.rangeBytes = rangeBytes;
@@ -667,6 +705,7 @@ final class CsfCheckpoint {
 		// Increment once per successfully authenticated deferred body. No instrumentation
 		// on already verified page accesses. This measures verification, not OS faults.
 		static final AtomicLong VERIFIED_ON_DEMAND_BYTES = new AtomicLong();
+		static final AtomicLong VERIFIED_ROUTING_BYTES = new AtomicLong();
 		private final AtomicInteger references = new AtomicInteger(1);
 		private final ImmutablePagedQuadCsfIndex.MemoryReservation reservation;
 		private final boolean preload;
@@ -716,11 +755,36 @@ final class CsfCheckpoint {
 
 		MemorySegment separated(FileChannel channel, int bytes, int prefix, byte[] routeHash,
 				byte[] bodyHash, MessageDigest digest, DataInput descriptor, int rangeBytes) throws IOException {
+			return separated(channel, bytes, prefix, routeHash, bodyHash, digest, descriptor, rangeBytes, null);
+		}
+
+		private MemorySegment separated(FileChannel channel, int bytes, int prefix, byte[] routeHash,
+				byte[] bodyHash, MessageDigest digest, DataInput descriptor, int rangeBytes, RouteProof[] proofs)
+				throws IOException {
 			var extent = map(channel, bytes);
-			verify(extent.asSlice(0, prefix), routeHash, digest, descriptor, true);
+			boolean eager = descriptor == null
+					|| descriptor instanceof LmdbSnapshotInput input && !input.deferCsfBodies();
+			int offset = 0;
+			if (proofs != null) {
+				for (var proof : proofs) {
+					check(proof.length <= prefix - offset);
+					verify(extent.asSlice(offset, proof.directory), proof.directoryHash, digest, descriptor, true);
+					int headers = proof.length - proof.directory;
+					if (eager) {
+						verify(extent.asSlice(offset + proof.directory, headers), proof.headersHash, digest, descriptor,
+								true);
+					} else if (descriptor instanceof LmdbSnapshotInput input) {
+						input.deferredCsfRouting(headers);
+					}
+					offset += proof.length;
+				}
+				check(prefix - offset >= PackedLongVector.READ_TAIL_PADDING
+						&& prefix - offset < ALIGNMENT + PackedLongVector.READ_TAIL_PADDING);
+			}
+			verify(extent.asSlice(offset, prefix - offset), routeHash, digest, descriptor, true);
 			var body = extent.asSlice(prefix);
 			// A live handover has no input descriptor. Authenticate both ranges before replacing its source.
-			if (descriptor == null || descriptor instanceof LmdbSnapshotInput input && !input.deferCsfBodies()) {
+			if (eager) {
 				// Live receipts retain only the digest of the ordered leaf hashes, irrespective of extent size.
 				verify(body, bodyHash, digest, descriptor, true, descriptor == null && body.byteSize() > rangeBytes,
 						rangeBytes);
@@ -732,6 +796,12 @@ final class CsfCheckpoint {
 			}
 			split = true;
 			return extent;
+		}
+
+		void verifyHeaders(MemorySegment headers, byte[] expected) throws IOException {
+			checkIntegrity();
+			verify(headers, expected, digest(), null, false);
+			VERIFIED_ROUTING_BYTES.addAndGet(headers.byteSize());
 		}
 
 		boolean deferred() {

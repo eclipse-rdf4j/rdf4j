@@ -92,6 +92,7 @@ public final class LmdbSnapshotInput extends DataInputStream {
 	static final class RestoreWork {
 		Integrity integrity = new Integrity();
 		long deferredCsfBytes;
+		long deferredCsfRoutingBytes;
 		long deferredProjectionBytes;
 		long deferredLexicalBytes;
 		long csfMappedBytes;
@@ -127,6 +128,7 @@ public final class LmdbSnapshotInput extends DataInputStream {
 		long primaryDecodeNanos;
 		long projectionDecodeNanos;
 		long lexicalDecodeNanos;
+		long companionDecodeNanos;
 
 		void verifiedFrame(boolean companion, int bytes, long start) {
 			descriptorVerifyNanos += System.nanoTime() - start;
@@ -176,7 +178,9 @@ public final class LmdbSnapshotInput extends DataInputStream {
 							- projectionSectionBytes
 							- lexicalSectionBytes)
 					+ ", primaryDecodeNanos=" + primaryDecodeNanos + ", projectionDecodeNanos=" + projectionDecodeNanos
-					+ ", lexicalDecodeNanos=" + lexicalDecodeNanos;
+					+ ", lexicalDecodeNanos=" + lexicalDecodeNanos
+					+ ", companionDecodeNanos=" + companionDecodeNanos
+					+ ", deferredCsfRoutingBytes=" + deferredCsfRoutingBytes;
 		}
 	}
 
@@ -308,6 +312,13 @@ public final class LmdbSnapshotInput extends DataInputStream {
 	@InternalUseOnly
 	public boolean deferCsfBodies() {
 		return lazy && (sectionDigest == null || indexedProjection) && lexical == null;
+	}
+
+	/** Subset of deferred CSF bytes held behind the shard's first routing check. */
+	@InternalUseOnly
+	public void deferredCsfRouting(int bytes) {
+		restore.deferredCsfRoutingBytes += bytes;
+		deferredCsfExtent(bytes);
 	}
 
 	/** Record deferred bytes and return the invalidation callback for a failed integrity check. */

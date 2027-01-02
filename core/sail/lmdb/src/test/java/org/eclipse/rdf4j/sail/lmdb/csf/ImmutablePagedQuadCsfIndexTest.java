@@ -481,10 +481,22 @@ class ImmutablePagedQuadCsfIndexTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "offset", "radix", "size" })
-	@SetSystemProperty(key = SHARD_TARGET_PAGES_PROPERTY, value = "4")
+	@ValueSource(strings = { "offset", "radix", "size", "header", "directory", "padding", "directoryLength" })
 	void mappedShardChecksItsOffsetsOnlyBeforeExposingAnAddress(String damage, @TempDir Path directory)
 			throws IOException {
+		String previous = System.setProperty(SHARD_TARGET_PAGES_PROPERTY, "4");
+		try {
+			checkMappedShardOffsets(damage, directory);
+		} finally {
+			if (previous == null) {
+				System.clearProperty(SHARD_TARGET_PAGES_PROPERTY);
+			} else {
+				System.setProperty(SHARD_TARGET_PAGES_PROPERTY, previous);
+			}
+		}
+	}
+
+	private void checkMappedShardOffsets(String damage, Path directory) throws IOException {
 		var budget = new TrackingBudget();
 		var path = directory.resolve("indexed-band");
 		var metadata = new ByteArrayOutputStream();
@@ -495,12 +507,14 @@ class ImmutablePagedQuadCsfIndexTest {
 			}
 			byte[] descriptor = metadata.toByteArray();
 			ByteBuffer fields = ByteBuffer.wrap(descriptor);
-			int shards = fields.getInt(4);
+			assertThat(fields.getInt(4)).isEqualTo(Integer.MIN_VALUE);
+			int shards = fields.getInt(8);
 			assertThat(shards).isEqualTo(index.shardCount()).isGreaterThan(1);
 			byte[] bytes = Files.readAllBytes(path);
-			int prefix = fields.getInt(12);
+			int prefix = fields.getInt(16);
 			int digest = descriptor.length - (1 + Math.ceilDiv(bytes.length - prefix, 1 << 20)) * 32;
-			int table = digest - shards * 16;
+			int stride = 16 + 4 + 2 * 32;
+			int table = digest - shards * stride;
 			byte[] truncated = descriptor.clone();
 			ByteBuffer.wrap(truncated).putInt(table, 8);
 			try (var channel = FileChannel.open(path, StandardOpenOption.READ);
@@ -512,6 +526,7 @@ class ImmutablePagedQuadCsfIndexTest {
 
 			// Recompute the digest so only structural checks can detect the corrupt directory.
 			int second = fields.getInt(table);
+			int directoryBytes = fields.getInt(table + stride + 16);
 			var route = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
 			int pages = route.getInt(second + 8);
 			assertThat(pages).isGreaterThan(1);
@@ -521,14 +536,24 @@ class ImmutablePagedQuadCsfIndexTest {
 			case "offset" -> route.putLong(second + 64, Long.MAX_VALUE);
 			case "radix" -> route.putShort(radix, (short) -1);
 			case "size" -> route.putInt(summaries + 28 * pages, Integer.MAX_VALUE);
+			case "header" -> bytes[second + directoryBytes] ^= 1;
+			case "directory" -> bytes[second] ^= 1;
+			case "padding" -> bytes[prefix - 1] ^= 1;
+			case "directoryLength" -> fields.putInt(table + stride + 16, directoryBytes - 8);
 			}
 			Files.write(path, bytes);
 			var hash = CsfCheckpoint.digest();
-			hash.update(bytes, 0, prefix);
-			System.arraycopy(hash.digest(), 0, descriptor, digest, 32);
+			if (!damage.equals("directory")) {
+				hash.update(bytes, second, fields.getInt(table + stride + 16));
+				System.arraycopy(hash.digest(), 0, descriptor, table + stride + 20, 32);
+			}
 			try (var channel = FileChannel.open(path, StandardOpenOption.READ);
 					var reader = new CsfCheckpoint.Reader(new DataInputStream(new ByteArrayInputStream(descriptor)),
 							channel, budget)) {
+				if (damage.startsWith("directory") || damage.equals("padding")) {
+					assertThatThrownBy(() -> reader.shards(shards, false)).isInstanceOf(IOException.class);
+					return;
+				}
 				reader.shards(shards, false);
 				var first = reader.shards[0];
 				var bad = reader.shards[1];
@@ -536,6 +561,7 @@ class ImmutablePagedQuadCsfIndexTest {
 				bad.checkSnapshotRoots(null, first.rowCount());
 				assertThat(first.routingPending()).isTrue();
 				assertThat(bad.routingPending()).isTrue();
+				assertThat(bad.pageFirstRow(0)).isEqualTo(index.shardAt(1).pageFirstRow(0));
 				assertThat(first.pageFirstRow(0)).isEqualTo(index.shardAt(0).pageFirstRow(0));
 				assertThat(first.kindWeights(true, null)).isEqualTo(index.shardAt(0).kindWeights(true, null));
 				assertThat(first.routingPending()).isTrue();
@@ -552,22 +578,35 @@ class ImmutablePagedQuadCsfIndexTest {
 				if (damage.equals("radix")) {
 					assertThatThrownBy(() -> bad.floorPage(bad.firstRow())).isInstanceOf(UncheckedIOException.class);
 				}
+				if (damage.equals("header")) {
+					Thread.currentThread().interrupt();
+					try {
+						assertThatThrownBy(() -> bad.validatedPageAddress(0))
+								.isInstanceOf(UncheckedIOException.class)
+								.hasCauseInstanceOf(InterruptedIOException.class);
+					} finally {
+						Thread.interrupted();
+					}
+					assertThat(first.validatedPageAddress(0)).isNotZero();
+				}
 				assertThatThrownBy(() -> bad.validatedPageAddress(0)).isInstanceOf(UncheckedIOException.class);
 				assertThatThrownBy(bad::routeBytes).isInstanceOf(UncheckedIOException.class);
 				assertThatThrownBy(() -> first.validatedPageAddress(0)).isInstanceOf(UncheckedIOException.class);
 			}
+		} finally {
 			assertThat(budget.liveBytes.get()).isZero();
 		}
 	}
 
-	@Test
-	void firstPageVerifiesOnlyItsBodyInterval(@TempDir Path directory) throws Exception {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void firstPageVerifiesOnlyItsBodyInterval(boolean live, @TempDir Path directory) throws Exception {
 		var budget = new TrackingBudget();
 		var rows = rangedRows();
 		var path = directory.resolve("band");
 		var metadata = new ByteArrayOutputStream();
 		try (var index = build(1, 0, 0, rows)) {
-			var handover = new ImmutablePagedQuadCsfIndex.Handover(index, 0);
+			var handover = live ? new ImmutablePagedQuadCsfIndex.Handover(index, 0) : null;
 			try (var output = Files.newOutputStream(path);
 					var writer = new CsfCheckpoint.Writer(new DataOutputStream(metadata), output, false, true)) {
 				writer.shards(index, handover);
@@ -610,7 +649,9 @@ class ImmutablePagedQuadCsfIndexTest {
 				assertThat(CsfPageTestAccess.verifiedOnDemandBytes() - before).isEqualTo(1L << 20);
 			}
 			assertThat(budget.liveBytes.get()).isZero();
-			checkRangedHandover(path, metadata.toByteArray(), index, handover, budget);
+			if (live) {
+				checkRangedHandover(path, metadata.toByteArray(), index, handover, budget);
+			}
 		}
 	}
 

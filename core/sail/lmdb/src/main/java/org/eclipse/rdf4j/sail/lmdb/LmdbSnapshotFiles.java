@@ -926,7 +926,9 @@ final class LmdbSnapshotFiles {
 				input.postings = reader;
 				long started = work.restore.decodeClock();
 				summaries.readRecovered(input, base, work, work.typedCompanion ? PostingSemantics.COMPACT_STAMP : null);
-				work.restore.descriptorDecodeNanos += work.restore.decodeClock() - started;
+				long elapsed = work.restore.decodeClock() - started;
+				work.restore.companionDecodeNanos += elapsed;
+				work.restore.descriptorDecodeNanos += elapsed;
 				return true;
 			}
 		}

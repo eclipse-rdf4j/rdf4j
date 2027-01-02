@@ -138,12 +138,13 @@ class LmdbSnapshotExtentTest {
 		}
 		var payload = root.resolve("adjacency.snapshot");
 		byte[] bytes = Files.readAllBytes(payload);
-		// Locate the first body using the authenticated routing prefix, independent of page cuts.
+		// Find the first authenticated body leaf. The routing prefix now has separate shard hashes.
 		byte[] descriptor = Files.readAllBytes(root.resolve("adjacency.snapshot.meta"));
 		int body = -1;
-		for (int n = 16 << 10; LmdbSnapshotFiles.HEADER + n < bytes.length && body < 0; n += 16 << 10) {
+		int leaf = 1 << 20;
+		for (int n = 16 << 10; LmdbSnapshotFiles.HEADER + n + leaf <= bytes.length && body < 0; n += 16 << 10) {
 			var digest = LmdbSnapshotCodec.sha256();
-			digest.update(bytes, LmdbSnapshotFiles.HEADER, n);
+			digest.update(bytes, LmdbSnapshotFiles.HEADER + n, leaf);
 			byte[] hash = digest.digest();
 			for (int i = 0; i <= descriptor.length - hash.length; i++) {
 				if (Arrays.equals(descriptor, i, i + hash.length, hash, 0, hash.length)) {
@@ -240,6 +241,7 @@ class LmdbSnapshotExtentTest {
 		long total;
 		var work = new LmdbSnapshotFiles.Work();
 		long before = CsfPageTestAccess.verifiedOnDemandBytes();
+		long routingBefore = CsfPageTestAccess.verifiedRoutingBytes();
 		try (var restored = files.load(seal, key, 7, LmdbAdjacencyCoverage.full(), 1L << 20,
 				LmdbNodePredicateOptions.OUTGOING, work)) {
 			// This fixture has only the primary and projection CSFs, without lexical slabs.
@@ -260,13 +262,17 @@ class LmdbSnapshotExtentTest {
 			}
 			long verified = CsfPageTestAccess.verifiedOnDemandBytes();
 			assertThat(verified - before).isBetween(1L, work.restore.deferredCsfBytes);
-			assertThat(traced).isEqualTo(verified - before);
+			long routing = CsfPageTestAccess.verifiedRoutingBytes();
+			assertThat(routing - routingBefore).isBetween(1L, work.restore.deferredCsfRoutingBytes);
+			assertThat(traced).isEqualTo(verified - before + (routing - routingBefore));
+			assertThat(traced).isLessThanOrEqualTo(work.restore.deferredCsfBytes);
 			try (var trace = LmdbIoTrace.open()) {
 				checkRows(restored);
 				assertThat(trace.metrics()).doesNotContainKey("ioCsfVerifyDeferredCallsActual");
 				assertThat(trace.metrics().get("ioCsfDirectoryMappedActual")).isPositive();
 			}
 			assertThat(CsfPageTestAccess.verifiedOnDemandBytes()).isEqualTo(verified);
+			assertThat(CsfPageTestAccess.verifiedRoutingBytes()).isEqualTo(routing);
 			var projection = restored.nodePredicateIndexOrNull();
 			assertThat(projection).isNotNull();
 			try (var pinned = projection.retainedCopy()) {
@@ -284,6 +290,7 @@ class LmdbSnapshotExtentTest {
 		try (var restored = files.load(seal, key, 7, LmdbAdjacencyCoverage.full(), 1L << 20,
 				LmdbNodePredicateOptions.OUTGOING, eager)) {
 			assertThat(eager.restore.deferredCsfBytes).isZero();
+			assertThat(eager.restore.deferredCsfRoutingBytes).isZero();
 			assertThat(eager.restore.deferredProjectionBytes).isZero();
 			assertThat(eager.restore.csfMappedBytes).isEqualTo(total);
 			checkRows(restored);
